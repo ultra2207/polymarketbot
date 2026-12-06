@@ -53,7 +53,8 @@ Deposit wallets (``POLY_SIGNATURE_TYPE=3``, POLY_1271): ``POLY_ADDRESS`` is the
 Deposit Wallet and the private key is the EOA that controls it. The order carries
 ``maker = signer = POLY_ADDRESS`` and a Solady ERC-7739 wrapped ECDSA signature
 (the Deposit Wallet validates it via EIP-1271); the L2 ``POLY_ADDRESS`` header stays
-the signer EOA. The gasless call path lived in the retired ``relayer`` module.
+the signer EOA. Gasless approvals and CTF settlement are submitted by
+``polymarketbot.strategy.relayer`` using the Relayer API key.
 """
 
 

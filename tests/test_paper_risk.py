@@ -238,9 +238,10 @@ def test_risk_config_uses_the_shared_live_source(tmp_path, stable_books, monkeyp
     assert rm.config.price_jump_window_seconds == pytest.approx(60.0)
     assert rm.config.cooldown_duration_seconds == pytest.approx(300.0)
     assert rm.config.allow_short is False
-    # The shared per-order cap, not a paper constant (live's aggregate engine
-    # substitutes its own measured sizer size; paper has no such input).
-    assert rm.config.max_quote_size_shares == pytest.approx(200.0)
+    # The shared per-order cap is a derived share ceiling, not the dollar cost
+    # cap read as shares. $1,000 -> $375 cost cap -> 750 shares at the 0.50
+    # reference price used for the share ceiling.
+    assert rm.config.max_quote_size_shares == pytest.approx(750.0)
     # A fresh ledger opens with its own equity, not the $300 RiskConfig default.
     state = rm.portfolio_state
     assert state.day_start_equity_usd == pytest.approx(1000.0)
@@ -455,7 +456,7 @@ def test_stale_book_cancels_the_quote_and_blocks_a_replacement(
 def test_order_cap_clamps_the_planned_size(tmp_path, stable_books, monkeypatch):
     _no_network(monkeypatch)
     engine = _engine(tmp_path, stable_books, [_market()], capital=1000.0)
-    _plan(monkeypatch, [_wanted("c1", "yes", shares=500.0)])
+    _plan(monkeypatch, [_wanted("c1", "yes", shares=1000.0)])
 
     messages: list[str] = []
     sink_id = logger.add(lambda message: messages.append(str(message)), level="INFO")
@@ -467,14 +468,91 @@ def test_order_cap_clamps_the_planned_size(tmp_path, stable_books, monkeypatch):
     placed = _pending(engine, "reward_quote")
     assert len(placed) == 1
     resting = placed[0].payload["resting"]
-    # The live aggregate fallback cap for $1,000 is 200 shares; the shared
+    # The derived per-token ceiling for $1,000 is 750 shares; the shared
     # position-cost headroom may clamp further. What matters is that the
-    # 500-share plan was reduced, not that an unrelated 50-share default held.
-    assert 0.0 < resting.shares < 500.0
-    assert resting.shares <= 200.0
+    # 1,000-share plan was reduced, not that an unrelated 50-share default held.
+    assert 0.0 < resting.shares < 1000.0
+    assert resting.shares <= 750.0
     assert resting.initial_shares == pytest.approx(resting.shares)
     assert any("clamped by risk" in message for message in messages)
     engine.ledger.close()
+
+
+def test_a_refused_replacement_keeps_the_valid_resting_quote(
+    tmp_path, stable_books, monkeypatch,
+):
+    """A refused replacement must not cancel the order that already rests.
+
+    The planner can over-allocate: the replacement price needs more free cash
+    than the venue has, so the gate approves fewer shares than the venue
+    minimum. The quote already resting at the cheaper price is still valid.
+    Cancelling it to make room for the refused replacement throws away its
+    FIFO position and guarantees another reject/requote cycle next tick.
+    """
+    _no_network(monkeypatch)
+    engine = _engine(tmp_path, stable_books, [_market()], capital=100.0)
+    engine.reward_quotes["yes"] = Resting(
+        STRATEGY, "c1", "yes", price=0.10, shares=5.0, min_order=5.0, placed=0.0
+    )
+    # 200 shares at $0.49 reserve $98 of the $100 bankroll, leaving $2 free.
+    engine.reward_quotes["no"] = Resting(
+        STRATEGY, "c1", "no", price=0.49, shares=200.0, min_order=5.0, placed=0.0
+    )
+    _plan(monkeypatch, [_wanted("c1", "yes", price=0.48, shares=500.0)])
+
+    engine._tick()
+
+    # The replacement is below the venue minimum, but the $0.10 quote is
+    # affordable: it must still be resting, not cancelled.
+    assert engine.reward_quotes["yes"].cancel_at is None
+    assert not [
+        action for action in _pending(engine, "reward_cancel")
+        if action.payload["token_id"] == "yes"
+    ]
+    engine.ledger.close()
+
+
+def test_the_micro_boundary_does_not_drop_the_position_budget():
+    """A bankroll one cent above $500 must not lose the $500 budget.
+
+    The old branch cut the per-market cost cap from $375 to $100 and the share
+    ceiling from 750 to 150 at $500.01, so every venue lot of 200 shares was
+    suppressed. The micro budget is now a floor for the larger-bankroll
+    formulas, not a cliff.
+    """
+    at_cap = RiskConfig(total_bankroll_usd=500.0)
+    above = RiskConfig(total_bankroll_usd=500.01)
+    assert at_cap.max_position_cost_per_market == pytest.approx(375.0)
+    assert above.max_position_cost_per_market == pytest.approx(375.0)
+    assert at_cap.max_position_shares_per_token == pytest.approx(750.0)
+    assert above.max_position_shares_per_token == pytest.approx(750.0)
+    assert above.max_quote_size_shares == pytest.approx(750.0)
+
+
+@pytest.mark.parametrize("capital", [500.01, 600.0, 1000.0, 3000.0])
+def test_every_bankroll_above_micro_can_quote_the_venue_minimum(capital):
+    """The risk gate itself must approve the 200-share venue lot.
+
+    The reward runner suppresses an approved size below the market minimum;
+    approving 100 or 150 shares made the whole >$500 range unable to quote.
+    """
+    rm = paper_risk.build_manager({STRATEGY: capital})
+    allowed, reason, size, _ = rm.validate_quote(
+        asset_id="tok",
+        condition_id="cid",
+        side="BUY",
+        price=0.50,
+        size=500.0,
+        current_pos_shares=0.0,
+        current_pos_cost=0.0,
+        current_portfolio_inventory_usd=0.0,
+        current_cash_usd=capital,
+        mid_price=0.50,
+        tick_size=0.01,
+        timestamp=time.time(),
+    )
+    assert allowed, reason
+    assert size >= 200.0
 
 
 def test_in_flight_and_cancelling_orders_reserve_cash(tmp_path, stable_books):
@@ -715,3 +793,112 @@ def test_a_feed_that_never_fetched_records_no_heartbeat(
         >= heartbeat_before
     )
     engine.ledger.close()
+
+
+def test_in_flight_deskew_taker_buy_reserves_free_cash(tmp_path, stable_books):
+    """An in-flight Tier-2 BUY holds its cash, exactly like a pending quote.
+
+    ``paper.deskew`` submits the cross with ``actions.TAKER_KIND``. The
+    reservation used to test only the literal ``"taker"``, so the taker's
+    notional was invisible: a second condition (or the planner) could spend
+    the same dollars before the cross landed.
+    """
+    engine = _engine(tmp_path, stable_books, [_market()], capital=1000.0)
+    engine.actions.submit(
+        "deskew_taker",
+        STRATEGY,
+        {
+            "token_id": "yes",
+            "side": "BUY",
+            "shares": 100.0,
+            "decision_price": 0.50,
+            "condition_id": "c1",
+        },
+    )
+    assert paper_risk.reserved_cash(engine) == pytest.approx(50.0)
+    engine.ledger.close()
+
+
+class _RefusingLedger:
+    """Ledger double that can refuse the first maker fill."""
+
+    def __init__(self) -> None:
+        self.refuse = True
+        self.buys: list[tuple[float, float]] = []
+        self.credits: list[float] = []
+
+    def buy(
+        self,
+        strategy: str,
+        *,
+        condition_id: str,
+        token_id: str,
+        shares: float,
+        price: float,
+        fee: float = 0.0,
+        par_value: float | None = None,
+        tag: str = "",
+    ) -> bool:
+        self.buys.append((shares, price))
+        return not self.refuse
+
+    def credit(
+        self,
+        strategy: str,
+        *,
+        amount: float,
+        condition_id: str = "",
+        token_id: str = "",
+        detail: str = "rebate",
+    ) -> None:
+        self.credits.append(amount)
+
+
+class _FillEngine:
+    pass
+
+
+def test_a_ledger_refused_maker_fill_is_retried_not_dropped():
+    """A refused maker buy must not consume the tracker's shares.
+
+    ``_fifo_fill`` books ``consumed - booked_fill``. Advancing ``booked_fill``
+    before the ledger accepted the cash movement meant a fill refused for
+    insufficient cash could never be retried: the queue consumption was
+    committed while the shares and cash stayed unbooked.
+    """
+    now = time.time()
+    engine = _FillEngine()
+    engine.ledger = _RefusingLedger()
+    engine._fills = {STRATEGY: 0}
+    engine.by_condition = {}
+    engine.reward_quotes = {}
+    quote = Resting(
+        STRATEGY, "c1", "tok", 0.50, 50.0, 20.0, now - 10.0,
+        tick=0.01, seen_ts=now - 10.0,
+    )
+    engine.reward_quotes["tok"] = quote
+    books = {
+        "tok": {
+            "bids": [[0.50, 100.0], [0.49, 100.0]],
+            "asks": [[0.51, 100.0]],
+        }
+    }
+    prints = [Print("tok", "c1", "SELL", 0.50, 150.0, now - 5.0)]
+
+    reward_runner.apply_resting_fills(
+        engine, engine.reward_quotes, STRATEGY, books, prints, now
+    )
+    assert engine.ledger.buys == [(50.0, 0.50)]
+    assert quote.shares == pytest.approx(50.0)
+    assert quote.booked_fill == pytest.approx(0.0)
+    assert quote.accumulated == pytest.approx(0.0)
+    assert engine._fills[STRATEGY] == 0
+
+    engine.ledger.refuse = False
+    reward_runner.apply_resting_fills(
+        engine, engine.reward_quotes, STRATEGY, books, prints, now + 1.0
+    )
+    assert engine.ledger.buys[-1] == (50.0, 0.50)
+    assert quote.shares == pytest.approx(0.0)
+    assert quote.booked_fill == pytest.approx(50.0)
+    assert engine._fills[STRATEGY] == 1

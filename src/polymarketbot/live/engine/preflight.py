@@ -71,6 +71,7 @@ class PreflightMixin:
             has_key = False
 
         addr = str(getattr(self.clob_client, "maker_address", "") or "")
+        uses_relayer = bool(getattr(self.ctf_client, "uses_relayer", False))
 
         rpc_ok = False
         rpc_reason = "Polygon RPC connection failed. Check POLYGON_RPC_URL or network connection."
@@ -124,16 +125,21 @@ class PreflightMixin:
         if allowance_error is not None:
             ready = False
             recs.append(f"CLOB allowance query failed: {allowance_error}")
-        if not rpc_ok:
+        if not rpc_ok and not uses_relayer:
             ready = False
             recs.append(rpc_reason)
+        elif not rpc_ok:
+            recs.append(
+                "Polygon RPC is unavailable; relayer settlement is unaffected, but "
+                "direct chain balance/receipt reads may be degraded."
+            )
         if free_cash <= 0.0:
             ready = False
             recs.append(
                 f"CLOB free collateral is $0.00. Fund the maker wallet ({addr}) on Polymarket to begin quoting."
             )
         pol_error_ok = True
-        if addr:
+        if addr and not uses_relayer:
             try:
                 pol = self.ctf_client.get_pol_balance(addr)
             except Exception as e:  # noqa: BLE001 - a preflight report must never raise
@@ -150,9 +156,13 @@ class PreflightMixin:
                 else:
                     self.pol_balance = float(pol)
         current_pol = self.pol_balance
-        if current_pol is not None and current_pol < 0.05:
+        if not uses_relayer and current_pol is not None and current_pol < 0.05:
             recs.append(
                 f"POL Gas balance is low ({current_pol:.4f} POL). Deposit at least 1-2 POL for CTF merges."
+            )
+        if uses_relayer:
+            recs.append(
+                "Polymarket Relayer sponsors settlement gas; no POL balance is required."
             )
         if not approved:
             ready = False
@@ -166,8 +176,8 @@ class PreflightMixin:
             )
         if not bool(getattr(self.ctf_client, "is_settlement_enabled", False)):
             recs.append(
-                "CTF on-chain settlement is disabled (dry-run, proxy signature type, or missing key): "
-                "complete-set merges will be refused; quoting is unaffected."
+                "Settlement is disabled (dry-run, missing signer, or no relayer for a "
+                "smart wallet): complete-set merges will be refused; quoting is unaffected."
             )
 
         return PreflightReport(
@@ -215,7 +225,9 @@ class PreflightMixin:
                 return balances
 
         self.locked_cash = self._compute_locked_cash()
-        if not self.dry_run:
+        if not self.dry_run and not bool(
+            getattr(self.ctf_client, "uses_relayer", False)
+        ):
             addr = str(getattr(self.clob_client, "maker_address", "") or "")
             if addr:
                 try:

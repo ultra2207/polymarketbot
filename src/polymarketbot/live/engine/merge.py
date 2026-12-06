@@ -12,10 +12,12 @@ from polymarketbot.strategy.onchain.settlement import (
     ROUTER,
     SettlementRoute,
     amount_to_6dp,
+    build_ctf_merge,
     build_negrisk_merge,
     build_router_merge,
     verify_route,
 )
+from polymarketbot.strategy.relayer import NEGRISK_CTF_COLLATERAL_ADAPTER
 
 logger = get_logger("real_money_engine")
 
@@ -221,16 +223,18 @@ class MergeMixin:
                 token_ids=(self.asset_id_yes, self.asset_id_no),
             )
         else:
-            ok, reason = verify_route(
-                route,
-                self.condition_id,
-                addr,
-                self.ctf_client.chain_client,
-                meta=meta,
-            )
-            if not ok:
-                logger.error(f"Settlement refused ({route.value}): {reason}")
-                return None
+            uses_relayer = bool(getattr(self.ctf_client, "uses_relayer", False))
+            if not uses_relayer:
+                ok, reason = verify_route(
+                    route,
+                    self.condition_id,
+                    addr,
+                    self.ctf_client.chain_client,
+                    meta=meta,
+                )
+                if not ok:
+                    logger.error(f"Settlement refused ({route.value}): {reason}")
+                    return None
             try:
                 amount_6dp = amount_to_6dp(sets_to_merge)
             except ValueError as e:
@@ -241,8 +245,18 @@ class MergeMixin:
                     calldata = build_router_merge(self.condition_id, amount_6dp)
                     target = ROUTER
                 elif route is SettlementRoute.NEGRISK_MERGE:
-                    calldata = build_negrisk_merge(self.condition_id, amount_6dp)
-                    target = NEGRISK_ADAPTER
+                    if uses_relayer:
+                        # The gasless adapter exposes the CTF merge signature
+                        # with pUSD; the legacy NegRiskAdapter call is different.
+                        calldata = build_ctf_merge(
+                            self.condition_id,
+                            amount_6dp,
+                            collateral_token=self.ctf_client.collateral_address,
+                        )
+                        target = NEGRISK_CTF_COLLATERAL_ADAPTER
+                    else:
+                        calldata = build_negrisk_merge(self.condition_id, amount_6dp)
+                        target = NEGRISK_ADAPTER
                 else:
                     logger.error(f"Settlement aborted: unhandled route {route}")
                     return None

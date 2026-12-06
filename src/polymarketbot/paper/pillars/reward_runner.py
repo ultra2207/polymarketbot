@@ -409,6 +409,28 @@ def run_reward(engine, books: dict[str, dict], prints: list[venue.Print]) -> Non
     # and never from a quote the gate refuses) before the placement loop, so
     # every leg below goes through ``validate_quote`` under this tick's size.
     paper_sizing.record(engine, wanted.values(), now=now)
+
+    def existing_quote_is_valid(current: Resting) -> bool:
+        """True when the quote already resting still passes the risk gate.
+
+        A refusal of the *replacement* plan is not evidence that the order
+        which already rests is invalid. Cancelling it because the planner
+        over-allocated throws away its queue position, and the next tick
+        re-places it into the same cycle. Only a gate that also refuses the
+        current price/size may cancel it.
+        """
+        allowed, _reason, _size, _price = paper_risk.quote_denial(
+            engine,
+            condition_id=current.condition_id,
+            token_id=current.token_id,
+            price=float(current.price),
+            shares=float(current.shares),
+            books=books,
+            tick_size=float(current.tick or 0.01),
+            now=now,
+        )
+        return allowed
+
     for token_id, quote in wanted.items():
         current = engine.reward_quotes.get(token_id)
         # A passive fade re-prices this leg; the pair is no longer the symmetric
@@ -443,6 +465,8 @@ def run_reward(engine, books: dict[str, dict], prints: list[venue.Print]) -> Non
         if not allowed:
             log.warning(f"reward quote refused for {token_id[:12]}: {reason}")
             if current is not None and not gone:
+                if existing_quote_is_valid(current):
+                    continue
                 current.cancel_at = now
                 engine.actions.submit(
                     "reward_cancel", "RewardHarvester", {"token_id": token_id}
@@ -458,6 +482,8 @@ def run_reward(engine, books: dict[str, dict], prints: list[venue.Print]) -> Non
                 f"{shares:.2f} is below the venue minimum {quote.min_size:.2f}"
             )
             if current is not None and not gone:
+                if existing_quote_is_valid(current):
+                    continue
                 current.cancel_at = now
                 engine.actions.submit(
                     "reward_cancel", "RewardHarvester", {"token_id": token_id}
@@ -640,17 +666,18 @@ def apply_resting_fills(
         if market_prints:
             quote.seen_ts = market_prints[-1].ts
         raw = _fifo_fill(quote, tracker.progress(quote.order_id))
-        # The tracker's consumption is cumulative, so it is booked here even
-        # when the lot is below the venue minimum; dropping it would double
-        # count the same shares on the next pass. Measured prints are 1-5
-        # shares, so the sub-lot carry is what lets a 20-200 share minimum
-        # ever clear.
-        if raw > 0.0:
-            paper_micro.fill(engine, token_id, quote.price, raw, now)
-        quote.booked_fill += raw
-        quote.accumulated += raw
-        fill = min(quote.accumulated, quote.shares)
+        if raw <= 0.0:
+            continue
+        # ``prospective`` is the cumulative tracker consumption incl. this
+        # pass. The tracker's consumption is cumulative, so a sub-min-order
+        # lot is carried here; dropping it would double count the same shares
+        # on the next pass. Measured prints are 1-5 shares, so the sub-lot
+        # carry is what lets a 20-200 share minimum ever clear.
+        prospective = quote.accumulated + raw
+        fill = min(prospective, quote.shares)
         if fill < quote.min_order:
+            quote.booked_fill += raw
+            quote.accumulated = prospective
             continue
         market = engine.by_condition.get(quote.condition_id)
         schedule = market.fee_schedule if market else None
@@ -658,9 +685,21 @@ def apply_resting_fills(
             strategy, condition_id=quote.condition_id, token_id=token_id,
             shares=fill, price=quote.price, tag="reward_fill",
         ):
+            # The tracker has already consumed these shares; committing that
+            # consumption without the cash movement would drop the fill for
+            # good, because ``_fifo_fill`` books ``consumed - booked_fill``.
+            # Leave both counters untouched so the next pass (after cash is
+            # released) books the same shares exactly once.
+            log.warning(
+                f"reward fill refused by the ledger for {token_id[:12]}: "
+                f"{fill:.2f} @ ${quote.price:.4f} exceeds available cash; "
+                "retrying the consumed shares on the next pass"
+            )
             continue
+        quote.booked_fill += raw
         quote.shares -= fill
-        quote.accumulated = max(0.0, quote.accumulated - fill)
+        quote.accumulated = max(0.0, prospective - fill)
+        paper_micro.fill(engine, token_id, quote.price, fill, now)
         engine._fills[strategy] += 1
         # Rebate: the venue's own per-wallet number when it can be read, the
         # modelled fees.maker_fee_rebate only when it cannot. The accountant

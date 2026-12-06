@@ -2,18 +2,18 @@
 
 Interacts with the Polymarket CTF contract on Polygon PoS:
 - Contract: 0x4D97DCd97eC945f40cF65F87097ACe5EA0476045
-- Collateral: Bridged USDC.e (0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174)
+- Collateral: pUSD (0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB) for the
+  Polymarket-wallet relayer path; USDC.e for the legacy EOA path.
 - Function: mergePositions(collateralToken, parentCollectionId, conditionId, indexSets, amount)
 
 Provides:
-1. Dynamic Polygon PoS EIP-1559 gas fee estimation (base fee + priority fee).
+1. Dynamic Polygon PoS EIP-1559 gas fee estimation for the direct EOA path.
 2. Direct ABI calldata packing for mergePositions / redeemPositions and ERC-20 /
    ERC-1155 balanceOf without heavy web3 dependencies.
-3. Native POL (gas) and USDC collateral balance auditing.
-4. Real EIP-1559 transaction signing + broadcasting for EOA accounts, and an
-   explicit dry-run mode. Proxy-wallet (signature_type 1/2) settlement is
-   refused rather than silently simulated: the CTF contract is only callable by
-   the token owner, and this client can only sign for an EOA.
+3. pUSD / USDC.e collateral and CTF position balance auditing.
+4. Real EIP-1559 transaction signing + broadcasting for EOA accounts, and
+   gasless Deposit Wallet batches submitted through the Polymarket Relayer.
+   Smart-wallet settlement is sponsored by Polymarket; no POL is required.
 
 Package layout (every body was moved verbatim from the former ``ctf.py``):
 
@@ -54,6 +54,7 @@ from .constants import (
     CTF_CONTRACT_POLYGON,
     CTF_POSITION_BALANCE_SELECTOR,
     CTF_SHARE_DECIMALS,
+    DEFAULT_COLLATERAL_PUSD,
     DEFAULT_COLLATERAL_USDC,
     ERC20_BALANCE_OF_SELECTOR,
     MERGE_POSITIONS_SELECTOR,
@@ -92,6 +93,7 @@ from .rlp import (
 __all__ = [
     "CTF_CONTRACT_POLYGON",
     "CTF_POSITION_BALANCE_SELECTOR",
+    "DEFAULT_COLLATERAL_PUSD",
     "DEFAULT_COLLATERAL_USDC",
     "ERC20_BALANCE_OF_SELECTOR",
     "MERGE_POSITIONS_SELECTOR",

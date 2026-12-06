@@ -105,7 +105,15 @@ class StrategyBook:
 
 
 class Ledger:
-    """Thread-safe accounts plus an append-only SQLite journal."""
+    """Thread-safe accounts plus an append-only SQLite journal.
+
+    ``resume=False`` is a *fresh ledger*, not a fresh database: it starts the
+    books at ``cash`` and ignores the persisted snapshot/lots, while the
+    ``trades`` and ``snapshots`` tables keep every earlier run. The history is
+    deliberate (it is the audit trail), so a fresh run's window is defined by
+    ``ts``/rowid, never by the presence of rows. The first snapshot rewrites
+    ``lots`` to the fresh book, so lot queries describe the current run.
+    """
 
     def __init__(self, cash: dict[str, float], db_path: str | Path,
                  resume: bool = False) -> None:

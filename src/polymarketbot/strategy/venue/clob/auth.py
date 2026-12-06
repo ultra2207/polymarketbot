@@ -29,6 +29,11 @@ class ClobAuthCredentials:
     private_key: str = ""
     # 0: EOA, 1: POLY_PROXY, 2: POLY_GNOSIS_SAFE, 3: POLY_1271 (Deposit Wallet)
     signature_type: int = 0
+    # Gasless smart-wallet settlement.  The relayer key is scoped to the signer
+    # EOA; the wallet address is the Polymarket account wallet (funder/maker).
+    relayer_api_key: str = ""
+    relayer_api_key_address: str = ""
+    wallet_address: str = ""
 
     def __post_init__(self) -> None:
         try:
@@ -64,11 +69,18 @@ class ClobAuthCredentials:
             return ""
 
         api_key = _lookup("POLY_API_KEY", "POLYMARKET_API_KEY")
-        api_secret = _lookup("POLY_API_SECRET", "POLYMARKET_SECRET")
+        api_secret = _lookup("POLY_API_SECRET", "POLYMARKET_SECRET", "POLY_SECRET")
         passphrase = _lookup("POLY_PASSPHRASE", "POLYMARKET_PASSPHRASE")
         # Funder / proxy wallet (maker). Never derived here: it is the wallet that
         # actually holds the collateral, which may be a proxy or a Gnosis Safe.
-        address = _lookup("POLY_ADDRESS", "PROXY_WALLET_ADDRESS")
+        address = _lookup(
+            "POLYMARKET_WALLET_ADDRESS", "POLY_ADDRESS", "PROXY_WALLET_ADDRESS"
+        )
+        wallet_address = _lookup(
+            "POLYMARKET_WALLET_ADDRESS", "POLY_ADDRESS", "PROXY_WALLET_ADDRESS"
+        )
+        relayer_api_key = _lookup("POLYMARKET_RELAYER_API_KEY")
+        relayer_api_key_address = _lookup("POLYMARKET_RELAYER_API_KEY_ADDRESS")
         private_key = _lookup("POLY_PRIVATE_KEY", "PRIVATE_KEY")
         signature_type_raw = _lookup("POLY_SIGNATURE_TYPE", "POLYMARKET_SIGNATURE_TYPE")
 
@@ -88,6 +100,9 @@ class ClobAuthCredentials:
             address=address,
             private_key=private_key,
             signature_type=signature_type,
+            relayer_api_key=relayer_api_key,
+            relayer_api_key_address=relayer_api_key_address,
+            wallet_address=wallet_address,
         )
 
     @property
@@ -126,7 +141,7 @@ class ClobAuthCredentials:
             try:
                 uuid.UUID(clean_key)
             except ValueError:
-                errors.append(f"POLY_API_KEY does not appear to be a valid UUID format: '{self.api_key[:8]}...'")
+                errors.append("POLY_API_KEY does not appear to be a valid UUID format")
 
         if self.api_secret:
             try:

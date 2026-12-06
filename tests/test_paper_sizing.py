@@ -51,7 +51,7 @@ class _Feed:
             token: book for token, book in self._books.items() if token in token_ids
         }
 
-    def snapshot(self):
+    def snapshot(self, max_age=None):
         return dict(self._books)
 
 
@@ -207,8 +207,9 @@ def test_measured_plan_sets_the_shared_per_order_cap(
     _no_network(monkeypatch)
     engine = _engine(tmp_path, stable_books, [_market()])
     config = engine.risk_manager.config
-    # Before any plan: the documented live fallback ($1,000 -> $200 cost cap).
-    assert config.max_quote_size_shares == pytest.approx(200.0)
+    # Before any plan: the derived share ceiling ($1,000 -> $375 cost cap ->
+    # 750 shares at the 0.50 reference), never the dollar cap read as shares.
+    assert config.max_quote_size_shares == pytest.approx(750.0)
     per_token = config.max_position_shares_per_token
     per_market = config.max_position_cost_per_market
 
@@ -284,25 +285,25 @@ def test_the_shared_per_token_cap_still_clamps_the_plan(
     _no_network(monkeypatch)
     engine = _engine(tmp_path, stable_books, [_market()], capital=1000.0)
     config = engine.risk_manager.config
-    # $1,000 bankroll derives a 150-share per-token cap.
-    assert config.max_position_shares_per_token == pytest.approx(150.0)
+    # $1,000 bankroll derives a $375 cost cap -> 750-share ceiling.
+    assert config.max_position_shares_per_token == pytest.approx(750.0)
 
     messages: list[str] = []
     sink_id = logger.add(lambda message: messages.append(str(message)), level="INFO")
     try:
-        _plan(monkeypatch, [_wanted("c1", "yes", shares=500.0)])
+        _plan(monkeypatch, [_wanted("c1", "yes", shares=1000.0)])
         engine._tick()
     finally:
         logger.remove(sink_id)
 
-    # The measured plan set the per-order cap to 500; the shared per-token cap
-    # still clamped the approved size to 150 shares.
-    assert config.max_quote_size_shares == pytest.approx(500.0)
+    # The measured plan set the per-order cap to 1,000; the shared per-token
+    # cap still clamped the approved size to 750 shares.
+    assert config.max_quote_size_shares == pytest.approx(1000.0)
     placed = _pending(engine, "reward_quote")
     assert len(placed) == 1
     resting = placed[0].payload["resting"]
-    assert resting.shares == pytest.approx(150.0)
-    assert resting.initial_shares == pytest.approx(150.0)
+    assert resting.shares == pytest.approx(750.0)
+    assert resting.initial_shares == pytest.approx(750.0)
     assert any("clamped by risk" in message for message in messages)
     engine.ledger.close()
 
@@ -333,7 +334,7 @@ def test_the_cap_mutation_logs_old_new_count_and_source(
     ]
     assert sizing_logs, messages
     line = sizing_logs[0]
-    assert "200.00 -> 33.30" in line
+    assert "750.00 -> 33.30" in line
     assert "max of 2 planned leg(s)" in line
     assert "sample 1" in line
     assert paper_sizing.SOURCE in line

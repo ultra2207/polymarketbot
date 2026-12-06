@@ -115,6 +115,30 @@ def _engine(tmp_path, books, *, rtt: float = 0.01):
     )
 
 
+def test_book_window_prioritises_resting_and_rewarded_tokens(tmp_path):
+    """The fetch window is not a blind universe-order rotation.
+
+    Resting quotes and held tokens are fetched every tick; rewarded-market
+    tokens are rotated with their own cursor; non-rewarded tokens only fill
+    what remains. A quoted market can no longer age out while 12k unrelated
+    tokens are refreshed.
+    """
+    rewarded = _market("c1", "y1", "n1", reward=100.0)
+    plain = _market("c2", "y2", "n2", reward=0.0)
+    engine = _engine(tmp_path, {"y1": {}, "n1": {}, "y2": {}, "n2": {}})
+    engine.markets = [plain, rewarded]
+    engine.reward_quotes["n1"] = engine_mod.Resting(
+        "RewardHarvester", "c1", "n1", 0.48, 20.0, 20.0, 0.0
+    )
+
+    window = engine._book_window(["y1", "n1", "y2", "n2"])
+    assert window[0] == "n1"
+    assert "y1" in window
+    assert len(window) <= 12_000
+    assert engine._book_max_age_s == pytest.approx(3.0)
+    engine.ledger.close()
+
+
 def test_reward_fill_uses_measured_tape_flow(tmp_path, monkeypatch):
     """A resting bid fills only from prints measured after it landed."""
     market = _market("c4", "y4", "n4", reward=100.0)
@@ -144,6 +168,43 @@ def test_reward_fill_uses_measured_tape_flow(tmp_path, monkeypatch):
     engine._apply_resting_fills(engine.reward_quotes, "RewardHarvester", books,
                                 above_prints, now)
     assert engine.ledger.positions("RewardHarvester")[0].shares == pytest.approx(50.0)
+    engine.ledger.close()
+
+
+def test_the_same_trade_from_both_tape_reads_books_one_fill(tmp_path, monkeypatch):
+    """The global walk and the per-condition read are one venue tape.
+
+    The tick's print list is the global ``/v2/trades`` walk plus the
+    ``?condition=`` read of each quoted market, and both page the same venue
+    tape: a quoted market's newest trade arrives on both. The fill rule books
+    cumulative printed size at the quote's price, so replaying that row clears
+    the venue minimum with half the real flow. Measured on the cycle-10 tape:
+    one 10-share SELL print at the bid, delivered by both reads, booked a
+    20-share fill (the order's whole size) while the same print alone is a
+    sub-lot carry. That is phantom inventory, cash and equity.
+    """
+    market = _market("c4", "y4", "n4", reward=100.0)
+    books = {"y4": _book(0.47, 0.52), "n4": _book(0.47, 0.52)}
+    monkeypatch.setattr(engine_mod.venue, "universe", lambda gamma, max_pages=30: [market])
+    engine = _engine(tmp_path, books)
+    engine.walker = _Walker([market])
+    now = time.time()
+    one = engine_mod.venue.Print("y4", "c4", "SELL", 0.48, 10.0, now)
+    # The same venue trade, as the per-condition read returns it.
+    duplicate = engine_mod.venue.Print("y4", "c4", "SELL", 0.48, 10.0, now)
+    monkeypatch.setattr(engine_mod.venue, "tape", lambda http, **kwargs: [one])
+    monkeypatch.setattr(
+        engine_mod.venue, "condition_tape", lambda http, *a, **k: [duplicate]
+    )
+    engine.reward_quotes["y4"] = engine_mod.Resting(
+        "RewardHarvester", "c4", "y4", 0.48, 20.0, 20.0, 0.0, initial_shares=20.0
+    )
+
+    engine._tick()
+
+    # 10 shares is below the 20-share venue minimum: it is carried, not filled.
+    assert engine.ledger.positions("RewardHarvester") == []
+    assert engine.ledger.cash("RewardHarvester") == pytest.approx(100.0)
     engine.ledger.close()
 
 

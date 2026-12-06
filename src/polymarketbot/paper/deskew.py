@@ -45,6 +45,7 @@ Model differences that remain (documented, not hidden)
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,6 +85,44 @@ RISK_CALIBRATION_ARTIFACT = Path("data/derived/risk_calibration.json")
 #: A recorded gas price older than the live engine's own staleness limit is not
 #: a measurement of today's chain. The shared module owns the number.
 MERGE_GAS_MAX_AGE_S = DEFAULT_MAX_STALE_SECONDS
+
+
+def polymarket_wallet_gasless() -> bool:
+    """True when settlement is sponsored by the Polymarket relayer.
+
+    A Polymarket account wallet (signature type != 0) settles through the
+    relayer; it holds pUSD, not POL, and never pays native gas.  The relayer key
+    is the evidence that the path is configured rather than assumed.
+    """
+    signature_type = os.environ.get("POLY_SIGNATURE_TYPE", "").strip()
+    wallet = (
+        os.environ.get("POLYMARKET_WALLET_ADDRESS", "").strip()
+        or os.environ.get("POLY_ADDRESS", "").strip()
+        or os.environ.get("PROXY_WALLET_ADDRESS", "").strip()
+    )
+    relayer_key = os.environ.get("POLYMARKET_RELAYER_API_KEY", "").strip()
+    if not (signature_type and wallet and relayer_key):
+        # The paper trader may be launched with a .env file that was loaded for
+        # config but never exported into os.environ. Read the same file rather
+        # than silently pricing POL gas for a pUSD account.
+        env_path = Path(".env")
+        if env_path.is_file():
+            values: dict[str, str] = {}
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip().strip('"').strip("'")
+            signature_type = signature_type or values.get("POLY_SIGNATURE_TYPE", "")
+            wallet = wallet or (
+                values.get("POLYMARKET_WALLET_ADDRESS", "")
+                or values.get("POLY_ADDRESS", "")
+                or values.get("PROXY_WALLET_ADDRESS", "")
+            )
+            relayer_key = relayer_key or values.get("POLYMARKET_RELAYER_API_KEY", "")
+    return bool(wallet and relayer_key and signature_type not in ("", "0"))
+
 #: Minimum seconds between Tier-2 crosses on one condition (live:
 #: ``deskew_min_interval_s``). A cross travels the CLOB round trip and an
 #: in-flight one must resolve before another is stacked on top of it.
@@ -137,6 +176,12 @@ def load_measured_merge_gas_usd(
     """
     stamp = time.time() if now is None else float(now)
     limit = MERGE_GAS_MAX_AGE_S if max_age_s is None else float(max_age_s)
+    if polymarket_wallet_gasless():
+        log.info(
+            "merge gas is sponsored by the Polymarket relayer; the wallet spends "
+            "pUSD, not POL, so the marginal merge cost is $0"
+        )
+        return 0.0
     gwei = _recorded_value(Path(gas_path), "gwei", stamp, limit)
     pol_usd = _recorded_value(Path(pol_path), "usd", stamp, limit)
     if gwei is None or pol_usd is None:
@@ -162,6 +207,8 @@ def measure_merge_gas_usd() -> float | None:
     transport failure is a refusal, never a crash or a zero.
     """
     try:
+        if polymarket_wallet_gasless():
+            return 0.0
         cost = estimate_merge_cost_usd()
     except Exception as exc:  # noqa: BLE001 - a measurement failure is a refusal
         log.warning(f"merge gas measurement failed: {exc}")
@@ -253,6 +300,7 @@ class DeskewState:
 
     calibration: DeSkewCalibration | None = None
     gas_cost_usd: float | None = None
+    gasless: bool = False
     resolution_days: float | None = None
     risk: Any | None = None
     merge_refusal: str = ""
@@ -271,7 +319,8 @@ class DeskewState:
     @property
     def merge_enabled(self) -> bool:
         return not self.merge_refusal and self.calibration is not None and (
-            self.gas_cost_usd is not None and self.gas_cost_usd > 0.0
+            self.gasless
+            or (self.gas_cost_usd is not None and self.gas_cost_usd > 0.0)
         )
 
     @property
@@ -298,7 +347,12 @@ def build_state(measure_gas: bool = False) -> DeskewState:
     except (TypeError, ValueError) as exc:
         calibration_error = str(exc)
 
-    gas = measure_merge_gas_usd() if measure_gas else load_measured_merge_gas_usd()
+    gasless = polymarket_wallet_gasless()
+    gas = (
+        0.0
+        if gasless
+        else (measure_merge_gas_usd() if measure_gas else load_measured_merge_gas_usd())
+    )
     resolution_days = load_measured_resolution_days()
 
     reasons: list[str] = []
@@ -321,6 +375,7 @@ def build_state(measure_gas: bool = False) -> DeskewState:
     state = DeskewState(
         calibration=calibration,
         gas_cost_usd=gas,
+        gasless=gasless,
         resolution_days=resolution_days,
         merge_refusal=merge_refusal,
         deskew_refusal=deskew_refusal,
@@ -743,7 +798,12 @@ def run_deskew(engine, books: dict[str, dict], prints: list[Any], strategies: tu
         if equity <= 0.0:
             continue
         cash = float(engine.ledger.cash(strategy))
-        reserved = engine._reserved(engine.reward_quotes)
+        # Use the same reservation the taker gate charges: it counts a
+        # resting quote whose cancel is still in flight (the venue can still
+        # fill it) and every pending quote/taker, where ``_reserved`` counts
+        # only active quotes. Sizing the optimizer against the honest reserve
+        # keeps its decision and the gate that enforces it in agreement.
+        reserved = paper_risk.reserved_cash(engine)
         cash_reserve = max(0.0, cash - reserved)
         for condition_id, market in engine.by_condition.items():
             if not market.binary or len(market.token_ids) != 2:

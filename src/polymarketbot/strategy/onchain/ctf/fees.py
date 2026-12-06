@@ -21,7 +21,15 @@ class CtfFeeMixin:
         pol_usd_price: float | None = None,
         gas_units: int | None = None,
     ) -> float | None:
-        """Dollar cost of one complete-set merge, or None when gas is unmeasured."""
+        """Dollar cost of one complete-set merge, or None when unmeasured.
+
+        A relayer settlement is sponsored by Polymarket: the wallet pays no
+        native POL, so its marginal merge cost is zero.  It is deliberately not
+        routed through the POL price oracle, which would price a gas token the
+        account never spends.
+        """
+        if self.uses_relayer:
+            return 0.0
         px = pol_usd_price if pol_usd_price is not None else _gas.get_dynamic_pol_usd_price()
         units = gas_units or self.gas_profile.gas_merge_direct_typical
         gwei = self.get_dynamic_gas_price_gwei()
@@ -54,11 +62,13 @@ class CtfFeeMixin:
     def estimate_gas_fee(
         self, pol_usd_price: float | None = None
     ) -> tuple[float | None, float | None, int]:
-        """Estimate dynamic Polygon PoS gas fee for mergePositions.
+        """Estimate dynamic Polymarket-wallet settlement fee.
 
         Returns:
             (gas_fee_usd, gas_price_gwei, gas_units)
         """
+        if self.uses_relayer:
+            return 0.0, 0.0, 0
         px = pol_usd_price if pol_usd_price is not None else _gas.get_dynamic_pol_usd_price()
         gas_units = self.gas_profile.gas_merge_direct_typical  # ~78,000 gas units
         gas_price_gwei = self.get_dynamic_gas_price_gwei()
@@ -134,6 +144,8 @@ class CtfFeeMixin:
         Returns:
             (gas_fee_usd, gas_price_gwei, gas_units)
         """
+        if self.uses_relayer:
+            return 0.0, 0.0, 0
         px = pol_usd_price if pol_usd_price is not None else _gas.get_dynamic_pol_usd_price()
         gas_units = self.gas_profile.gas_redeem_typical
         gas_price_gwei = self.get_dynamic_gas_price_gwei()

@@ -218,6 +218,8 @@ def redeem_gas_usd(engine) -> float | None:
     not an assumed zero.
     """
     state = getattr(engine, "deskew", None)
+    if bool(getattr(state, "gasless", False)):
+        return 0.0
     merge_cost = getattr(state, "gas_cost_usd", None)
     if merge_cost is None or float(merge_cost) <= 0.0:
         return None

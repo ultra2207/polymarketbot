@@ -9,6 +9,7 @@ Type=simple
 User=polymarketbot
 Group=polymarketbot
 WorkingDirectory=/opt/polymarketbot
+UMask=0077
 
 # Environment configuration: one authoritative secret file. The app tree is
 # not a secret location; deploy.sh aborts if one appears there.
@@ -34,7 +35,12 @@ ExecStart=/opt/polymarketbot/.venv/bin/python -m polymarketbot.paper.main --capi
 # Reliability & Crash Recovery
 # on-failure (not always): a clean --duration exit must not re-enter trading, and
 # a crash restart still runs reconcile_startup, which cancels/verifies venue orders.
+# 1 (configuration/preflight refusal) and 2 (live confirmation or market gate) are
+# deterministic refusals: restarting them only re-hammers the venue every 10 s.
+# Exit 3 (quote cancellation unconfirmed) deliberately restarts, because the restart
+# re-runs reconcile_startup's proven cancel for this market.
 Restart=on-failure
+RestartPreventExitStatus=1 2
 RestartSec=10s
 TimeoutStopSec=30s
 KillMode=mixed

@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 
 from polymarketbot.logs import get_logger
+from polymarketbot.strategy.relayer import CTF_COLLATERAL_ADAPTER
 
 from .results import MergeExecutionResult
 
@@ -111,6 +112,14 @@ class CtfMergeMixin:
                 is_dry_run=False,
             )
 
+        if self.uses_relayer:
+            return self._relayer_merge(
+                calldata=calldata,
+                condition_id=condition_id,
+                amount_shares=amount_shares,
+                target=CTF_COLLATERAL_ADAPTER,
+            )
+
         balance_error = self._verify_position_balances(
             condition_id, amount_shares, indices, token_ids
         )
@@ -185,6 +194,123 @@ class CtfMergeMixin:
         )
 
 
+    def _relayer_merge(
+        self,
+        *,
+        calldata: str,
+        condition_id: str,
+        amount_shares: float,
+        target: str,
+    ) -> MergeExecutionResult:
+        """Submit a merge as a sponsored Deposit Wallet batch."""
+        try:
+            batch = self.relayer.build_batch(
+                [{"target": target, "value": "0", "data": calldata}],
+                nonce=self.relayer.next_nonce(),
+            )
+            submitted = self.relayer.submit(batch, metadata="Merge position")
+        except Exception as exc:  # noqa: BLE001 - a failed submit is a refusal
+            logger.error(f"Relayer merge submit failed for {condition_id[:14]}: {exc}")
+            return MergeExecutionResult(
+                success=False,
+                tx_hash="",
+                condition_id=condition_id,
+                complete_sets_merged=0.0,
+                usdc_unlocked=0.0,
+                gas_fee_usd=0.0,
+                gas_units_used=0,
+                error=f"relayer submit failed: {exc}",
+                is_dry_run=False,
+                status="failed",
+            )
+
+        # The relayer transaction id is the single-flight key between submit and
+        # confirmation. It is stored before polling so a process restart cannot
+        # submit the same merge twice.
+        try:
+            self.settlement_store.record(
+                tx_hash=submitted.transaction_id,
+                raw_tx="relayer",
+                nonce=batch.nonce,
+                condition_id=condition_id,
+                kind="merge",
+                amount=amount_shares,
+            )
+        except Exception as exc:  # noqa: BLE001 - competing settlement is a refusal
+            logger.error(
+                f"Relayer merge refused for {condition_id[:14]}: could not persist "
+                f"transaction {submitted.transaction_id}: {exc}"
+            )
+            return MergeExecutionResult(
+                success=False,
+                tx_hash=submitted.transaction_id,
+                condition_id=condition_id,
+                complete_sets_merged=0.0,
+                usdc_unlocked=0.0,
+                gas_fee_usd=0.0,
+                gas_units_used=0,
+                error=f"relayer transaction could not be persisted: {exc}",
+                is_dry_run=False,
+                status="failed",
+            )
+
+        final = self.relayer.wait(submitted.transaction_id)
+        state = final.state.upper()
+        if final.confirmed:
+            try:
+                self.settlement_store.resolve(
+                    submitted.transaction_id,
+                    "SUCCESS",
+                    {"transaction_hash": final.transaction_hash, "state": final.state},
+                )
+            except Exception as exc:  # noqa: BLE001 - a resolved on-chain action is not undone
+                logger.warning(
+                    f"Relayer merge {submitted.transaction_id} confirmed but its local "
+                    f"settlement row could not be resolved: {exc}"
+                )
+            return MergeExecutionResult(
+                success=True,
+                tx_hash=final.transaction_hash or submitted.transaction_id,
+                condition_id=condition_id,
+                complete_sets_merged=amount_shares,
+                usdc_unlocked=amount_shares,
+                gas_fee_usd=0.0,
+                gas_units_used=0,
+                is_dry_run=False,
+                status="success",
+            )
+
+        terminal = state in {"STATE_FAILED", "STATE_INVALID"}
+        try:
+            if terminal:
+                self.settlement_store.resolve(
+                    submitted.transaction_id,
+                    "REVERTED",
+                    {"state": final.state, "error": final.error},
+                )
+            else:
+                logger.warning(
+                    f"Relayer merge {submitted.transaction_id} state {final.state} "
+                    "is not terminal; keeping the settlement row PENDING"
+                )
+        except Exception as exc:  # noqa: BLE001 - keep the row pending if unknown
+            logger.warning(
+                f"Relayer merge {submitted.transaction_id} state {final.state} could not "
+                f"be persisted: {exc}"
+            )
+        return MergeExecutionResult(
+            success=False,
+            tx_hash=final.transaction_hash or submitted.transaction_id,
+            condition_id=condition_id,
+            complete_sets_merged=0.0,
+            usdc_unlocked=0.0,
+            gas_fee_usd=0.0,
+            gas_units_used=0,
+            error=final.error or f"relayer state {final.state or 'unknown'}",
+            is_dry_run=False,
+            status="failed" if terminal else "pending",
+        )
+
     def execute_settlement(
         self,
         calldata: str,
@@ -232,6 +358,14 @@ class CtfMergeMixin:
                 is_dry_run=True,
                 error="non-CTF settlement has no dry-run simulation",
                 status="failed",
+            )
+
+        if self.uses_relayer:
+            return self._relayer_merge(
+                calldata=calldata,
+                condition_id=condition_id,
+                amount_shares=amount,
+                target=to_address,
             )
 
         outcome = self._broadcast_settlement(

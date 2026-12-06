@@ -68,8 +68,7 @@ class RiskConfig:
     max_position_cost_per_market: float | None = None  # None = dynamically derived from concentration pct
     max_position_shares_per_token: float | None = None  # None = dynamically derived
     max_portfolio_inventory_usd: float | None = None  # None = dynamically derived
-    max_portfolio_inventory_shares: float = 400.0  # Max total inventory shares
-    max_quote_size_shares: float = 50.0  # Max single quote size in shares
+    max_quote_size_shares: float | None = None  # None = measured plan size, or the derived share cap
     # Correlated-event cap: the sum of all positions in one Gamma event (e.g.
     # every outcome of a negRisk election) cannot exceed this. 50% of bankroll
     # is stricter than the 75% per-market cap, so a multi-outcome event cannot
@@ -77,38 +76,58 @@ class RiskConfig:
     max_event_inventory_usd: float | None = None
     max_event_position_cost_usd: float | None = None
     event_concentration_pct: float = 0.50
-    max_active_markets: int = 5  # Multi-market scaling cap
     allow_short: bool = True  # Paper engines model covering shorts; the live engine sets False (long-only)
 
-    # Micro-capital concentration model (for total_bankroll_usd <= $500)
+    # Micro-capital concentration model (for total_bankroll_usd <= $500).
+    # Above the boundary its dollar budget is a floor, not a cliff: a bankroll
+    # one cent above $500 must not lose the position budget the $500 bankroll
+    # had, and a per-market budget below the venue's minimum lot cannot quote.
     concentrated_micro_capital: bool = True
     micro_capital_concentration_pct: float = 0.75  # 70%–85% capital concentration ($225 on $300)
     micro_capital_cash_reserve_pct: float = 0.25   # 15%–30% liquid cash reserve for synthetic hedging ($75 on $300)
+    micro_capital_bankroll_limit_usd: float = 500.0
 
     def __post_init__(self) -> None:
+        micro_capital = self.concentrated_micro_capital
+        micro_limit = self.micro_capital_bankroll_limit_usd
+        micro_floor = round(micro_limit * self.micro_capital_concentration_pct, 2)
+
         if self.max_position_cost_per_market is None:
-            if self.total_bankroll_usd <= 500.0 and self.concentrated_micro_capital:
+            if self.total_bankroll_usd <= micro_limit and micro_capital:
                 self.max_position_cost_per_market = round(
                     self.total_bankroll_usd * self.micro_capital_concentration_pct, 2
                 )
             else:
-                self.max_position_cost_per_market = round(self.total_bankroll_usd * 0.20, 2)
+                large_capital = round(self.total_bankroll_usd * 0.20, 2)
+                self.max_position_cost_per_market = (
+                    max(micro_floor, large_capital) if micro_capital else large_capital
+                )
 
         if self.max_position_shares_per_token is None:
-            if self.total_bankroll_usd <= 500.0 and self.concentrated_micro_capital:
-                self.max_position_shares_per_token = round(
-                    self.max_position_cost_per_market / 0.50, 1
-                )
-            else:
-                self.max_position_shares_per_token = 150.0
+            # A share cap is an inventory ceiling, never a dollar amount. The
+            # cost cap remains the price-aware limit; this one uses the same
+            # 0.50 reference price the micro model already used, for every
+            # bankroll. A fixed 150 shares blocked every venue lot above 150.
+            self.max_position_shares_per_token = round(
+                float(self.max_position_cost_per_market) / 0.50, 1
+            )
+
+        if self.max_quote_size_shares is None:
+            # Until the sizer measures a plan, the derived share ceiling is the
+            # fallback. Using the dollar cost cap here was a unit error
+            # (a $100 cap became 100 shares).
+            self.max_quote_size_shares = self.max_position_shares_per_token
 
         if self.max_portfolio_inventory_usd is None:
-            if self.total_bankroll_usd <= 500.0 and self.concentrated_micro_capital:
+            if self.total_bankroll_usd <= micro_limit and micro_capital:
                 self.max_portfolio_inventory_usd = round(
                     self.total_bankroll_usd * self.micro_capital_concentration_pct, 2
                 )
             else:
-                self.max_portfolio_inventory_usd = round(self.total_bankroll_usd * 0.60, 2)
+                large_capital = round(self.total_bankroll_usd * 0.60, 2)
+                self.max_portfolio_inventory_usd = (
+                    max(micro_floor, large_capital) if micro_capital else large_capital
+                )
 
         if self.max_event_inventory_usd is None:
             self.max_event_inventory_usd = round(

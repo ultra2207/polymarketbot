@@ -24,6 +24,8 @@ class BotConfig:
     POLYMARKET_PASSPHRASE: str = ""
     PRIVATE_KEY: str = ""
     PROXY_WALLET_ADDRESS: str = ""
+    POLYMARKET_WALLET_ADDRESS: str = ""
+    POLY_SIGNATURE_TYPE: str = ""
     POLYMARKET_RELAYER_API_KEY: str = ""
     POLYMARKET_RELAYER_API_KEY_ADDRESS: str = ""
     POLYGON_RPC_URL: str = ""
@@ -54,6 +56,17 @@ class BotConfig:
     @property
     def proxy_wallet_address(self) -> str:
         return self.PROXY_WALLET_ADDRESS
+
+    @property
+    def wallet_address(self) -> str:
+        return self.POLYMARKET_WALLET_ADDRESS or self.PROXY_WALLET_ADDRESS
+
+    @property
+    def signature_type(self) -> int:
+        try:
+            return int(self.POLY_SIGNATURE_TYPE or 0)
+        except ValueError:
+            return 0
 
     @property
     def relayer_api_key(self) -> str:
@@ -103,7 +116,7 @@ class BotConfig:
             and self.POLYMARKET_PASSPHRASE.strip()
         )
 
-    def to_dict(self, mask_secrets: bool = False) -> dict[str, str]:
+    def to_dict(self, mask_secrets: bool = True) -> dict[str, str]:
         """Convert configuration to dictionary, optionally masking sensitive secrets."""
         d = asdict(self)
         if mask_secrets:
@@ -120,7 +133,7 @@ class BotConfig:
                     continue
                 # The trailing characters of a signing key identify nothing an
                 # operator needs and narrow the search space for everyone else.
-                d[k] = "***" if k == "PRIVATE_KEY" else f"***{v[-4:]}"
+                d[k] = "***"
             # A hosted RPC URL carries the provider key as its last path
             # segment (``.../v2/<key>``), so an unmasked dump published the key
             # that the private-key masking was there to protect.
@@ -223,6 +236,11 @@ def load_config(env_path: str | Path = ".env") -> BotConfig:
         POLYMARKET_PASSPHRASE=_get_val("POLYMARKET_PASSPHRASE", ""),
         PRIVATE_KEY=_get_val("PRIVATE_KEY", ""),
         PROXY_WALLET_ADDRESS=_get_val("PROXY_WALLET_ADDRESS", ""),
+        POLYMARKET_WALLET_ADDRESS=_get_val(
+            "POLYMARKET_WALLET_ADDRESS",
+            _get_val("POLY_ADDRESS", _get_val("PROXY_WALLET_ADDRESS", "")),
+        ),
+        POLY_SIGNATURE_TYPE=_get_val("POLY_SIGNATURE_TYPE", ""),
         POLYMARKET_RELAYER_API_KEY=_get_val("POLYMARKET_RELAYER_API_KEY", ""),
         POLYMARKET_RELAYER_API_KEY_ADDRESS=_get_val(
             "POLYMARKET_RELAYER_API_KEY_ADDRESS", ""

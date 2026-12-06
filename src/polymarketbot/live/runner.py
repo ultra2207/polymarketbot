@@ -49,6 +49,7 @@ import asyncio
 import sys
 from typing import Any
 
+from polymarketbot.gamma import GammaClient
 from polymarketbot.live.engine import RealMoneyTradingEngine
 from polymarketbot.live.runner_cli import parse_args, require_live_confirmation
 from polymarketbot.live.runner_market import (
@@ -172,6 +173,7 @@ def resolve_market_details(
     min_size: float | None = None,
     max_spread: float | None = None,
     daily_reward: float | None = None,
+    gamma: Any | None = None,
 ) -> dict[str, Any]:
     """Resolve the market, real token ids and execution metadata.
 
@@ -190,6 +192,9 @@ def resolve_market_details(
         max_spread,
         daily_reward,
         find_markets=find_optimal_lp_markets,
+        # The fee curve, the venue order minimum and the reward campaign config
+        # are Gamma-only; the live path refuses rather than price them at zero.
+        gamma=gamma if gamma is not None else GammaClient(),
     )
 
 

@@ -26,6 +26,7 @@ watermark does not advance), while snapshot rows may be dropped and counted in
 
 from __future__ import annotations
 
+import hashlib
 import json
 import queue
 import sqlite3
@@ -74,10 +75,18 @@ def _iso_ns(ns: int) -> str:
 
 
 def _short_hash(value: Any) -> str | None:
+    """A stable, non-reversible identifier for a secret-like value.
+
+    The session tape stores this in plain text. Taking the first eight
+    characters of the key itself persisted part of the credential; the digest
+    keeps the identifier useful without revealing any of it.
+    """
     if value is None:
         return None
     text = str(value)
-    return text[:8] or None
+    if not text:
+        return None
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
 
 
 def _hex_int(value: Any) -> int | None:

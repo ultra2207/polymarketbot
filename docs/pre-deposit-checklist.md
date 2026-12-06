@@ -4,11 +4,11 @@ Run in order. Nothing here places an order until step 4.
 
 | # | Action | How you know it passed |
 |---|---|---|
-| 1 | Create Polymarket API creds + signing key; set `POLY_API_KEY`, `POLY_SECRET`, `POLY_PASSPHRASE`, `PRIVATE_KEY` (aliases: `POLYMARKET_SECRET`, `POLY_PRIVATE_KEY`). The signer address is `POLY_ADDRESS` or `PROXY_WALLET_ADDRESS` | — |
-| 2 | **Fund nothing yet.** Run `--live --yes` on the unfunded wallet | It must abort at preflight with a summary naming missing credentials / $0 collateral / POL / UNAPPROVED allowances. It refuses **before** quoting and does not downgrade to dry-run. Do this *before* depositing — once funded the same command trades. |
-| 3 | Fund **$40 USDC.e** to the Polymarket proxy wallet + **1–2 POL** for merge gas; approve CTF exchange allowances | Re-run step 2; `PreflightReport.summary()` all green |
+| 1 | Create a Polymarket account wallet and its CLOB API creds. Set `POLY_API_KEY`, `POLY_API_SECRET`, `POLY_PASSPHRASE`, `PRIVATE_KEY` (the signer key; aliases: `POLYMARKET_SECRET`, `POLY_PRIVATE_KEY`), `POLYMARKET_WALLET_ADDRESS`, `POLY_SIGNATURE_TYPE=3`, and the Relayer API key (`POLYMARKET_RELAYER_API_KEY`, `POLYMARKET_RELAYER_API_KEY_ADDRESS`) | — |
+| 2 | **Fund nothing yet.** Run `--live --yes` on the unfunded wallet | It must abort at preflight with a summary naming missing credentials / $0 pUSD / UNAPPROVED allowances. It refuses **before** quoting and does not downgrade to dry-run. Do this *before* depositing — once funded the same command trades. |
+| 3 | Deposit **USDT from the exchange into Polymarket**; Polymarket swaps it to pUSD in the account wallet. No separate Polygon wallet or POL is needed; the relayer submits approvals/settlement gaslessly | Re-run step 2; `PreflightReport.summary()` all green (POL is reported as sponsored, not required) |
 | 3b | Run the 30-minute paper trading run on the same tree | `uv run python -m polymarketbot.paper.main --capital 3000 --duration 1800 --interval 10 --fresh --db data/paper_engine.db` returns; the dashboard quoted both legs and the fill tape recorded activity |
-| 4 | Run the canary, 1 hour, on an explicitly chosen **non-neg-risk** rewards market | Command below |
+| 4 | Run the canary, 1 hour, on an explicitly chosen rewards market | Command below |
 
 ```bash
 uv run python -m polymarketbot.live.runner --live --yes \
@@ -50,13 +50,55 @@ instead of quoting one leg against a different share count. At `q=20` on a
 0.50/0.50 market the pair is about $20, so `--max-budget 40` leaves headroom for a
 reprice and the 5% cash reserve.
 
+## Crypto up/down canary (5m / 15m markets)
+
+Measured from the real Gamma rows cached under
+`data/derived/crypto_updown_study/slug_cache/` (e.g. `btc-updown-15m-1794337200.json`):
+
+- **Legs are labelled `Up` / `Down`, not YES / NO.** The runner maps `Up` onto its
+  YES leg and `Down` onto its NO leg from the venue's own label, so
+  `--condition-id` alone resolves; a `--token-yes` naming the Down token is refused
+  (`does not match the CLOB YES token`). The label is only the leg name — the quote is
+  still one bid on each leg at one share count.
+- **The fee curve is real:** `feeSchedule {rate 0.07, exponent 1, takerOnly true,
+  rebateRate 0.2}`, `feeType crypto_fees_v2`, `feesEnabled true`. It is published by
+  Gamma only — the CLOB rewards payload and `GET /markets/{id}` carry `fee_rate_bps`
+  but not the curve. A live run reads it from Gamma at startup and refuses (exit 1)
+  when Gamma cannot supply it, rather than booking an invented zero. Startup logs
+  `Fee schedule: rate=0.07 ... source=gamma`.
+- **$5 USDC venue minimum, 0.01 tick** (`orderMinSize`, `orderPriceMinTickSize`).
+- **50 shares per leg** (`rewardsMinSize 50`, `rewardsMaxSpread 4.5c`). At 0.50/0.50
+  one matched pair is ~$50, so `--max-budget` must be at least that plus reprice
+  headroom.
+- **Expiry is minutes away.** A 15m market closes while the canary runs: the 60 s
+  market-lifecycle check halts quoting and cancels every quote, then redeems once the
+  oracle resolves. Size `--duration` to the market (e.g. `--duration 900`), not 3600.
+- **`--spread-offset` is required, not optional.** A 5m/15m market is created minutes
+  before it trades, so it has no recorded tape regime; `measure_spread_inputs`
+  (`live/supervisor/sizing.py`) then refuses and startup aborts (exit 1) rather than
+  quote at an invented distance. Pass the last measured solve (0.5c at the touch).
+- **No campaign pool is published** for these markets (`rewardsMinSize`/`rewardsMaxSpread`
+  are published, a daily rate is not): the canary earns maker rebates and measures
+  mechanics, not yield.
+
+```bash
+uv run python -m polymarketbot.live.runner --live --yes \
+  --condition-id <crypto-5m-or-15m-condition-id> \
+  --spread-offset 0.5 --max-budget 60 --quote-size 50 \
+  --duration 900 --record-live-data
+```
+
+`--min-size` / `--max-spread` / `--daily-reward` are read from the payload (or Gamma
+when the payload omits them); pass them explicitly only to override.
+
 ## What step 2 checks
 
 `RealMoneyTradingEngine.preflight_check()` (`live/engine/preflight.py`) reports, in one
-summary: CLOB credential presence, Polygon RPC reachability, CLOB free collateral,
-POL gas balance, and CTF exchange allowance state. `run_startup_check`
-(`live/supervisor/startup.py:174`) returns exit code 1 when `ready_for_live` is false
-and never downgrades to dry-run.
+summary: CLOB credential presence, optional Polygon RPC reachability, CLOB free
+collateral (pUSD), sponsored settlement gas, and CTF exchange allowance state.
+`run_startup_check` (`live/supervisor/startup.py`) returns exit code 1 when
+`ready_for_live` is false and never downgrades to dry-run. For a Deposit Wallet,
+RPC/POL are diagnostics only; settlement is submitted through the relayer.
 
 ## Capture during the canary
 
@@ -92,9 +134,9 @@ rows[rows.kind == "micro_risk_decision"].sort_values("recv_ts_ns")
   market affordable at 38 shares/leg with a modelled payout clearing `$1/day`; see the
   addendum in `docs/minimum-live-capital.md`). The robust measured bankroll for the
   median head pool is still `$358`.
-- **Neg-risk markets are refused live.** `mergePositions` has no NegRiskAdapter path,
-  so auto-select now skips a stated neg-risk candidate in live mode and startup still
-  refuses one outright. Pass `--condition-id` + tokens for the market you chose.
+- **Neg-risk markets need the relayer path.** A Deposit Wallet (`POLY_SIGNATURE_TYPE=3`)
+  settles neg-risk pairs through `NegRiskCtfCollateralAdapter`; the direct EOA path
+  still has no NegRiskAdapter route. Keep the canary simple and use a standard market.
 - **Auto-select at a small cap may find nothing.** At a $10–$20 cap the screen can reject
   all 250 head pools (capital, mid, expiry) and fall back to a pool-less market. Choose
   the market explicitly for the canary.

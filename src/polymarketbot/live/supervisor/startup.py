@@ -36,23 +36,31 @@ async def prepare_venue(ctx: RunContext) -> int | None:
         private_key=ctx.creds.private_key,
         dry_run=ctx.dry_run,
         signature_type=ctx.creds.signature_type,
+        relayer_api_key=getattr(ctx.creds, "relayer_api_key", ""),
+        relayer_api_key_address=getattr(ctx.creds, "relayer_api_key_address", ""),
+        wallet_address=(
+            getattr(ctx.creds, "wallet_address", "") or ctx.creds.address
+        ),
     )
     ctx.settlement_available = _settlement_available(ctx.ctf_client)
+    uses_relayer = bool(getattr(ctx.ctf_client, "uses_relayer", False))
     log.info(
         "[SETTLEMENT] On-chain CTF merge/redeem path: "
         + (
-            "ENABLED (EOA signer)."
+            "ENABLED (Polymarket Relayer, gasless pUSD)."
+            if ctx.settlement_available and uses_relayer
+            else "ENABLED (EOA signer)."
             if ctx.settlement_available
-            else "REFUSED (proxy wallet, no signing key, or dry-run)."
+            else "REFUSED (no relayer, no signing key, or dry-run)."
         )
     )
     if not ctx.dry_run and not ctx.settlement_available and not ctx.args.allow_no_settlement:
         log.critical(
-            "Refusing live trading: CTF merge/redeem is EOA-only and this account cannot "
-            f"settle (signature_type={ctx.creds.signature_type}). Complete sets would hit the "
-            "risk caps with no merge path. Use an EOA signer, or re-run with "
-            "--allow-no-settlement to quote anyway (inventory can then only be exited by "
-            "selling on the CLOB)."
+            "Refusing live trading: no settlement path is available for this account "
+            f"(signature_type={ctx.creds.signature_type}). Complete sets would hit the "
+            "risk caps with no merge path. Configure the Polymarket Relayer for a "
+            "Deposit Wallet, use an EOA signer, or re-run with --allow-no-settlement to "
+            "quote anyway (inventory can then only be exited by selling on the CLOB)."
         )
         return 2
     if not ctx.dry_run and not ctx.settlement_available:
@@ -100,15 +108,25 @@ async def resolve_wallet(ctx: RunContext) -> int | None:
 
     # On-chain reads are gas diagnostics only; they never size the position.
     wallet_addr = str(getattr(ctx.clob_client, "maker_address", "") or "")
+    uses_relayer = bool(getattr(ctx.ctf_client, "uses_relayer", False))
     if wallet_addr and not ctx.dry_run:
-        pol_balance, onchain_usdc = await asyncio.gather(
-            _thread_optional("POL balance read", ctx.ctf_client.get_pol_balance, wallet_addr),
-            _thread_optional("on-chain USDC read", ctx.ctf_client.get_usdc_balance, wallet_addr),
-        )
-        log.info(
-            f"[GAS DIAGNOSTICS] POL {pol_balance} | on-chain USDC.e ${onchain_usdc} "
-            "(diagnostics only; not used for sizing)."
-        )
+        if uses_relayer:
+            onchain_pusd = await _thread_optional(
+                "on-chain pUSD read", ctx.ctf_client.get_usdc_balance, wallet_addr
+            )
+            log.info(
+                f"[GAS DIAGNOSTICS] Polymarket relayer sponsors gas | on-chain pUSD "
+                f"${onchain_pusd} (diagnostic only; not used for sizing)."
+            )
+        else:
+            pol_balance, onchain_usdc = await asyncio.gather(
+                _thread_optional("POL balance read", ctx.ctf_client.get_pol_balance, wallet_addr),
+                _thread_optional("on-chain USDC read", ctx.ctf_client.get_usdc_balance, wallet_addr),
+            )
+            log.info(
+                f"[GAS DIAGNOSTICS] POL {pol_balance} | on-chain USDC.e ${onchain_usdc} "
+                "(diagnostics only; not used for sizing)."
+            )
     return None
 
 
@@ -127,12 +145,15 @@ async def resolve_market(ctx: RunContext) -> int | None:
         ctx.args.daily_reward,
     )
 
-    if ctx.market["neg_risk"] and not ctx.dry_run:
+    if (
+        ctx.market["neg_risk"]
+        and not ctx.dry_run
+        and not bool(getattr(ctx.ctf_client, "uses_relayer", False))
+    ):
         log.critical(
-            "Refusing live trading on a neg-risk market: CTF mergePositions does not "
-            "settle neg-risk positions (PolygonCtfClient has no NegRiskAdapter path). "
-            f"Condition {ctx.market['condition_id']} has neg_risk=True. Pick a non-neg-risk "
-            "market or run --dry-run."
+            "Refusing live trading on a neg-risk market: the direct EOA settlement "
+            "path has no NegRiskAdapter route. Configure the Polymarket relayer or "
+            "pick a non-neg-risk market."
         )
         return 2
     return None

@@ -142,7 +142,10 @@ class CtfBalanceMixin:
         problems: list[str] = []
         for token_id in ids:
             try:
-                held_raw = self._position_balance_raw(token_id, self.signer_address)
+                held_raw = self._position_balance_raw(
+                    token_id,
+                    getattr(self, "settlement_address", "") or self.signer_address,
+                )
             except Exception as exc:  # noqa: BLE001 - unreadable balance must abort
                 problems.append(f"balance verification failed for token {token_id}: {exc}")
                 continue

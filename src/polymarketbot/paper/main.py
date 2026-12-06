@@ -37,7 +37,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Tick and snapshot period in seconds")
     parser.add_argument("--db", default=DEFAULT_DB, help="SQLite journal path")
     parser.add_argument("--fresh", action="store_true",
-                        help="Ignore the last durable snapshot and start from --capital")
+                        help="Start a new ledger from --capital instead of resuming "
+                             "the last durable snapshot. The journal is append-only: "
+                             "older trades/snapshots stay in --db as history, so "
+                             "window readers must filter by ts (or rowid)")
     return parser
 
 

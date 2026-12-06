@@ -123,15 +123,14 @@ class RealMoneyTradingEngine(
         # Sizing caps are built from the seed bankroll only. In live mode the
         # true equity baseline comes from reconcile_startup(), never from this.
         derived_position_cap = RiskConfig(total_bankroll_usd=init_cash).max_position_cost_per_market
-        # A per-order share cap must be a share count. It used to be
-        # ``max(5.0, init_cash)`` — a dollar bankroll read as shares (1,000
-        # shares of a $1,000 account). The sizer has already measured the size
-        # this market supports, so that is the cap; a single quote never exceeds
-        # the size the sizer derived from measured fill/queue inputs.
+        # A per-order share cap must be a share count. The sizer measures the
+        # size this market supports, so that is the cap; until it does, None
+        # makes RiskConfig derive the share ceiling from the cost cap. Reading
+        # the dollar cost cap as a share count made a $100 cap 100 shares.
         if quote_size is not None and float(quote_size) > 0.0:
             quote_share_cap = float(quote_size)
         else:
-            quote_share_cap = float(derived_position_cap or init_cash)
+            quote_share_cap = None
         rm = risk_manager or RiskManager(
             RiskConfig(
                 total_bankroll_usd=init_cash,
@@ -298,7 +297,10 @@ class RealMoneyTradingEngine(
         self._last_deskew_attempt_ts: float = 0.0
         self._last_risk_block_ts: float = 0.0
         self.deskew_min_interval_s: float = 30.0
-        self.trading_enabled: bool = True
+        # A freshly constructed engine must not quote until the supervisor has
+        # completed preflight and seeded books: construction alone is not
+        # evidence that the venue path is ready.
+        self.trading_enabled: bool = False
         self.market_closed: bool = False
         self.halt_reason: str | None = None
         self._lock = threading.RLock()

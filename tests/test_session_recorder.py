@@ -113,7 +113,8 @@ def test_recorder_writes_engine_venue_and_hook_rows(tmp_path) -> None:
     assert manifest["event_id"] == "123"
     assert manifest["wallet"] == "0xabc"
     assert "api_secret" not in json.dumps(manifest)
-    assert manifest["api_key_id"] == "abcdef12"
+    # A digest, not the key prefix: the tape must not persist credential characters.
+    assert manifest["api_key_id"] == "da4ec335"
     assert manifest["end"]["reason"] == "test"
 
     fills = _rows(root / "fills")

@@ -162,7 +162,7 @@ Populate the required credentials:
 
 # 1. Polymarket CLOB L2/L3 Credentials
 POLY_API_KEY=your_api_key_here
-POLY_SECRET=your_api_secret_here
+POLY_API_SECRET=your_api_secret_here
 POLY_PASSPHRASE=your_passphrase_here
 
 # 2. Polygon Signer Key & Maker Collateral Wallet
@@ -170,7 +170,7 @@ PRIVATE_KEY=your_64_char_hex_private_key
 PROXY_WALLET_ADDRESS=your_maker_or_deposit_wallet_address
 
 # Signature Type: 0 = EOA, 1 = Magic Proxy, 2 = Gnosis Safe, 3 = Deposit Wallet ERC-1271
-POLY_SIGNATURE_TYPE=0
+POLY_SIGNATURE_TYPE=3
 
 # 3. Polygon PoS RPC (Dedicated RPC recommended, e.g. Alchemy or QuickNode)
 POLYGON_RPC_URL=https://polygon-mainnet.g.alchemy.com/v2/YOUR_ALCHEMY_KEY

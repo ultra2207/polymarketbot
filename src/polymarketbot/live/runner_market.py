@@ -69,6 +69,41 @@ def _numeric_token_id(value: Any) -> str | None:
     return None
 
 
+# A binary market labels its legs differently per family: most publish
+# ``YES``/``NO``, the crypto 5m/15m up-down markets publish ``Up``/``Down``.
+# The engine's two legs are called YES and NO internally, so the mapping is by
+# the venue's own label; an outcome this map does not know is left undiscovered
+# and the operator must pass --token-yes/--token-no explicitly.
+_YES_OUTCOMES = ("YES", "UP")
+_NO_OUTCOMES = ("NO", "DOWN")
+
+
+def _binary_outcome_tokens(
+    tokens: Any,
+) -> tuple[str | None, str | None, float | None]:
+    """Map a binary payload's tokens onto the engine's (YES, NO) legs.
+
+    Returns ``(yes_token, no_token, yes_price)``. ``yes_price`` is ``None`` when
+    the YES/UP leg publishes no price in (0, 1) — the caller measures the mid
+    from the book instead of assuming 0.50.
+    """
+    yes_token: str | None = None
+    no_token: str | None = None
+    yes_price: float | None = None
+    for token in tokens or []:
+        if not isinstance(token, dict):
+            continue
+        outcome = str(token.get("outcome", "")).strip().upper()
+        if outcome in _YES_OUTCOMES and yes_token is None:
+            yes_token = _numeric_token_id(token.get("token_id"))
+            price = _coerce_float(token.get("price"))
+            if price is not None and 0.0 < price < 1.0:
+                yes_price = price
+        elif outcome in _NO_OUTCOMES and no_token is None:
+            no_token = _numeric_token_id(token.get("token_id"))
+    return yes_token, no_token, yes_price
+
+
 def _parse_iso_datetime(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
@@ -132,11 +167,102 @@ def _market_category(question: str) -> str:
     lowered = question.lower()
     if any(k in lowered for k in ("senate", "house", "president", "election", "democrat", "republican", "tax", "vote")):
         return "politics"
-    if any(k in lowered for k in ("btc", "eth", "crypto", "solana")):
+    if any(k in lowered for k in ("btc", "eth", "crypto", "bitcoin", "ethereum", "solana")):
         return "crypto"
     if any(k in lowered for k in ("nba", "nfl", "champion", "match", "cup")):
         return "sports"
     return "default"
+
+
+# ---------------------------------------------------------------------------
+# Gamma's authoritative execution metadata
+# ---------------------------------------------------------------------------
+# The CLOB rewards payload and ``GET /markets/{cid}`` publish ``fee_rate_bps``
+# (an order-payload field) but not the fee *curve*. Gamma is the only source of
+# ``feeSchedule`` (``{rate, exponent, takerOnly, rebateRate}``, e.g. the crypto
+# up/down curve 0.07 / exponent 1 / rebate 0.2), of ``orderMinSize`` and of the
+# reward campaign's own min size and max spread. Without them the engine books
+# every taker fee as zero on a fee-charging market.
+_GAMMA_FEE_FIELDS = ("feeSchedule", "feesEnabled", "feeType")
+# Gamma's camelCase name -> the key the resolved payload (and its validators)
+# read. ``orderMinSize`` keeps its own spelling because that is the key
+# ``GammaClient.min_order_size`` reads.
+_GAMMA_FIELD_MAP = {
+    "orderMinSize": "orderMinSize",
+    "orderPriceMinTickSize": "tick_size",
+    "negRisk": "neg_risk",
+    "rewardsMinSize": "rewards_min_size",
+    "rewardsMaxSpread": "rewards_max_spread",
+}
+_PAYLOAD_FEE_FIELDS = ("feeSchedule", "fees", "feesEnabled", "feeType")
+
+
+def _payload_declares_fees(payload: dict[str, Any]) -> bool:
+    """True when the payload already states this market's fee treatment."""
+    return any(payload.get(key) is not None for key in _PAYLOAD_FEE_FIELDS)
+
+
+def _apply_gamma_metadata(
+    raw_market: dict[str, Any],
+    gamma: Any,
+    *,
+    live: bool,
+    cid: str,
+    clob_fee_rate_bps: float | None = None,
+) -> None:
+    """Fill the fee curve, order minimum and reward config from Gamma.
+
+    The venue's own payload wins wherever it published a value; Gamma only
+    fills what the payload does not carry. A fee-charging market whose curve
+    cannot be read refuses startup instead of trading with a zero fee: a
+    fabricated zero inflates the measured edge on exactly the markets the venue
+    charges for (``docs/fees.md``).
+
+    The read happens only in a live-money run. A dry-run never touches Gamma,
+    and it says so: the simulated engine prices fees at zero because no fee
+    curve was measured for it.
+    """
+    if not live:
+        log.info(
+            f"Dry-run: fee curve, order minimum and reward config for {cid} stay as the "
+            "CLOB payload reports them (Gamma is not queried); fees are priced at zero."
+        )
+        return
+    try:
+        row = gamma.market(cid)
+    except Exception as exc:  # noqa: BLE001 - a metadata read is a measurement
+        row = None
+        log.warning(f"Gamma market metadata read failed for {cid}: {exc}")
+    if not isinstance(row, dict):
+        if clob_fee_rate_bps is not None and clob_fee_rate_bps <= 0.0:
+            log.warning(
+                f"Gamma published no market row for {cid}; the CLOB itself reports a "
+                "zero fee rate, so the market is treated as fee-free. The venue order "
+                "minimum must come from the CLOB payload."
+            )
+            return
+        raise SystemExit(
+            f"Gamma published no market row for {cid}, so the fee curve and the venue "
+            "order minimum cannot be resolved; refusing to trade a market whose fees "
+            "are unmeasured."
+        )
+
+    for key in _GAMMA_FEE_FIELDS:
+        value = row.get(key)
+        if value is not None and raw_market.get(key) is None:
+            raw_market[key] = value
+    for source_key, target_key in _GAMMA_FIELD_MAP.items():
+        value = row.get(source_key)
+        if value is not None and raw_market.get(target_key) is None:
+            raw_market[target_key] = value
+
+    try:
+        schedule_for_market(raw_market)
+    except FeeScheduleUnreadable as exc:
+        raise SystemExit(
+            f"Market {cid} declares fees that cannot be priced: {exc}. "
+            "Refusing to trade a fee-charging market on an assumed zero."
+        ) from exc
 
 
 def _settlement_available(ctf_client: Any) -> bool:
@@ -372,15 +498,19 @@ def resolve_market_details(
     daily_reward: float | None = None,
     *,
     find_markets: Callable[..., Any] | None = None,
+    gamma: Any | None = None,
 ) -> dict[str, Any]:
     """Resolve the market, real token ids and execution metadata.
 
     ``find_markets`` lets the runner pass its own rewards-universe scan so an
     operator/test override of ``find_optimal_lp_markets`` on the runner module
-    keeps working after the split.
+    keeps working after the split. ``gamma`` supplies the authoritative fee
+    curve, venue order minimum and reward campaign config that the CLOB payload
+    does not publish; without it those stay exactly as the payload reports them.
 
     Raises:
-        SystemExit: when a market or token cannot be resolved. Nothing is
+        SystemExit: when a market or token cannot be resolved, or when a live
+            run cannot read the fee curve of a fee-charging market. Nothing is
             fabricated to keep the loop running.
     """
     scan_markets = find_markets or find_optimal_lp_markets
@@ -532,21 +662,27 @@ def resolve_market_details(
             if isinstance(token, dict)
         ]
 
+    # The fee curve, the venue order minimum and the reward campaign config are
+    # Gamma-only fields; fill whatever the CLOB payload does not publish before
+    # anything is validated or sized against it.
+    if gamma is not None and not _payload_declares_fees(raw_market):
+        _declared_bps = raw_market.get("fee_rate_bps")
+        if _declared_bps is None:
+            _declared_bps = detail.get("fee_rate_bps")
+        _apply_gamma_metadata(
+            raw_market,
+            gamma,
+            live=live,
+            cid=cid,
+            clob_fee_rate_bps=_coerce_float(_declared_bps),
+        )
+
     # Token ids: the market payload is authoritative; an explicit flag must match.
-    discovered_yes: str | None = None
-    discovered_no: str | None = None
-    payload_mid: float | None = None
-    for token in raw_market.get("tokens") or []:
-        if not isinstance(token, dict):
-            continue
-        outcome = str(token.get("outcome", "")).strip().upper()
-        if outcome == "YES":
-            discovered_yes = _numeric_token_id(token.get("token_id"))
-            price = _coerce_float(token.get("price"))
-            if price is not None and 0.0 < price < 1.0:
-                payload_mid = price
-        elif outcome == "NO":
-            discovered_no = _numeric_token_id(token.get("token_id"))
+    # The venue's leg labels decide the mapping, so an up/down market ("Up" /
+    # "Down") resolves without the operator naming tokens by hand.
+    discovered_yes, discovered_no, payload_mid = _binary_outcome_tokens(
+        raw_market.get("tokens")
+    )
 
     token_yes = _resolve_token(requested_yes, discovered_yes, "YES", cid)
     token_no = _resolve_token(requested_no, discovered_no, "NO", cid)

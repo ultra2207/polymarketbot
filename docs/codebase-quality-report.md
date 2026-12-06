@@ -116,9 +116,12 @@ clean.
 | P2 16–20 | Network marker + real failures; cache isolation; CWD-free `test_ui`; `uma.py` archived; docs reference real entry points. |
 | P3 | One expiry parser; queue test asserts economic properties; `test_fast_cancel` asserts the `DELETE` calls; tests use public observations. |
 
-**Current live state:** the queue model and microstructure calibration artifacts
-(`data/derived/queue_fit.json`, `data/derived/risk_calibration.json`) do not exist, so
-capital switching and the micro gate start **disabled with a warning**; hard risk limits,
-fees, deskew, reward accrual and staleness gates are active. This is the intended
-fail-closed state after removing fabricated parameters. Producing those artifacts from the
-tape is the next measurement task, not a code default.
+**Current live state (re-measured 2026-11-13):** the measurement artifacts now exist —
+`data/derived/risk_calibration.json` (122 KB), `data/derived/queue_fit.json` (369 KB),
+`data/derived/spread_policy_fill_by_ticks.json` (18 scopes) and
+`data/derived/clob_rtt.json` (p50 344.3 ms) — so the microstructure gate, the queue
+valuation used by capital switching, the measured spread policy and the de-skew flight
+time are all wired and active. Hard risk limits, fees, deskew, reward accrual and
+staleness gates are active alongside them. Re-fit these from a fresh tape window before
+scaling capital; a stale artifact is still a measurement, but of a different market.
+

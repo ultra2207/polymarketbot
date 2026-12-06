@@ -487,9 +487,9 @@ class RiskManager:
         - Market volatility cooldown
         - Microstructure: per-quote flow, queue position and adverse-fill streak
         - Hard bankroll and cash limits
-        - Per-token share cap (150 shares)
-        - Per-market cost cap ($60 notional)
-        - Portfolio total inventory cap ($200)
+        - Per-token share cap (``max_position_shares_per_token``)
+        - Per-market cost cap (``max_position_cost_per_market``)
+        - Portfolio total inventory cap (``max_portfolio_inventory_usd``)
         - Correlated-event inventory/cost cap (all markets sharing ``event_id``)
 
         The account state (``current_pos_shares``, ``current_pos_cost``,
@@ -555,12 +555,12 @@ class RiskManager:
             shares_headroom = max(0.0, self.config.max_position_shares_per_token - current_pos_shares)
             candidate_size = min(candidate_size, shares_headroom)
 
-            # Per-market max cost ($60)
+            # Per-market max cost (configured, price-aware)
             cost_headroom = max(0.0, self.config.max_position_cost_per_market - current_pos_cost)
             max_shares_by_cost = cost_headroom / max(1e-4, approved_price)
             candidate_size = min(candidate_size, max_shares_by_cost)
 
-            # Portfolio total inventory exposure ($200)
+            # Portfolio total inventory exposure (configured)
             inv_headroom = max(0.0, self.config.max_portfolio_inventory_usd - current_portfolio_inventory_usd)
             max_shares_by_inv = inv_headroom / max(1e-4, approved_price)
             candidate_size = min(candidate_size, max_shares_by_inv)

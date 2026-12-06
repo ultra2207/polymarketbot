@@ -38,6 +38,41 @@ log = get_logger(__name__)
 STRATEGIES = ("RewardHarvester",)
 
 
+def _unique_prints(prints: list[venue.Print]) -> list[venue.Print]:
+    """One row per venue trade, from the union of both tape reads.
+
+    ``paper.engine`` builds its tick's tape from the global ``/v2/trades`` walk
+    *and* the per-condition ``?condition=`` read. Those are two views of the
+    same venue tape, so a quoted market's newest trades arrive twice. The fill
+    rule books cumulative printed size at the quote's price against the FIFO
+    position in front of it, and the microstructure gate counts the same rows
+    as flow, so a duplicated row is not a duplicate to ignore: it clears a
+    venue minimum with half the real flow and books a fill that never traded
+    (measured 2026-11-13: one 10-share SELL print delivered by both reads
+    turned a carried sub-lot into a 20-share fill).
+
+    Identity is the venue trade's own fields - token, timestamp, price, size,
+    taker side. Two genuinely separate fills that agree on all five are
+    indistinguishable in the payload, and treating them as one undercounts by
+    at most one row; replaying a row is the larger error.
+    """
+    seen: set[tuple[str, float, float, float, str]] = set()
+    unique: list[venue.Print] = []
+    for printed in prints:
+        key = (
+            printed.token_id,
+            float(printed.ts),
+            float(printed.price),
+            float(printed.size),
+            str(printed.side),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(printed)
+    return unique
+
+
 class PaperEngine:
     def __init__(
         self,
@@ -52,10 +87,20 @@ class PaperEngine:
         duration: float | None = None,
         resume: bool = False,
         rtt_refresh_s: float = 60.0,
+        book_max_age_s: float | None = None,
         deskew: paper_deskew.DeskewState | None = None,
         risk_manager: RiskManager | None = None,
     ) -> None:
         self.interval = max(1.0, float(interval))
+        #: A book older than three decision cycles cannot price a decision that
+        #: re-solves every cycle. The fetch window refreshes held/resting and
+        #: rewarded tokens first, so this bound does not starve the tradable
+        #: universe; it only refuses to price a cached mark from minutes ago.
+        self._book_max_age_s = (
+            max(1.0, float(book_max_age_s))
+            if book_max_age_s is not None
+            else max(3.0, 3.0 * self.interval)
+        )
         self.duration = duration
         self.http = http
         self.gamma = gamma
@@ -101,6 +146,7 @@ class PaperEngine:
         self.walker = venue.UniverseWalker(gamma, pages_per_tick=20)
         self._universe_log_ts = 0.0
         self._book_cursor = 0
+        self._priority_book_cursor = 0
         self._stop = threading.Event()
         self._fills = {name: 0 for name in STRATEGIES}
         #: The shared live risk authority, configured from the ledger's capital
@@ -176,13 +222,8 @@ class PaperEngine:
         tick_start0 = time.monotonic()
         tokens = [token for m in self.markets for token in m.token_ids]
         if tokens:
-            size = min(len(tokens), 12000)
-            window = tokens[self._book_cursor:self._book_cursor + size]
-            if len(window) < size:
-                window += tokens[: size - len(window)]
-            self._book_cursor = (self._book_cursor + size) % len(tokens)
-            self.feed.books(window)
-        books = self.feed.snapshot()
+            self.feed.books(self._book_window(tokens))
+        books = self.feed.snapshot(max_age=self._book_max_age_s)
         self._stage("books", tick_start0)
         stage0 = time.monotonic()
         prints = venue.tape(self.http, window_s=max(120.0, 4 * self.interval))
@@ -208,6 +249,11 @@ class PaperEngine:
             prints += venue.condition_tape(
                 self.http, ordered, window_s=max(120.0, 4 * self.interval)
             )
+        # Both reads page the venue's own trade tape, so the newest print of a
+        # quoted market arrives on both. Collapse to one row per trade before
+        # the fill rule, the de-skew flow measurement and the microstructure
+        # gate each consume the same list; otherwise one print books twice.
+        prints = _unique_prints(prints)
         # Feed the shared microstructure gate the same two-sided books and the
         # full print set (global plus held-condition tape), before any quote is
         # validated this tick.
@@ -250,6 +296,69 @@ class PaperEngine:
         self._stage("mark", stage0)
         self._last_tick_dt = time.monotonic() - tick_started
         self._stage("tick", tick_started)
+
+    def _book_window(self, tokens: list[str], size: int = 12_000) -> list[str]:
+        """Choose this tick's ``/books`` window.
+
+        The old cursor rotated over every token in universe order, so a market
+        with a resting quote or a reward campaign could wait many rotations
+        while 12k non-rewarded tokens were refreshed. This window keeps the
+        tokens that can actually trade fresh first:
+
+        * every token with a resting quote (its fill/mark depends on it),
+        * every held token,
+        * the rewarded markets' tokens, rotated across ticks,
+        * then the remaining universe, rotated as before.
+
+        The caller's snapshot is age-bound separately, so a stale cache entry
+        cannot be priced just because it is present.
+        """
+        token_set = set(tokens)
+        chosen: list[str] = []
+        seen: set[str] = set()
+
+        def take_first(candidates: list[str]) -> None:
+            for token in candidates:
+                if token in token_set and token not in seen:
+                    chosen.append(token)
+                    seen.add(token)
+
+        take_first(list(self.reward_quotes))
+        for strategy in STRATEGIES:
+            take_first([lot.token_id for lot in self.ledger.positions(strategy)])
+
+        # Rewarded markets are the only tradable universe for this pillar. A
+        # separate cursor rotates them so no campaign is starved by the fixed
+        # 12k budget; held/resting tokens above remain unconditional.
+        rewarded: list[str] = []
+        for market in self.markets:
+            if market.daily_reward <= 0.0:
+                continue
+            for token in market.token_ids:
+                if token in token_set and token not in seen:
+                    rewarded.append(token)
+                    seen.add(token)
+        budget = max(0, size - len(chosen))
+        if rewarded and budget:
+            start = self._priority_book_cursor % len(rewarded)
+            window = rewarded[start:start + budget]
+            if len(window) < budget:
+                window += rewarded[: budget - len(window)]
+            chosen.extend(window)
+            self._priority_book_cursor = (start + len(window)) % len(rewarded)
+
+        remaining = size - len(chosen)
+        if remaining > 0:
+            general = [token for token in tokens if token not in seen]
+            if general:
+                start = self._book_cursor % len(general)
+                window = general[start:start + remaining]
+                if len(window) < remaining:
+                    window += general[: remaining - len(window)]
+                chosen.extend(window)
+                self._book_cursor = (start + len(window)) % len(general)
+
+        return chosen
 
     def _stage(self, name: str, started: float) -> None:
         """Accumulate per-stage tick cost and log the profile once a minute.

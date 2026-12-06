@@ -18,10 +18,10 @@ real-money engine is long-only, and the paper ledger only ever sells inventory
 it owns). The breakers - 5 % daily loss, 10 % peak drawdown, 2 c jump over
 60 s, 300 s cooldown, 15 s heartbeat - are ``RiskConfig``'s own defaults; the
 live engine spells the same derived values out in its constructor. The
-per-order cap starts at the live aggregate fallback (the derived position-cost
-cap) and is then re-published each reward tick from ``paper.sizing``, which
-measures the planner's own per-leg quote size; an empty plan leaves the last
-measured cap in place. The correlated-event caps use the ``event_id`` parsed
+per-order cap starts at the derived share ceiling (never the dollar cost cap
+read as shares) and is then re-published each reward tick from
+``paper.sizing``, which measures the planner's own per-leg quote size; an empty
+plan leaves the last measured cap in place. The correlated-event caps use the ``event_id`` parsed
 from the venue ``Market``; a market without one skips the event cap instead of
 guessing a grouping.
 
@@ -87,17 +87,16 @@ def build_manager(capital: dict[str, float]) -> RiskManager:
         # never sells shares it does not own, so this is the same cap.
         allow_short=False,
     )
-    # Live's aggregate engine explicitly derives the per-order cap from the
-    # measured sizer quote size, falling back to the same position-cost cap
-    # when no measured quote size exists (``live/engine/trading.py``). Paper
-    # has no separate sizer measurement, so it uses that documented fallback
-    # instead of ``RiskConfig``'s unrelated 50-share default.
+    # Live's aggregate engine derives the per-order cap from the measured
+    # sizer quote size. Paper publishes that measurement after the planner
+    # (`paper.sizing`); before the first plan, the risk config's derived share
+    # ceiling is the fallback. The cap is never the dollar cost cap read as a
+    # share count.
     cap = float(base.max_position_cost_per_market or bankroll)
     return RiskManager(
         RiskConfig(
             total_bankroll_usd=bankroll,
             allow_short=False,
-            max_quote_size_shares=cap,
             max_position_cost_per_market=min(cap, bankroll),
         )
     )
@@ -248,7 +247,13 @@ def reserved_cash(engine, *, exclude_token: str | None = None) -> float:
             token_id = str(getattr(resting, "token_id", ""))
             if shares > 0.0 and token_id:
                 by_token[token_id] = by_token.get(token_id, 0.0) + shares * price
-        elif action.kind == "taker" and str(payload.get("side", "")).upper() == "BUY":
+        # ``paper.deskew`` submits the cross as ``actions.TAKER_KIND``
+        # ("deskew_taker"), not "taker": comparing only the latter left every
+        # in-flight taker BUY unreserved, so two conditions could each spend
+        # the same free cash in one tick. Accept the legacy name too.
+        elif action.kind in ("taker", "deskew_taker") and str(
+            payload.get("side", "")
+        ).upper() == "BUY":
             shares = float(payload.get("shares", 0.0) or 0.0)
             price = float(payload.get("decision_price", 0.0) or 0.0)
             token_id = str(payload.get("token_id", ""))

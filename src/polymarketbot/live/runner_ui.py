@@ -294,9 +294,11 @@ def write_banner(
         f"  CLOB order version: {order_version if order_version is not None else 'n/a'}",
         "  Settlement path: "
         + (
-            f"{C_GREEN}EOA-only CTF merge/redeem ENABLED{C_RESET}"
+            f"{C_GREEN}Polymarket Relayer (gasless pUSD) CTF merge/redeem ENABLED{C_RESET}"
+            if settlement_available and signature_type != 0
+            else f"{C_GREEN}EOA-only CTF merge/redeem ENABLED{C_RESET}"
             if settlement_available
-            else f"{C_YELLOW}CTF merge/redeem REFUSED (proxy wallet, no key, or dry-run){C_RESET}"
+            else f"{C_YELLOW}CTF merge/redeem REFUSED (no relayer, no key, or dry-run){C_RESET}"
         ),
         f"  CLOB wallet: ${total_wallet:,.2f} | sizing cap: ${trading_bankroll:,.2f} "
         f"({budget_pct * 100.0:.1f}% of wallet"
@@ -308,17 +310,17 @@ def write_banner(
             f"  {C_DIM}DRY-RUN: on-chain merges/redemptions are simulated; no CTF "
             "transaction is broadcast.{C_RESET}"
         )
-    if neg_risk:
+    if neg_risk and not (settlement_available and signature_type != 0):
         lines.append(
-            f"  {C_YELLOW}NEG-RISK MARKET:{C_RESET} CTF mergePositions does not settle "
-            "neg-risk positions; live trading is blocked on this market."
+            f"  {C_YELLOW}NEG-RISK MARKET:{C_RESET} direct EOA mergePositions does not "
+            "settle neg-risk positions; configure the Polymarket relayer or use dry-run."
         )
-    if signature_type != 0:
+    if signature_type != 0 and not settlement_available:
         lines.append(
             f"  {C_YELLOW}ON-CHAIN SETTLEMENT UNAVAILABLE:{C_RESET} "
-            f"signature_type={signature_type} (proxy/Safe). mergePositions/redeemPositions "
-            "cannot be broadcast by this signer; inventory can only be exited by selling "
-            "on the CLOB."
+            f"signature_type={signature_type} (Polymarket wallet) has no configured relayer. "
+            "mergePositions/redeemPositions cannot be broadcast; inventory can only be exited "
+            "by selling on the CLOB."
         )
     elif not dry_run and not settlement_available:
         lines.append(

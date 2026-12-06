@@ -58,7 +58,45 @@ class OnchainMixin:
 
         for row in rows:
             tx_hash = str(row.get("tx_hash") or "")
-            if not tx_hash or receipt_lookup is None:
+            if not tx_hash:
+                continue
+            relayer = getattr(self.ctf_client, "relayer", None)
+            if row.get("raw_tx") == "relayer" and relayer is not None:
+                try:
+                    submission = relayer.get(tx_hash)
+                except Exception as exc:  # noqa: BLE001 - unknown stays pending
+                    logger.warning(
+                        f"Relayer settlement lookup for {tx_hash} failed: {exc}"
+                    )
+                    continue
+                state = submission.state.upper()
+                if submission.confirmed:
+                    store.resolve(
+                        tx_hash,
+                        SETTLEMENT_SUCCESS,
+                        {
+                            "transaction_hash": submission.transaction_hash,
+                            "state": submission.state,
+                        },
+                    )
+                    resolved += 1
+                    logger.info(
+                        f"Relayer settlement {tx_hash} ({row.get('kind')} "
+                        f"{row.get('amount')}) confirmed on chain"
+                    )
+                elif state in {"STATE_FAILED", "STATE_INVALID"}:
+                    store.resolve(
+                        tx_hash,
+                        SETTLEMENT_REVERTED,
+                        {"state": submission.state, "error": submission.error},
+                    )
+                    resolved += 1
+                    logger.info(
+                        f"Relayer settlement {tx_hash} ({row.get('kind')} "
+                        f"{row.get('amount')}) failed: {submission.error or state}"
+                    )
+                continue
+            if receipt_lookup is None:
                 continue
             try:
                 receipt = receipt_lookup(tx_hash)

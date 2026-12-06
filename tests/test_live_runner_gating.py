@@ -84,6 +84,9 @@ class FakeClobMetadata:
             "neg_risk": False,
             "tick_size": 0.01,
             "fee_rate_bps": 0,
+            # The real GET /markets payload always publishes the order minimum
+            # (``reads.get_market`` refuses a body without a usable fee rate).
+            "order_min_size": 5.0,
             "closed": False,
             "accepting_orders": True,
             "end_date_iso": END_DATE,
@@ -772,3 +775,189 @@ def test_clob_detail_tokens_override_stale_rewards_payload():
     resolved = runner.resolve_market_details(feed, ClobWithTokens(), requested_cid="0xabc123")
     assert resolved["token_yes"] == "111"
     assert resolved["token_no"] == "222"
+
+
+# ---------------------------------------------------------------------------
+# Crypto up/down markets: leg labels, Gamma fee curve and venue minimum
+# ---------------------------------------------------------------------------
+# The Gamma row of a real BTC 15-minute up/down market (data/derived/
+# crypto_updown_study/slug_cache/btc-updown-15m-1794337200.json). The legs are
+# labelled Up/Down and the curve is linear with a 20 % maker rebate share.
+UP_TOKEN = "41546258453328678582790498402363915432007066138734675853441337021687763947239"
+DOWN_TOKEN = "1087234098373593605184481643016234570"  # placeholder alphabetically distinct id
+CRYPTO_GAMMA_ROW = {
+    "conditionId": "0xcrypto15m",
+    "closed": False,
+    "archived": False,
+    "acceptingOrders": True,
+    "negRisk": False,
+    "feeSchedule": {"exponent": 1, "rate": 0.07, "takerOnly": True, "rebateRate": 0.2},
+    "feeType": "crypto_fees_v2",
+    "feesEnabled": True,
+    "orderMinSize": 5,
+    "orderPriceMinTickSize": 0.01,
+    "rewardsMinSize": 50,
+    "rewardsMaxSpread": 4.5,
+}
+
+
+class FakeGamma:
+    """A Gamma client stand-in: returns one fixed row, counts the lookups."""
+
+    def __init__(self, row: dict | None) -> None:
+        self._row = row
+        self.calls: list[str] = []
+
+    def market(self, condition_id: str):
+        self.calls.append(condition_id)
+        return self._row
+
+
+class LiveClobMetadata(FakeClobMetadata):
+    """A resolved market on the real-money path (the Gamma read is live-only)."""
+
+    dry_run = False
+
+
+def _crypto_rewards_market(tokens: list[dict]) -> dict:
+    payload = _rewards_market(tokens)
+    payload.pop("tick_size", None)
+    payload.pop("orderMinSize", None)
+    payload["condition_id"] = "0xcrypto15m"
+    payload["question"] = "Bitcoin Up or Down - November 10, 2:00PM-2:15PM ET"
+    payload["rewards_min_size"] = 50.0
+    payload["rewards_max_spread"] = 4.5
+    payload["rewards_daily_rate"] = 0.0
+    return payload
+
+
+def test_resolve_market_details_maps_up_down_outcomes_onto_yes_no():
+    feed = FakeFeed(
+        [
+            _crypto_rewards_market(
+                [
+                    {"outcome": "Up", "token_id": UP_TOKEN, "price": 0.495},
+                    {"outcome": "Down", "token_id": DOWN_TOKEN},
+                ]
+            )
+        ]
+    )
+    resolved = runner.resolve_market_details(feed, FakeClobMetadata(), requested_cid="0xcrypto15m")
+
+    assert resolved["token_yes"] == UP_TOKEN
+    assert resolved["token_no"] == DOWN_TOKEN
+    assert resolved["mid_price"] == pytest.approx(0.495)
+    assert resolved["category"] == "crypto"
+
+
+def test_resolve_market_details_refuses_swapped_up_down_tokens():
+    feed = FakeFeed(
+        [
+            _crypto_rewards_market(
+                [
+                    {"outcome": "Up", "token_id": UP_TOKEN, "price": 0.495},
+                    {"outcome": "Down", "token_id": DOWN_TOKEN},
+                ]
+            )
+        ]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        runner.resolve_market_details(
+            feed,
+            FakeClobMetadata(),
+            requested_cid="0xcrypto15m",
+            requested_yes=DOWN_TOKEN,
+            requested_no=UP_TOKEN,
+        )
+    assert "does not match" in str(excinfo.value)
+
+
+def test_live_resolution_reads_the_fee_curve_and_venue_minimum_from_gamma():
+    from polymarketbot.fees import schedule_for_market
+
+    feed = FakeFeed(
+        [
+            _crypto_rewards_market(
+                [
+                    {"outcome": "Up", "token_id": UP_TOKEN, "price": 0.495},
+                    {"outcome": "Down", "token_id": DOWN_TOKEN},
+                ]
+            )
+        ]
+    )
+    gamma = FakeGamma(CRYPTO_GAMMA_ROW)
+    resolved = runner.resolve_market_details(
+        feed, LiveClobMetadata(), requested_cid="0xcrypto15m", gamma=gamma
+    )
+
+    assert gamma.calls == ["0xcrypto15m"]
+    assert resolved["order_min_usd"] == pytest.approx(5.0)
+    assert resolved["raw_market"]["orderMinSize"] == 5
+    assert resolved["tick_size"] == pytest.approx(0.01)
+    # The engine's fee model is the venue's published curve, not a zero default
+    # and not a linear stand-in for a curve.
+    schedule = schedule_for_market(resolved["raw_market"])
+    assert schedule.rate == pytest.approx(0.07)
+    assert schedule.exponent == pytest.approx(1.0)
+    assert schedule.rebate_rate == pytest.approx(0.2)
+    assert schedule.source == "gamma"
+
+
+def test_live_resolution_refuses_a_fee_charging_market_without_a_schedule():
+    feed = FakeFeed(
+        [
+            _crypto_rewards_market(
+                [
+                    {"outcome": "Up", "token_id": UP_TOKEN, "price": 0.495},
+                    {"outcome": "Down", "token_id": DOWN_TOKEN},
+                ]
+            )
+        ]
+    )
+    gamma = FakeGamma({"conditionId": "0xcrypto15m", "feesEnabled": True, "feeType": "crypto_fees_v2"})
+    with pytest.raises(SystemExit) as excinfo:
+        runner.resolve_market_details(
+            feed, LiveClobMetadata(), requested_cid="0xcrypto15m", gamma=gamma
+        )
+    assert "declare" in str(excinfo.value) or "cannot be priced" in str(excinfo.value)
+
+
+def test_live_resolution_refuses_when_gamma_cannot_vouch_for_a_fee_market():
+    class FeeChargingClob(LiveClobMetadata):
+        def get_market(self, condition_id: str):
+            detail = super().get_market(condition_id)
+            detail["fee_rate_bps"] = 1000
+            return detail
+
+    feed = FakeFeed(
+        [
+            _crypto_rewards_market(
+                [
+                    {"outcome": "Up", "token_id": UP_TOKEN, "price": 0.495},
+                    {"outcome": "Down", "token_id": DOWN_TOKEN},
+                ]
+            )
+        ]
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        runner.resolve_market_details(
+            feed, FeeChargingClob(), requested_cid="0xcrypto15m", gamma=FakeGamma(None)
+        )
+    assert "unmeasured" in str(excinfo.value)
+
+
+def test_dry_run_never_queries_gamma_and_says_so():
+    feed = FakeFeed(
+        [
+            _crypto_rewards_market(
+                [
+                    {"outcome": "Up", "token_id": UP_TOKEN, "price": 0.495},
+                    {"outcome": "Down", "token_id": DOWN_TOKEN},
+                ]
+            )
+        ]
+    )
+    gamma = FakeGamma(CRYPTO_GAMMA_ROW)
+    resolved = runner.resolve_market_details(feed, FakeClobMetadata(), requested_cid="0xcrypto15m", gamma=gamma)
+    assert gamma.calls == []
+    assert resolved["raw_market"].get("feeSchedule") is None
