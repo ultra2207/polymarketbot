@@ -175,6 +175,7 @@ def resolve_market_details(
     daily_reward: float | None = None,
     gamma: Any | None = None,
     find_markets: Any | None = None,
+    prefetched_market: Any | None = None,
 ) -> dict[str, Any]:
     """Resolve the market, real token ids and execution metadata.
 
@@ -196,6 +197,7 @@ def resolve_market_details(
         # The fee curve, the venue order minimum and the reward campaign config
         # are Gamma-only; the live path refuses rather than price them at zero.
         gamma=gamma if gamma is not None else GammaClient(),
+        prefetched_market=prefetched_market,
     )
 
 

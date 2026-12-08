@@ -1462,3 +1462,180 @@ def test_external_mid_ignores_sub_min_size_dust_and_detects_hostile_bot_churn(tm
         assert _hostile_market_reason_for_engine(eng, mkt, now) is None
     finally:
         eng.close()
+
+
+def test_plan_live_portfolio_and_rescan_resolve_markets_beyond_top20_rewards_page(monkeypatch):
+    """Scanned candidates outside top-20 get_rewards_markets_sync() resolve via prefetched raw_market / MarketOpportunity."""
+    from polymarketbot.live import runner_market
+    from polymarketbot.live.supervisor.portfolio import plan_live_portfolio
+    from polymarketbot.market import TokenConfig
+    from polymarketbot.strategy.reward.scanner import MarketOpportunity
+
+    class _EmptyPage1Feed:
+        def get_rewards_markets_sync(self) -> list[dict[str, Any]]:
+            return []
+
+    class _StubClob:
+        dry_run = True
+        credentials = None
+
+        def get_market(self, cid: str) -> dict[str, Any]:
+            if cid == "0xoffpage_1":
+                return {
+                    "condition_id": cid,
+                    "tick_size": "0.01",
+                    "order_min_size": 5.0,
+                    "neg_risk": False,
+                    "fee_rate_bps": 0,
+                    "end_date_iso": END_DATE,
+                    "tokens": [
+                        {"outcome": "YES", "token_id": "9001", "price": 0.50},
+                        {"outcome": "NO", "token_id": "9002", "price": 0.50},
+                    ],
+                }
+            return {
+                "condition_id": cid,
+                "tick_size": "0.01",
+                "order_min_size": 5.0,
+                "neg_risk": False,
+                "fee_rate_bps": 0,
+                "end_date_iso": END_DATE,
+                "tokens": [
+                    {"outcome": "YES", "token_id": "9011", "price": 0.50},
+                    {"outcome": "NO", "token_id": "9012", "price": 0.50},
+                ],
+            }
+
+    def _raw_payload(cid: str, question: str, yes_tok: str, no_tok: str, rate: float) -> dict[str, Any]:
+        return {
+            "condition_id": cid,
+            "question": question,
+            "event_id": f"evt-{cid}",
+            "tokens": [
+                {"outcome": "YES", "token_id": yes_tok, "price": 0.50},
+                {"outcome": "NO", "token_id": no_tok, "price": 0.50},
+            ],
+            "rewards_min_size": 10.0,
+            "rewards_max_spread": 4.0,
+            "rewards_daily_rate": rate,
+            "rewards_config": [{"rate_per_day": rate}],
+            "end_date_iso": END_DATE,
+            "accepting_orders": True,
+            "closed": False,
+            "archived": False,
+            "neg_risk": False,
+            "tick_size": 0.01,
+            "orderMinSize": 5.0,
+            "fee_rate_bps": 0,
+        }
+
+    cands = [
+        {
+            "condition_id": "0xoffpage_1",
+            "question": "Off-page Market 1",
+            "daily_pool": 40.0,
+            "max_spread": 4.0,
+            "min_size": 10.0,
+            "mid_yes": 0.50,
+            "tick_size": 0.01,
+            "competing_score": 1200.0,
+            "conservative_competing_score": 1200.0,
+            "range_1h_cents": 0.0,
+            "range_24h_cents": 0.5,
+            "days_left": 30.0,
+            "event_id": "evt-offpage-1",
+            "yes_token": "9001",
+            "no_token": "9002",
+            "raw_market": _raw_payload("0xoffpage_1", "Off-page Market 1", "9001", "9002", 40.0),
+        },
+        {
+            "condition_id": "0xoffpage_2",
+            "question": "Off-page Market 2",
+            "daily_pool": 38.0,
+            "max_spread": 4.0,
+            "min_size": 10.0,
+            "mid_yes": 0.50,
+            "tick_size": 0.01,
+            "competing_score": 1150.0,
+            "conservative_competing_score": 1150.0,
+            "range_1h_cents": 0.0,
+            "range_24h_cents": 0.5,
+            "days_left": 30.0,
+            "event_id": "evt-offpage-2",
+            "yes_token": "9011",
+            "no_token": "9012",
+            "raw_market": _raw_payload("0xoffpage_2", "Off-page Market 2", "9011", "9012", 38.0),
+        },
+    ]
+
+    monkeypatch.setattr(
+        "polymarketbot.live.supervisor.sizing.measure_spread_inputs",
+        lambda **kwargs: {"competing_score": float(kwargs.get("competing_score") or 1200.0)},
+    )
+    monkeypatch.setattr(
+        "polymarketbot.data.universe_metadata.load_rows",
+        lambda: {},
+    )
+
+    feed = _EmptyPage1Feed()
+    clob = _StubClob()
+    ctx = SimpleNamespace(
+        feed=feed,
+        clob_client=clob,
+        ctf_client=None,
+        dry_run=True,
+        trading_bankroll=600.0,
+        total_wallet=600.0,
+        switch_excluded_conditions=set(),
+        _prefetched_scan_candidates=[],
+        deps=SimpleNamespace(
+            find_optimal_lp_markets=lambda **kwargs: list(cands),
+            resolve_market_details=lambda *a, **kw: runner_market.resolve_market_details(
+                *a, gamma=None, **kw
+            ),
+            derive_quote_size=runner.derive_quote_size,
+            optimize_spread_offset=lambda **kwargs: (1.0, {}),
+        ),
+        args=SimpleNamespace(
+            spread_offset=None,
+            quote_size=None,
+            min_size=None,
+            max_spread=None,
+            daily_reward=None,
+            min_tick_distance=1,
+            dry_run=True,
+            live=False,
+        ),
+    )
+
+    slots = plan_live_portfolio(ctx, find_markets=lambda **kwargs: list(cands))
+    assert len(slots) == 2
+    assert {s["market"]["condition_id"] for s in slots} == {"0xoffpage_1", "0xoffpage_2"}
+    assert ctx.switch_excluded_conditions == set()
+
+    # Single-market Opportunity objects without raw_market also resolve via candidate tokens
+    opp = MarketOpportunity(
+        condition_id="0xoffpage_2",
+        question="Off-page Market 2",
+        rate_per_day=38.0,
+        rewards_min_size=10.0,
+        rewards_max_spread=4.0,
+        mid_price=0.50,
+        competing_score=1150.0,
+        tokens=[
+            TokenConfig(token_id="9011", outcome="YES", price=0.50),
+            TokenConfig(token_id="9012", outcome="NO", price=0.50),
+        ],
+    )
+    resolved_opp = runner_market.resolve_candidate_market_details(
+        ctx.deps.resolve_market_details,
+        feed,
+        clob,
+        opp.condition_id,
+        300.0,
+        opp,
+    )
+    assert resolved_opp["condition_id"] == "0xoffpage_2"
+    assert resolved_opp["token_yes"] == "9011"
+    assert resolved_opp["token_no"] == "9012"
+    assert resolved_opp["daily_reward"] == pytest.approx(38.0)

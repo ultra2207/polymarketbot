@@ -13,7 +13,7 @@ import inspect
 import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -524,6 +524,7 @@ def resolve_market_details(
     *,
     find_markets: Callable[..., Any] | None = None,
     gamma: Any | None = None,
+    prefetched_market: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve the market, real token ids and execution metadata.
 
@@ -532,6 +533,9 @@ def resolve_market_details(
     keeps working after the split. ``gamma`` supplies the authoritative fee
     curve, venue order minimum and reward campaign config that the CLOB payload
     does not publish; without it those stay exactly as the payload reports them.
+    ``prefetched_market`` supplies an already-fetched raw market payload (e.g.
+    from multi-page ``sampling-markets`` universe scans) when resolving a market
+    outside page 1 of ``feed.get_rewards_markets_sync()``.
 
     Raises:
         SystemExit: when a market or token cannot be resolved, or when a live
@@ -541,7 +545,6 @@ def resolve_market_details(
     scan_markets = find_markets or find_optimal_lp_markets
     log.info("Resolving market details from Polymarket CLOB API...")
 
-    markets = feed.get_rewards_markets_sync() or []
     # ``clob.dry_run`` is False only in a real-money run. The neg-risk skip is
     # live-only: a dry-run has no settlement path to refuse.
     live = not bool(getattr(clob, "dry_run", True))
@@ -551,6 +554,7 @@ def resolve_market_details(
         and getattr(creds, "relayer_api_key", "")
     )
     skip_neg_risk = live and not relayer_negrisk_ok
+    markets: list[dict[str, Any]] = []
     target_market: dict[str, Any] | None = None
     competing_score_override: float | None = None
     daily_reward_override: float | None = None
@@ -561,16 +565,24 @@ def resolve_market_details(
 
     if requested_cid:
         requested_lower = requested_cid.strip().lower()
-        for market in markets:
-            if str(market.get("condition_id", "")).strip().lower() == requested_lower:
-                target_market = market
-                break
+        if (
+            isinstance(prefetched_market, Mapping)
+            and str(prefetched_market.get("condition_id", "")).strip().lower() == requested_lower
+        ):
+            target_market = dict(prefetched_market)
+        else:
+            markets = feed.get_rewards_markets_sync() or []
+            for market in markets:
+                if str(market.get("condition_id", "")).strip().lower() == requested_lower:
+                    target_market = market
+                    break
         if target_market is None and not (requested_yes and requested_no):
             raise SystemExit(
                 f"Condition id {requested_cid!r} is not in the CLOB rewards list. "
                 "Pass both --token-yes and --token-no to quote it anyway."
             )
     else:
+        markets = feed.get_rewards_markets_sync() or []
         log.info(
             f"Auto-scanning the Polymarket universe for a market fitting a "
             f"${bankroll:.2f} sizing cap..."
@@ -922,3 +934,76 @@ def resolve_market_details(
         "expected_payout_usd": selected_expected_payout,
         "raw_market": validated_payload,
     }
+
+
+def resolve_candidate_market_details(
+    resolve_fn: Callable[..., dict[str, Any]],
+    feed: LivePolymarketFeed,
+    clob: Any,
+    condition_id: str,
+    allocation_usd: float,
+    candidate: Any = None,
+) -> dict[str, Any]:
+    """Invoke ``resolve_fn`` with already-scanned candidate payload/tokens when supported.
+
+    KKT and single-market scanners pull up to thousands of markets across
+    paginated CLOB responses, whereas ``feed.get_rewards_markets_sync()`` only
+    returns page 1 (20 markets). Passing ``prefetched_market`` (for dict
+    candidates carrying ``raw_market``) or token/reward fields (for
+    ``MarketOpportunity`` objects) preserves full CLOB+Gamma validation while
+    keeping compatibility with narrow mocked ``resolve_market_details`` signatures.
+    """
+    prefetched_market: dict[str, Any] | None = None
+    yes_tok: str | None = None
+    no_tok: str | None = None
+    min_size: float | None = None
+    max_spread: float | None = None
+    daily_reward: float | None = None
+    cid_lower = condition_id.strip().lower()
+
+    if isinstance(candidate, Mapping):
+        raw_m = candidate.get("raw_market")
+        if (
+            isinstance(raw_m, Mapping)
+            and str(raw_m.get("condition_id", "")).strip().lower() == cid_lower
+        ):
+            prefetched_market = dict(raw_m)
+    elif candidate is not None:
+        for tok in getattr(candidate, "tokens", None) or ():
+            outcome = str(getattr(tok, "outcome", "")).strip().upper()
+            tid = _numeric_token_id(getattr(tok, "token_id", None))
+            if tid is None:
+                continue
+            if outcome in _YES_OUTCOMES and yes_tok is None:
+                yes_tok = tid
+            elif outcome in _NO_OUTCOMES and no_tok is None:
+                no_tok = tid
+        if yes_tok and no_tok:
+            min_size = _coerce_float(getattr(candidate, "rewards_min_size", None))
+            max_spread = _coerce_float(getattr(candidate, "rewards_max_spread", None))
+            daily_reward = _coerce_float(getattr(candidate, "rate_per_day", None))
+
+    kwargs: dict[str, Any] = {}
+    if prefetched_market is not None:
+        try:
+            sig = inspect.signature(resolve_fn)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if accepts_var_kw or "prefetched_market" in sig.parameters:
+                kwargs["prefetched_market"] = prefetched_market
+        except (TypeError, ValueError):
+            pass
+
+    return resolve_fn(
+        feed,
+        clob,
+        condition_id,
+        yes_tok,
+        no_tok,
+        float(allocation_usd),
+        min_size,
+        max_spread,
+        daily_reward,
+        **kwargs,
+    )

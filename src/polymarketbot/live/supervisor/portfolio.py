@@ -16,7 +16,10 @@ import requests
 
 from polymarketbot.fees import FeeScheduleUnreadable, schedule_for_market
 from polymarketbot.gamma import GammaClient
-from polymarketbot.live.runner_market import _coerce_float
+from polymarketbot.live.runner_market import (
+    _coerce_float,
+    resolve_candidate_market_details,
+)
 from polymarketbot.live.supervisor import sizing as _sizing_mod
 from polymarketbot.live.supervisor.helpers import _close_engine_quietly
 from polymarketbot.live.supervisor.sizing import (
@@ -730,16 +733,13 @@ def plan_live_portfolio(
             cid = plan["condition_id"]
             cand = plan["candidate"]
             try:
-                market = ctx.deps.resolve_market_details(
+                market = resolve_candidate_market_details(
+                    ctx.deps.resolve_market_details,
                     ctx.feed,
                     ctx.clob_client,
                     cid,
-                    None,
-                    None,
                     float(plan["allocated_capital_usd"]),
-                    None,
-                    None,
-                    None,
+                    cand,
                 )
             except (SystemExit, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
                 log.warning(f"[PORTFOLIO KKT] Skipping {cid[:12]}: {exc}")

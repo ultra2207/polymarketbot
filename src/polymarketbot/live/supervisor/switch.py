@@ -18,6 +18,7 @@ from polymarketbot.live.runner_market import (
     build_switching_engine,
     market_opportunity,
     rebind_engine_to_market,
+    resolve_candidate_market_details,
 )
 from polymarketbot.live.store import (
     get_cached_catalyst_analyses_bulk,
@@ -770,16 +771,13 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         cand = plan["candidate"]
         try:
             mkt = await asyncio.to_thread(
+                resolve_candidate_market_details,
                 ctx.deps.resolve_market_details,
                 ctx.feed,
                 ctx.clob_client,
                 cid,
-                None,
-                None,
                 float(plan["allocated_capital_usd"]),
-                None,
-                None,
-                None,
+                cand,
             )
         except (SystemExit, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
             ctx.switch_excluded_conditions.add(cid)
@@ -959,16 +957,13 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                 ):
                     try:
                         new_details: dict[str, Any] | None = await asyncio.to_thread(
+                            resolve_candidate_market_details,
                             ctx.deps.resolve_market_details,
                             ctx.feed,
                             ctx.clob_client,
                             candidate.condition_id,
-                            None,
-                            None,
                             ctx.trading_bankroll,
-                            None,
-                            None,
-                            None,
+                            candidate,
                         )
                     except SystemExit as exc:
                         new_details = None
