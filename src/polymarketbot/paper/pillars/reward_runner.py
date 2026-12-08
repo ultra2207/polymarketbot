@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 
 import polymarketbot.strategy.reward.decision as reward
 import polymarketbot.strategy.venue.reads as venue
+from polymarketbot.live.store import get_cached_catalyst_analyses_bulk
 from polymarketbot.logs import get_logger
 from polymarketbot.paper import micro as paper_micro
 from polymarketbot.paper import risk as paper_risk
@@ -35,6 +36,7 @@ from polymarketbot.strategy.reward.accrual import (
     REWARD_ELIGIBILITY_SECONDS,
     RewardDayAccrual,
 )
+from polymarketbot.strategy.reward.catalyst_researcher import evaluate_pre_event_exit
 from polymarketbot.strategy.reward.measurement import load_maker_markout
 from polymarketbot.strategy.reward.rebates import RebateAccountant, RebateCredit
 
@@ -485,6 +487,31 @@ def run_reward(engine, books: dict[str, dict], prints: list[venue.Print]) -> Non
         return
     apply_resting_fills(engine, engine.reward_quotes, "RewardHarvester", books, prints, now)
     rewarded = [m for m in engine.markets if m.daily_reward > 0]
+    cat_db_path = getattr(engine, "db_path", None)
+    cat_bridge = getattr(engine, "catalyst_bridge", None)
+    if rewarded and cat_db_path and str(cat_db_path) != ":memory:":
+        cids = [str(m.condition_id) for m in rewarded]
+        cached_cats = get_cached_catalyst_analyses_bulk(str(cat_db_path), cids, now=now)
+        filtered_rewarded = []
+        missing_targets: list[tuple[str, str, float]] = []
+        for mkt in sorted(rewarded, key=lambda m: float(m.daily_reward or 0.0), reverse=True):
+            cid_str = str(mkt.condition_id)
+            cached = cached_cats.get(cid_str)
+            if cached is not None:
+                exit_reason = evaluate_pre_event_exit(cached, now_ts=now)
+                if exit_reason is not None:
+                    log.info(
+                        f"[CATALYST PRE-EVENT EXIT] excluding {cid_str[:12]} in paper runner: {exit_reason}"
+                    )
+                    continue
+            else:
+                q_text = str(getattr(mkt, "question", "") or "").strip()
+                if q_text:
+                    missing_targets.append((cid_str, q_text, float(mkt.daily_reward or 0.0)))
+            filtered_rewarded.append(mkt)
+        rewarded = filtered_rewarded
+        if cat_bridge is not None and missing_targets:
+            cat_bridge.enqueue(missing_targets, replace_pending=True, now_ts=now)
     # The horizon the pillar claims its yield over is one engine interval:
     # the plan is re-solved against fresh books every tick, so a quote that
     # survives is re-justified each tick at the same per-interval
@@ -625,7 +652,8 @@ def run_reward(engine, books: dict[str, dict], prints: list[venue.Print]) -> Non
             and abs(current.shares - shares) < 1e-9
         ):
             mkt_obj = engine.by_condition.get(quote.condition_id)
-            daily_pool = float(getattr(mkt_obj, "daily_reward", 0.0) or 0.0)
+            earned_rate = float(current.daily_payout or 0.0)
+            daily_pool = earned_rate if earned_rate > 0.0 else float(quote.daily_payout or 0.0)
             tick_val = float(getattr(mkt_obj, "tick", current.tick) or 0.01)
             if not _should_requeue_to_back_paper(
                 engine,

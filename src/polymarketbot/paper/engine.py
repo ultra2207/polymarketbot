@@ -92,7 +92,11 @@ class PaperEngine:
         risk_manager: RiskManager | None = None,
         max_budget: float | None = None,
         budget_pct: float | None = None,
+        start_catalyst_researcher: bool = False,
+        start_bonsai_server: bool = False,
+        catalyst_bridge: Any | None = None,
     ) -> None:
+        self.db_path = str(db_path)
         self.interval = max(1.0, float(interval))
         self.max_budget = max_budget
         self.budget_pct = budget_pct
@@ -162,6 +166,21 @@ class PaperEngine:
         #: walker publishes a market tick, so `feed` builds/attaches it on the
         #: first tick that has both books and measured tick sizes.
         self.paper_micro = paper_micro.attach(self)
+        self.catalyst_bridge: Any | None = catalyst_bridge
+        if (
+            self.catalyst_bridge is None
+            and start_catalyst_researcher
+            and self.db_path
+            and self.db_path != ":memory:"
+        ):
+            from polymarketbot.strategy.reward.catalyst_researcher import (
+                CatalystResearchThreadBridge,
+            )
+
+            self.catalyst_bridge = CatalystResearchThreadBridge(
+                db_path=self.db_path,
+                start_server=bool(start_bonsai_server),
+            )
 
     # -- lifecycle -------------------------------------------------------
     def stop(self) -> None:
@@ -196,28 +215,34 @@ class PaperEngine:
             target=self._probe_loop, name="venue-probes", daemon=True,
         )
         probe_thread.start()
+        if self.catalyst_bridge is not None:
+            self.catalyst_bridge.start()
         log.info(
             f"Paper engine start: capital={self.ledger.equity()} "
             f"interval={self.interval}s duration={self.duration} "
             f"rtt_refresh={self._rtt_refresh_s:.0f}s"
         )
-        while not self._stop.is_set():
-            if self.duration is not None and time.time() - started >= self.duration:
-                break
-            tick_started = time.monotonic()
-            try:
-                self._tick()
-            except Exception:
-                log.exception("paper tick failed")
-            if time.time() - last_snapshot >= self.interval:
-                last_snapshot = time.time()
-                self._snapshot()
-            time.sleep(max(0.2, self.interval - (time.monotonic() - tick_started)))
-        self._stop.set()
-        walker_thread.join(timeout=5.0)
-        probe_thread.join(timeout=5.0)
-        self._snapshot()
-        log.info(f"Paper engine stopped: equity={self.ledger.equity()}")
+        try:
+            while not self._stop.is_set():
+                if self.duration is not None and time.time() - started >= self.duration:
+                    break
+                tick_started = time.monotonic()
+                try:
+                    self._tick()
+                except Exception:
+                    log.exception("paper tick failed")
+                if time.time() - last_snapshot >= self.interval:
+                    last_snapshot = time.time()
+                    self._snapshot()
+                time.sleep(max(0.2, self.interval - (time.monotonic() - tick_started)))
+        finally:
+            self._stop.set()
+            if self.catalyst_bridge is not None:
+                self.catalyst_bridge.stop()
+            walker_thread.join(timeout=5.0)
+            probe_thread.join(timeout=5.0)
+            self._snapshot()
+            log.info(f"Paper engine stopped: equity={self.ledger.equity()}")
 
     # -- one tick --------------------------------------------------------
     def _tick(self) -> None:

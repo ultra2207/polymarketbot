@@ -6,6 +6,9 @@ import asyncio
 import json
 import os
 import re
+import shutil
+import subprocess
+import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
@@ -625,3 +628,289 @@ class CatalystQueueCoordinator:
                 tool_outputs.append(out_str)
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_str})
         return fallback_parsed
+
+
+def _default_llama_server_bin() -> Path | None:
+    """Resolve local CUDA llama-server binary if available on disk."""
+    candidates: list[Path] = []
+    env_bin = os.environ.get("POLYMARKET_LLAMA_SERVER_BIN")
+    if env_bin:
+        candidates.append(Path(env_bin))
+    repo_root = Path(__file__).resolve().parents[4]
+    candidates.extend(
+        [
+            repo_root / "infra" / "browser_bench" / "bin" / "llama_cpp" / "llama-server.exe",
+            Path(r"C:\Users\Sivasai\Documents\GitHub\qwen\llama.cpp\build-cuda\bin\llama-server.exe"),
+        ]
+    )
+    which_bin = shutil.which("llama-server")
+    if which_bin:
+        candidates.append(Path(which_bin))
+    for cand in candidates:
+        if cand.exists() and cand.is_file():
+            return cand
+    return None
+
+
+def _default_bonsai_model_path() -> Path | None:
+    """Resolve Ternary-Bonsai-2.5-27B GGUF weights if present locally."""
+    candidates: list[Path] = []
+    env_model = os.environ.get("POLYMARKET_BONSAI_MODEL_PATH")
+    if env_model:
+        candidates.append(Path(env_model))
+    repo_root = Path(__file__).resolve().parents[4]
+    candidates.extend(
+        [
+            repo_root / "infra" / "browser_bench" / "models" / "Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf",
+            Path(r"C:\Users\Sivasai\Documents\GitHub\qwen\model\Ternary-Bonsai-2.5-27B-PTQ1_0-mtp.gguf"),
+        ]
+    )
+    for cand in candidates:
+        if cand.exists() and cand.is_file():
+            return cand
+    return None
+
+
+class LocalBonsaiServer:
+    """Manage or attach to the local Bonsai llama-server instance cleanly."""
+
+    def __init__(
+        self,
+        *,
+        llm_url: str = _DEFAULT_LLM_URL,
+        reasoning_budget: int = 1024,
+        startup_timeout_s: float = 90.0,
+    ) -> None:
+        self.llm_url = str(llm_url).rstrip("/")
+        self.reasoning_budget = int(reasoning_budget)
+        self.startup_timeout_s = float(startup_timeout_s)
+        self._proc: subprocess.Popen[str] | None = None
+        self._log_fh: Any | None = None
+        self.slots: int | None = None
+        self.ctx_size: int | None = None
+        self.slot_reason: str = ""
+
+    def _is_healthy(self) -> bool:
+        try:
+            r = httpx.get(f"{self.llm_url}/health", timeout=1.5)
+            return r.status_code == 200
+        except Exception:
+            return False
+
+    def ensure_running(self) -> bool:
+        """Attach to an existing server or spawn llama-server with GPU auto-slots."""
+        if self._is_healthy():
+            self.slots, self.ctx_size, self.slot_reason = detect_gpu_slot_budget()
+            log.info(
+                f"[CATALYST] Attached to existing Bonsai server at {self.llm_url} "
+                f"(auto-slot cap={self.slots}, {self.slot_reason})."
+            )
+            return True
+        if self._proc is not None and self._proc.poll() is None:
+            return False
+
+        server_bin = _default_llama_server_bin()
+        model_path = _default_bonsai_model_path()
+        if server_bin is None or model_path is None:
+            log.info(
+                "[CATALYST] Local Bonsai binary/model not found; "
+                "optimistic catalyst researcher will wait for external /health."
+            )
+            return False
+
+        slots, ctx_size, reason = detect_gpu_slot_budget()
+        self.slots, self.ctx_size, self.slot_reason = slots, ctx_size, reason
+        parsed = urlparse(self.llm_url)
+        host = parsed.hostname or "127.0.0.1"
+        port = str(parsed.port or 2207)
+
+        cmd = [
+            str(server_bin),
+            "-m",
+            str(model_path),
+            "--host",
+            host,
+            "--port",
+            port,
+            "-ngl",
+            "99",
+            "-c",
+            str(int(ctx_size)),
+            "--parallel",
+            str(int(slots)),
+            "--jinja",
+            "-fa",
+            "on",
+            "-ctk",
+            "kvarn4",
+            "-ctv",
+            "kvarn4",
+            "--kv-tail-tokens",
+            "1024",
+            "--no-kv-flagrot",
+            "--spec-type",
+            "draft-mtp",
+            "--spec-draft-n-max",
+            "2",
+            "--no-warmup",
+            "--kv-unified",
+            "--reasoning-budget",
+            str(self.reasoning_budget),
+        ]
+        env = os.environ.copy()
+        env["GGML_CUDA_GRAPH_OPT"] = "1"
+        log_path = Path("data/logs/llama_server_bonsai.log")
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        self._log_fh = open(log_path, "w", encoding="utf-8")
+        popen_kwargs: dict[str, Any] = {
+            "stdout": self._log_fh,
+            "stderr": subprocess.STDOUT,
+            "env": env,
+            "text": True,
+        }
+        if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        log.info(
+            f"[CATALYST] Launching Bonsai llama-server on {self.llm_url} "
+            f"(slots={slots}, ctx={ctx_size}, reason={reason})."
+        )
+        self._proc = subprocess.Popen(cmd, **popen_kwargs)
+        deadline = time.monotonic() + self.startup_timeout_s
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                code = self._proc.returncode
+                self.stop()
+                log.warning(f"[CATALYST] Bonsai llama-server exited early ({code}); check {log_path}.")
+                return False
+            if self._is_healthy():
+                log.info(f"[CATALYST] Bonsai llama-server healthy on {self.llm_url}.")
+                return True
+            time.sleep(0.5)
+        log.warning(f"[CATALYST] Bonsai llama-server timed out after {self.startup_timeout_s:.0f}s.")
+        self.stop()
+        return False
+
+    def stop(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2.0)
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except Exception:
+                pass
+            self._log_fh = None
+
+
+class CatalystResearchThreadBridge:
+    """Host async ``CatalystQueueCoordinator`` cleanly inside a synchronous engine."""
+
+    def __init__(
+        self,
+        *,
+        db_path: str | Path,
+        start_server: bool = False,
+        llm_url: str | None = None,
+        max_slots: int | None = None,
+        server_factory: Callable[..., Any] | None = None,
+        coordinator_factory: Callable[..., CatalystQueueCoordinator] | None = None,
+    ) -> None:
+        self.db_path = Path(db_path)
+        self.start_server = bool(start_server)
+        self.llm_url = str(llm_url or os.environ.get("POLYMARKET_CATALYST_LLM_URL") or _DEFAULT_LLM_URL).rstrip("/")
+        self.max_slots = max_slots
+        self._server_factory = server_factory or LocalBonsaiServer
+        self._coordinator_factory = coordinator_factory or CatalystQueueCoordinator
+        self._server: Any | None = None
+        self._coordinator: CatalystQueueCoordinator | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._ready = threading.Event()
+        self._stop_req = threading.Event()
+
+    def start(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_req.clear()
+        self._ready.clear()
+        self._thread = threading.Thread(
+            target=self._run_thread,
+            name="catalyst-research-loop",
+            daemon=True,
+        )
+        self._thread.start()
+        self._ready.wait(timeout=5.0)
+
+    def _run_thread(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        try:
+            loop.run_until_complete(self._async_main())
+        finally:
+            loop.close()
+            self._loop = None
+
+    async def _async_main(self) -> None:
+        slots = self.max_slots
+        if self.start_server:
+            srv = self._server_factory(llm_url=self.llm_url)
+            self._server = srv
+            # Load Bonsai off the main trading tick so quoting starts immediately.
+            ok = await asyncio.to_thread(srv.ensure_running)
+            if ok and slots is None and getattr(srv, "slots", None) is not None:
+                slots = int(srv.slots)
+        if self._stop_req.is_set():
+            self._ready.set()
+            return
+        coord = self._coordinator_factory(
+            db_path=self.db_path,
+            llm_url=self.llm_url,
+            max_slots=slots,
+        )
+        coord.start()
+        self._coordinator = coord
+        self._ready.set()
+        while not self._stop_req.is_set():
+            await asyncio.sleep(0.25)
+        await coord.shutdown()
+        self._coordinator = None
+
+    def enqueue(
+        self,
+        markets: Sequence[tuple[str, str] | tuple[str, str, float]],
+        *,
+        replace_pending: bool = True,
+        now_ts: float | None = None,
+    ) -> None:
+        loop = self._loop
+        coord = self._coordinator
+        if loop is None or coord is None or self._stop_req.is_set() or not markets:
+            return
+        items = list(markets)
+        try:
+            loop.call_soon_threadsafe(
+                coord.enqueue,
+                items,
+            ) if (not replace_pending and now_ts is None) else loop.call_soon_threadsafe(
+                lambda: coord.enqueue(items, replace_pending=replace_pending, now_ts=now_ts)
+            )
+        except RuntimeError:
+            pass
+
+    def stop(self) -> None:
+        self._stop_req.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=8.0)
+        self._thread = None
+        if self._server is not None:
+            try:
+                self._server.stop()
+            finally:
+                self._server = None

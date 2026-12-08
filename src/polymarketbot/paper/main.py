@@ -59,6 +59,11 @@ def build_parser() -> argparse.ArgumentParser:
                              "the last durable snapshot. The journal is append-only: "
                              "older trades/snapshots stay in --db as history, so "
                              "window readers must filter by ts (or rowid)")
+    parser.add_argument(
+        "--no-catalyst",
+        action="store_true",
+        help="Disable background Bonsai LLM catalyst research and auto llama-server launch",
+    )
     return parser
 
 
@@ -120,6 +125,8 @@ def main(argv: list[str] | None = None) -> int:
         deskew=deskew_state,
         max_budget=cap.max_budget,
         budget_pct=cap.budget_pct,
+        start_catalyst_researcher=not args.no_catalyst,
+        start_bonsai_server=not args.no_catalyst,
     )
 
     def _stop(signum: int, _frame: object) -> None:
