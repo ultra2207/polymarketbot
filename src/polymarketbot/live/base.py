@@ -397,6 +397,10 @@ class DisabledMicrostructureGate:
         """Unmeasured toxicity: callers must treat the sentinel as absent."""
         return None
 
+    def queue_progress(self, order_id: str) -> Any | None:
+        """Unmeasured queue state when calibration is absent."""
+        return None
+
     def evaluate(
         self, token_id: str, side: str, price: float, mid: float, ts: float
     ) -> RiskDecision:

@@ -262,3 +262,371 @@ def test_capital_migration_hurdle_evaluation() -> None:
     )
     assert dec_long.should_switch
     assert dec_long.net_alpha_holding_usd > 0.0
+
+
+def test_pricing_expected_losses_adapts_to_queue_ratio_and_level_size() -> None:
+    from polymarketbot.strategy.reward.regime import MarketRegime
+    from polymarketbot.strategy.reward.scanner.pricing import calculate_expected_yield
+
+    regime = MarketRegime(
+        condition_id="0xqueue_pricing",
+        window_start_ns=0,
+        window_end_ns=24 * 3_600_000_000_000,
+        trades=100,
+        trades_per_min=1.0,
+        mean_trade_size_shares=80.0,
+        size_cv=0.5,
+        realised_vol_bps_per_min=1.0,
+        jump_freq=0.0,
+        span_minutes=1440.0,
+        required_sample=4,
+        jump_band_cents=4.0,
+    )
+    common = dict(
+        daily_rate=40.0,
+        max_spread_cents=4.0,
+        min_size=20.0,
+        allocated_capital_usd=100.0,
+        tick_size=0.001,
+        quote_horizon_s=60.0,
+        spread_cents=0.1,
+        mid_price=0.50,
+        competing_score=500.0,
+        regime=regime,
+        gas_fee_per_merge=0.01,
+    )
+    exposed = calculate_expected_yield(**common, queue_ratio=0.02, level_size_shares=100.0)
+    shielded = calculate_expected_yield(**common, queue_ratio=0.95, level_size_shares=1000.0)
+    assert exposed["daily_reward_payout"] is not None
+    assert exposed["expected_fills_per_day"] > shielded["expected_fills_per_day"]
+    assert exposed["expected_adverse_selection"] > shielded["expected_adverse_selection"] > 0.0
+    assert shielded["net_expected_yield"] > exposed["net_expected_yield"]
+
+
+def test_back_requeue_ev_gate_and_anti_leapfrog_safeguards() -> None:
+    from polymarketbot.fill_model import FillModel
+
+    fm = FillModel(
+        intercept=1.95,
+        queue_ratio_coef=-3.30,
+        log_size_coef=-0.27,
+        observations=543,
+        fills=86,
+        base_rate=0.16,
+        p_floor=0.03,
+        p_ceiling=0.70,
+        by_size=((5000.0, 0.16),),
+        by_ratio=((0.0, 0.5, 0.45), (0.5, 1.0, 0.08)),
+    )
+    model = QueuePriorityValuationModel(
+        trade_arrival_rate_shares_sec=25.0,
+        cancellation_rate_intensity=0.05,
+        kyle_lambda=0.00015,
+        volatility_annualized=0.45,
+        annual_capital_hurdle_rate=0.12,
+        fill_model=fm,
+    )
+    base = dict(
+        quote_size=50.0,
+        ahead_now=10.0,
+        initial_ahead=500.0,
+        level_size=600.0,
+        half_spread_cents=0.5,
+        daily_reward_rate_usd=5.0,
+        rtt_seconds=0.05,
+        order_age_seconds=30.0,
+        time_since_last_requeue_seconds=30.0,
+        behind_persistence_seconds=5.0,
+        adverse_loss_per_share_usd=0.02,
+    )
+    ok = model.evaluate_back_requeue(**base)
+    assert ok.should_requeue is True
+    assert ok.expected_saved_loss_usd > ok.reset_cost_usd
+
+    # Safeguard 1: Anti-leapfrog — if front cushion never shrank since entry, do NOT reset.
+    intact = model.evaluate_back_requeue(**{**base, "ahead_now": 500.0, "level_size": 800.0})
+    assert intact.should_requeue is False
+    assert intact.reason == "front_cushion_intact"
+
+    # Safeguard 2: Refuse if RTT is unmeasured.
+    assert model.evaluate_back_requeue(**{**base, "rtt_seconds": None}).reason == "unmeasured_rtt"
+
+    # Safeguard 3: Refuse transient single-tick depth behind (< 3.5s).
+    assert (
+        model.evaluate_back_requeue(**{**base, "behind_persistence_seconds": 1.0}).reason
+        == "behind_depth_transient"
+    )
+
+    # Safeguard 4: Refuse before cooldown + anti-sync jitter clears.
+    assert (
+        model.evaluate_back_requeue(**{**base, "time_since_last_requeue_seconds": 4.0}).reason
+        == "requeue_cooldown_active"
+    )
+
+
+def test_quote_mixin_requeues_behind_on_persistent_front_erosion() -> None:
+    from types import SimpleNamespace
+
+    from polymarketbot.fill_model import FillModel
+    from polymarketbot.live.engine.quotes import QuoteMixin
+    from polymarketbot.risk.queue_position import QueuePositionTracker
+    from polymarketbot.strategy.reward.queue import CapitalMigrationEngine
+
+    fm = FillModel(
+        intercept=1.95,
+        queue_ratio_coef=-3.30,
+        log_size_coef=-0.27,
+        observations=543,
+        fills=86,
+        base_rate=0.16,
+        p_floor=0.03,
+        p_ceiling=0.70,
+        by_size=((5000.0, 0.16),),
+        by_ratio=((0.0, 0.5, 0.45), (0.5, 1.0, 0.08)),
+    )
+    q_model = QueuePriorityValuationModel(
+        trade_arrival_rate_shares_sec=25.0,
+        cancellation_rate_intensity=0.05,
+        kyle_lambda=0.0025,
+        volatility_annualized=0.45,
+        annual_capital_hurdle_rate=0.12,
+        fill_model=fm,
+    )
+    tracker = QueuePositionTracker()
+    tracker.on_entry("oid_1", "tok_yes", "BUY", 0.50, 50.0, 100.0, bids=[(0.50, 500.0)], asks=[(0.52, 500.0)])
+    # Front cushion erodes from 500 -> 20 while 600 shares rest behind us (level = 670 = 20 + 50 + 600).
+    tracker.on_book("tok_yes", bids=[(0.50, 70.0)], asks=[(0.52, 500.0)], ts=115.0)
+    tracker.on_book("tok_yes", bids=[(0.50, 670.0)], asks=[(0.52, 500.0)], ts=120.0)
+
+    class _DummyMarkout:
+        @staticmethod
+        def supported_horizons(_tick: float) -> tuple[float, ...]:
+            return (60.0,)
+
+        @staticmethod
+        def markout(_h: float, _tick: float) -> float:
+            # MakerMarkout convention: positive value = adverse drift loss per share after fill
+            return 0.02
+
+    class _DummyQuoteEngine(QuoteMixin):
+        condition_id = "0xmkt_requeue"
+        tick_size = 0.01
+        daily_reward_rate = 10.0
+        clob_client = SimpleNamespace(last_clob_rtt_ms=50.0)
+        migration_engine = CapitalMigrationEngine(gas_env=_measured_gas_env(), queue_model=q_model)
+        micro_risk = SimpleNamespace(queue_progress=tracker.progress, _markout=_DummyMarkout())
+
+        @staticmethod
+        def get_current_daily_yield() -> float:
+            return 10.0
+
+    eng = _DummyQuoteEngine()
+    existing = {"order_id": "oid_1", "timestamp": 100.0}
+    # First observation records behind persistence timestamp -> holds without cancel
+    assert (
+        eng._should_requeue_to_back(
+            qid="BUY_YES",
+            existing=existing,
+            tok="YES",
+            side="BUY",
+            price=0.50,
+            requested_size=50.0,
+            token_mid=0.505,
+            ts=120.0,
+        )
+        is False
+    )
+    # After behind size persists >= 3.5s and cooldown + jitter cleared, EV check triggers reset
+    assert (
+        eng._should_requeue_to_back(
+            qid="BUY_YES",
+            existing=existing,
+            tok="YES",
+            side="BUY",
+            price=0.50,
+            requested_size=50.0,
+            token_mid=0.505,
+            ts=132.0,
+        )
+        is True
+    )
+    # Immediate follow-up tick within cooldown is blocked
+    assert (
+        eng._should_requeue_to_back(
+            qid="BUY_YES",
+            existing=existing,
+            tok="YES",
+            side="BUY",
+            price=0.50,
+            requested_size=50.0,
+            token_mid=0.505,
+            ts=133.0,
+        )
+        is False
+    )
+
+
+def test_scanner_passes_live_book_queue_exposure_to_pricing() -> None:
+    from polymarketbot.strategy.reward.scanner import state as scanner_state
+    from polymarketbot.strategy.reward.scanner.venue import estimate_pair_bid_queue_exposure
+
+    yes_tok = "0xyes_exposure_test"
+    no_tok = "0xno_exposure_test"
+    try:
+        # Thin book: no size ahead at 0.49 on YES or NO -> low queue_ratio (~0.0)
+        scanner_state._cache_put(
+            scanner_state._BOOK_LEVELS_CACHE,
+            yes_tok,
+            ([(0.49, 0.0)], [(0.51, 50.0)]),
+            scanner_state._BOOK_CACHE_MAX_ENTRIES,
+        )
+        scanner_state._cache_put(
+            scanner_state._BOOK_LEVELS_CACHE,
+            no_tok,
+            ([(0.49, 0.0)], [(0.51, 50.0)]),
+            scanner_state._BOOK_CACHE_MAX_ENTRIES,
+        )
+        q_thin, lvl_thin = estimate_pair_bid_queue_exposure(
+            yes_token=yes_tok,
+            no_token=no_tok,
+            mid_yes=0.50,
+            spread_cents=1.0,
+            quote_size=50.0,
+            tick_size=0.01,
+        )
+        # Deep book: 800 shares resting ahead at 0.49 -> high queue_ratio (>0.9)
+        scanner_state._cache_put(
+            scanner_state._BOOK_LEVELS_CACHE,
+            yes_tok,
+            ([(0.49, 800.0)], [(0.51, 50.0)]),
+            scanner_state._BOOK_CACHE_MAX_ENTRIES,
+        )
+        scanner_state._cache_put(
+            scanner_state._BOOK_LEVELS_CACHE,
+            no_tok,
+            ([(0.49, 800.0)], [(0.51, 50.0)]),
+            scanner_state._BOOK_CACHE_MAX_ENTRIES,
+        )
+        q_deep, lvl_deep = estimate_pair_bid_queue_exposure(
+            yes_token=yes_tok,
+            no_token=no_tok,
+            mid_yes=0.50,
+            spread_cents=1.0,
+            quote_size=50.0,
+            tick_size=0.01,
+        )
+        assert q_thin is not None and q_deep is not None
+        assert lvl_thin is not None and lvl_deep is not None
+        assert q_thin < q_deep
+        assert lvl_deep > lvl_thin
+    finally:
+        scanner_state._BOOK_LEVELS_CACHE.pop(yes_tok, None)
+        scanner_state._BOOK_LEVELS_CACHE.pop(no_tok, None)
+
+
+def test_paper_reward_runner_requeues_behind_on_front_erosion() -> None:
+    from types import SimpleNamespace
+
+    from polymarketbot.fill_model import FillModel
+    from polymarketbot.paper.actions import Resting
+    from polymarketbot.paper.pillars.reward_runner import _should_requeue_to_back_paper
+    from polymarketbot.risk.queue_position import QueuePositionTracker
+
+    fm = FillModel(
+        intercept=1.95,
+        queue_ratio_coef=-3.30,
+        log_size_coef=-0.27,
+        observations=543,
+        fills=86,
+        base_rate=0.16,
+        p_floor=0.03,
+        p_ceiling=0.70,
+        by_size=((5000.0, 0.16),),
+        by_ratio=((0.0, 0.5, 0.45), (0.5, 1.0, 0.08)),
+    )
+    q_model = QueuePriorityValuationModel(
+        trade_arrival_rate_shares_sec=25.0,
+        cancellation_rate_intensity=0.05,
+        kyle_lambda=0.0025,
+        volatility_annualized=0.45,
+        annual_capital_hurdle_rate=0.12,
+        fill_model=fm,
+    )
+    tracker = QueuePositionTracker()
+    tracker.on_entry("paper_oid_1", "tok_yes", "BUY", 0.50, 50.0, 100.0, bids=[(0.50, 500.0)], asks=[(0.52, 500.0)])
+    # Front cushion erodes from 500 -> 20, then 600 shares rest behind us (670 = 20 + 50 + 600)
+    tracker.on_book("tok_yes", bids=[(0.50, 70.0)], asks=[(0.52, 500.0)], ts=115.0)
+    tracker.on_book("tok_yes", bids=[(0.50, 670.0)], asks=[(0.52, 500.0)], ts=120.0)
+
+    class _DummyMarkout:
+        @staticmethod
+        def supported_horizons(_tick: float) -> tuple[float, ...]:
+            return (10.0,)
+
+        @staticmethod
+        def markout(_h: float, _tick: float) -> float:
+            return 0.02
+
+    eng = SimpleNamespace(
+        queues=tracker,
+        _queue_model=q_model,
+        _queue_model_loaded=True,
+        _rtt=lambda: 0.05,
+        interval=10.0,
+        paper_micro=SimpleNamespace(markout=_DummyMarkout()),
+    )
+    current = Resting(
+        strategy="RewardHarvester",
+        condition_id="0xmkt_paper",
+        token_id="tok_yes",
+        price=0.50,
+        shares=50.0,
+        min_order=20.0,
+        placed=100.0,
+        tick=0.01,
+        order_id="paper_oid_1",
+    )
+    book = {"bids": [{"price": "0.50", "size": "670"}], "asks": [{"price": "0.51", "size": "500"}]}
+
+    # First observation records persistence timestamp without cancelling
+    assert (
+        _should_requeue_to_back_paper(
+            eng,
+            current=current,
+            price=0.50,
+            shares=50.0,
+            book=book,
+            tick=0.01,
+            daily_rate=10.0,
+            now=120.0,
+        )
+        is False
+    )
+    # After behind depth persists >= 3.5s and cooldown + jitter clear, EV gate triggers requeue
+    assert (
+        _should_requeue_to_back_paper(
+            eng,
+            current=current,
+            price=0.50,
+            shares=50.0,
+            book=book,
+            tick=0.01,
+            daily_rate=10.0,
+            now=132.0,
+        )
+        is True
+    )
+    # Immediate tick inside cooldown is blocked
+    assert (
+        _should_requeue_to_back_paper(
+            eng,
+            current=current,
+            price=0.50,
+            shares=50.0,
+            book=book,
+            tick=0.01,
+            daily_rate=10.0,
+            now=133.0,
+        )
+        is False
+    )

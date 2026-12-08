@@ -648,6 +648,10 @@ class UnifiedRiskEngine:
             state = self._tokens.get(token_id)
             return None if state is None else state.flow.latest_state
 
+    def queue_progress(self, order_id: str) -> QueueProgress | None:
+        """Latest reconstructed L3 queue progress for ``order_id``, if tracked."""
+        return self._queue.progress(order_id)
+
     def reset(self) -> None:
         """Drop all flow, queue and streak state (market switch / restart)."""
         with self._lock:

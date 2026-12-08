@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import math
 import time
+import zlib
 from datetime import UTC, datetime
 
 import polymarketbot.strategy.reward.decision as reward
@@ -29,11 +30,12 @@ from polymarketbot.paper import risk as paper_risk
 from polymarketbot.paper import sizing as paper_sizing
 from polymarketbot.paper.actions import Resting, new_order_id, queue_tracker
 from polymarketbot.paper.deskew import skew_target
-from polymarketbot.strategy.books import ladder
+from polymarketbot.strategy.books import ladder, mid
 from polymarketbot.strategy.reward.accrual import (
     REWARD_ELIGIBILITY_SECONDS,
     RewardDayAccrual,
 )
+from polymarketbot.strategy.reward.measurement import load_maker_markout
 from polymarketbot.strategy.reward.rebates import RebateAccountant, RebateCredit
 
 log = get_logger(__name__)
@@ -91,6 +93,110 @@ def sync_rebates(engine, now: float, day: str) -> list[RebateCredit]:
             detail=credit.detail,
         )
     return credits
+
+
+def _should_requeue_to_back_paper(
+    engine,
+    *,
+    current: Resting,
+    price: float,
+    shares: float,
+    book: dict | None,
+    tick: float,
+    daily_rate: float,
+    now: float,
+) -> bool:
+    """Return True when resetting a front-exposed paper quote behind ``q_behind`` clears reset cost."""
+    q_model = getattr(engine, "_queue_model", None)
+    if q_model is None and not hasattr(engine, "_queue_model_loaded"):
+        from polymarketbot.live.base import load_queue_model
+
+        q_model = load_queue_model()
+        engine._queue_model = q_model
+        engine._queue_model_loaded = True
+    oid = str(getattr(current, "order_id", "") or "")
+    if q_model is None or not oid:
+        return False
+    prog = queue_tracker(engine).progress(oid)
+    if prog is None:
+        return False
+
+    behind_first = getattr(engine, "_behind_first_seen_ts", None)
+    if behind_first is None:
+        behind_first = {}
+        engine._behind_first_seen_ts = behind_first
+    last_requeue = getattr(engine, "_last_back_requeue_ts", None)
+    if last_requeue is None:
+        last_requeue = {}
+        engine._last_back_requeue_ts = last_requeue
+
+    tok = str(current.token_id)
+    behind = max(0.0, float(prog.level_size) - float(prog.ahead) - float(shares))
+    if behind + 1e-6 < float(shares):
+        behind_first.pop(tok, None)
+        return False
+    if tok not in behind_first:
+        behind_first[tok] = float(now)
+    behind_persistence_s = max(0.0, float(now) - float(behind_first[tok]))
+
+    try:
+        rtt_s: float | None = float(engine._rtt())
+    except Exception:
+        rtt_s = None
+
+    book_mid = mid(book or {})
+    if book_mid is None:
+        return False
+    half_spread_cents = max(0.0, (float(book_mid) - float(price)) * 100.0)
+
+    adverse_loss: float | None = None
+    markout_tbl = getattr(getattr(engine, "paper_micro", None), "markout", None)
+    if markout_tbl is None and not getattr(engine, "_maker_markout_loaded", False):
+        markout_tbl = load_maker_markout()
+        engine._maker_markout = markout_tbl
+        engine._maker_markout_loaded = True
+    elif markout_tbl is None:
+        markout_tbl = getattr(engine, "_maker_markout", None)
+    if markout_tbl is not None and hasattr(markout_tbl, "markout") and tick > 0.0:
+        horizon = getattr(engine, "interval", None)
+        m_val = markout_tbl.markout(float(horizon), float(tick)) if horizon else None
+        if m_val is None and hasattr(markout_tbl, "supported_horizons"):
+            horizons = markout_tbl.supported_horizons(float(tick))
+            if horizons:
+                m_val = markout_tbl.markout(float(horizons[-1]), float(tick))
+        if m_val is not None:
+            adverse_loss = max(0.0, float(m_val))
+
+    order_age_s = max(0.0, float(now) - float(current.placed))
+    last_req_ts = last_requeue.get(tok)
+    since_req_s = order_age_s if last_req_ts is None else max(0.0, float(now) - float(last_req_ts))
+    jitter_s = (zlib.crc32(f"{current.condition_id}:{tok}".encode()) % 3500) / 1000.0
+
+    decision = q_model.evaluate_back_requeue(
+        quote_size=float(shares),
+        ahead_now=float(prog.ahead),
+        initial_ahead=float(prog.initial_ahead),
+        level_size=float(prog.level_size),
+        half_spread_cents=half_spread_cents,
+        daily_reward_rate_usd=float(daily_rate),
+        rtt_seconds=rtt_s,
+        order_age_seconds=order_age_s,
+        time_since_last_requeue_seconds=since_req_s,
+        behind_persistence_seconds=behind_persistence_s,
+        adverse_loss_per_share_usd=adverse_loss,
+        jitter_seconds=jitter_s,
+    )
+    if not decision.should_requeue:
+        return False
+
+    last_requeue[tok] = float(now)
+    behind_first.pop(tok, None)
+    log.info(
+        f"[QUEUE REQUEUE] paper {tok[:12]}: ahead {decision.ahead_now:.1f}->{decision.ahead_after:.1f} "
+        f"(behind={decision.behind_now:.1f}, saved=${decision.expected_saved_loss_usd:.5f} "
+        f"> reset=${decision.reset_cost_usd:.5f})"
+    )
+    return True
 
 
 def run_reward(engine, books: dict[str, dict], prints: list[venue.Print]) -> None:
@@ -518,8 +624,21 @@ def run_reward(engine, books: dict[str, dict], prints: list[venue.Print]) -> Non
             and abs(current.price - price) < 1e-9
             and abs(current.shares - shares) < 1e-9
         ):
-            current.daily_payout = quote.daily_payout
-            continue
+            mkt_obj = engine.by_condition.get(quote.condition_id)
+            daily_pool = float(getattr(mkt_obj, "daily_reward", 0.0) or 0.0)
+            tick_val = float(getattr(mkt_obj, "tick", current.tick) or 0.01)
+            if not _should_requeue_to_back_paper(
+                engine,
+                current=current,
+                price=price,
+                shares=shares,
+                book=books.get(token_id),
+                tick=tick_val,
+                daily_rate=daily_pool,
+                now=now,
+            ):
+                current.daily_payout = quote.daily_payout
+                continue
         if current is not None and not gone and current.cancel_at is None:
             current.cancel_at = now
             engine.actions.submit("reward_cancel", "RewardHarvester",

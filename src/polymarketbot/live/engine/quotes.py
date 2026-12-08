@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+import zlib
 from typing import Any
 
 from polymarketbot.logs import get_logger
@@ -162,8 +163,18 @@ class QuoteMixin:
             abs(float(existing.get("price", 0.0)) - price) < 1e-9
             and abs(float(existing.get("size", 0.0)) - requested_size) < 1e-6
         ):
-            # Price and size unchanged: retain active CLOB order without queue penalty
-            return
+            # Price and size unchanged: hold position unless EV-positive back-of-queue reset triggers.
+            if not self._should_requeue_to_back(
+                qid=qid,
+                existing=existing,
+                tok=tok,
+                side=side,
+                price=price,
+                requested_size=requested_size,
+                token_mid=token_mid,
+                ts=ts,
+            ):
+                return
 
         pre_available: float | None = None
         if (
@@ -364,6 +375,108 @@ class QuoteMixin:
             ),
         )
         self._conn.commit()
+
+    def _should_requeue_to_back(
+        self,
+        *,
+        qid: str,
+        existing: dict[str, Any],
+        tok: str,
+        side: str,
+        price: float,
+        requested_size: float,
+        token_mid: float,
+        ts: float,
+    ) -> bool:
+        """Return True when resetting a front-exposed order behind ``q_behind`` clears reset cost."""
+        mig = getattr(self, "migration_engine", None)
+        queue_fn = getattr(getattr(self, "micro_risk", None), "queue_progress", None)
+        oid = str(existing.get("order_id") or "")
+        if mig is None or queue_fn is None or not oid:
+            return False
+        prog = queue_fn(oid)
+        if prog is None:
+            return False
+
+        behind_first = getattr(self, "_behind_first_seen_ts", None)
+        if behind_first is None:
+            behind_first = {}
+            self._behind_first_seen_ts = behind_first
+        last_requeue = getattr(self, "_last_back_requeue_ts", None)
+        if last_requeue is None:
+            last_requeue = {}
+            self._last_back_requeue_ts = last_requeue
+
+        behind = max(0.0, float(prog.level_size) - float(prog.ahead) - float(requested_size))
+        if behind + 1e-6 < float(requested_size):
+            behind_first.pop(qid, None)
+            return False
+        if qid not in behind_first:
+            behind_first[qid] = float(ts)
+        behind_persistence_s = max(0.0, float(ts) - float(behind_first[qid]))
+
+        raw_rtt_ms = getattr(getattr(self, "clob_client", None), "last_clob_rtt_ms", None)
+        if raw_rtt_ms is None:
+            raw_rtt_ms = getattr(self, "_last_clob_rtt_ms", None)
+        try:
+            rtt_s = float(raw_rtt_ms) / 1000.0 if raw_rtt_ms is not None else None
+        except (TypeError, ValueError):
+            rtt_s = None
+
+        adverse_loss: float | None = None
+        micro_risk = getattr(self, "micro_risk", None)
+        markout_tbl = getattr(micro_risk, "_markout", None)
+        if markout_tbl is not None and hasattr(markout_tbl, "markout"):
+            tick = float(getattr(self, "tick_size", 0.0) or 0.0)
+            if tick > 0.0:
+                horizon_pref = getattr(micro_risk, "horizon_seconds", None)
+                m_val = markout_tbl.markout(float(horizon_pref), tick) if horizon_pref is not None else None
+                if m_val is None and hasattr(markout_tbl, "supported_horizons"):
+                    horizons = markout_tbl.supported_horizons(tick)
+                    if horizons:
+                        m_val = markout_tbl.markout(float(horizons[-1]), tick)
+                if m_val is not None:
+                    # MakerMarkout stores adverse drift paid after a fill as a positive number.
+                    adverse_loss = max(0.0, float(m_val))
+
+        half_spread_cents = max(0.0, float(order_spread_cents(price, token_mid, side)))
+        try:
+            daily_rate = float(self.get_current_daily_yield() or 0.0)
+        except Exception:
+            daily_rate = 0.0
+        if daily_rate <= 0.0:
+            daily_rate = float(getattr(self, "daily_reward_rate", 0.0) or 0.0)
+
+        order_age_s = max(0.0, float(ts) - float(existing.get("timestamp", ts)))
+        last_req_ts = last_requeue.get(qid)
+        since_req_s = order_age_s if last_req_ts is None else max(0.0, float(ts) - float(last_req_ts))
+        jitter_s = (zlib.crc32(f"{self.condition_id}:{qid}".encode()) % 3500) / 1000.0
+
+        decision = mig.queue_model.evaluate_back_requeue(
+            quote_size=requested_size,
+            ahead_now=float(prog.ahead),
+            initial_ahead=float(prog.initial_ahead),
+            level_size=float(prog.level_size),
+            half_spread_cents=half_spread_cents,
+            daily_reward_rate_usd=daily_rate,
+            rtt_seconds=rtt_s,
+            order_age_seconds=order_age_s,
+            time_since_last_requeue_seconds=since_req_s,
+            behind_persistence_seconds=behind_persistence_s,
+            adverse_loss_per_share_usd=adverse_loss,
+            jitter_seconds=jitter_s,
+        )
+        if not decision.should_requeue:
+            return False
+
+        last_requeue[qid] = float(ts)
+        behind_first.pop(qid, None)
+        logger.info(
+            f"[QUEUE REQUEUE] {qid}: ahead {decision.ahead_now:.1f}->{decision.ahead_after:.1f} "
+            f"(behind={decision.behind_now:.1f}, saved=${decision.expected_saved_loss_usd:.5f} "
+            f"> reset=${decision.reset_cost_usd:.5f})"
+        )
+        return True
 
     def _try_clear_existing_quote(
         self,

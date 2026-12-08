@@ -20,6 +20,7 @@ from .payload import _coerce_float, _extract_daily_pool, _extract_market_metadat
 from .pricing import calculate_expected_yield
 from .venue import (
     compute_pair_competing_score,
+    estimate_pair_bid_queue_exposure,
     fetch_book_spread_cents,
     fetch_tick_size,
     get_real_l2_score,
@@ -250,6 +251,15 @@ class OpportunityScanner:
             )
             return None
 
+        est_quote_size = max(min_size, float(allocated_capital_usd) / (2.0 * float(mid)))
+        q_ratio, lvl_size = estimate_pair_bid_queue_exposure(
+            yes_token=yes_token,
+            no_token=no_token,
+            mid_yes=mid,
+            spread_cents=spread_cents,
+            quote_size=est_quote_size,
+            tick_size=float(tick_size),
+        )
         yield_metrics = calculate_expected_yield(
             daily_rate=daily_pool,
             max_spread_cents=max_spread,
@@ -261,6 +271,8 @@ class OpportunityScanner:
             mid_price=mid,
             competing_score=measured_competing,
             regime=regime,
+            queue_ratio=q_ratio,
+            level_size_shares=lvl_size,
         )
         if yield_metrics["daily_reward_payout"] is None:
             logger.warning(

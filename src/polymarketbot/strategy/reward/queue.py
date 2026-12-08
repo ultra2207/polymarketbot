@@ -277,6 +277,21 @@ class QueueValuationResult:
     expected_wait_time_seconds: float
 
 
+@dataclass(frozen=True)
+class BackRequeueDecision:
+    """EV + anti-leapfrog decision for resetting a front-exposed quote to back of queue."""
+
+    should_requeue: bool
+    reason: str
+    ahead_now: float
+    ahead_after: float
+    behind_now: float
+    p_fill_now: float
+    p_fill_back: float
+    expected_saved_loss_usd: float
+    reset_cost_usd: float
+
+
 class QueuePriorityValuationModel:
     """Quantitative valuation of FIFO limit order queue priority.
 
@@ -443,6 +458,96 @@ class QueuePriorityValuationModel:
             opportunity_cost_usd=round(opp_cost, 6),
             net_queue_value_usd=round(net_value, 4),
             expected_wait_time_seconds=round(expected_wait_sec, 2),
+        )
+
+    def evaluate_back_requeue(
+        self,
+        *,
+        quote_size: float,
+        ahead_now: float,
+        initial_ahead: float,
+        level_size: float,
+        half_spread_cents: float,
+        daily_reward_rate_usd: float,
+        rtt_seconds: float | None,
+        order_age_seconds: float,
+        time_since_last_requeue_seconds: float,
+        behind_persistence_seconds: float,
+        adverse_loss_per_share_usd: float | None = None,
+        jitter_seconds: float = 0.0,
+    ) -> BackRequeueDecision:
+        """Return True when resetting behind ``behind_now`` clears reset cost safely.
+
+        Anti-leapfrog safeguards:
+        - Requires front shield erosion since entry (``ahead_now < initial_ahead``), so a
+          second maker joining behind us never pushes us into a two-bot cancel loop.
+        - Requires persistent size behind (``>= REWARD_ELIGIBILITY_SECONDS``) and a
+          minimum cooldown of ``2 * reset_seconds + jitter_seconds``.
+        - Requires reduced print-fill loss ``delta_p * size * net_loss_per_share`` to
+          exceed the lost reward over ``2 * rtt + REWARD_ELIGIBILITY_SECONDS``.
+        """
+        sz = max(0.0, float(quote_size))
+        q_now = max(0.0, float(ahead_now))
+        q_init = max(0.0, float(initial_ahead))
+        lvl = max(q_now + sz, float(level_size))
+        behind = max(0.0, lvl - q_now - sz)
+        q_back = max(0.0, lvl - sz)
+
+        def _deny(why: str, p_now: float = 0.0, p_back: float = 0.0, saved: float = 0.0, cost: float = 0.0) -> BackRequeueDecision:
+            return BackRequeueDecision(
+                should_requeue=False,
+                reason=why,
+                ahead_now=round(q_now, 4),
+                ahead_after=round(q_back, 4),
+                behind_now=round(behind, 4),
+                p_fill_now=round(p_now, 6),
+                p_fill_back=round(p_back, 6),
+                expected_saved_loss_usd=round(saved, 6),
+                reset_cost_usd=round(cost, 6),
+            )
+
+        if sz <= 0.0:
+            return _deny("non_positive_quote_size")
+        if rtt_seconds is None or float(rtt_seconds) <= 0.0 or not math.isfinite(float(rtt_seconds)):
+            return _deny("unmeasured_rtt")
+        if behind + 1e-6 < sz or q_back <= q_now + 1e-6:
+            return _deny("insufficient_depth_behind")
+        # Front-erosion hysteresis: only reset if queue ahead of us actually shrank since entry.
+        if q_now >= q_init - 1e-6:
+            return _deny("front_cushion_intact")
+
+        reset_s = 2.0 * float(rtt_seconds) + float(REWARD_ELIGIBILITY_SECONDS)
+        if float(behind_persistence_seconds) < float(REWARD_ELIGIBILITY_SECONDS):
+            return _deny("behind_depth_transient")
+        cooldown_s = 2.0 * reset_s + max(0.0, float(jitter_seconds))
+        if float(order_age_seconds) < cooldown_s or float(time_since_last_requeue_seconds) < cooldown_s:
+            return _deny("requeue_cooldown_active")
+
+        p_now = self.calculate_fill_probability(q_now, sz, lvl)
+        p_back = self.calculate_fill_probability(q_back, sz, lvl)
+        delta_p = max(0.0, p_now - p_back)
+
+        half_spread_usd = max(0.0, float(half_spread_cents)) / 100.0
+        if adverse_loss_per_share_usd is None:
+            per_share_toxic = max(0.0, (self.kyle_lambda * sz / 1000.0) - half_spread_usd)
+        else:
+            per_share_toxic = max(0.0, float(adverse_loss_per_share_usd) - half_spread_usd)
+
+        saved_loss = delta_p * sz * per_share_toxic
+        reset_cost = (reset_s / 86_400.0) * max(0.0, float(daily_reward_rate_usd))
+        if delta_p <= 0.0 or saved_loss <= reset_cost:
+            return _deny("ev_below_reset_cost", p_now=p_now, p_back=p_back, saved=saved_loss, cost=reset_cost)
+
+        return BackRequeueDecision(
+            should_requeue=True,
+            reason="back_shield_ev_positive",
+            ahead_now=round(q_now, 4),
+            ahead_after=round(q_back, 4),
+            behind_now=round(behind, 4),
+            p_fill_now=round(p_now, 6),
+            p_fill_back=round(p_back, 6),
+            expected_saved_loss_usd=round(saved_loss, 6),
+            reset_cost_usd=round(reset_cost, 6),
         )
 
 

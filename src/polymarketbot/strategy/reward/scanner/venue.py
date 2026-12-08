@@ -460,3 +460,52 @@ def compute_dust_mid_shift_cents(
     qual_ask = _qual_px(asks, raw_ask)
     qual_mid = (qual_bid + qual_ask) / 2.0
     return abs(raw_mid - qual_mid) * 100.0
+
+
+def estimate_pair_bid_queue_exposure(
+    *,
+    yes_token: str | None,
+    no_token: str | None,
+    mid_yes: float,
+    spread_cents: float,
+    quote_size: float,
+    tick_size: float,
+) -> tuple[float | None, float | None]:
+    """Measure resting queue shield ``(queue_ratio, level_size_shares)`` for a quoted bid pair.
+
+    Reads the cached L2 ladder from ``_BOOK_LEVELS_CACHE`` populated by
+    ``get_real_l2_score`` / ``prefetch_books_into_cache`` without extra HTTP calls,
+    returning the leg with the smallest ``queue_ratio`` (most fill-exposed leg) or
+    ``(None, None)`` when ladders are unavailable.
+    """
+    if quote_size <= 0.0 or tick_size <= 0.0 or not (0.0 < mid_yes < 1.0):
+        return None, None
+    tick = float(tick_size)
+    half_tick = 0.5 * tick
+    sz_q = float(quote_size)
+    samples: list[tuple[float, float]] = []
+    for tok, m_leg in ((yes_token, float(mid_yes)), (no_token, 1.0 - float(mid_yes))):
+        if not tok or not (0.0 < m_leg < 1.0):
+            continue
+        book = state._cache_get_stale(state._BOOK_LEVELS_CACHE, str(tok))
+        if not isinstance(book, tuple) or len(book) != 2:
+            continue
+        bids, _asks = book
+        if not bids:
+            continue
+        target_bid = round((m_leg - float(spread_cents) / 100.0) / tick) * tick
+        if not (0.0 < target_bid < 1.0):
+            continue
+        ahead_better = sum(
+            float(sz) for p, sz in bids if float(p) > target_bid + half_tick and float(sz) > 0.0
+        )
+        same_level = sum(
+            float(sz) for p, sz in bids if abs(float(p) - target_bid) <= half_tick and float(sz) > 0.0
+        )
+        total_ahead = ahead_better + same_level
+        level_size = max(sz_q, same_level + sz_q)
+        denom = max(sz_q, total_ahead + sz_q)
+        samples.append((min(1.0, total_ahead / denom), level_size))
+    if not samples:
+        return None, None
+    return min(samples, key=lambda x: x[0])
