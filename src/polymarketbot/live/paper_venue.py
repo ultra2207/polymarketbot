@@ -738,12 +738,26 @@ class PaperClobClient:
         del limit
         return self.state.reward_summary()
 
-    def get_order_scoring(self, order_id: str) -> bool | None:
+    def get_order_scoring(self, order_id: str) -> dict[str, Any]:
         with self.state._lock:
-            ord_obj = self.state.orders.get(str(order_id))
+            oid = str(order_id)
+            ord_obj = self.state.orders.get(oid)
             if ord_obj is None or ord_obj.status != "LIVE":
-                return False
-            return True
+                return {"scoring": False, "order_id": oid}
+            rem = max(0.0, float(ord_obj.original_size) - float(ord_obj.size_matched))
+            meta = self.state.markets_meta.get(ord_obj.condition_id, {})
+            min_sz = float(meta.get("min_size") or 0.0)
+            max_spread = float(meta.get("max_spread") or 0.0)
+            if rem <= 1e-9 or (min_sz > 0.0 and rem + 1e-9 < min_sz):
+                return {"scoring": False, "order_id": oid}
+            if max_spread <= 0.0:
+                return {"scoring": False, "order_id": oid}
+            bids, asks = self.state.books.get(ord_obj.token_id, ([], []))
+            if not bids or not asks:
+                return {"scoring": False, "order_id": oid}
+            mid = (float(bids[0][0]) + float(asks[0][0])) / 2.0
+            dist_cents = abs(float(ord_obj.price) - mid) * 100.0
+            return {"scoring": dist_cents <= max_spread + 1e-9, "order_id": oid}
 
     def get_taker_delay_s(self, condition_id: str) -> tuple[bool, float | None]:
         """Mirror ``LiveClobClient.get_taker_delay_s`` for published taker hold windows."""

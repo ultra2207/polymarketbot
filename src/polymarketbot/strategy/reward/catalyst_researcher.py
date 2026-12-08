@@ -639,8 +639,8 @@ def _default_llama_server_bin() -> Path | None:
     repo_root = Path(__file__).resolve().parents[4]
     candidates.extend(
         [
-            repo_root / "infra" / "browser_bench" / "bin" / "llama_cpp" / "llama-server.exe",
             Path(r"C:\Users\Sivasai\Documents\GitHub\qwen\llama.cpp\build-cuda\bin\llama-server.exe"),
+            repo_root / "infra" / "browser_bench" / "bin" / "llama_cpp" / "llama-server.exe",
         ]
     )
     which_bin = shutil.which("llama-server")
@@ -757,6 +757,10 @@ class LocalBonsaiServer:
             "--reasoning-budget",
             str(self.reasoning_budget),
         ]
+        if int(slots) > 1:
+            slot_cache_dir = Path("data/catalyst_slot_cache")
+            slot_cache_dir.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--slot-save-path", str(slot_cache_dir)])
         env = os.environ.copy()
         env["GGML_CUDA_GRAPH_OPT"] = "1"
         log_path = Path("data/logs/llama_server_bonsai.log")
