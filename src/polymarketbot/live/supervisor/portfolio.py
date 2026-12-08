@@ -124,6 +124,34 @@ class PortfolioCoordinator:
                 float(self.budget_cap_usd),
                 min(float(self.total_wallet_usd), round(total_slot_caps, 2)),
             )
+            # RealMoneyTradingEngine.__init__ runs reconcile_startup() before the
+            # slot is attached here, so its RiskManager transiently inherited the
+            # whole CLOB wallet balance (e.g. $3000) as peak_equity_usd while
+            # coordinator accounting caps the slot at its KKT slice ($272).
+            # Re-anchor the slot's equity/peak baseline now that partitioned
+            # accounting is active so the first quote tick never fires a false
+            # 90% MAX_DRAWDOWN_LIMIT circuit breaker.
+            slot_cash = (
+                float(engine.get_cash())
+                if callable(getattr(engine, "get_cash", None))
+                else float(slot.allocated_capital_usd)
+            )
+            slot_equity = (
+                float(engine.get_equity())
+                if callable(getattr(engine, "get_equity", None))
+                else float(slot.allocated_capital_usd)
+            )
+            engine.initial_equity = slot_equity
+            rm = getattr(engine, "risk_manager", None)
+            rm_state = getattr(rm, "portfolio_state", None) if rm is not None else None
+            if rm_state is not None:
+                rm_state.bankroll_usd = float(slot.allocated_capital_usd)
+                rm_state.day_start_equity_usd = slot_equity
+                rm_state.peak_equity_usd = slot_equity
+                rm_state.current_equity_usd = slot_equity
+                rm_state.current_cash_usd = slot_cash
+                rm_state.cumulative_drawdown_usd = 0.0
+                rm_state.cumulative_drawdown_pct = 0.0
 
     def detach_slot(self, condition_id: str) -> MarketSlot | None:
         """Remove ``condition_id`` from active slots and return it."""
@@ -902,6 +930,12 @@ def sync_engine_capital_limits(
         cfg.max_event_inventory_usd = cap
         cfg.max_event_position_cost_usd = cap
         cfg.max_position_shares_per_token = max(float(quote_size), round(cap / tick, 1))
+        if getattr(eng, "_portfolio_coordinator", None) is not None:
+            dd_pct = float(getattr(cfg, "max_drawdown_pct", 0.10) or 0.10)
+            dl_pct = float(getattr(cfg, "daily_loss_limit_pct", 0.05) or 0.05)
+            if cap > 0.0:
+                cfg.max_drawdown_usd = round(cap * dd_pct, 2)
+                cfg.daily_loss_limit_usd = round(cap * dl_pct, 2)
     if hasattr(eng, "update_quote_size"):
         try:
             eng.update_quote_size(quote_size, timestamp=ts, force=True)
@@ -954,6 +988,21 @@ def apply_slot_capital_allocation(
     slot.pnl_baseline = float(getattr(eng, "realized_pnl", 0.0) or 0.0) - float(
         getattr(eng, "fees_paid_usd", 0.0) or 0.0
     )
+    rm = getattr(eng, "risk_manager", None)
+    rm_state = getattr(rm, "portfolio_state", None) if rm is not None else None
+    if rm_state is not None:
+        cap_delta = float(effective_cap) - old_cap
+        eng_eq = (
+            float(eng.get_equity())
+            if callable(getattr(eng, "get_equity", None))
+            else float(effective_cap)
+        )
+        rm_state.bankroll_usd = float(effective_cap)
+        rm_state.peak_equity_usd = max(eng_eq, float(rm_state.peak_equity_usd) + cap_delta)
+        rm_state.day_start_equity_usd = max(
+            0.0, float(rm_state.day_start_equity_usd) + cap_delta
+        )
+        rm_state.current_equity_usd = eng_eq
     sync_engine_capital_limits(
         eng,
         allocated_cap_usd=float(effective_cap),

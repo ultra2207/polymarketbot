@@ -143,7 +143,7 @@ class ReconcileMixin:
             self.total_wallet_balance = self.initial_equity
 
             state = self.risk_manager.portfolio_state
-            state.current_cash_usd = self.cash
+            state.current_cash_usd = float(self.get_cash())
             state.current_equity_usd = self.initial_equity
             state.day_start_equity_usd = self.initial_equity
             state.peak_equity_usd = max(state.peak_equity_usd, self.initial_equity)
@@ -259,7 +259,7 @@ class ReconcileMixin:
             )
             self.total_wallet_balance = self.initial_equity
             state = self.risk_manager.portfolio_state
-            state.current_cash_usd = self.cash
+            state.current_cash_usd = float(self.get_cash())
             state.current_equity_usd = self.initial_equity
             state.day_start_equity_usd = self.initial_equity
             state.peak_equity_usd = max(state.peak_equity_usd, self.initial_equity)

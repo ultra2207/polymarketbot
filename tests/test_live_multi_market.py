@@ -1639,3 +1639,118 @@ def test_plan_live_portfolio_and_rescan_resolve_markets_beyond_top20_rewards_pag
     assert resolved_opp["token_yes"] == "9011"
     assert resolved_opp["token_no"] == "9012"
     assert resolved_opp["daily_reward"] == pytest.approx(38.0)
+
+
+def test_portfolio_coordinator_reanchors_slot_peak_equity_away_from_shared_wallet(tmp_path):
+    """Slots attached to PortfolioCoordinator must not inherit shared $3000 wallet balance as peak_equity_usd."""
+    import time
+
+    from polymarketbot.live.paper_venue import PaperClobClient, PaperCtfClient, PaperVenueState
+    from polymarketbot.live.supervisor.portfolio import (
+        PortfolioCoordinator,
+        apply_slot_capital_allocation,
+    )
+
+    state = PaperVenueState(initial_cash=3000.0, _injected_rtt_ms=10.0, uses_relayer=True)
+    clob = PaperClobClient(state)
+    ctf = PaperCtfClient(state, uses_relayer=True)
+    fee_sched = FeeSchedule(rate=0.0, exponent=0.0, rebate_rate=0.0, source="test")
+
+    coord = PortfolioCoordinator(
+        budget_cap_usd=2550.0,
+        effective_portfolio_cap=2550.0,
+        total_wallet_usd=3000.0,
+        venue_free_cash=3000.0,
+        dry_run=False,
+    )
+
+    slots: list[MarketSlot] = []
+    for idx, (cid, tok_y, tok_n, alloc) in enumerate(
+        [("0xslot_a", "8101", "8102", 272.64), ("0xslot_b", "8201", "8202", 147.56)]
+    ):
+        eng = RealMoneyTradingEngine(
+            condition_id=cid,
+            asset_id_yes=tok_y,
+            asset_id_no=tok_n,
+            clob_client=clob,
+            ctf_client=ctf,
+            initial_cash=alloc,
+            total_wallet_balance=3000.0,
+            quote_size=20.0,
+            spread_offset_cents=2.0,
+            daily_reward_rate=25.0,
+            rewards_max_spread_cents=4.0,
+            rewards_min_size=5.0,
+            gas_fee_merge=0.0,
+            auto_merge_threshold=10.0,
+            db_path=tmp_path / f"slot_{idx}.db",
+            ledger_path=tmp_path / f"slot_{idx}.json",
+            dry_run=False,
+            fee_schedule=fee_sched,
+        )
+        # Before attach_slot(), reconcile_startup() inside __init__ saw shared $3000 wallet balance.
+        assert eng.risk_manager.portfolio_state.peak_equity_usd == pytest.approx(3000.0)
+
+        mkt = {
+            "condition_id": cid,
+            "question": f"Slot {idx}",
+            "token_yes": tok_y,
+            "token_no": tok_n,
+            "daily_reward": 25.0,
+            "max_spread": 4.0,
+            "min_size": 5.0,
+            "mid_price": 0.50,
+            "tick_size": 0.01,
+            "tick_size_cents": 1.0,
+            "order_min_usd": 5.0,
+        }
+        slot = MarketSlot(
+            market=mkt,
+            engine=eng,
+            allocated_capital_usd=alloc,
+            quote_sz=20.0,
+            spread_off=2.0,
+            spread_policy={},
+            comp_score=100.0,
+        )
+        coord.attach_slot(slot)
+        slots.append(slot)
+
+    try:
+        now = time.time()
+        for tok_y, tok_n in [("8101", "8102"), ("8201", "8202")]:
+            state.on_book(tok_y, [{"price": "0.48", "size": "100"}], [{"price": "0.52", "size": "100"}])
+            state.on_book(tok_n, [{"price": "0.48", "size": "100"}], [{"price": "0.52", "size": "100"}])
+
+        for slot, alloc in zip(slots, (272.64, 147.56), strict=True):
+            eng = slot.engine
+            eng.reconcile_startup()
+            eng.on_book_update("YES", [{"price": "0.48", "size": "100"}], [{"price": "0.52", "size": "100"}], timestamp=now)
+            eng.on_book_update("NO", [{"price": "0.48", "size": "100"}], [{"price": "0.52", "size": "100"}], timestamp=now)
+            assert eng.finalize_initial_baseline() is True
+            assert eng.risk_manager.portfolio_state.peak_equity_usd == pytest.approx(alloc)
+            assert eng.risk_manager.portfolio_state.day_start_equity_usd == pytest.approx(alloc)
+
+            eng.trading_enabled = True
+            eng.evaluate_quotes(timestamp=now + 0.05)
+            assert not eng.risk_manager.portfolio_state.is_halted
+            assert not eng.risk_manager.portfolio_state.kill_switch_active
+            assert eng.risk_manager.portfolio_state.cumulative_drawdown_usd == pytest.approx(0.0)
+
+        # Downsizing a slot's allocation must adjust baselines by cap_delta without tripping drawdown.
+        fake_ctx = SimpleNamespace(
+            total_wallet=3000.0,
+            l2_session=None,
+            deps=SimpleNamespace(
+                derive_quote_size=lambda initial_cash, **_k: 15.0,
+                optimize_spread_offset=lambda **_k: (2.0, {}),
+            ),
+            args=SimpleNamespace(spread_offset=2.0),
+        )
+        assert apply_slot_capital_allocation(fake_ctx, slots[0], 200.0, now=now + 1.0) is True
+        slots[0].engine.evaluate_quotes(timestamp=now + 1.05)
+        assert not slots[0].engine.risk_manager.portfolio_state.is_halted
+        assert slots[0].engine.risk_manager.portfolio_state.cumulative_drawdown_usd == pytest.approx(0.0)
+    finally:
+        for slot in slots:
+            slot.engine.close()
