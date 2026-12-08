@@ -35,12 +35,15 @@ Notes
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
 import requests
+
+from polymarketbot.net import configure_http_pool
 
 BASE = "https://data-api.polymarket.com"
 
@@ -52,16 +55,21 @@ class DataAPIClient:
     max_retries: int = 5
     session: requests.Session = field(default_factory=requests.Session)
     _last_call: float = 0.0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def __post_init__(self) -> None:
+        configure_http_pool(self.session, pool_size=64)
         self.session.headers.setdefault("User-Agent", "polymarketbot-research/0.1")
 
     # ---------------------------------------------------------------- plumbing
     def _throttle(self) -> None:
-        wait = self.min_interval_s - (time.monotonic() - self._last_call)
+        with self._lock:
+            now = time.monotonic()
+            next_allowed = self._last_call + self.min_interval_s
+            wait = next_allowed - now
+            self._last_call = next_allowed if wait > 0 else now
         if wait > 0:
             time.sleep(wait)
-        self._last_call = time.monotonic()
 
     def get(self, path: str, params: dict | list[tuple] | None = None) -> dict:
         """GET one page. Raises on failure after retries."""

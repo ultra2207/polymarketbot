@@ -102,7 +102,9 @@ def measure_spread_inputs(
     session = http_session
     owns_session = False
     if session is None and (competing is None or competing <= 0.0):
-        session = requests.Session()
+        from polymarketbot.net import configure_http_pool
+
+        session = configure_http_pool(requests.Session(), pool_size=64)
         owns_session = True
     try:
         if competing is None or competing <= 0.0:

@@ -39,7 +39,11 @@ class OpportunityScanner:
     ) -> None:
         self.rest_url = rest_url
         self._owns_session = session is None
-        self.session = session or requests.Session()
+        if session is None:
+            from polymarketbot.net import configure_http_pool
+
+            session = configure_http_pool(requests.Session(), pool_size=64)
+        self.session = session
         self.session.headers.update({"User-Agent": "polymarketbot/rewards-scanner"})
         install_doh_fallback()
 
@@ -64,7 +68,9 @@ class OpportunityScanner:
                         self.session.close()
                     except Exception:  # noqa: BLE001, S110 - best-effort reset
                         pass
-                    self.session = requests.Session()
+                    from polymarketbot.net import configure_http_pool
+
+                    self.session = configure_http_pool(requests.Session(), pool_size=64)
                     self.session.headers.update({"User-Agent": "polymarketbot/rewards-scanner"})
                 if attempt >= 2:
                     raise

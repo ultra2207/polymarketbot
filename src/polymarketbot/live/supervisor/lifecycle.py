@@ -101,8 +101,13 @@ async def market_lifecycle(ctx: RunContext, now: float) -> None:
     """Halt on dead market(s), then redeem once closed."""
     slots = getattr(ctx, "slots", None)
     if slots and len(slots) > 1:
-        for slot in list(slots):
-            await _check_one_slot_lifecycle(ctx, slot, now)
+        sem = asyncio.Semaphore(16)
+
+        async def _bounded_check(slot: Any) -> None:
+            async with sem:
+                await _check_one_slot_lifecycle(ctx, slot, now)
+
+        await asyncio.gather(*[_bounded_check(slot) for slot in list(slots)])
         if all(s.market_halt_done for s in slots):
             ctx.market_halt_done = True
         return

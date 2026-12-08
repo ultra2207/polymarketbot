@@ -357,7 +357,7 @@ def spread_policy_table(
     maker_fee_usd_per_share: float,
     trades_per_min: float,
     fill_rows: FillPolicyTable,
-    min_daily_payout_usd: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
+    min_daily_payout_usd: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Price every integer tick depth in the reward band; the optimization table.
 

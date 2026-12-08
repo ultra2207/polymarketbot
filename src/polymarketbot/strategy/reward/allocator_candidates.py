@@ -221,10 +221,14 @@ def parse_candidates(
         )
     dropped = len(candidates) - len(parsed_candidates) - unmeasured
     if dropped:
+        drop_detail = (
+            "(quote distance, alpha, or activation lot)"
+            if floor_target <= 0.0
+            else f"(quote distance, alpha, activation lot, or ${floor_target:.2f}/day floor)"
+        )
         log.info(
             f"allocator: dropped {dropped}/{len(candidates)} candidates that could "
-            "not be scored or funded at this capital (quote distance, alpha, "
-            "activation lot, or the $1.00/day floor)"
+            f"not be scored or funded at this capital {drop_detail}"
         )
     return parsed_candidates, unmeasured
 

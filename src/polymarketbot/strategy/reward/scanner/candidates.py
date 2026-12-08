@@ -290,11 +290,8 @@ def _screen_lp_candidate(
     daily_pool = _extract_daily_pool(raw_market)
     if daily_pool is None:
         return None, "daily_pool: unmeasured (no published campaign rate)"
-    if daily_pool < PROTOCOL_MIN_DAILY_PAYOUT_USD:
-        return None, (
-            f"daily_pool: ${daily_pool:.2f}/day is below the "
-            f"${PROTOCOL_MIN_DAILY_PAYOUT_USD:.2f} payout floor"
-        )
+    if daily_pool <= 0.0:
+        return None, f"daily_pool: non-positive campaign rate (${daily_pool:.2f}/day)"
 
     state_reason = _market_state_rejection(raw_market)
     if state_reason is not None:

@@ -107,11 +107,16 @@ class LifecycleMixin:
                 )
                 return
             age = self.quote_book_age_seconds(ts)
-            if age is None or age > self.min_reprice_interval_s:
+            max_age = (
+                float(self.book_max_age_s())
+                if hasattr(self, "book_max_age_s")
+                else float(self.min_reprice_interval_s)
+            )
+            if age is None or age > max_age:
                 logger.warning(
                     f"Quoting skipped for {self.condition_id[:12]}: book snapshot "
-                    f"{'missing' if age is None else f'{age:.2f}s old'} exceeds the "
-                    f"measured reprice interval ({self.min_reprice_interval_s:.2f}s)"
+                    f"{'missing' if age is None else f'{age:.2f}s old'} exceeds "
+                    f"book max age ({max_age:.2f}s)"
                 )
                 return
             super().evaluate_quotes(ts)
@@ -125,11 +130,14 @@ class LifecycleMixin:
         """
         self.trading_enabled = False
         self.halt_reason = str(reason)
-        logger.critical(f"Trading halted: {reason}")
-        if cancel:
-            self.cancel_all_quotes()
+        if not cancel:
+            # Routine lifecycle drain (cooldown, crowding rotation, budget rebalance);
+            # reserve CRITICAL for permanent risk-breaker or reconnect halts.
+            logger.info(f"Trading disabled for drain: {reason}")
+            logger.debug("Resting orders remain live during graceful drain (cancel=False)")
         else:
-            logger.warning("Resting orders remain live after halt (cancel=False)")
+            logger.warning(f"Trading halted: {reason}")
+            self.cancel_all_quotes()
 
     def resume_trading(self) -> bool:
         """Clear an engine halt; refuse while a risk breaker or kill switch is active."""

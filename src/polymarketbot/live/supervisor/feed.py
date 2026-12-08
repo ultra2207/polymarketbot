@@ -206,16 +206,25 @@ async def check_liveness(ctx: RunContext, now: float) -> bool:
             if callable(refresh_liveness):
                 refresh_liveness(now)
         if (now - ctx.last_quote_eval) >= 5.0:
-            evaluated = False
-            for eng in active_engines:
-                if not eng.trading_enabled:
-                    continue
-                evaluated = True
-                try:
-                    await asyncio.to_thread(eng.evaluate_quotes, now)
-                except Exception as exc:  # noqa: BLE001 - one failed tick must not stop the loop
-                    log.error(f"Periodic quote evaluation failed: {exc}")
-            if evaluated:
+            to_eval = [eng for eng in active_engines if eng.trading_enabled]
+            if to_eval:
+                if len(to_eval) == 1:
+                    eng = to_eval[0]
+                    try:
+                        await asyncio.to_thread(eng.evaluate_quotes, now)
+                    except Exception as exc:  # noqa: BLE001 - one failed tick must not stop the loop
+                        log.error(f"Periodic quote evaluation failed: {exc}")
+                else:
+                    sem = asyncio.Semaphore(16)
+
+                    async def _eval_one(eng: Any) -> None:
+                        async with sem:
+                            try:
+                                await asyncio.to_thread(eng.evaluate_quotes, now)
+                            except Exception as exc:  # noqa: BLE001 - one failed tick must not stop the loop
+                                log.error(f"Periodic quote evaluation failed: {exc}")
+
+                    await asyncio.gather(*[_eval_one(eng) for eng in to_eval])
                 ctx.last_quote_eval = now
     if feed_stale and any(e.trading_enabled for e in active_engines) and not ctx.feed_halt_active:
         for eng in active_engines:

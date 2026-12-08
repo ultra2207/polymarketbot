@@ -10,9 +10,16 @@ from typing import TYPE_CHECKING, Any
 
 import requests
 
+from polymarketbot import profiling as _profiling
 from polymarketbot.live.base import reload_fit_artifacts
 from polymarketbot.live.runner_ui import render_dashboard, write_final_summary
 from polymarketbot.live.supervisor import feed, lifecycle, refit, switch
+from polymarketbot.live.supervisor.kkt_cache import (
+    DEFAULT_KKT_CACHE_REFRESH_INTERVAL_S,
+    DEFAULT_WAITLIST_CATALYST_LIMIT,
+    build_prioritized_catalyst_targets,
+    create_pooled_http_session,
+)
 from polymarketbot.live.supervisor.portfolio import sync_engine_capital_limits
 from polymarketbot.live.supervisor.sizing import (
     fit_pair_to_budget,
@@ -48,7 +55,7 @@ EXIT_ORDERS_UNCONFIRMED = 3
 
 def init_state(ctx: RunContext) -> None:
     """Reset the per-run session and every timer/latch before the first tick."""
-    ctx.l2_session = requests.Session()
+    ctx.l2_session = create_pooled_http_session(64)
     ctx.start_time = time.time()
     ctx.last_orders_sync = 0.0
     ctx.last_balance_sync = 0.0
@@ -60,6 +67,8 @@ def init_state(ctx: RunContext) -> None:
     # one full interval before its first pass so startup selection is not redone.
     ctx.last_market_switch_scan = ctx.start_time
     ctx.rescan_task = None
+    ctx.kkt_cache_task = None
+    ctx.last_kkt_cache_refresh = ctx.start_time
     ctx.rescan_plan_budget_usd = None
     ctx.budget_rebalance_needed = False
     ctx.last_render = 0.0
@@ -81,15 +90,27 @@ def init_state(ctx: RunContext) -> None:
 
 
 async def sync_orders(ctx: RunContext, now: float) -> None:
-    """Sync orders and fills from the venue, keeping the last confirmed state."""
+    """Sync orders and fills from the venue concurrently across slots."""
     # -- Orders & fills (every 5 s) ------------------------------------
     if now - ctx.last_orders_sync >= ORDERS_SYNC_INTERVAL:
         engines = [s.engine for s in ctx.slots] if getattr(ctx, "slots", None) else [ctx.engine]
-        for eng in engines:
-            try:
-                await asyncio.to_thread(eng.sync_live_orders_and_fills, timestamp=now)
-            except Exception as exc:  # noqa: BLE001 - keep the last confirmed state and keep looping
-                log.error(f"Order/fill sync failed; keeping the last confirmed state: {exc}")
+        if len(engines) <= 1:
+            for eng in engines:
+                try:
+                    await asyncio.to_thread(eng.sync_live_orders_and_fills, timestamp=now)
+                except Exception as exc:  # noqa: BLE001 - keep the last confirmed state and keep looping
+                    log.error(f"Order/fill sync failed; keeping the last confirmed state: {exc}")
+        else:
+            sem = asyncio.Semaphore(16)
+
+            async def _sync_one(eng: Any) -> None:
+                async with sem:
+                    try:
+                        await asyncio.to_thread(eng.sync_live_orders_and_fills, timestamp=now)
+                    except Exception as exc:  # noqa: BLE001 - keep the last confirmed state and keep looping
+                        log.error(f"Order/fill sync failed; keeping the last confirmed state: {exc}")
+
+            await asyncio.gather(*[_sync_one(eng) for eng in engines])
         ctx.last_orders_sync = now
 
 
@@ -206,34 +227,39 @@ async def sync_balances(ctx: RunContext, now: float) -> None:
 
 
 async def refresh_rewards(ctx: RunContext, now: float) -> None:
-    """Refresh the competing score and book the reward epoch."""
+    """Refresh competing scores and book reward epochs concurrently across active slots."""
     # -- Rewards + competing score ---------------------------------------
     if now - ctx.last_reward_refresh >= ctx.args.reward_refresh_interval:
         slots = getattr(ctx, "slots", None)
         if slots and len(slots) > 1:
-            for slot in list(slots):
+            sem = asyncio.Semaphore(16)
+
+            async def _refresh_one(slot: Any) -> None:
                 if slot.draining or slot.market_halt_done:
-                    continue
-                if not ctx.competing_override:
-                    refreshed = await asyncio.to_thread(
-                        _compute_competing_score,
-                        ctx.l2_session,
-                        slot.market["token_yes"],
-                        float(slot.market["max_spread"]),
-                        slot.market.get("token_no"),
-                    )
-                    if refreshed is not None:
-                        slot.comp_score = refreshed
-                        if hasattr(slot.engine, "competing_score_override"):
-                            slot.engine.competing_score_override = refreshed
-                try:
-                    await asyncio.to_thread(
-                        slot.engine.process_reward_epoch,
-                        timestamp=now,
-                        competing_score=float(slot.comp_score or 0.0),
-                    )
-                except Exception as exc:  # noqa: BLE001 - one failed epoch must not stop supervision
-                    log.error(f"Reward epoch processing failed for {slot.condition_id[:12]}: {exc}")
+                    return
+                async with sem:
+                    if not ctx.competing_override:
+                        refreshed = await asyncio.to_thread(
+                            _compute_competing_score,
+                            ctx.l2_session,
+                            slot.market["token_yes"],
+                            float(slot.market["max_spread"]),
+                            slot.market.get("token_no"),
+                        )
+                        if refreshed is not None:
+                            slot.comp_score = refreshed
+                            if hasattr(slot.engine, "competing_score_override"):
+                                slot.engine.competing_score_override = refreshed
+                    try:
+                        await asyncio.to_thread(
+                            slot.engine.process_reward_epoch,
+                            timestamp=now,
+                            competing_score=float(slot.comp_score or 0.0),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - one failed epoch must not stop supervision
+                        log.error(f"Reward epoch processing failed for {slot.condition_id[:12]}: {exc}")
+
+            await asyncio.gather(*[_refresh_one(slot) for slot in list(slots)])
         else:
             if not ctx.competing_override:
                 refreshed = await asyncio.to_thread(
@@ -296,6 +322,40 @@ def _compute_live_reward_projection(
         rate_per_sec * 86_400.0,
         float(rew_mkt) + rate_per_sec * secs_to_reset,
         float(rew_day) + rate_per_sec * secs_to_reset,
+    )
+
+
+def _wallet_accrual_until_reset(
+    *,
+    rew_day: float,
+    rew_settled: float,
+    market: dict[str, Any],
+    start_time: float,
+    now_ts: float | None = None,
+) -> tuple[float, float, float] | None:
+    """Return ``(accrued_total_now, est_day_until_reset, day_pace_per_day)`` from monotonic wallet accrual."""
+    from datetime import UTC, datetime, timedelta
+    from datetime import time as dt_time
+
+    t_now = float(now_ts if now_ts is not None else time.time())
+    if market.get("_rew_day_baseline_usd") is None:
+        market["_rew_day_baseline_usd"] = float(rew_day)
+    if market.get("_rew_day_start_ts") is None:
+        market["_rew_day_start_ts"] = float(start_time)
+
+    delta_day = max(0.0, float(rew_day) - float(market["_rew_day_baseline_usd"]))
+    elapsed = max(1.0, t_now - float(market["_rew_day_start_ts"]))
+    accrued_total_now = float(rew_settled) + float(rew_day)
+    if delta_day <= 0.0 or elapsed < 1.0:
+        return None
+    rate_per_sec = delta_day / elapsed
+    utc_now = datetime.fromtimestamp(t_now, UTC)
+    next_reset = datetime.combine(utc_now.date() + timedelta(days=1), dt_time(0, 0), tzinfo=UTC)
+    secs_to_reset = max(0.0, (next_reset - utc_now).total_seconds())
+    return (
+        accrued_total_now,
+        float(rew_day) + rate_per_sec * secs_to_reset,
+        rate_per_sec * 86_400.0,
     )
 
 
@@ -454,34 +514,54 @@ def _build_rich_status(
     body.append(f"| Owned Shares Y={pos_y:.1f} N={pos_n:.1f} ", style="yellow")
     body.append(f"| OpenOrders={q_count} ", style="magenta")
     if rew_day > 0.0 or not is_dry:
-        body.append(f"| LR Mkt ${rew_mkt:.4f} Day ${rew_day:.4f} ", style="bold cyan")
+        rew_settled = float(telemetry.get("actual_rewards_usd") or 0.0)
+        settled_tag = f" (Tot ${rew_day + rew_settled:.4f})" if rew_settled > 0.0 else ""
+        body.append(f"| LR Mkt ${rew_mkt:.4f} Day ${rew_day:.4f}{settled_tag} ", style="bold cyan")
         session_trading_net = float(telemetry.get("total_pnl") or 0.0)
         if is_dry:
             session_trading_net -= float(telemetry.get("total_rewards") or 0.0)
         exp_daily_net = telemetry.get("expected_payout_usd")
         if exp_daily_net is None:
             exp_daily_net = market.get("expected_payout_usd")
-        proj = _compute_net_daily_projection(
-            rew_mkt=rew_mkt,
-            rew_day=rew_day,
-            market=market,
-            start_time=start_time,
-            day_summary=market.get("_day_summary"),
-            session_trading_net_usd=session_trading_net,
-            measured_daily_yield_usd=float(telemetry.get("daily_yield_usd") or 0.0),
-            expected_daily_net_usd=exp_daily_net,
-            has_open_orders=(q_count > 0),
-            now_ts=now_ts,
+        wallet_proj = (
+            _wallet_accrual_until_reset(
+                rew_day=rew_day,
+                rew_settled=rew_settled,
+                market=market,
+                start_time=start_time,
+                now_ts=now_ts,
+            )
+            if is_multi
+            else None
         )
-        if proj is not None:
-            pace_day, est_mkt, est_net_day, src = proj
-            tag = "est" if src == "est" else "obs"
+        if wallet_proj is not None:
+            _acc_now, est_reset, day_pace = wallet_proj
             body.append(
-                f"| Pace ${pace_day:.2f}/d ({tag}) | @05:30 LR ${est_mkt:.2f} Net ${est_net_day:.2f} ",
-                style="green" if src == "obs" else "cyan",
+                f"| Pace ${day_pace:.2f}/d (obs) | @05:30 Reset ${est_reset:.2f} ",
+                style="green",
             )
         else:
-            body.append("| Pace waiting (reset 05:30 IST) ", style="dim cyan")
+            proj = _compute_net_daily_projection(
+                rew_mkt=rew_mkt,
+                rew_day=rew_day,
+                market=market,
+                start_time=start_time,
+                day_summary=market.get("_day_summary"),
+                session_trading_net_usd=session_trading_net,
+                measured_daily_yield_usd=float(telemetry.get("daily_yield_usd") or 0.0),
+                expected_daily_net_usd=exp_daily_net,
+                has_open_orders=(q_count > 0),
+                now_ts=now_ts,
+            )
+            if proj is not None:
+                pace_day, est_mkt, est_net_day, src = proj
+                tag = "est" if src == "est" else "obs"
+                body.append(
+                    f"| Pace ${pace_day:.2f}/d ({tag}) | @05:30 LR ${est_mkt:.2f} Net ${est_net_day:.2f} ",
+                    style="green" if src == "obs" else "cyan",
+                )
+            else:
+                body.append("| Pace waiting (reset 05:30 IST) ", style="dim cyan")
     else:
         body.append(f"| SimRew ${rew_sim:.4f} ", style="bold cyan")
     body.append(f"| {pathway}", style="bold white")
@@ -553,12 +633,26 @@ async def render_tick(ctx: RunContext, now: float) -> None:
             q_count = len(telemetry.get("active_quotes") or {})
             deskew = telemetry.get("deskew") or {}
             rew_mkt = float(telemetry.get("actual_market_reward_usd") or 0.0)
+            rew_settled = float(telemetry.get("actual_rewards_usd") or 0.0)
             rew_day = float(
                 telemetry.get("actual_daily_rewards_usd")
                 or telemetry.get("actual_rewards_usd")
                 or telemetry.get("modelled_rewards")
                 or 0.0
             )
+            wallet_proj = _wallet_accrual_until_reset(
+                rew_day=rew_day,
+                rew_settled=rew_settled,
+                market=ctx.market,
+                start_time=ctx.start_time,
+                now_ts=now,
+            )
+            reset_str = (
+                f" Reset@05:30=${wallet_proj[1]:.2f} (${wallet_proj[2]:.2f}/d)"
+                if wallet_proj is not None
+                else ""
+            )
+            settled_str = f" Settled=${rew_settled:.2f}" if rew_settled > 0.0 else ""
             mkts = telemetry.get("markets") or []
             mkt = (
                 f"{len(mkts)} Markets"
@@ -571,7 +665,7 @@ async def render_tick(ctx: RunContext, now: float) -> None:
                 f"Lock=${float(telemetry.get('locked_cash', 0.0)):.2f}) | "
                 f"Pos Y={float(telemetry.get('shares_yes', 0.0)):.1f} "
                 f"N={float(telemetry.get('shares_no', 0.0)):.1f} | "
-                f"Quotes={q_count} | LR Mkt=${rew_mkt:.4f} Day=${rew_day:.4f} | "
+                f"Quotes={q_count} | LR Accrued=${rew_day:.4f} (Mkt=${rew_mkt:.4f}){settled_str}{reset_str} | "
                 f"{deskew.get('pathway', 'HOLD_STABLE')}"
             )
             if line != getattr(ctx, "_last_status_line", None):
@@ -611,6 +705,26 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
         ctx.rescan_task = asyncio.create_task(switch.rewards_rescan(ctx, now, feed_stale))
 
 
+async def _supervise_kkt_cache(ctx: RunContext, now: float) -> None:
+    """Control plane: continuously refresh full-universe KKT cache + Top-N Bonsai queue off-loop."""
+    is_portfolio = getattr(ctx, "portfolio", None) is not None and bool(getattr(ctx, "slots", None))
+    if not is_portfolio:
+        return
+    task = getattr(ctx, "kkt_cache_task", None)
+    if task is not None:
+        if not task.done():
+            return
+        ctx.kkt_cache_task = None
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                log.warning(f"[KKT CACHE] Background cache refresh failed: {exc}")
+    last_refresh = float(getattr(ctx, "last_kkt_cache_refresh", 0.0) or 0.0)
+    if (now - last_refresh) >= DEFAULT_KKT_CACHE_REFRESH_INTERVAL_S and ctx.running:
+        ctx.last_kkt_cache_refresh = now
+        ctx.kkt_cache_task = asyncio.create_task(switch.refresh_kkt_cache_once(ctx, now))
+
+
 async def run_loop(ctx: RunContext) -> int:
     """Start the feed and supervise the run until it stops, then shut down for good."""
     if not getattr(ctx.args, "verbose_ui", False):
@@ -648,6 +762,8 @@ async def run_loop(ctx: RunContext) -> int:
         )
     try:
         mode = "dry_run" if (ctx.args.dry_run or not ctx.args.live) else "live"
+        _sess_phase = _profiling.phase("run_loop_setup/record_market_sessions")
+        _sess_phase.__enter__()
         if getattr(ctx, "slots", None):
             for slot in ctx.slots:
                 if hasattr(slot.engine, "record_reward_market_session_start"):
@@ -692,6 +808,7 @@ async def run_loop(ctx: RunContext) -> int:
             )
             with suppress(AttributeError):
                 ctx.engine._active_reward_session_id = ctx._market_session_id
+        _sess_phase.__exit__(None, None, None)
         if getattr(ctx, "catalyst_coordinator", None) is None and not getattr(
             ctx.args, "no_catalyst", False
         ):
@@ -734,33 +851,35 @@ async def run_loop(ctx: RunContext) -> int:
                     on_complete=_on_catalyst_done,
                 )
                 ctx.catalyst_coordinator = coord
-                initial_pairs: list[tuple[str, str]] = [
-                    (
-                        str(s.market.get("condition_id") or ""),
-                        str(s.market.get("question") or ""),
+                slots_now = list(getattr(ctx, "slots", None) or [])
+                kkt_cache = getattr(ctx, "kkt_cache", None)
+                waitlist = (
+                    kkt_cache.get_waitlist_candidates(
+                        active_conditions={s.condition_id for s in slots_now},
+                        now=time.time(),
                     )
-                    for s in (getattr(ctx, "slots", None) or [])
-                ]
-                seen_cat = {cid for cid, _ in initial_pairs if cid}
-                for cand in getattr(ctx, "_prefetched_scan_candidates", None) or []:
-                    cid = str(cand.get("condition_id") or "")
-                    q = str(cand.get("question") or "")
-                    if cid and q and cid not in seen_cat:
-                        seen_cat.add(cid)
-                        initial_pairs.append((cid, q))
-                if not initial_pairs and getattr(ctx, "market", None):
-                    initial_pairs = [
+                    if kkt_cache is not None
+                    else list(getattr(ctx, "_prefetched_scan_candidates", None) or [])
+                )
+                prioritized_targets = build_prioritized_catalyst_targets(
+                    slots_now, waitlist, waitlist_limit=DEFAULT_WAITLIST_CATALYST_LIMIT
+                )
+                if not prioritized_targets and getattr(ctx, "market", None):
+                    prioritized_targets = [
                         (
                             str(ctx.market.get("condition_id") or ""),
                             str(ctx.market.get("question") or ""),
+                            10_000.0,
                         )
                     ]
-                coord.enqueue(initial_pairs)
+                if prioritized_targets:
+                    coord.enqueue(prioritized_targets, replace_pending=True)
 
         with live_ctx as live:
             ctx._rich_live = live
             try:
-                await feed.start_and_enable(ctx)
+                with _profiling.phase("run_loop_setup/start_feed_and_enable"):
+                    await feed.start_and_enable(ctx)
                 refit_started = False
                 while ctx.running:
                     now = time.time()
@@ -776,19 +895,30 @@ async def run_loop(ctx: RunContext) -> int:
                         log.info(f"Target duration of {ctx.args.duration:.1f}s reached.")
                         break
 
-                    feed_stale = await feed.check_liveness(ctx, now)
-                    await feed.await_ws_ready(ctx)
+                    _ph = _profiling.phase
+                    with _ph("tick/check_liveness", log_each=False):
+                        feed_stale = await feed.check_liveness(ctx, now)
+                    with _ph("tick/await_ws_ready", log_each=False):
+                        await feed.await_ws_ready(ctx)
                     if not refit_started and not ctx.awaiting_ws_ready:
                         # Start bounded refit after WS ready & first quote pass so
                         # subprocess import does not slow down initial order placement.
                         refit.start(ctx)
                         refit_started = True
-                    await sync_orders(ctx, now)
-                    await sync_balances(ctx, now)
-                    await refresh_rewards(ctx, now)
-                    await _supervise_rewards_rescan(ctx, now, feed_stale)
-                    await lifecycle.market_lifecycle(ctx, now)
-                    await render_tick(ctx, now)
+                    with _ph("tick/sync_orders", log_each=False):
+                        await sync_orders(ctx, now)
+                    with _ph("tick/sync_balances", log_each=False):
+                        await sync_balances(ctx, now)
+                    with _ph("tick/refresh_rewards", log_each=False):
+                        await refresh_rewards(ctx, now)
+                    with _ph("tick/kkt_cache", log_each=False):
+                        await _supervise_kkt_cache(ctx, now)
+                    with _ph("tick/rewards_rescan", log_each=False):
+                        await _supervise_rewards_rescan(ctx, now, feed_stale)
+                    with _ph("tick/market_lifecycle", log_each=False):
+                        await lifecycle.market_lifecycle(ctx, now)
+                    with _ph("tick/render", log_each=False):
+                        await render_tick(ctx, now)
 
                     await asyncio.sleep(LOOP_SLEEP_SECONDS)
             finally:
@@ -804,6 +934,13 @@ async def run_loop(ctx: RunContext) -> int:
             with suppress(asyncio.CancelledError, Exception):
                 await rescan_task
             ctx.rescan_task = None
+        kkt_cache_task = getattr(ctx, "kkt_cache_task", None)
+        if kkt_cache_task is not None:
+            if not kkt_cache_task.done():
+                kkt_cache_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await kkt_cache_task
+            ctx.kkt_cache_task = None
         await refit.shutdown(ctx)
         bonsai_start_task = getattr(ctx, "_bonsai_start_task", None)
         if bonsai_start_task is not None and not bonsai_start_task.done():

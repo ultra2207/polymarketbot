@@ -211,6 +211,7 @@ class ContinuousOptimizationGovernor:
         solution = self.allocator.optimize_allocation_milp(
             candidates=scanned_universe,
             bankroll_usd=live_bankroll_usd,
+            floor_target=0.0,
         )
 
         target_map = {a.condition_id: a for a in solution.allocations}

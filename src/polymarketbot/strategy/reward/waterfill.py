@@ -33,7 +33,7 @@ def solve_water_filling(
     usable_capital: float,
     cash_reserve: float,
     *,
-    floor_target: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
+    floor_target: float = 0.0,
 ) -> PortfolioAllocationResult:
     """Exact KKT water-filling for the separable concave allocation.
 

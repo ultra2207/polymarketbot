@@ -28,7 +28,9 @@ class _RestMixin:
     # -------------------------------------------------------------------------
     def _ensure_session(self) -> requests.Session:
         if self._sync_session is None:
-            self._sync_session = requests.Session()
+            from polymarketbot.net import configure_http_pool
+
+            self._sync_session = configure_http_pool(requests.Session(), pool_size=64)
             self._sync_session.headers.update({
                 "User-Agent": self.user_agent,
                 "Accept": "application/json",

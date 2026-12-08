@@ -47,8 +47,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import time
 from typing import Any
 
+from polymarketbot import profiling as _profiling
 from polymarketbot.gamma import GammaClient
 from polymarketbot.live.engine import RealMoneyTradingEngine
 from polymarketbot.live.runner_cli import parse_args, require_live_confirmation
@@ -243,40 +245,72 @@ async def run_live_runner_async(args: argparse.Namespace) -> int:
 
     ctx = RunContext(args=args, deps=_phase_deps(), dry_run=dry_run)
 
-    abort = await _startup.prepare_venue(ctx)
-    if abort is not None:
-        return abort
-    abort = await _startup.resolve_wallet(ctx)
-    if abort is not None:
-        return abort
-    abort = _sizing.apply_sizing_cap(ctx)
-    if abort is not None:
-        return abort
-    _feed_phases.create_feed(ctx)
-    multi_built = await _startup.resolve_and_build_portfolio(ctx)
-    if not multi_built:
-        abort = await _startup.resolve_market(ctx)
+    if bool(getattr(args, "profile", False)):
+        _profiling.enable_profiling(
+            interval_s=float(getattr(args, "profile_interval_ms", 10.0)) / 1000.0,
+            flush_every_s=float(getattr(args, "profile_flush_s", 60.0)),
+        )
+    try:
+        return await _run_phases(ctx)
+    finally:
+        _profiling.stop_profiling()
+
+
+async def _run_phases(ctx: RunContext) -> int:
+    """Startup phases in order, each timed when ``--profile`` is on."""
+    phase = _profiling.phase
+    startup_t0 = time.perf_counter()
+    with phase("startup"):
+        with phase("prepare_venue"):
+            abort = await _startup.prepare_venue(ctx)
         if abort is not None:
             return abort
-        abort = _sizing.apply_quote_sizing(ctx)
+        with phase("resolve_wallet"):
+            abort = await _startup.resolve_wallet(ctx)
         if abort is not None:
             return abort
-        _startup.build_engine(ctx)
-    abort = await _startup.run_startup_check(ctx)
-    if abort is not None:
-        return abort
-    await _startup.start_recorder(ctx)
-    await _startup.resolve_order_version(ctx)
-    _startup.write_run_banner(ctx)
-    _feed_phases.wire_feed(ctx)
-    await _feed_phases.seed_books(ctx)
-    abort = await _feed_phases.finalize_equity_baseline(ctx)
-    if abort is not None:
-        return abort
-    _loop.init_state(ctx)
-    _switch.init_switcher(ctx)
-    _feed_phases.install_signal_handlers(ctx)
-    return await _loop.run_loop(ctx)
+        with phase("apply_sizing_cap"):
+            abort = _sizing.apply_sizing_cap(ctx)
+        if abort is not None:
+            return abort
+        with phase("create_feed"):
+            _feed_phases.create_feed(ctx)
+        with phase("resolve_and_build_portfolio"):
+            multi_built = await _startup.resolve_and_build_portfolio(ctx)
+        if not multi_built:
+            with phase("single_market_resolve"):
+                abort = await _startup.resolve_market(ctx)
+                if abort is not None:
+                    return abort
+                abort = _sizing.apply_quote_sizing(ctx)
+                if abort is not None:
+                    return abort
+                _startup.build_engine(ctx)
+        with phase("run_startup_check"):
+            abort = await _startup.run_startup_check(ctx)
+        if abort is not None:
+            return abort
+        with phase("start_recorder"):
+            await _startup.start_recorder(ctx)
+        with phase("resolve_order_version"):
+            await _startup.resolve_order_version(ctx)
+        _startup.write_run_banner(ctx)
+        with phase("wire_feed"):
+            _feed_phases.wire_feed(ctx)
+        with phase("seed_books"):
+            await _feed_phases.seed_books(ctx)
+        with phase("finalize_equity_baseline"):
+            abort = await _feed_phases.finalize_equity_baseline(ctx)
+        if abort is not None:
+            return abort
+        with phase("init_state"):
+            _loop.init_state(ctx)
+        with phase("init_switcher"):
+            _switch.init_switcher(ctx)
+        _feed_phases.install_signal_handlers(ctx)
+    log.info(f"[STARTUP] Phases complete in {time.perf_counter() - startup_t0:.1f}s; entering run loop.")
+    with phase("run_loop"):
+        return await _loop.run_loop(ctx)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -256,6 +256,10 @@ def _apply_gamma_metadata(
         value = row.get(source_key)
         if value is not None and raw_market.get(target_key) is None:
             raw_market[target_key] = value
+    norm_fn = getattr(gamma, "normalize_market_meta", None) or GammaClient.normalize_market_meta
+    settlement_meta = norm_fn(row, cid)
+    if settlement_meta is not None:
+        raw_market["_settlement_meta"] = settlement_meta
 
     try:
         schedule_for_market(raw_market)
@@ -932,6 +936,7 @@ def resolve_market_details(
         "range_24h_cents": selected_range_24h,
         "live_spread_policy": selected_spread_policy,
         "expected_payout_usd": selected_expected_payout,
+        "settlement_meta": raw_market.pop("_settlement_meta", None),
         "raw_market": validated_payload,
     }
 
@@ -943,6 +948,8 @@ def resolve_candidate_market_details(
     condition_id: str,
     allocation_usd: float,
     candidate: Any = None,
+    *,
+    gamma: Any | None = None,
 ) -> dict[str, Any]:
     """Invoke ``resolve_fn`` with already-scanned candidate payload/tokens when supported.
 
@@ -984,14 +991,16 @@ def resolve_candidate_market_details(
             daily_reward = _coerce_float(getattr(candidate, "rate_per_day", None))
 
     kwargs: dict[str, Any] = {}
-    if prefetched_market is not None:
+    if prefetched_market is not None or gamma is not None:
         try:
             sig = inspect.signature(resolve_fn)
             accepts_var_kw = any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
-            if accepts_var_kw or "prefetched_market" in sig.parameters:
+            if prefetched_market is not None and (accepts_var_kw or "prefetched_market" in sig.parameters):
                 kwargs["prefetched_market"] = prefetched_market
+            if gamma is not None and "gamma" in sig.parameters:
+                kwargs["gamma"] = gamma
         except (TypeError, ValueError):
             pass
 

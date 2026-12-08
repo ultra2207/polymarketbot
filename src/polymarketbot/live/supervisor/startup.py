@@ -30,6 +30,18 @@ log = get_logger("real_money_trader")
 
 async def prepare_venue(ctx: RunContext) -> int | None:
     """Build the clients and enforce the settlement gate before any money moves."""
+    if bool(getattr(ctx.args, "fresh", False)):
+        from polymarketbot.live.store import reset_run_journal
+
+        removed = reset_run_journal(
+            getattr(ctx.args, "db_path", ""),
+            getattr(ctx.args, "ledger_path", None),
+        )
+        if removed:
+            log.info(
+                f"[FRESH] Cleared {removed} previous-run row(s) from {ctx.args.db_path} "
+                "(preserved cached LLM catalyst analyses)."
+            )
     if getattr(ctx.args, "paper", False):
         from polymarketbot.live.paper_venue import (
             PaperClobClient,
@@ -204,8 +216,7 @@ async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
         venue_free_cash=float(ctx.total_wallet),
         dry_run=ctx.dry_run,
     )
-    slots: list[MarketSlot] = []
-    for item in planned:
+    def _build_one(item: dict[str, Any]) -> MarketSlot:
         eng = build_engine_for_market(
             ctx,
             market=item["market"],
@@ -214,7 +225,7 @@ async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
             spread_off=float(item["spread_off"]),
             comp_score=item["comp_score"],
         )
-        slot = MarketSlot(
+        return MarketSlot(
             market=item["market"],
             engine=eng,
             allocated_capital_usd=float(item["allocated_capital_usd"]),
@@ -223,6 +234,23 @@ async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
             spread_policy=item["spread_policy"],
             comp_score=item["comp_score"],
         )
+
+    if len(planned) <= 2:
+        built_slots = [_build_one(item) for item in planned]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _build_all() -> list[MarketSlot]:
+            with ThreadPoolExecutor(
+                max_workers=min(8, len(planned)),
+                thread_name_prefix="build-engine",
+            ) as pool:
+                return list(pool.map(_build_one, planned))
+
+        built_slots = await asyncio.to_thread(_build_all)
+
+    slots: list[MarketSlot] = []
+    for slot in built_slots:
         coord.attach_slot(slot)
         slots.append(slot)
 
@@ -355,16 +383,26 @@ async def run_startup_check(ctx: RunContext) -> int | None:
         return 1
 
     # -- Startup reconciliation (venue truth) -------------------------------
-    for eng in engines:
-        try:
-            await asyncio.to_thread(eng.reconcile_startup)
-        except Exception as exc:  # noqa: BLE001 - any reconciliation failure must refuse live
-            if ctx.dry_run:
-                log.warning(f"Startup reconciliation failed in dry-run ({exc}); continuing to inspect.")
-            else:
-                log.critical(f"Startup reconciliation failed; refusing to trade live: {exc}")
-                await _abort_all()
-                return 1
+    reconcile_sem = asyncio.Semaphore(16)
+
+    async def _reconcile_one(eng: Any) -> Exception | None:
+        async with reconcile_sem:
+            try:
+                await asyncio.to_thread(eng.reconcile_startup)
+                return None
+            except Exception as exc:  # noqa: BLE001 - caller checks abort policy
+                return exc
+
+    reconcile_errs = await asyncio.gather(*[_reconcile_one(eng) for eng in engines])
+    for exc in reconcile_errs:
+        if exc is None:
+            continue
+        if ctx.dry_run:
+            log.warning(f"Startup reconciliation failed in dry-run ({exc}); continuing to inspect.")
+        else:
+            log.critical(f"Startup reconciliation failed; refusing to trade live: {exc}")
+            await _abort_all()
+            return 1
 
     if getattr(ctx, "portfolio", None) is not None and engines:
         ctx.portfolio.venue_free_cash = float(getattr(engines[0], "cash", ctx.total_wallet) or 0.0)

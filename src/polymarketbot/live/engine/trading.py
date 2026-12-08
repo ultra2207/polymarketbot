@@ -28,6 +28,7 @@ from polymarketbot.risk.manager import RiskManager
 from polymarketbot.risk.models import RiskConfig
 from polymarketbot.strategy.onchain.ctf import MergeExecutionResult, PolygonCtfClient
 from polymarketbot.strategy.onchain.pending import PendingSettlementStore
+from polymarketbot.strategy.onchain.settlement import SettlementRoute, classify_merge_route
 from polymarketbot.strategy.reward.allocator import ContinuousOptimizationGovernor
 from polymarketbot.strategy.reward.deskew import DynamicDeSkewOptimizer
 from polymarketbot.strategy.reward.queue import CapitalMigrationEngine
@@ -92,6 +93,7 @@ class RealMoneyTradingEngine(
         merge_cooldown_seconds: float = 60.0,
         event_id: str | None = None,
         router: Any | None = None,
+        settlement_meta: dict[str, Any] | None = None,
         *,
         fee_schedule: FeeSchedule,
     ) -> None:
@@ -337,6 +339,11 @@ class RealMoneyTradingEngine(
             mid_getter=self._fresh_mid,
             lock=self._lock,
         )
+
+        if settlement_meta is not None:
+            route = classify_merge_route(settlement_meta)
+            if route is not SettlementRoute.UNSUPPORTED:
+                self._settlement_route_cache = (route, settlement_meta)
 
         # Auto sync initial balances for live mode or configured credentials
         if not self.dry_run or (self.clob_client.credentials and self.clob_client.credentials.is_configured):

@@ -316,8 +316,7 @@ def _source_slug(frame: Any) -> tuple[str, str]:
 
     The slug is a dotted module path relative to the repository root, so
     ``src/polymarketbot/paper/engine.py`` becomes
-    ``polymarketbot.paper.engine`` and ``src/polymarketbot/paper/main.py``
-    becomes ``polymarketbot.paper.main``.
+    ``src/polymarketbot/paper/main.py`` becomes ``polymarketbot.paper.main``.
     """
     raw = frame.f_code.co_filename
     if raw.startswith("<"):

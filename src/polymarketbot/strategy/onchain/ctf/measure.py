@@ -18,6 +18,75 @@ DEFAULT_POLYGON_GAS_TAPE = Path(__file__).resolve().parents[5] / "data" / "tape"
 _BLOCK_INTERVAL_CACHE: dict[str, tuple[float, float | None]] = {}
 
 
+def _measure_block_interval_from_rpc(sample_blocks: int = 6) -> float | None:
+    """Measure consecutive Polygon PoS header deltas over public/configured JSON-RPC."""
+    import requests
+
+    from polymarketbot.net import configure_http_pool
+
+    from .gas import _rpc_urls
+
+    urls = _rpc_urls(None)
+    session = configure_http_pool(requests.Session(), pool_size=16)
+    try:
+        for url in urls:
+            try:
+                head_resp = session.post(
+                    url,
+                    json={"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []},
+                    timeout=2.0,
+                )
+                head_resp.raise_for_status()
+                head_hex = (head_resp.json() or {}).get("result")
+                if not isinstance(head_hex, str) or not head_hex.startswith("0x"):
+                    continue
+                head_num = int(head_hex, 16)
+                if head_num <= sample_blocks:
+                    continue
+                batch = [
+                    {
+                        "jsonrpc": "2.0",
+                        "id": idx,
+                        "method": "eth_getBlockByNumber",
+                        "params": [hex(head_num - sample_blocks + 1 + idx), False],
+                    }
+                    for idx in range(sample_blocks)
+                ]
+                blk_resp = session.post(url, json=batch, timeout=3.0)
+                blk_resp.raise_for_status()
+                payload = blk_resp.json()
+                if not isinstance(payload, list):
+                    continue
+                headers = sorted(
+                    (
+                        int(str(item["result"]["number"]), 16),
+                        int(str(item["result"]["timestamp"]), 16),
+                    )
+                    for item in payload
+                    if isinstance(item, dict)
+                    and isinstance(item.get("result"), dict)
+                    and "number" in item["result"]
+                    and "timestamp" in item["result"]
+                )
+                deltas = [
+                    float(t1 - t0)
+                    for (b0, t0), (b1, t1) in itertools.pairwise(headers)
+                    if b1 == b0 + 1 and 0 < (t1 - t0) <= 60
+                ]
+                if len(deltas) >= 2:
+                    value = statistics.fmean(deltas)
+                    logger.info(
+                        f"Measured Polygon block interval {value:.3f}s from "
+                        f"{len(deltas)} consecutive RPC headers ({url})"
+                    )
+                    return value
+            except Exception as exc:  # noqa: BLE001 - try next endpoint before returning None
+                logger.debug(f"Polygon RPC block-interval probe skipped on {url}: {exc}")
+    finally:
+        session.close()
+    return None
+
+
 def load_measured_block_interval_s(
     tape_dir: str | None = None,
     refresh_s: float = 300.0,
@@ -25,10 +94,10 @@ def load_measured_block_interval_s(
     """Measured mean Polygon PoS block interval, in seconds.
 
     Reads the newest ``polygon_gas`` partitions, keeps consecutive block
-    numbers, and averages the header timestamp deltas (0 < dt <= 60 s). The
-    mean -- not the median -- is the expected wait for the next block, because
-    Polygon's header timestamps alternate 1 s / 2 s. Returns ``None`` when no
-    measured block sequence exists; callers must not substitute a default.
+    numbers, and averages the header timestamp deltas (0 < dt <= 60 s). When
+    no local gas tape is present (``tape_dir is None``), measures consecutive
+    headers directly over Polygon JSON-RPC. Returns ``None`` when neither
+    measurement resolves; callers must not substitute a default.
     """
     key = str(tape_dir or DEFAULT_POLYGON_GAS_TAPE)
     now = time.time()
@@ -66,6 +135,8 @@ def load_measured_block_interval_s(
                     f"Measured Polygon block interval {value:.3f}s from "
                     f"{len(deltas)} consecutive headers in {Path(key)}"
                 )
+        elif tape_dir is None:
+            value = _measure_block_interval_from_rpc()
     except Exception as exc:  # noqa: BLE001 - measurement gap is reported, not hidden
         logger.warning(f"Measured Polygon block interval unavailable from {key}: {exc}")
 

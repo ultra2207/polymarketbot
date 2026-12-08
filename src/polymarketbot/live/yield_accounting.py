@@ -73,14 +73,11 @@ class YieldMixin:
           configured ``spread_offset_cents`` when nothing qualified, i.e. it
           priced a quote that was not on the book; that number is not a
           measurement and is gone.
-        * the published $1.00-per-day venue floor applies per market **per UTC
-          day**, at payout time. Completed days are settled by
-          :meth:`settle_completed_reward_days` from ``process_reward_epoch``
-          and startup only - never as a side effect of this read. A sub-floor
-          day therefore reports ``0.0`` here until it is settled rather than a
-          partial cash amount the engine would bank
-          (:func:`calculate_epoch_payout` owns the spot estimate's
-          normalisation and its own daily floor).
+        * the published $1.00-per-day venue floor applies **wallet-wide per UTC
+          day** across all markets, never per individual market. Completed days
+          are popped without per-market zeroing by :meth:`settle_completed_reward_days`
+          from ``process_reward_epoch`` and startup only - never as a side
+          effect of this read.
         * a missing book or a missing measured competing denominator is
           **unmeasured**, not zero competition. Reading an absent denominator as
           zero pays the whole pool on any size and would attract a quote into a
@@ -127,12 +124,12 @@ class YieldMixin:
             )
             return 0.0
 
-        # Same normalisation and the same documented daily floor the paper
-        # pillar prices with: a market paying under $1.00/day pays nothing.
+        # Same normalisation without a per-market $1.00 cutoff (venue floor is aggregate).
         _share, _gross_payout, net_payout = calculate_epoch_payout(
             maker_epoch_score=user_score,
             total_epoch_score=user_score + float(measured_competing),
             rate_per_day=self.daily_reward_rate,
+            payout_floor_usd=0.0,
         )
         # Settlement happens in ``process_reward_epoch``/startup, never as a
         # side effect of this telemetry read. Report the best of the spot
@@ -158,19 +155,13 @@ class YieldMixin:
         return accrual
 
     def settle_completed_reward_days(self, now: datetime | None = None) -> float:
-        """Settle every UTC day that rolled over; return the latest floored payout.
-
-        The venue pays this market's rewards per UTC day and only when that
-        day's accrual reaches $1.00, so a sub-floor day settles to ``0.0``
-        instead of a partial payment. Today is still accruing and is never
-        settled here.
-        """
+        """Pop and record every completed UTC day without applying a per-market $1 floor."""
         accrual = self.reward_day_accrual()
         today = (now or datetime.now(UTC)).date()
         settled = getattr(self, "_last_settled_reward_daily_usd", 0.0)
         for day in accrual.pending_days():
             if day < today:
-                settled = accrual.settle_utc_day(day)
+                settled = accrual.pop_utc_day(day)
         self._last_settled_reward_daily_usd = settled
         return settled
 

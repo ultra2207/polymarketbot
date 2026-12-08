@@ -15,7 +15,6 @@ _EXPORTS = {
     "BookFeed": "polymarketbot.strategy.venue.reads",
     "Ledger": "polymarketbot.strategy.ledger",
     "Market": "polymarketbot.strategy.venue.reads",
-    "PaperEngine": "engine",
     "Print": "polymarketbot.strategy.venue.reads",
     "RttProbe": "polymarketbot.strategy.latency",
     "best_ask": "polymarketbot.strategy.books",

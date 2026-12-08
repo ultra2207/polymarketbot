@@ -995,3 +995,66 @@ def get_cached_catalyst_analysis(
     if not cid:
         return None
     return get_cached_catalyst_analyses_bulk(conn_or_path, [cid], now=now).get(cid)
+
+
+RUN_JOURNAL_TABLES: tuple[str, ...] = (
+    "portfolio_snapshots",
+    "positions",
+    "active_quotes",
+    "fills",
+    "deskew_events",
+    "reward_epochs",
+    "ctf_merges",
+    "ctf_splits",
+    "market_migrations",
+    "rebalances",
+    "reward_payouts",
+    "reward_market_sessions",
+    "pending_settlements",
+)
+
+
+def reset_run_journal(
+    db_path: str | Path,
+    ledger_path: str | Path | None = None,
+) -> int:
+    """Clear per-run tables for ``--fresh`` while keeping cached LLM catalyst insights.
+
+    Returns the total number of rows removed across existing run tables.
+    """
+    removed = 0
+    raw_db = str(db_path or "").strip()
+    if raw_db and raw_db != ":memory:":
+        target = Path(raw_db)
+        if target.exists():
+            conn = sqlite3.connect(str(target), timeout=BUSY_TIMEOUT_MS / 1000.0)
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
+                existing = {
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table';"
+                    ).fetchall()
+                }
+                with conn:
+                    for table in RUN_JOURNAL_TABLES:
+                        if table in existing:
+                            cur = conn.execute(f"DELETE FROM {table};")  # noqa: S608 - fixed allowlist
+                            if cur.rowcount and cur.rowcount > 0:
+                                removed += int(cur.rowcount)
+                    if "sqlite_sequence" in existing:
+                        placeholders = ",".join("?" for _ in RUN_JOURNAL_TABLES)
+                        conn.execute(
+                            f"DELETE FROM sqlite_sequence WHERE name IN ({placeholders});",  # noqa: S608
+                            RUN_JOURNAL_TABLES,
+                        )
+            finally:
+                conn.close()
+    if ledger_path is not None:
+        ledger_file = Path(str(ledger_path))
+        try:
+            if ledger_file.exists():
+                ledger_file.unlink()
+        except OSError:
+            pass
+    return removed

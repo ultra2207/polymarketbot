@@ -178,7 +178,11 @@ class RelayerClient:
         self.timeout = float(timeout)
         self.confirmation_timeout = float(confirmation_timeout)
         self.poll_interval = float(poll_interval)
-        self._session = session or requests.Session()
+        if session is None:
+            from polymarketbot.net import configure_http_pool
+
+            session = configure_http_pool(requests.Session(), pool_size=64)
+        self._session = session
         self._domain_separator = compute_domain_separator(
             DOMAIN_NAME, DOMAIN_VERSION, CHAIN_ID, self.wallet_address
         )

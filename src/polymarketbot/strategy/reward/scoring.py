@@ -316,7 +316,7 @@ def calculate_epoch_payout(
     maker_epoch_score: float,
     total_epoch_score: float,
     rate_per_day: float,
-    payout_floor_usd: float = 1.00,
+    payout_floor_usd: float = 0.0,
 ) -> tuple[float, float, float]:
     """Calculate daily reward payout for a maker across 1,440-minute epoch.
 
@@ -324,7 +324,8 @@ def calculate_epoch_payout(
         maker_epoch_score: Sum of Q_normal for maker across all samples in epoch.
         total_epoch_score: Sum of Q_epoch across all makers in epoch.
         rate_per_day: Daily reward allocation in USD/USDC for this market.
-        payout_floor_usd: Polymarket minimum daily payout threshold ($1.00).
+        payout_floor_usd: Optional explicit floor (defaults to 0.0 because the
+            venue's $1.00 daily floor is enforced wallet-wide, not per market).
 
     Returns:
         tuple of (reward_share, gross_payout_usd, net_payout_usd)

@@ -4,10 +4,6 @@ from __future__ import annotations
 
 import json
 
-from polymarketbot.paper.deskew import (
-    load_measured_merge_gas_usd,
-    polymarket_wallet_gasless,
-)
 from polymarketbot.risk.fast_signer import private_key_to_address
 from polymarketbot.strategy.onchain.ctf import PolygonCtfClient
 from polymarketbot.strategy.relayer import (
@@ -123,18 +119,6 @@ def test_deposit_wallet_merge_uses_relayer_and_zero_gas():
     assert ctf.collateral_address.lower() == "0xc011a7e12a19f7b1f670d46f03b03f3342e82dfb"
     submitted = session.calls[1][2]
     assert submitted["depositWalletParams"]["calls"][0]["target"] == CTF_COLLATERAL_ADAPTER
-
-
-def test_paper_is_gasless_only_with_deposit_wallet_and_relayer(monkeypatch, tmp_path):
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("POLY_SIGNATURE_TYPE", "3")
-    monkeypatch.setenv("POLYMARKET_WALLET_ADDRESS", WALLET)
-    monkeypatch.setenv("POLYMARKET_RELAYER_API_KEY", "relay-key")
-    assert polymarket_wallet_gasless()
-    assert load_measured_merge_gas_usd() == 0.0
-
-    monkeypatch.delenv("POLYMARKET_RELAYER_API_KEY")
-    assert not polymarket_wallet_gasless()
 
 
 class _Creds:

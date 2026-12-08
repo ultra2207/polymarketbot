@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 import requests
 
 from polymarketbot.logs import get_logger
-from polymarketbot.net import invalidate_host
+from polymarketbot.net import configure_http_pool, invalidate_host
 from polymarketbot.strategy.venue.clob.common import (
     END_CURSOR,
     USER_AGENT,
@@ -27,7 +27,7 @@ class HttpMixin:
         """Return the calling thread's requests.Session (created lazily)."""
         session = getattr(self._session_local, "session", None)
         if session is None:
-            session = requests.Session()
+            session = configure_http_pool(requests.Session(), pool_size=64)
             session.headers.update({
                 "Content-Type": "application/json",
                 "Accept": "application/json",

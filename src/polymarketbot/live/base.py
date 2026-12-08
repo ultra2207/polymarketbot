@@ -1137,13 +1137,10 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         raw_epoch_payout = pool_share * epoch_budget_usd
         projected_daily_usd = raw_epoch_payout * float(PROTOCOL_EPOCH_SAMPLES)
 
-        # The venue pays this market per UTC day and only when the day's total
-        # reaches $1.00. Accrue the *rate* into the day's bucket and settle only
-        # days that have already rolled over, so an unsettled day is never
-        # credited early and the floor is never applied to an instantaneous
-        # rate. An interval in which no quote has passed the 3.5 s eligibility
-        # floor accrues nothing; the scored rate is the venue's own Q_min over
-        # the quotes that are resting now.
+        # The venue pays rewards per UTC day when the **aggregate wallet** total
+        # reaches $1.00 (never per market). Accrue each market's rate over real
+        # elapsed time and return raw per-market day accruals so wallet/venue
+        # settlement checks the aggregate $1.00 threshold across all markets.
         accrual = self.reward_day_accrual()
         eligible_resting = any(
             float(q.get("size", 0.0) or 0.0) > 0.0
@@ -1162,12 +1159,11 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         self.settle_completed_reward_days(datetime.fromtimestamp(ts, UTC))
         actual_epoch_payout = 0.0
         for day, accrued in closing:
-            paid = accrued if accrued >= PROTOCOL_MIN_DAILY_PAYOUT_USD else 0.0
-            if paid <= 0.0:
+            if accrued <= 0.0:
                 continue
-            actual_epoch_payout += paid
+            actual_epoch_payout += accrued
             self.credit_reward(
-                paid,
+                accrued,
                 condition_id=self.condition_id,
                 note=f"UTC day {day.isoformat()} reward ({pool_share_pct:.2f}% share)",
             )
@@ -1175,7 +1171,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             self.total_rewards_credited += actual_epoch_payout
 
         accrued_daily_usd = accrual.pending_utc_day(today)
-        floor_met = accrued_daily_usd >= PROTOCOL_MIN_DAILY_PAYOUT_USD
+        floor_met = accrued_daily_usd > 0.0
 
         # Record to SQLite
         cur = self._conn.cursor()
@@ -1218,7 +1214,12 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         # mid to size against, so the governor is skipped rather than fed a mark.
         b_yes, a_yes = self.get_best_bid_ask("YES")
         gov_actions = []
-        if b_yes is not None and a_yes is not None:
+        if (
+            b_yes is not None
+            and a_yes is not None
+            and cash_val > 0.0
+            and getattr(self, "_portfolio_coordinator", None) is None
+        ):
             mid_yes = (b_yes + a_yes) / 2.0
             cand = {
                 "condition_id": self.condition_id,

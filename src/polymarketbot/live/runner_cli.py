@@ -231,6 +231,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Force dry-run even if --live is also supplied.",
     )
     parser.add_argument(
+        "--profile",
+        action="store_true",
+        help=(
+            "Enable phase timers and an all-thread stack sampler; writes "
+            "data/logs/profile/<run>/summary.json + collapsed.txt (default: off)."
+        ),
+    )
+    parser.add_argument(
+        "--profile-interval-ms",
+        type=float,
+        default=10.0,
+        help="Stack sampling interval in milliseconds when --profile is on (default: 10).",
+    )
+    parser.add_argument(
+        "--profile-flush-s",
+        type=float,
+        default=60.0,
+        help="Seconds between incremental profile flushes to disk (default: 60).",
+    )
+    parser.add_argument(
         "--paper",
         action="store_true",
         help="Run the full live strategy/supervisor pipeline against the local PaperClobClient/PaperCtfClient simulator.",

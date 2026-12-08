@@ -25,6 +25,7 @@ from polymarketbot.live.runner_market import (
 from polymarketbot.live.store import get_cached_catalyst_analyses_bulk
 from polymarketbot.live.supervisor import sizing as _sizing_mod
 from polymarketbot.live.supervisor.helpers import _close_engine_quietly
+from polymarketbot.live.supervisor.kkt_cache import create_pooled_http_session
 from polymarketbot.live.supervisor.sizing import (
     SMALL_OVERAGE_TOLERANCE_USD,
     fit_pair_to_budget,
@@ -34,6 +35,7 @@ from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
 from polymarketbot.strategy.reward.catalyst_researcher import evaluate_pre_event_exit
+from polymarketbot import profiling as _profiling
 from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
 from polymarketbot.strategy.reward.switching import (
     calculate_switching_cost,
@@ -694,6 +696,7 @@ def solve_portfolio_kkt(
         bankroll_usd=float(budget_usd),
         floor_target=0.0,
         use_endogenous_reserve=False,
+        enforce_aggregate_floor=False,
     )
     by_cid = {str(item.get("condition_id") or ""): item for item in enriched}
     plans: list[dict[str, Any]] = []
@@ -728,36 +731,47 @@ def build_engine_for_market(
         fee_schedule = schedule_for_market(payload)
     except FeeScheduleUnreadable as exc:
         raise SystemExit(f"Refusing to trade {market.get('condition_id')}: {exc}") from exc
-    return ctx.deps.engine_cls(
-        condition_id=market["condition_id"],
-        asset_id_yes=market["token_yes"],
-        asset_id_no=market["token_no"],
-        clob_client=ctx.clob_client,
-        ctf_client=ctx.ctf_client,
-        initial_cash=float(allocated_capital_usd),
-        total_wallet_balance=float(ctx.total_wallet),
-        budget_pct=float(ctx.budget_pct),
-        max_budget=ctx.max_budget,
-        quote_size=float(quote_sz),
-        spread_offset_cents=float(spread_off),
-        daily_reward_rate=float(market["daily_reward"]),
-        rewards_max_spread_cents=float(market["max_spread"]),
-        rewards_min_size=float(market["min_size"]),
-        auto_merge_threshold=ctx.args.auto_merge_threshold,
-        db_path=ctx.args.db_path,
-        ledger_path=ctx.args.ledger_path,
-        institutional_mode=not ctx.args.legacy_mode,
-        competing_score_override=comp_score,
-        tick_size=float(market["tick_size"]),
-        neg_risk=bool(market["neg_risk"]),
-        event_id=market.get("event_id"),
-        fee_rate_bps=int(market["fee_rate_bps"]),
-        min_order_usd=float(market["order_min_usd"]),
-        fee_schedule=fee_schedule,
-        days_to_resolution=float(market["days_to_resolution"]),
-        book_stale_seconds=ctx.args.max_feed_staleness,
-        dry_run=ctx.dry_run,
-    )
+    engine_kwargs: dict[str, Any] = {
+        "condition_id": market["condition_id"],
+        "asset_id_yes": market["token_yes"],
+        "asset_id_no": market["token_no"],
+        "clob_client": ctx.clob_client,
+        "ctf_client": ctx.ctf_client,
+        "initial_cash": float(allocated_capital_usd),
+        "total_wallet_balance": float(ctx.total_wallet),
+        "budget_pct": float(ctx.budget_pct),
+        "max_budget": ctx.max_budget,
+        "quote_size": float(quote_sz),
+        "spread_offset_cents": float(spread_off),
+        "daily_reward_rate": float(market["daily_reward"]),
+        "rewards_max_spread_cents": float(market["max_spread"]),
+        "rewards_min_size": float(market["min_size"]),
+        "auto_merge_threshold": ctx.args.auto_merge_threshold,
+        "db_path": ctx.args.db_path,
+        "ledger_path": ctx.args.ledger_path,
+        "institutional_mode": not ctx.args.legacy_mode,
+        "competing_score_override": comp_score,
+        "tick_size": float(market["tick_size"]),
+        "neg_risk": bool(market["neg_risk"]),
+        "event_id": market.get("event_id"),
+        "fee_rate_bps": int(market["fee_rate_bps"]),
+        "min_order_usd": float(market["order_min_usd"]),
+        "fee_schedule": fee_schedule,
+        "days_to_resolution": float(market["days_to_resolution"]),
+        "book_stale_seconds": ctx.args.max_feed_staleness,
+        "dry_run": ctx.dry_run,
+    }
+    settlement_meta = market.get("settlement_meta")
+    if settlement_meta is not None:
+        try:
+            sig = inspect.signature(ctx.deps.engine_cls)
+            if "settlement_meta" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                engine_kwargs["settlement_meta"] = settlement_meta
+        except (TypeError, ValueError):
+            pass
+    return ctx.deps.engine_cls(**engine_kwargs)
 
 
 def size_market_for_allocation(
@@ -856,6 +870,12 @@ def size_market_for_allocation(
     )
     if pair_cost > effective_cap + 1e-9:
         return None
+    # Guard minimum-size slices against 1-2 tick spread tightening (e.g. $0.97 -> $0.99 pair)
+    # when remaining wallet slack can fund the non-crossing pair headroom.
+    if min_sz > 0.0 and abs(pair_size - min_floor_size) <= 1e-6:
+        headroom_cap = round(min_floor_size * max(pair_cost / max(pair_size, 1e-9), 1.0 - max(tick_usd, 0.01)), 2)
+        if headroom_cap > effective_cap and max_wallet_for_slot + 1e-9 >= headroom_cap:
+            effective_cap = headroom_cap
     return pair_size, spread_off, effective_cap, spread_policy, (
         None if comp_score is None else float(comp_score)
     )
@@ -888,7 +908,7 @@ def plan_live_portfolio(
             scan_kwargs = {k: v for k, v in scan_kwargs.items() if k in sig.parameters}
     except (TypeError, ValueError):
         pass
-    candidates = scanner(**scan_kwargs) or []
+    candidates = _profiling.timed("plan_portfolio/scan", lambda: scanner(**scan_kwargs) or [])
     ctx._prefetched_scan_candidates = list(candidates)
 
     cat_db = (
@@ -897,7 +917,10 @@ def plan_live_portfolio(
     )
     all_cids = [str(c.get("condition_id") or "") for c in candidates if c.get("condition_id")]
     cat_map = (
-        get_cached_catalyst_analyses_bulk(str(cat_db), all_cids, now=now)
+        _profiling.timed(
+            "plan_portfolio/catalyst_cache",
+            lambda: get_cached_catalyst_analyses_bulk(str(cat_db), all_cids, now=now),
+        )
         if (cat_db and all_cids)
         else {}
     )
@@ -922,7 +945,8 @@ def plan_live_portfolio(
     slack_remaining = min(wallet_headroom, SMALL_OVERAGE_TOLERANCE_USD - 0.01)
     min_step = max(1.0, float(_sizing_mod._smallest_pair_unit_cost(ctx) or 1.0))
 
-    session = requests.Session()
+    session = create_pooled_http_session(64)
+    shared_gamma = GammaClient()
     try:
         for _pass in range(6):
             committed = sum(float(s["allocated_capital_usd"]) for s in accepted_by_cid.values())
@@ -945,11 +969,14 @@ def plan_live_portfolio(
                     continue
                 solve_pool.append(c)
 
-            plans = solve_portfolio_kkt(
-                candidates=solve_pool,
-                budget_usd=remaining_budget,
-                skip_neg_risk=skip_neg_risk,
-                excluded_conditions=base_excluded | unviable_cids,
+            plans = _profiling.timed(
+                f"plan_portfolio/kkt_solve_pass{_pass}",
+                lambda: solve_portfolio_kkt(
+                    candidates=solve_pool,
+                    budget_usd=remaining_budget,
+                    skip_neg_risk=skip_neg_risk,
+                    excluded_conditions=base_excluded | unviable_cids,
+                ),
             )
             if not plans:
                 break
@@ -991,7 +1018,6 @@ def plan_live_portfolio(
             def _resolve_and_size_new(plan_item: dict[str, Any]) -> tuple[str, str, Any]:
                 cid_i = plan_item["condition_id"]
                 cand_i = plan_item["candidate"]
-                local_session = requests.Session()
                 try:
                     market_i = resolve_candidate_market_details(
                         ctx.deps.resolve_market_details,
@@ -1000,42 +1026,51 @@ def plan_live_portfolio(
                         cid_i,
                         float(plan_item["allocated_capital_usd"]),
                         cand_i,
+                        gamma=shared_gamma,
                     )
                 except (SystemExit, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
-                    local_session.close()
                     return cid_i, "exclude_error", exc
-                try:
-                    if (
-                        market_i["neg_risk"]
-                        and not ctx.dry_run
-                        and not bool(getattr(ctx.ctf_client, "uses_relayer", False))
-                    ):
-                        return cid_i, "exclude_neg_risk", None
-                    apply_candidate_metadata_to_market(
-                        market_i,
-                        cand_i,
-                        expected_net_daily=float(plan_item["expected_net_daily"]),
-                    )
-                    sized_i = size_market_for_allocation(
-                        ctx,
-                        market=market_i,
-                        allocation_usd=float(plan_item["allocated_capital_usd"]),
-                        remaining_wallet_slack_usd=0.0,
-                        http_session=local_session,
-                    )
-                    return cid_i, "ok" if sized_i is not None else "drop_size", (
-                        market_i,
-                        sized_i,
-                        plan_item,
-                    )
-                finally:
-                    local_session.close()
+                if (
+                    market_i["neg_risk"]
+                    and not ctx.dry_run
+                    and not bool(getattr(ctx.ctf_client, "uses_relayer", False))
+                ):
+                    return cid_i, "exclude_neg_risk", None
+                apply_candidate_metadata_to_market(
+                    market_i,
+                    cand_i,
+                    expected_net_daily=float(plan_item["expected_net_daily"]),
+                )
+                sized_i = size_market_for_allocation(
+                    ctx,
+                    market=market_i,
+                    allocation_usd=float(plan_item["allocated_capital_usd"]),
+                    remaining_wallet_slack_usd=0.0,
+                    http_session=session,
+                )
+                return cid_i, "ok" if sized_i is not None else "drop_size", (
+                    market_i,
+                    sized_i,
+                    plan_item,
+                )
 
             if new_plans:
+                if not ctx.dry_run and len(new_plans) > 1:
+                    try:
+                        _profiling.timed(
+                            f"plan_portfolio/gamma_prefetch_pass{_pass}",
+                            lambda: shared_gamma.prefetch_markets(
+                                [p["condition_id"] for p in new_plans]
+                            ),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - worker resolution falls back per-market
+                        log.debug(f"[PORTFOLIO KKT] Batch Gamma prefetch skipped: {exc}")
                 if len(new_plans) == 1:
                     batch_results = [_resolve_and_size_new(new_plans[0])]
                 else:
-                    with ThreadPoolExecutor(
+                    with _profiling.phase(
+                        f"plan_portfolio/resolve_and_size_pass{_pass}_n{len(new_plans)}"
+                    ), ThreadPoolExecutor(
                         max_workers=min(12, len(new_plans)),
                         thread_name_prefix="kkt-resolve",
                     ) as pool:
@@ -1091,6 +1126,38 @@ def plan_live_portfolio(
     resolved_slots = list(accepted_by_cid.values())
     if len(resolved_slots) <= 1:
         return []
+
+    from polymarketbot.live.supervisor.kkt_cache import ContinuousKktCache
+
+    cache = getattr(ctx, "kkt_cache", None)
+    if cache is None:
+        cache = ContinuousKktCache()
+        ctx.kkt_cache = cache
+    enriched_pool: list[dict[str, Any]] = []
+    for c in startup_pool:
+        cid_c = str(c.get("condition_id") or "")
+        if not cid_c or cid_c in (base_excluded | unviable_cids):
+            continue
+        item = _enrich_candidate_for_kkt(c)
+        if item is not None:
+            enriched_pool.append(item)
+    seed_plans = [
+        {
+            "condition_id": str(s["market"]["condition_id"]),
+            "allocated_capital_usd": float(s["allocated_capital_usd"]),
+            "expected_net_daily": float(s["market"].get("expected_payout_usd") or 0.0),
+            "candidate": cand_by_cid.get(str(s["market"]["condition_id"])) or {},
+            "allocation": None,
+        }
+        for s in resolved_slots
+    ]
+    cache.update_from_solve(
+        budget_usd=float(ctx.trading_bankroll),
+        plans=seed_plans,
+        enriched_candidates=enriched_pool,
+        active_cids={p["condition_id"] for p in seed_plans},
+        now=now,
+    )
 
     log.info(
         f"[PORTFOLIO KKT] Allocating ${sum(s['allocated_capital_usd'] for s in resolved_slots):.2f} "
@@ -1261,17 +1328,20 @@ def apply_slot_capital_allocation(
     rm = getattr(eng, "risk_manager", None)
     rm_state = getattr(rm, "portfolio_state", None) if rm is not None else None
     if rm_state is not None:
-        cap_delta = float(effective_cap) - old_cap
+        # Capital reallocation changes slot budget headroom, not trading PnL.
+        # Update _dynamic_budget_cap before re-reading equity so an upsize
+        # cannot open an artificial gap against day_start_equity_usd.
+        prior_daily_pnl = float(rm_state.current_equity_usd) - float(rm_state.day_start_equity_usd)
+        prior_dd = max(0.0, float(rm_state.peak_equity_usd) - float(rm_state.current_equity_usd))
+        eng._dynamic_budget_cap = float(effective_cap)
         eng_eq = (
             float(eng.get_equity())
             if callable(getattr(eng, "get_equity", None))
             else float(effective_cap)
         )
         rm_state.bankroll_usd = float(effective_cap)
-        rm_state.peak_equity_usd = max(eng_eq, float(rm_state.peak_equity_usd) + cap_delta)
-        rm_state.day_start_equity_usd = max(
-            0.0, float(rm_state.day_start_equity_usd) + cap_delta
-        )
+        rm_state.peak_equity_usd = max(eng_eq, eng_eq + prior_dd)
+        rm_state.day_start_equity_usd = max(0.0, eng_eq - prior_daily_pnl)
         rm_state.current_equity_usd = eng_eq
     sync_engine_capital_limits(
         eng,

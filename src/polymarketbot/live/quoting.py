@@ -276,34 +276,49 @@ class QuotingMixin:
         immediately before and after so the fading cost (Q_min given up) is
         measured rather than assumed.
         """
-        self._record_deskew_event(decision, ts)
-        q_min_before = self._measure_reward_score()
+        sig = (
+            decision.pathway.value,
+            str(decision.urgency_level),
+            str(decision.target_token),
+            str(decision.action_side),
+            round(float(decision.target_size), 2),
+            str(decision.reason),
+        )
+        prev_sig = getattr(self, "_last_tier1_deskew_sig", None)
+        prev_ts = float(getattr(self, "_last_tier1_deskew_ts", 0.0) or 0.0)
+        record_event = (sig != prev_sig) or (float(ts) - prev_ts >= 60.0)
+        if record_event:
+            self._last_tier1_deskew_sig = sig
+            self._last_tier1_deskew_ts = float(ts)
+            self._record_deskew_event(decision, ts)
+        q_min_before = self._measure_reward_score() if record_event else None
         inventory_before = float(getattr(self, "shares_yes", 0.0)) + float(
             getattr(self, "shares_no", 0.0)
         )
 
         self._apply_tier1_passive_fade(decision, mid_yes, best_bid_yes, best_ask_yes, ts)
 
-        q_min_after = self._measure_reward_score()
-        inventory_after = float(getattr(self, "shares_yes", 0.0)) + float(
-            getattr(self, "shares_no", 0.0)
-        )
-        if q_min_before is not None and q_min_after is not None:
-            reward_score_lost = max(0.0, q_min_before - q_min_after)
-            note = (
-                f"tier1 fade; Q_min {q_min_before:.4f} -> {q_min_after:.4f}"
+        if record_event:
+            q_min_after = self._measure_reward_score()
+            inventory_after = float(getattr(self, "shares_yes", 0.0)) + float(
+                getattr(self, "shares_no", 0.0)
             )
-        else:
-            reward_score_lost = 0.0
-            note = "tier1 fade; reward Q_min not measurable"
-        self._insert_rebalance_row(
-            pathway=DeSkewPathway.PASSIVE_FADE.value,
-            ts=ts,
-            reward_score_lost=reward_score_lost,
-            inventory_before=inventory_before,
-            inventory_after=inventory_after,
-            note=note,
-        )
+            if q_min_before is not None and q_min_after is not None:
+                reward_score_lost = max(0.0, q_min_before - q_min_after)
+                note = (
+                    f"tier1 fade; Q_min {q_min_before:.4f} -> {q_min_after:.4f}"
+                )
+            else:
+                reward_score_lost = 0.0
+                note = "tier1 fade; reward Q_min not measurable"
+            self._insert_rebalance_row(
+                pathway=DeSkewPathway.PASSIVE_FADE.value,
+                ts=ts,
+                reward_score_lost=reward_score_lost,
+                inventory_before=inventory_before,
+                inventory_after=inventory_after,
+                note=note,
+            )
 
     def _apply_tier1_passive_fade(
         self,
@@ -522,29 +537,59 @@ class QuotingMixin:
                 tick=tick,
             )
 
-            # Enforce the rewards minimum size: a sub-minimum order earns nothing and
-            # only adds fill risk, so suppress quoting entirely instead of emitting it.
+            # Enforce BOTH rewards minimum size AND exchange min_order_usd on every
+            # active leg so tiny cash slots rotate instead of sticking half-quoted.
             active_price_sum = 0.0
+            min_leg_price = 0.0
             if not suppress_bid:
                 active_price_sum += target_bid_yes
+                if target_bid_yes > 0.0:
+                    min_leg_price = (
+                        target_bid_yes if min_leg_price <= 0.0 else min(min_leg_price, target_bid_yes)
+                    )
             if not suppress_ask:
                 active_price_sum += target_bid_no
+                if target_bid_no > 0.0:
+                    min_leg_price = (
+                        target_bid_no if min_leg_price <= 0.0 else min(min_leg_price, target_bid_no)
+                    )
+
+            required_min_shares = float(self.rewards_min_size)
+            min_order_usd = float(getattr(self, "min_order_usd", 0.0) or 0.0)
+            if min_order_usd > 0.0 and min_leg_price > 0.0:
+                required_min_shares = max(
+                    required_min_shares,
+                    math.ceil((min_order_usd / min_leg_price) * 100.0 - 1e-9) / 100.0,
+                )
 
             eff_size = self.quote_size
             if active_price_sum > 0:
-                eff_size = min(self.quote_size, cash_balance / active_price_sum)
+                affordable_shares = cash_balance / active_price_sum
+                if eff_size + 1e-9 < required_min_shares <= affordable_shares + 1e-9:
+                    eff_size = min(affordable_shares, required_min_shares)
+                else:
+                    eff_size = min(self.quote_size, affordable_shares)
 
-            if eff_size + 1e-9 < self.rewards_min_size:
-                logger.warning(
-                    f"[REWARDS MIN SIZE] Cash ${cash_balance:.2f} supports only {eff_size:.2f} shares at "
-                    f"combined price {active_price_sum:.3f} < min_size={self.rewards_min_size:.1f} "
-                    f"for {self.condition_id}; suppressing quotes."
-                )
+            if eff_size + 1e-9 < required_min_shares:
+                self._min_size_suppressed = True
+                suppress_ts = getattr(self, "_market_suppress_timestamps", None)
+                if suppress_ts is not None:
+                    suppress_ts.append(float(ts))
+                last_warn = float(getattr(self, "_last_min_size_warn_ts", 0.0) or 0.0)
+                if ts - last_warn >= 30.0:
+                    self._last_min_size_warn_ts = float(ts)
+                    logger.warning(
+                        f"[REWARDS MIN SIZE] Cash ${cash_balance:.2f} supports only {eff_size:.2f} shares at "
+                        f"combined price {active_price_sum:.3f} < required {required_min_shares:.2f} "
+                        f"(min_size={self.rewards_min_size:.1f}, min_order_usd=${min_order_usd:.2f}) "
+                        f"for {self.condition_id}; suppressing quotes."
+                    )
                 self._cancel_quote("BUY_YES")
                 self._cancel_quote("BUY_NO")
                 self._cancel_quote("SELL_YES")
                 self._cancel_quote("SELL_NO")
                 return
+            self._min_size_suppressed = False
 
             # Apply each leg's streak size reduction; a size that no longer
             # qualifies for rewards is not worth resting, so suppress the leg.
@@ -587,13 +632,21 @@ class QuotingMixin:
 
         # Legacy Single-Token Mode (BUY YES + SELL YES)
         if self.quote_size < self.rewards_min_size:
-            logger.warning(
-                f"[REWARDS MIN SIZE] quote_size={self.quote_size:.1f} < min_size="
-                f"{self.rewards_min_size:.1f} for {self.condition_id}; suppressing quotes."
-            )
+            self._min_size_suppressed = True
+            suppress_ts = getattr(self, "_market_suppress_timestamps", None)
+            if suppress_ts is not None:
+                suppress_ts.append(float(ts))
+            last_warn = float(getattr(self, "_last_min_size_warn_ts", 0.0) or 0.0)
+            if ts - last_warn >= 30.0:
+                self._last_min_size_warn_ts = float(ts)
+                logger.warning(
+                    f"[REWARDS MIN SIZE] quote_size={self.quote_size:.1f} < min_size="
+                    f"{self.rewards_min_size:.1f} for {self.condition_id}; suppressing quotes."
+                )
             self._cancel_quote("BUY_YES")
             self._cancel_quote("SELL_YES")
             return
+        self._min_size_suppressed = False
 
         target_bid = min(
             self.round_quote_price(mid_yes - bid_offset, "YES"),

@@ -172,6 +172,16 @@ def install_doh_fallback(hosts: set[str] | None = None) -> None:
     _INSTALLED = True
 
 
+def configure_http_pool(session: requests.Session, pool_size: int = 64) -> requests.Session:
+    """Mount a larger HTTP connection pool so multi-market concurrency avoids pool drops."""
+    from requests.adapters import HTTPAdapter
+
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
+
+
 def warm(hosts: set[str] | None = None) -> dict[str, str]:
     """Resolve everything up front and report what worked."""
     out: dict[str, str] = {}

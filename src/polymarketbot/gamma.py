@@ -48,6 +48,7 @@ import requests
 
 from polymarketbot.fees import FeeSchedule
 from polymarketbot.logs import get_logger
+from polymarketbot.net import configure_http_pool
 
 logger = get_logger("gamma")
 
@@ -90,8 +91,12 @@ class GammaClient:
     session: requests.Session = field(default_factory=requests.Session)
     _last_call: float = 0.0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _market_row_cache: dict[str, tuple[float, dict]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
+        configure_http_pool(self.session, pool_size=64)
         self.session.headers.setdefault("User-Agent", "polymarketbot-research/0.1")
 
     def _throttle(self) -> None:
@@ -152,8 +157,57 @@ class GammaClient:
 
     # ------------------------------------------------------------------ markets
     def market(self, condition_id: str) -> dict | None:
+        key = str(condition_id or "").strip().lower()
+        now = time.monotonic()
+        with self._lock:
+            hit = self._market_row_cache.get(key)
+            if hit is not None and (now - hit[0]) < 300.0:
+                return hit[1]
         rows = self.markets([condition_id])
         return rows[0] if rows else None
+
+    def prefetch_markets(self, condition_ids: Iterable[str]) -> dict[str, dict]:
+        """Batch-populate row cache for ``condition_ids`` in chunks of MAX_BATCH."""
+        now = time.monotonic()
+        unique_ids = list(dict.fromkeys(str(c).strip() for c in condition_ids if str(c).strip()))
+        out: dict[str, dict] = {}
+        missing: list[str] = []
+        with self._lock:
+            for cid in unique_ids:
+                hit = self._market_row_cache.get(cid.lower())
+                if hit is not None and (now - hit[0]) < 300.0:
+                    out[cid.lower()] = hit[1]
+                else:
+                    missing.append(cid)
+        if missing:
+            for row in self.markets(missing):
+                cid_val = str(row.get("conditionId") or row.get("condition_id") or "").strip().lower()
+                if cid_val:
+                    out[cid_val] = row
+        return out
+
+    @classmethod
+    def normalize_market_meta(cls, row: dict | None, condition_id: str) -> dict | None:
+        """Normalize a raw Gamma market row into settlement-routing metadata."""
+        if not isinstance(row, dict) or not row:
+            return None
+        neg_risk = bool(row.get("negRisk") if row.get("negRisk") is not None else row.get("neg_risk"))
+        market_id = row.get("negRiskMarketID") or row.get("neg_risk_market_id") or None
+        is_v2_position_mgr = str(row.get("version") or "").lower() == "v2"
+        if neg_risk and not market_id and not is_v2_position_mgr:
+            logger.warning(
+                f"Gamma market {condition_id} is negRisk but has no "
+                "negRiskMarketID; neg-risk settlement cannot be routed"
+            )
+        return {
+            "condition_id": row.get("conditionId") or row.get("condition_id") or condition_id,
+            "version": row.get("version"),
+            "neg_risk": neg_risk,
+            "position_ids": cls.parse_ids(row.get("positionIds") or row.get("position_ids")),
+            "clob_token_ids": cls.parse_ids(row.get("clobTokenIds") or row.get("clob_token_ids")),
+            "neg_risk_market_id": market_id,
+            "order_min_size": cls.min_order_size(row),
+        }
 
     def market_meta(self, condition_id: str) -> dict | None:
         """Settlement-relevant fields for one market, keyed by snake_case.
@@ -169,24 +223,7 @@ class GammaClient:
         if not row:
             logger.warning(f"Gamma returned no market for condition {condition_id}")
             return None
-
-        neg_risk = bool(row.get("negRisk"))
-        market_id = row.get("negRiskMarketID") or None
-        is_v2_position_mgr = str(row.get("version") or "").lower() == "v2"
-        if neg_risk and not market_id and not is_v2_position_mgr:
-            logger.warning(
-                f"Gamma market {condition_id} is negRisk but has no "
-                "negRiskMarketID; neg-risk settlement cannot be routed"
-            )
-        return {
-            "condition_id": row.get("conditionId") or condition_id,
-            "version": row.get("version"),
-            "neg_risk": neg_risk,
-            "position_ids": self.parse_ids(row.get("positionIds")),
-            "clob_token_ids": self.parse_ids(row.get("clobTokenIds")),
-            "neg_risk_market_id": market_id,
-            "order_min_size": self.min_order_size(row),
-        }
+        return self.normalize_market_meta(row, condition_id)
 
     def markets(self, condition_ids: Iterable[str]) -> list[dict]:
         """Batch lookup by condition id. `closed=any` is required for history."""
@@ -197,7 +234,14 @@ class GammaClient:
             params = ([("condition_ids", c) for c in chunk]
                       + [("closed", "any"), ("limit", str(MAX_BATCH))])
             payload = self.get("/markets/keyset", params)
-            out.extend(payload.get("markets") or [])
+            rows = payload.get("markets") or []
+            now = time.monotonic()
+            with self._lock:
+                for row in rows:
+                    cid_val = str(row.get("conditionId") or row.get("condition_id") or "").strip().lower()
+                    if cid_val:
+                        self._market_row_cache[cid_val] = (now, row)
+            out.extend(rows)
         return out
 
     def markets_keyset(self, *, closed: str | None = None, version: str | None = None,

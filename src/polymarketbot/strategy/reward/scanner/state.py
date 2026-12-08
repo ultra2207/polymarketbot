@@ -138,7 +138,9 @@ def _get_scanner_session() -> requests.Session:
     """Return this worker thread's reusable HTTP session."""
     session = getattr(_SCANNER_SESSION_LOCAL, "session", None)
     if session is None:
-        session = requests.Session()
+        from polymarketbot.net import configure_http_pool
+
+        session = configure_http_pool(requests.Session(), pool_size=64)
         session.headers.update({"User-Agent": "polymarketbot/optimal-selector"})
         _SCANNER_SESSION_LOCAL.session = session
     return session

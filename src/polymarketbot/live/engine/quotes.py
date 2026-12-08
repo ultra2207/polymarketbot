@@ -139,11 +139,35 @@ class QuoteMixin:
             return
         price = self.round_quote_price(approved_price, tok)
         requested_size = float(approved_size)
-        if requested_size + 1e-9 < self.rewards_min_size:
-            logger.warning(
-                f"Quote {qid} suppressed: risk-approved size {requested_size:.2f} is below "
-                f"rewards_min_size={self.rewards_min_size:.2f}"
-            )
+        min_order_usd = float(getattr(self, "min_order_usd", 0.0) or 0.0)
+        below_min_shares = requested_size + 1e-9 < self.rewards_min_size
+        below_min_usd = (
+            min_order_usd > 0.0
+            and price * requested_size + 1e-9 < min_order_usd
+        )
+        if below_min_shares or below_min_usd:
+            suppress_ts = getattr(self, "_market_suppress_timestamps", None)
+            if suppress_ts is not None:
+                suppress_ts.append(float(ts))
+            if (
+                side == "BUY"
+                and abs(float(getattr(self, "shares_yes", 0.0) or 0.0)) < 1e-6
+                and abs(float(getattr(self, "shares_no", 0.0) or 0.0)) < 1e-6
+            ):
+                self._min_size_suppressed = True
+            last_warn = float(getattr(self, "_last_min_size_warn_ts", 0.0) or 0.0)
+            if ts - last_warn >= 30.0:
+                self._last_min_size_warn_ts = float(ts)
+                if below_min_shares:
+                    logger.warning(
+                        f"Quote {qid} suppressed: risk-approved size {requested_size:.2f} is below "
+                        f"rewards_min_size={self.rewards_min_size:.2f}"
+                    )
+                else:
+                    logger.warning(
+                        f"Quote {qid} suppressed: notional ${price * requested_size:.2f} is below "
+                        f"min_order_usd=${min_order_usd:.2f}"
+                    )
             self._cancel_quote(qid)
             return
 

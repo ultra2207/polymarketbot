@@ -94,6 +94,9 @@ class RunContext:
     last_market_check: float = 0.0
     last_market_switch_scan: float = 0.0
     rescan_task: Any = None
+    kkt_cache: Any = None
+    kkt_cache_task: Any = None
+    last_kkt_cache_refresh: float = 0.0
     last_render: float = 0.0
     last_quote_eval: float = 0.0
     last_redeem_attempt: float = 0.0

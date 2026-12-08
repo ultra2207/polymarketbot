@@ -88,7 +88,7 @@ def evaluate_market_payout(
     competing_score: float | None,
     alpha: float,
     *,
-    min_daily_payout: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
+    min_daily_payout: float = 0.0,
 ) -> float | None:
     """Evaluate non-linear daily cash payout function R_i(c_i).
 
@@ -119,8 +119,8 @@ def evaluate_market_payout(
     if denom <= 0.0:
         return None
     raw_payout = pool * (user_score / denom)
-    # Documented venue floor: below it an isolated market pays nothing unless
-    # aggregated across markets (``min_daily_payout=0.0`` for portfolio solvers).
+    # Aggregate payout floor is wallet-wide ($1.00/day across all markets);
+    # an isolated caller can still pass ``min_daily_payout > 0`` explicitly.
     floor = float(min_daily_payout)
     return raw_payout if raw_payout >= floor else 0.0
 
@@ -150,7 +150,7 @@ def evaluate_market_total_yield(
     stay_fraction: float,
     fill_yield_usd_per_usd_per_day: float,
     *,
-    min_daily_payout: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
+    min_daily_payout: float = 0.0,
 ) -> float | None:
     """Expected **total** yield of ``capital`` in one market, USD per day.
 
@@ -225,7 +225,7 @@ def allocation_for_capital(
     m: dict[str, Any],
     cap: float,
     *,
-    min_daily_payout: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
+    min_daily_payout: float = 0.0,
 ) -> tuple[MarketAllocation, float] | None:
     """The per-market statement for ``cap``, and the unrounded payout behind it.
 
@@ -259,7 +259,7 @@ def allocation_for_capital(
         daily_reward_payout=round(payout, 2),
         daily_roi_pct=round(roi_pct, 2),
         min_floor_capital=round(m["c_floor"], 2),
-        clears_floor=payout >= PROTOCOL_MIN_DAILY_PAYOUT_USD,
+        clears_floor=payout >= float(min_daily_payout) if float(min_daily_payout) > 0.0 else payout > 0.0,
         daily_pool=round(m["P"], 2),
         competing_depth=round(m["D"], 1),
         mid_price=round(m["mid"], 4),

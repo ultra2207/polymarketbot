@@ -709,7 +709,7 @@ def test_run_live_runner_async_multi_market_end_to_end(monkeypatch, tmp_path):
 
 
 def test_reprice_credits_replaceable_lock_and_enforces_budget_ceiling(tmp_path):
-    from unittest.mock import MagicMock
+    from unittest.mock import MagicMock, patch
 
     clob = MagicMock()
     clob.dry_run = False
@@ -1751,6 +1751,13 @@ def test_portfolio_coordinator_reanchors_slot_peak_equity_away_from_shared_walle
         slots[0].engine.evaluate_quotes(timestamp=now + 1.05)
         assert not slots[0].engine.risk_manager.portfolio_state.is_halted
         assert slots[0].engine.risk_manager.portfolio_state.cumulative_drawdown_usd == pytest.approx(0.0)
+
+        # Upsizing a slot's allocation (even when venue free cash is tight) must not trip DAILY_LOSS_LIMIT.
+        coord.venue_free_cash = 220.0
+        assert apply_slot_capital_allocation(fake_ctx, slots[0], 280.0, now=now + 2.0) is True
+        slots[0].engine.evaluate_quotes(timestamp=now + 2.05)
+        assert not slots[0].engine.risk_manager.portfolio_state.is_halted
+        assert slots[0].engine.risk_manager.portfolio_state.cumulative_drawdown_usd == pytest.approx(0.0)
     finally:
         for slot in slots:
             slot.engine.close()
@@ -2038,3 +2045,366 @@ def test_explicit_15m_and_catalyst_markets_enter_optimistically_until_ai_confirm
     )
     kept2, _ = filter_candidates_optimistic_catalyst(ctx, [cand_15m, cand_speech], now=now_ts)
     assert [c["condition_id"] for c in kept2] == ["0xspeech"]
+
+
+def test_sub_dollar_pool_and_bricked_slot_fixes(tmp_path) -> None:
+    """Verify sub-$1 pool acceptance, non-critical drain logs, and bricked-slot cleanup."""
+    import time
+
+    from polymarketbot.live.supervisor.portfolio import solve_portfolio_kkt
+    from polymarketbot.live.supervisor.switch import _hostile_market_reason_for_engine
+    from polymarketbot.strategy.reward.scanner.candidates import _screen_lp_candidate
+
+    raw = {
+        "condition_id": "0xsubpool",
+        "question": "Will event X happen?",
+        "rewards_config": [{"rate_per_day": "0.60"}],
+        "rewards_max_spread": 3.0,
+        "rewards_min_size": 20.0,
+        "order_price_min_tick_size": 0.01,
+        "end_date_iso": "2027-06-01T00:00:00Z",
+        "tokens": [
+            {"token_id": "100000000000000000000000000000000000000000000000000000000000011", "outcome": "YES", "price": "0.50"},
+            {"token_id": "100000000000000000000000000000000000000000000000000000000000012", "outcome": "NO", "price": "0.50"},
+        ],
+    }
+    screened, reason = _screen_lp_candidate(
+        raw,
+        min_mid_price=0.10,
+        max_mid_price=0.90,
+        min_days_to_expiry=1.0,
+        bankroll_usd=40.0,
+        now_utc=datetime(2026, 12, 8, tzinfo=UTC),
+    )
+    assert reason == "" and screened is not None
+
+    plans = solve_portfolio_kkt(
+        candidates=[
+            {
+                **screened,
+                "tick_size": 0.01,
+                "competing_score": 100.0,
+                "real_mid": 0.50,
+                "spread_offset_cents": 1.0,
+            }
+        ],
+        budget_usd=40.0,
+        skip_neg_risk=False,
+    )
+    assert len(plans) == 1
+    assert plans[0]["allocated_capital_usd"] > 0.0
+
+    eng = _make_engine(
+        tmp_path,
+        condition_id="0xbricked",
+        yes_tok="21",
+        no_tok="22",
+        initial_cash=19.16,
+        dry_run=True,
+    )
+    try:
+        eng._min_size_suppressed = True
+        mkt = {"condition_id": "0xbricked", "auto_selected": True, "token_yes": "21", "token_no": "22"}
+        assert _hostile_market_reason_for_engine(eng, mkt, time.time()) == "insufficient_lot_cash"
+        eng.halt_trading("insufficient lot cash", cancel=False)
+        assert eng.trading_enabled is False
+        assert eng.halt_reason == "insufficient lot cash"
+    finally:
+        eng.close()
+
+
+def test_continuous_kkt_cache_bonsai_cap_and_reset_projection() -> None:
+    """Verify continuous KKT waitlist cache, Top-K Bonsai queue capping, and wallet reset display."""
+    from unittest.mock import patch
+
+    from polymarketbot.live.supervisor.kkt_cache import (
+        ContinuousKktCache,
+        build_prioritized_catalyst_targets,
+        create_pooled_http_session,
+        micro_validate_candidate,
+    )
+    from polymarketbot.live.supervisor.loop import _wallet_accrual_until_reset
+
+    sess = create_pooled_http_session(64)
+    try:
+        assert sess.get_adapter("https://clob.polymarket.com")._pool_maxsize == 64
+    finally:
+        sess.close()
+
+    cache = ContinuousKktCache()
+    cands = [
+        {
+            "condition_id": f"0xwl_{i}",
+            "question": f"Waitlist market {i}?",
+            "daily_pool": 100.0 + i,
+            "competing_score": 500.0,
+            "real_mid": 0.50,
+            "max_spread": 3.0,
+            "min_size": 20.0,
+            "spread_offset_cents": 1.0,
+            "capital_per_share": 0.98,
+            "score_per_usd": 1.0 / 0.98,
+        }
+        for i in range(150)
+    ]
+    active_plans = [
+        {
+            "condition_id": "0xactive_1",
+            "allocated_capital_usd": 100.0,
+            "expected_net_daily": 12.0,
+            "candidate": cands[0],
+            "allocation": None,
+        }
+    ]
+    book = cache.update_from_solve(
+        budget_usd=3000.0,
+        plans=active_plans,
+        enriched_candidates=cands,
+        active_cids={"0xactive_1"},
+        now=1000.0,
+    )
+    assert len(book.ranked_waitlist) == 150
+    cache.invalidate_candidate("0xwl_149", ttl_s=60.0, now=1000.0)
+    waitlist = cache.get_waitlist_candidates(active_conditions={"0xactive_1"}, now=1005.0)
+    assert all(c["condition_id"] != "0xwl_149" for c in waitlist)
+    assert waitlist[0]["_cached_marginal_yield"] >= waitlist[-1]["_cached_marginal_yield"]
+
+    active_slots = [
+        SimpleNamespace(
+            condition_id="0xactive_1",
+            market={"condition_id": "0xactive_1", "question": "Active slot?", "expected_payout_usd": 12.0},
+        )
+    ]
+    targets = build_prioritized_catalyst_targets(active_slots, waitlist, waitlist_limit=60)
+    assert len(targets) == 61  # 1 active + 60 waitlist cap (never 1500+ tail markets)
+    assert targets[0][0] == "0xactive_1"
+    assert targets[0][2] > targets[1][2]
+
+    # Fast micro-validation passes when live L2 matches and rejects 2.5x+ competing spikes
+    with patch("polymarketbot.strategy.reward.scanner.get_real_l2_score") as mock_l2:
+        mock_l2.side_effect = [(300.0, 200.0, 0.50), (300.0, 200.0, 0.50)]
+        ok = micro_validate_candidate(
+            {
+                "yes_token": "11",
+                "no_token": "12",
+                "max_spread": 3.0,
+                "_cached_competing_score": 500.0,
+            },
+            http_session=sess,
+        )
+        assert ok is not None and ok["competing_score"] == 600.0
+        mock_l2.assert_any_call(sess, "11", 3.0)
+        mock_l2.assert_any_call(sess, "12", 3.0)
+
+        mock_l2.side_effect = [(1200.0, 200.0, 0.50), (1200.0, 200.0, 0.50)]
+        stale = micro_validate_candidate(
+            {
+                "yes_token": "11",
+                "no_token": "12",
+                "max_spread": 3.0,
+                "_cached_competing_score": 500.0,
+            },
+            http_session=sess,
+        )
+        assert stale is None
+
+    # Monotonic wallet accrual projection works even if active slots rotate
+    mkt_state: dict[str, Any] = {}
+    t0 = 1796755000.0
+    assert _wallet_accrual_until_reset(rew_day=0.0, rew_settled=0.0, market=mkt_state, start_time=t0, now_ts=t0) is None
+    proj = _wallet_accrual_until_reset(
+        rew_day=9.0, rew_settled=1.5, market=mkt_state, start_time=t0, now_ts=t0 + 1800.0
+    )
+    assert proj is not None
+    accrued_now, est_reset, day_pace = proj
+    assert accrued_now == pytest.approx(10.5)
+    assert est_reset >= 9.0
+    assert day_pace == pytest.approx(9.0 * 48.0, rel=1e-4)
+
+
+def test_run2_regressions_fresh_reset_real_l2_sig_pool_and_rpc_block_interval(tmp_path) -> None:
+    """Verify --fresh DB reset, real get_real_l2_score call path, HTTP pool=64, and RPC block interval."""
+    import sqlite3
+    import time
+    from unittest.mock import MagicMock, patch
+
+    from polymarketbot.live.store import (
+        get_cached_catalyst_analysis,
+        reset_run_journal,
+        save_catalyst_analysis_to_db,
+    )
+    from polymarketbot.live.supervisor.kkt_cache import (
+        create_pooled_http_session,
+        micro_validate_candidate,
+    )
+    from polymarketbot.strategy.onchain.ctf.measure import (
+        _measure_block_interval_from_rpc,
+        load_measured_block_interval_s,
+    )
+
+    # 1. HTTP pool adapter sized >= 64
+    sess = create_pooled_http_session(pool_size=64)
+    try:
+        adapter = sess.get_adapter("https://clob.polymarket.com")
+        assert adapter._pool_maxsize == 64
+    finally:
+        sess.close()
+
+    # 2. micro_validate_candidate calls real get_real_l2_score signature without kwarg mismatch
+    fake_book_resp = MagicMock()
+    fake_book_resp.status_code = 200
+    fake_book_resp.json.return_value = {
+        "bids": [{"price": "0.49", "size": "200.0"}],
+        "asks": [{"price": "0.51", "size": "200.0"}],
+    }
+    mock_sess = MagicMock()
+    mock_sess.get.return_value = fake_book_resp
+    validated = micro_validate_candidate(
+        {
+            "yes_token": "9001",
+            "no_token": "9002",
+            "max_spread": 3.0,
+            "_cached_competing_score": 0.0,
+        },
+        http_session=mock_sess,
+    )
+    assert validated is not None
+    assert validated["real_mid"] == pytest.approx(0.50)
+    assert mock_sess.get.call_count == 2
+
+    # 3. reset_run_journal wipes prior run tables & stale ledger while preserving catalyst cache
+    db_file = tmp_path / "paper_engine.db"
+    ledger_file = tmp_path / "paper_engine.ledger.json"
+    ledger_file.write_text('{"cash": 999.0}', encoding="utf-8")
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("CREATE TABLE fills (id INTEGER PRIMARY KEY AUTOINCREMENT, fill_id TEXT);")
+    conn.execute("INSERT INTO fills (fill_id) VALUES ('old_fill');")
+    conn.execute("CREATE TABLE deskew_events (id INTEGER PRIMARY KEY AUTOINCREMENT, reason TEXT);")
+    conn.execute("INSERT INTO deskew_events (reason) VALUES ('old_skew');")
+    now_t = time.time()
+    save_catalyst_analysis_to_db(
+        conn,
+        "0xcached_cid",
+        question="Cached market?",
+        regime="slow_burn",
+        analyzed_ts=now_t,
+        valid_until_ts=now_t + 3600.0,
+    )
+    conn.commit()
+    conn.close()
+
+    removed = reset_run_journal(db_file, ledger_file)
+    assert removed == 2
+    assert not ledger_file.exists()
+    conn2 = sqlite3.connect(str(db_file))
+    try:
+        assert conn2.execute("SELECT COUNT(*) FROM fills").fetchone()[0] == 0
+        assert conn2.execute("SELECT COUNT(*) FROM deskew_events").fetchone()[0] == 0
+        assert get_cached_catalyst_analysis(conn2, "0xcached_cid") is not None
+    finally:
+        conn2.close()
+
+    # 4. Explicit missing tape stays None; RPC header delta measurement computes alternating 1s/2s mean
+    assert load_measured_block_interval_s(tape_dir=str(tmp_path / "absent")) is None
+
+    head_resp = MagicMock()
+    head_resp.json.return_value = {"result": hex(100)}
+    blocks_resp = MagicMock()
+    blocks_resp.json.return_value = [
+        {"result": {"number": hex(97), "timestamp": hex(1000)}},
+        {"result": {"number": hex(98), "timestamp": hex(1001)}},
+        {"result": {"number": hex(99), "timestamp": hex(1003)}},
+        {"result": {"number": hex(100), "timestamp": hex(1004)}},
+    ]
+    with patch("requests.Session") as mock_req_sess:
+        mock_req_sess.return_value.post.side_effect = [head_resp, blocks_resp]
+        measured_dt = _measure_block_interval_from_rpc(sample_blocks=4)
+    assert measured_dt == pytest.approx(4.0 / 3.0)
+
+
+def test_http_pools_gamma_batch_prefetch_and_preseeded_settlement_meta(tmp_path) -> None:
+    """Verify pool_maxsize=64, single-batch Gamma prefetch cache, and pre-seeded settlement_meta."""
+    from unittest.mock import patch
+
+    from polymarketbot.dataapi import DataAPIClient
+    from polymarketbot.fees import FeeSchedule
+    from polymarketbot.gamma import GammaClient
+    from polymarketbot.live.engine import RealMoneyTradingEngine
+    from polymarketbot.live.paper_venue import PaperClobClient, PaperCtfClient, PaperVenueState
+
+    gamma = GammaClient()
+    da = DataAPIClient()
+    try:
+        assert gamma.session.get_adapter("https://gamma-api.polymarket.com")._pool_maxsize == 64
+        assert da.session.get_adapter("https://data-api.polymarket.com")._pool_maxsize == 64
+
+        cid1 = "0x" + "11" * 32
+        cid2 = "0x" + "22" * 32
+        with patch.object(
+            gamma,
+            "get",
+            return_value={
+                "markets": [
+                    {"conditionId": cid1, "version": "v1", "negRisk": False},
+                    {
+                        "conditionId": cid2,
+                        "version": "v1",
+                        "negRisk": True,
+                        "negRiskMarketID": "0x" + "aa" * 32,
+                    },
+                ]
+            },
+        ) as mock_get:
+            gamma.prefetch_markets([cid1, cid2])
+            assert mock_get.call_count == 1
+            r1 = gamma.market(cid1)
+            m2 = gamma.market_meta(cid2)
+            assert mock_get.call_count == 1
+            assert r1 is not None and r1["conditionId"] == cid1
+            assert m2 is not None and m2["neg_risk"] is True
+    finally:
+        gamma.session.close()
+        da.session.close()
+
+    pstate = PaperVenueState(initial_cash=200.0, uses_relayer=True, _injected_rtt_ms=15.0)
+    assert pstate.http_session.get_adapter("https://clob.polymarket.com")._pool_maxsize == 64
+    pstate.register_market(
+        "0x" + "33" * 32,
+        "100001",
+        "100002",
+        tick_size=0.01,
+        fee_schedule=FeeSchedule.zero(),
+        daily_reward_rate=10.0,
+        max_spread_cents=3.0,
+        min_size=10.0,
+    )
+    meta = {
+        "condition_id": "0x" + "33" * 32,
+        "version": "v2",
+        "neg_risk": False,
+    }
+    with patch("polymarketbot.live.engine.onchain.GammaClient") as mock_gamma_cls:
+        eng = RealMoneyTradingEngine(
+            condition_id="0x" + "33" * 32,
+            asset_id_yes="100001",
+            asset_id_no="100002",
+            clob_client=PaperClobClient(pstate),
+            ctf_client=PaperCtfClient(pstate, uses_relayer=True),
+            initial_cash=100.0,
+            quote_size=10.0,
+            spread_offset_cents=1.0,
+            daily_reward_rate=10.0,
+            rewards_max_spread_cents=3.0,
+            rewards_min_size=10.0,
+            auto_merge_threshold=10.0,
+            fee_schedule=FeeSchedule.zero(),
+            db_path=str(tmp_path / "seeded.db"),
+            ledger_path=str(tmp_path / "seeded.ledger.json"),
+            dry_run=False,
+            settlement_meta=meta,
+        )
+        try:
+            mock_gamma_cls.assert_not_called()
+            assert eng._settlement_route_cache is not None
+        finally:
+            eng.close()

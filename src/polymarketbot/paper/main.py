@@ -53,6 +53,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fresh", action="store_true",
                         help="Start with fresh virtual collateral equal to --capital")
     parser.add_argument(
+        "--profile",
+        action="store_true",
+        help="Enable phase timers + all-thread stack sampler (default: off)",
+    )
+    parser.add_argument("--profile-interval-ms", type=float, default=10.0,
+                        help="Stack sampling interval in ms when --profile is on")
+    parser.add_argument("--profile-flush-s", type=float, default=60.0,
+                        help="Seconds between incremental profile flushes")
+    parser.add_argument(
         "--no-catalyst",
         action="store_true",
         help="Disable background Bonsai LLM catalyst research and auto llama-server launch",
@@ -95,6 +104,9 @@ def main(argv: list[str] | None = None) -> int:
     live_args.fresh = bool(args.fresh)
     live_args.no_clear = True
     live_args.no_catalyst = bool(args.no_catalyst)
+    live_args.profile = bool(args.profile)
+    live_args.profile_interval_ms = float(args.profile_interval_ms)
+    live_args.profile_flush_s = float(args.profile_flush_s)
     live_args.start_bonsai_server = not bool(args.no_catalyst)
     return asyncio.run(run_live_runner_async(live_args))
 

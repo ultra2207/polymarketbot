@@ -231,7 +231,7 @@ def find_optimal_lp_markets(
                 not next_cursor
                 or next_cursor == "LTE="
                 or next_cursor in seen_cursors
-                or max_rate_on_page < PROTOCOL_MIN_DAILY_PAYOUT_USD
+                or max_rate_on_page <= 0.0
             ):
                 break
             seen_cursors.add(str(next_cursor))
@@ -535,7 +535,7 @@ def find_optimal_lp_markets(
         raw_payout = cand["daily_pool"] * (our_score / total_score)
 
         cand["raw_daily_payout"] = raw_payout
-        cand["clears_floor"] = raw_payout >= PROTOCOL_MIN_DAILY_PAYOUT_USD
+        cand["clears_floor"] = raw_payout > 0.0
         cand["real_daily_payout"] = raw_payout
         cand["daily_roi_pct"] = (cand["real_daily_payout"] / cand["capital_required"]) * 100.0
         cand["monthly_roi_pct"] = cand["daily_roi_pct"] * 30.0
@@ -578,25 +578,16 @@ def find_optimal_lp_markets(
 
         cutoff_1h = now - 3600.0
         cutoff_24h = now - 86_400.0
-        import threading
-
-        da_local = threading.local()
         maker_fee = _maker_fee_usd()
         calm_rejects: Counter[str] = Counter()
         from pathlib import Path
         from polymarketbot.live.store import query_sponsorship_cohort_markouts
 
         cohort_markouts = query_sponsorship_cohort_markouts(Path("data/live_trading.db"))
-
-        def _client() -> DataAPIClient:
-            client = getattr(da_local, "client", None)
-            if client is None:
-                client = DataAPIClient(
-                    session=state._get_scanner_session(),
-                    min_interval_s=0.35,
-                )
-                da_local.client = client
-            return client
+        # Shared thread-safe DataAPI client paced at ~27.7 req/s (<30 req/s /v2/trades
+        # limit) over a 64-connection pool so workers overlap network RTT instead of
+        # sleeping 350ms per request sequentially.
+        da_client = DataAPIClient(min_interval_s=0.036)
 
         def _evaluate_candidate_flow(cand: dict[str, Any]) -> dict[str, Any] | None:
             cid = str(cand["condition_id"])
@@ -605,7 +596,7 @@ def find_optimal_lp_markets(
             )
             if rows is None:
                 try:
-                    rows = _client().trades(
+                    rows = da_client.trades(
                         condition=cid,
                         start=int(cutoff_24h),
                         max_pages=2,
@@ -757,8 +748,14 @@ def find_optimal_lp_markets(
                 return None
             return cand
 
-        with ThreadPoolExecutor(max_workers=12, thread_name_prefix="vol-1h") as vol_pool:
-            checked = list(vol_pool.map(_evaluate_candidate_flow, scored))
+        try:
+            with ThreadPoolExecutor(max_workers=24, thread_name_prefix="vol-1h") as vol_pool:
+                checked = list(vol_pool.map(_evaluate_candidate_flow, scored))
+        finally:
+            try:
+                da_client.session.close()
+            except Exception:  # noqa: BLE001, S110 - best-effort cleanup
+                pass
         calm = [c for c in checked if c is not None]
         if calm:
             scored = calm

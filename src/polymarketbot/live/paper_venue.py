@@ -182,7 +182,9 @@ class PaperVenueState:
     def __post_init__(self) -> None:
         self.free_usdc = max(0.0, float(self.initial_cash))
         if self.http_session is None:
-            self.http_session = requests.Session()
+            from polymarketbot.net import configure_http_pool
+
+            self.http_session = configure_http_pool(requests.Session(), pool_size=64)
         if self.rtt_probe is None:
             self.rtt_probe = RttProbe(self.base_url, self.http_session)
 
@@ -191,14 +193,15 @@ class PaperVenueState:
             return float(self._injected_rtt_ms) / 1000.0
         if self.rtt_probe is None:
             return None
-        now = time.monotonic()
-        p50 = self.rtt_probe.p50()
-        if p50 is None or p50 <= 0.0 or (now - self._last_probe_ts) >= self._rtt_refresh_s:
-            measured = self.rtt_probe.measure()
-            self._last_probe_ts = now
-            if measured is not None and measured > 0.0:
-                return float(measured)
+        with self._lock:
+            now = time.monotonic()
             p50 = self.rtt_probe.p50()
+            if p50 is None or p50 <= 0.0 or (now - self._last_probe_ts) >= self._rtt_refresh_s:
+                measured = self.rtt_probe.measure()
+                self._last_probe_ts = now
+                if measured is not None and measured > 0.0:
+                    return float(measured)
+                p50 = self.rtt_probe.p50()
         return float(p50) if p50 is not None and p50 > 0.0 else None
 
     def register_market(

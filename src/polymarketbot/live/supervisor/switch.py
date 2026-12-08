@@ -24,12 +24,21 @@ from polymarketbot.live.store import (
     get_cached_catalyst_analyses_bulk,
     get_cached_catalyst_analysis,
 )
+from polymarketbot.live.supervisor.kkt_cache import (
+    DEFAULT_WAITLIST_CATALYST_LIMIT,
+    ContinuousKktCache,
+    build_prioritized_catalyst_targets,
+    create_pooled_http_session,
+    micro_validate_candidate,
+)
 from polymarketbot.live.supervisor.portfolio import (
+    _enrich_candidate_for_kkt,
     active_cooldown_cids,
     apply_candidate_metadata_to_market,
     extract_engine_cooldown_window,
     live_lp_scan_kwargs,
     record_condition_cooldown,
+    solve_portfolio_kkt,
 )
 from polymarketbot.live.supervisor.sizing import (
     fit_pair_to_budget,
@@ -557,6 +566,9 @@ def _hostile_market_reason_for_engine(
     if float(getattr(engine, "_volatility_cooldown_until", 0.0) or 0.0) > now:
         return "volatility_cooldown"
 
+    if bool(getattr(engine, "_min_size_suppressed", False)):
+        return "insufficient_lot_cash"
+
     accrued = float(getattr(engine, "actual_market_reward_usd", 0.0) or 0.0)
     if accrued > 0.0:
         return None
@@ -594,12 +606,252 @@ def _is_flat_zero_reward_cooldown(ctx: RunContext, now: float) -> bool:
     return _hostile_market_reason_for_engine(ctx.engine, ctx.market, now) is not None
 
 
+async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
+    """Control-plane solve: scan universe, solve global KKT, update cache & top-N Bonsai queue."""
+    from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
+
+    portfolio = getattr(ctx, "portfolio", None)
+    if portfolio is None or not getattr(ctx, "slots", None):
+        return
+    scanner = getattr(ctx.deps, "find_optimal_lp_markets", None) or find_optimal_lp_markets
+    scan_budget = max(
+        float(ctx.trading_bankroll or 0.0),
+        max((float(s.allocated_capital_usd) for s in ctx.slots), default=0.0),
+    )
+    if scan_budget < 1.0:
+        return
+    scan_kwargs = _supported_scan_kwargs(
+        scanner,
+        live_lp_scan_kwargs(scan_budget, limit_output=None),
+    )
+    try:
+        candidates = await asyncio.to_thread(scanner, **scan_kwargs)
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[KKT CACHE] Universe scan failed: {exc}")
+        return
+
+    filtered_cands, _missing = filter_candidates_optimistic_catalyst(
+        ctx, list(candidates or []), now=now
+    )
+    active_slots = [s for s in ctx.slots if not s.draining and not s.market_halt_done]
+    active_cids = {s.condition_id for s in ctx.slots}
+    cooldown_now = active_cooldown_cids(ctx, now)
+    excluded = set(getattr(ctx, "switch_excluded_conditions", set())) | cooldown_now
+    creds = getattr(ctx.clob_client, "credentials", None)
+    relayer_ok = bool(
+        getattr(creds, "signature_type", 0) != 0 and getattr(creds, "relayer_api_key", "")
+    )
+    skip_neg_risk = (not ctx.dry_run) and (not relayer_ok)
+
+    def _solve_bg() -> tuple[Any, list[dict[str, Any]]]:
+        enriched_pool: list[dict[str, Any]] = []
+        for cand in filtered_cands:
+            cid = str(cand.get("condition_id") or "")
+            if not cid or cid in excluded:
+                continue
+            item = _enrich_candidate_for_kkt(cand)
+            if item is not None:
+                enriched_pool.append(item)
+        plans = solve_portfolio_kkt(
+            candidates=enriched_pool,
+            budget_usd=float(ctx.trading_bankroll or 0.0),
+            skip_neg_risk=skip_neg_risk,
+            excluded_conditions=excluded,
+        )
+        cache = getattr(ctx, "kkt_cache", None)
+        if cache is None:
+            cache = ContinuousKktCache()
+            ctx.kkt_cache = cache
+        cache.update_from_solve(
+            budget_usd=float(ctx.trading_bankroll or 0.0),
+            plans=plans,
+            enriched_candidates=enriched_pool,
+            active_cids=active_cids,
+            now=now,
+        )
+        waitlist = cache.get_waitlist_candidates(
+            excluded_conditions=excluded,
+            cooldown_conditions=cooldown_now,
+            active_conditions=active_cids,
+            now=now,
+        )
+        return cache, waitlist
+
+    cache, waitlist = await asyncio.to_thread(_solve_bg)
+    coord = getattr(ctx, "catalyst_coordinator", None)
+    if coord is not None:
+        targets = build_prioritized_catalyst_targets(
+            active_slots, waitlist, waitlist_limit=DEFAULT_WAITLIST_CATALYST_LIMIT
+        )
+        if targets:
+            try:
+                coord.enqueue(targets, replace_pending=True, now_ts=now)
+            except TypeError:
+                coord.enqueue([(t[0], t[1]) for t in targets], now_ts=now)
+
+
+async def _micro_validate_waitlist_batch(
+    candidates: list[dict[str, Any]],
+    *,
+    ctx: RunContext,
+    max_validate: int = 16,
+) -> list[dict[str, Any]]:
+    """Concurrently validate top waitlist candidates on live L2 books (~100ms)."""
+    if not candidates:
+        return []
+    session = getattr(ctx, "l2_session", None)
+    if session is None:
+        session = create_pooled_http_session(32)
+    cache = getattr(ctx, "kkt_cache", None)
+    sem = asyncio.Semaphore(12)
+    batch = candidates[: max(1, int(max_validate))]
+
+    async def _check_one(cand: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+        cid = str(cand.get("condition_id") or "")
+        async with sem:
+            res = await asyncio.to_thread(micro_validate_candidate, cand, http_session=session)
+        return cid, res
+
+    checked = await asyncio.gather(*[_check_one(c) for c in batch])
+    validated: list[dict[str, Any]] = []
+    for cid, res in checked:
+        if res is not None:
+            validated.append(res)
+        elif cache is not None and cid:
+            cache.invalidate_candidate(cid)
+    return validated
+
+
+async def _deploy_replacement_plan(
+    ctx: RunContext,
+    plan: dict[str, Any],
+    *,
+    portfolio: Any,
+    feed_stale: bool,
+    mode: str,
+    now: float,
+    sem: asyncio.Semaphore,
+    sync_feed_token_map: Any,
+    _close_engine_quietly: Any,
+    build_engine_for_market: Any,
+    size_market_for_allocation: Any,
+    MarketSlot: Any,
+) -> bool:
+    """Resolve, size, reconcile, seed, and attach one replacement market slot concurrently."""
+    cid = plan["condition_id"]
+    cand = plan["candidate"]
+    session = getattr(ctx, "l2_session", None)
+    async with sem:
+        try:
+            mkt = await asyncio.to_thread(
+                resolve_candidate_market_details,
+                ctx.deps.resolve_market_details,
+                ctx.feed,
+                ctx.clob_client,
+                cid,
+                float(plan["allocated_capital_usd"]),
+                cand,
+            )
+        except (SystemExit, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
+            ctx.switch_excluded_conditions.add(cid)
+            log.warning(f"[PORTFOLIO] Cannot resolve replacement {cid[:12]}: {exc}")
+            return False
+        apply_candidate_metadata_to_market(
+            mkt,
+            cand,
+            expected_net_daily=float(plan["expected_net_daily"]),
+        )
+        sized = await asyncio.to_thread(
+            size_market_for_allocation,
+            ctx,
+            market=mkt,
+            allocation_usd=float(plan["allocated_capital_usd"]),
+            remaining_wallet_slack_usd=0.0,
+            http_session=session,
+        )
+        if sized is None:
+            cache = getattr(ctx, "kkt_cache", None)
+            if cache is not None:
+                cache.invalidate_candidate(cid, now=now)
+            return False
+        quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
+        eng = await asyncio.to_thread(
+            build_engine_for_market,
+            ctx,
+            market=mkt,
+            allocated_capital_usd=effective_cap,
+            quote_sz=quote_sz,
+            spread_off=spread_off,
+            comp_score=comp_score,
+        )
+        try:
+            await asyncio.to_thread(eng.reconcile_startup)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"[PORTFOLIO] Reconcile failed for {cid[:12]}: {exc}")
+            await _close_engine_quietly(eng)
+            return False
+        for tok_label, tok_id in (("YES", mkt["token_yes"]), ("NO", mkt["token_no"])):
+            try:
+                snap = await asyncio.to_thread(ctx.feed.get_book_sync, tok_id)
+                if snap is not None and (snap.bids or snap.asks):
+                    await asyncio.to_thread(eng.on_book_update, tok_label, snap.bids, snap.asks)
+            except Exception as exc:  # noqa: BLE001
+                log.debug(f"[PORTFOLIO] Initial {tok_label} book sync failed for {cid[:12]}: {exc}")
+        finalize = getattr(eng, "finalize_initial_baseline", None)
+        if callable(finalize) and not finalize():
+            await _close_engine_quietly(eng)
+            return False
+        if ctx.recorder is not None:
+            eng.event_hook = ctx.recorder.record_event
+        sess_id = None
+        if hasattr(eng, "record_reward_market_session_start"):
+            sess_id = await asyncio.to_thread(
+                eng.record_reward_market_session_start,
+                condition_id=cid,
+                question=str(mkt.get("question", "")),
+                selection_reason="portfolio_kkt_deploy",
+                daily_reward=mkt.get("daily_reward"),
+                expected_payout_usd=mkt.get("expected_payout_usd"),
+                quote_size=quote_sz,
+                spread_offset_cents=spread_off,
+                native_daily_rate=mkt.get("native_daily_rate"),
+                sponsored_daily_rate=mkt.get("sponsored_daily_rate"),
+                sponsored_share=mkt.get("sponsored_share"),
+                sponsors_count=mkt.get("sponsors_count"),
+                started_ts=now,
+                mode=mode,
+            )
+            try:
+                eng._active_reward_session_id = sess_id
+            except AttributeError:
+                pass
+        slot = MarketSlot(
+            market=mkt,
+            engine=eng,
+            allocated_capital_usd=effective_cap,
+            quote_sz=quote_sz,
+            spread_off=spread_off,
+            spread_policy=spread_policy,
+            comp_score=comp_score,
+            market_session_id=sess_id,
+        )
+        portfolio.attach_slot(slot)
+        ctx.slots.append(slot)
+        eng.trading_enabled = not feed_stale and bool(ctx.feed.is_ws_connected)
+        log.info(
+            f"[PORTFOLIO] Deployed freed ${effective_cap:.2f} into {mkt['question'][:32]} "
+            f"({quote_sz:.0f}sh @ {spread_off:.2f}c)."
+        )
+        return True
+
+
 async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: bool) -> None:
     """Cleanly close drained slots once flat and fill free budget via KKT."""
     from polymarketbot.live.supervisor.feed import sync_feed_token_map
     from polymarketbot.live.supervisor.helpers import _close_engine_quietly
     from polymarketbot.live.supervisor.portfolio import (
         MarketSlot,
+        apply_slot_capital_allocation,
         build_engine_for_market,
         rebalance_active_portfolio,
         rotate_crowded_slots,
@@ -655,7 +907,7 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
     if feed_stale:
         return
 
-    # 2. Mark flat/unrewarded slots on cooldown, hostile bot churn, or catalyst pre-event window for clean exit.
+    # 2. Rescue bricked minimum-size flat slots when free budget exists; drain unrescuable ones & cooldown/hostile slots.
     cat_db_path = _resolve_catalyst_db_path(ctx)
     live_slot_cids = [s.condition_id for s in ctx.slots if not s.draining and not s.market_halt_done and s.condition_id]
     slot_cat_map = (
@@ -663,10 +915,33 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         if (cat_db_path and live_slot_cids)
         else {}
     )
+    free_before_drain = max(
+        0.0,
+        float(ctx.trading_bankroll or 0.0)
+        - sum(
+            float(s.allocated_capital_usd)
+            for s in ctx.slots
+            if not s.draining and not s.market_halt_done
+        ),
+    )
     for slot in list(ctx.slots):
         if slot.draining or slot.market_halt_done:
             continue
         reason = _hostile_market_reason_for_engine(slot.engine, slot.market, now)
+        if reason == "insufficient_lot_cash" and free_before_drain > 0.05:
+            min_sz = float(getattr(slot.engine, "rewards_min_size", 0.0) or 0.0)
+            tick_u = max(0.01, float(getattr(slot.engine, "tick_size", 0.01) or 0.01))
+            rescue_cap = round(max(float(slot.allocated_capital_usd) + 0.25, min_sz * (1.0 - tick_u)), 2)
+            need = max(0.0, rescue_cap - float(slot.allocated_capital_usd))
+            if min_sz > 0.0 and need <= free_before_drain + 1e-6:
+                if apply_slot_capital_allocation(ctx, slot, rescue_cap, remaining_wallet_slack_usd=0.0, now=now):
+                    slot.engine._min_size_suppressed = False
+                    free_before_drain = max(0.0, free_before_drain - need)
+                    log.info(
+                        f"[PORTFOLIO] Topped up bricked slot {slot.condition_id[:12]} -> ${rescue_cap:.2f} "
+                        f"to clear min_size={min_sz:.0f}."
+                    )
+                    continue
         pre_event_reason = evaluate_pre_event_exit(slot_cat_map.get(slot.condition_id), now_ts=now)
         drain_why = reason or pre_event_reason
         if drain_why is not None:
@@ -682,7 +957,7 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
                     until_ts=until_ts,
                     reason=drain_why,
                 )
-            else:
+            elif drain_why != "insufficient_lot_cash":
                 ctx.switch_excluded_conditions.add(slot.condition_id)
             log.info(
                 f"[PORTFOLIO] Draining {drain_why} slot {slot.condition_id[:12]}."
@@ -719,36 +994,55 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
     if scan_budget < 1.0:
         return
 
-    scanner = getattr(ctx.deps, "find_optimal_lp_markets", None) or find_optimal_lp_markets
     active_cids = {s.condition_id for s in ctx.slots}
-    try:
-        free_kwargs = _supported_scan_kwargs(
-            scanner,
-            live_lp_scan_kwargs(scan_budget, limit_output=None),
+    cooldown_now = active_cooldown_cids(ctx, now)
+    cache = getattr(ctx, "kkt_cache", None)
+    cached_book = cache.snapshot() if cache is not None else None
+    if cached_book is not None and cached_book.ranked_waitlist:
+        waitlist_cands = cache.get_waitlist_candidates(
+            excluded_conditions=ctx.switch_excluded_conditions,
+            cooldown_conditions=cooldown_now,
+            active_conditions=active_cids,
+            now=now,
         )
-        candidates = await asyncio.to_thread(
-            scanner,
-            **free_kwargs,
+        filtered_cands, _missing = filter_candidates_optimistic_catalyst(
+            ctx, waitlist_cands, now=now
         )
-    except Exception as exc:  # noqa: BLE001
-        log.warning(f"[PORTFOLIO] Freed-capital scan failed: {exc}")
-        return
-    # Guard against concurrent equity change landing while the universe scan was in flight.
-    if (
-        getattr(ctx, "rescan_plan_budget_usd", None) is not None
-        and abs(float(ctx.trading_bankroll) - float(ctx.rescan_plan_budget_usd)) > 1e-6
-    ):
-        log.info(
-            "[PORTFOLIO BUDGET] Target budget shifted mid-scan "
-            f"(${float(ctx.rescan_plan_budget_usd):.2f} -> ${float(ctx.trading_bankroll):.2f}); "
-            "deferring stale deployment until re-planned."
+        if filtered_cands and (free_cap >= 1.0 or (now - ctx.last_market_switch_scan) >= MARKET_STATUS_INTERVAL):
+            filtered_cands = await _micro_validate_waitlist_batch(
+                filtered_cands, ctx=ctx, max_validate=16
+            )
+    else:
+        scanner = getattr(ctx.deps, "find_optimal_lp_markets", None) or find_optimal_lp_markets
+        try:
+            free_kwargs = _supported_scan_kwargs(
+                scanner,
+                live_lp_scan_kwargs(scan_budget, limit_output=None),
+            )
+            candidates = await asyncio.to_thread(
+                scanner,
+                **free_kwargs,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"[PORTFOLIO] Freed-capital scan failed: {exc}")
+            return
+        # Guard against concurrent equity change landing while the universe scan was in flight.
+        if (
+            getattr(ctx, "rescan_plan_budget_usd", None) is not None
+            and abs(float(ctx.trading_bankroll) - float(ctx.rescan_plan_budget_usd)) > 1e-6
+        ):
+            log.info(
+                "[PORTFOLIO BUDGET] Target budget shifted mid-scan "
+                f"(${float(ctx.rescan_plan_budget_usd):.2f} -> ${float(ctx.trading_bankroll):.2f}); "
+                "deferring stale deployment until re-planned."
+            )
+            ctx.budget_rebalance_needed = True
+            return
+        filtered_cands, missing_cands = filter_candidates_optimistic_catalyst(
+            ctx, list(candidates or []), now=now
         )
-        ctx.budget_rebalance_needed = True
-        return
-    filtered_cands, missing_cands = filter_candidates_optimistic_catalyst(
-        ctx, list(candidates or []), now=now
-    )
-    _enqueue_missing_catalysts(ctx, missing_cands, now, replace_pending=True)
+        _enqueue_missing_catalysts(ctx, missing_cands, now, replace_pending=True)
+
     await asyncio.to_thread(
         rotate_crowded_slots,
         ctx,
@@ -758,7 +1052,6 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
     )
     if free_cap < 1.0:
         return
-    cooldown_now = active_cooldown_cids(ctx, now)
     plans = await asyncio.to_thread(
         rebalance_active_portfolio,
         ctx,
@@ -775,108 +1068,27 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         return
 
     mode = "dry_run" if (ctx.args.dry_run or not ctx.args.live) else "live"
-    added = False
-    for plan in plans:
-        cid = plan["condition_id"]
-        cand = plan["candidate"]
-        try:
-            mkt = await asyncio.to_thread(
-                resolve_candidate_market_details,
-                ctx.deps.resolve_market_details,
-                ctx.feed,
-                ctx.clob_client,
-                cid,
-                float(plan["allocated_capital_usd"]),
-                cand,
-            )
-        except (SystemExit, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
-            ctx.switch_excluded_conditions.add(cid)
-            log.warning(f"[PORTFOLIO] Cannot resolve replacement {cid[:12]}: {exc}")
-            continue
-        apply_candidate_metadata_to_market(
-            mkt,
-            cand,
-            expected_net_daily=float(plan["expected_net_daily"]),
-        )
-        sized = await asyncio.to_thread(
-            size_market_for_allocation,
-            ctx,
-            market=mkt,
-            allocation_usd=float(plan["allocated_capital_usd"]),
-            remaining_wallet_slack_usd=0.0,
-            http_session=ctx.l2_session,
-        )
-        if sized is None:
-            continue
-        quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
-        eng = build_engine_for_market(
-            ctx,
-            market=mkt,
-            allocated_capital_usd=effective_cap,
-            quote_sz=quote_sz,
-            spread_off=spread_off,
-            comp_score=comp_score,
-        )
-        try:
-            await asyncio.to_thread(eng.reconcile_startup)
-        except Exception as exc:  # noqa: BLE001
-            log.warning(f"[PORTFOLIO] Reconcile failed for {cid[:12]}: {exc}")
-            await _close_engine_quietly(eng)
-            continue
-        for tok_label, tok_id in (("YES", mkt["token_yes"]), ("NO", mkt["token_no"])):
-            try:
-                snap = await asyncio.to_thread(ctx.feed.get_book_sync, tok_id)
-                if snap is not None and (snap.bids or snap.asks):
-                    await asyncio.to_thread(eng.on_book_update, tok_label, snap.bids, snap.asks)
-            except Exception as exc:  # noqa: BLE001
-                log.debug(f"[PORTFOLIO] Initial {tok_label} book sync failed for {cid[:12]}: {exc}")
-        finalize = getattr(eng, "finalize_initial_baseline", None)
-        if callable(finalize) and not finalize():
-            await _close_engine_quietly(eng)
-            continue
-        if ctx.recorder is not None:
-            eng.event_hook = ctx.recorder.record_event
-        sess_id = None
-        if hasattr(eng, "record_reward_market_session_start"):
-            sess_id = await asyncio.to_thread(
-                eng.record_reward_market_session_start,
-                condition_id=cid,
-                question=str(mkt.get("question", "")),
-                selection_reason="portfolio_kkt_deploy",
-                daily_reward=mkt.get("daily_reward"),
-                expected_payout_usd=mkt.get("expected_payout_usd"),
-                quote_size=quote_sz,
-                spread_offset_cents=spread_off,
-                native_daily_rate=mkt.get("native_daily_rate"),
-                sponsored_daily_rate=mkt.get("sponsored_daily_rate"),
-                sponsored_share=mkt.get("sponsored_share"),
-                sponsors_count=mkt.get("sponsors_count"),
-                started_ts=now,
+    deploy_sem = asyncio.Semaphore(12)
+    deployed_flags = await asyncio.gather(
+        *[
+            _deploy_replacement_plan(
+                ctx,
+                plan,
+                portfolio=portfolio,
+                feed_stale=feed_stale,
                 mode=mode,
+                now=now,
+                sem=deploy_sem,
+                sync_feed_token_map=sync_feed_token_map,
+                _close_engine_quietly=_close_engine_quietly,
+                build_engine_for_market=build_engine_for_market,
+                size_market_for_allocation=size_market_for_allocation,
+                MarketSlot=MarketSlot,
             )
-            try:
-                eng._active_reward_session_id = sess_id
-            except AttributeError:
-                pass
-        slot = MarketSlot(
-            market=mkt,
-            engine=eng,
-            allocated_capital_usd=effective_cap,
-            quote_sz=quote_sz,
-            spread_off=spread_off,
-            spread_policy=spread_policy,
-            comp_score=comp_score,
-            market_session_id=sess_id,
-        )
-        portfolio.attach_slot(slot)
-        ctx.slots.append(slot)
-        eng.trading_enabled = not feed_stale and bool(ctx.feed.is_ws_connected)
-        added = True
-        log.info(
-            f"[PORTFOLIO] Deployed freed ${effective_cap:.2f} into {mkt['question'][:32]} "
-            f"({quote_sz:.0f}sh @ {spread_off:.2f}c)."
-        )
-    if added:
+            for plan in plans
+        ]
+    )
+    if any(deployed_flags) and ctx.slots:
         ctx.market = ctx.slots[0].market
         ctx.engine = ctx.slots[0].engine
         sync_feed_token_map(ctx)
