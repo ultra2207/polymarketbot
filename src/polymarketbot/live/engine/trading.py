@@ -278,7 +278,22 @@ class RealMoneyTradingEngine(
         # Last measured CLOB round trip (ms). Tier-2 crosses pay this before the
         # order can land; ``None`` means nothing has been measured yet and the
         # cross is refused rather than executed at zero latency.
-        self._last_clob_rtt_ms: float | None = None
+        raw_clob_rtt = getattr(self.clob_client, "last_clob_rtt_ms", None)
+        self._last_clob_rtt_ms: float | None = (
+            float(raw_clob_rtt) if isinstance(raw_clob_rtt, (int, float)) and raw_clob_rtt > 0 else None
+        )
+        venue_state = getattr(self.clob_client, "state", None)
+        if venue_state is not None and hasattr(venue_state, "register_market"):
+            venue_state.register_market(
+                self.condition_id,
+                self.asset_id_yes,
+                self.asset_id_no,
+                tick_size=self.tick_size,
+                fee_schedule=fee_schedule,
+                daily_reward_rate=float(self.daily_reward_rate or 0.0),
+                max_spread_cents=float(self.rewards_max_spread or 0.0),
+                min_size=float(self.rewards_min_size or 0.0),
+            )
         self._last_reward_sync: float = 0.0
         self._last_merge_ts: float = 0.0
         # Conditions with a settlement between claim and apply. The SQLite

@@ -230,12 +230,14 @@ def _phase_deps() -> Deps:
 
 async def run_live_runner_async(args: argparse.Namespace) -> int:
     """Async supervision loop for the real-money engine."""
-    dry_run = not bool(args.live)
+    is_paper = bool(getattr(args, "paper", False))
+    dry_run = (not bool(args.live)) and (not is_paper)
     if not getattr(args, "verbose_ui", False):
         set_console_important_only(True)
     if args.live and args.dry_run:
         log.warning("Both --live and --dry-run were supplied: forcing dry-run. No real orders.")
         dry_run = True
+        is_paper = False
 
     ctx = RunContext(args=args, deps=_phase_deps(), dry_run=dry_run)
 
@@ -277,9 +279,10 @@ async def run_live_runner_async(args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    is_paper = bool(getattr(args, "paper", False))
     if args.yes and not args.live:
-        log.warning("--yes has no effect without --live; running dry-run.")
-    live_requested = bool(args.live) and not bool(args.dry_run)
+        log.warning("--yes has no effect without --live; running simulated mode.")
+    live_requested = bool(args.live) and not bool(args.dry_run) and not is_paper
     if not require_live_confirmation(live_requested, args.yes, sys.stdin.isatty()):
         log.critical("Live trading aborted: live confirmation was not given.")
         return 2

@@ -282,12 +282,14 @@ def write_banner(
     max_budget: float | None,
     condition_id: str,
     relayer_configured: bool = False,
+    paper: bool = False,
 ) -> None:
-    mode = (
-        f"{C_YELLOW}DRY-RUN — --live was not supplied. NO real orders will be placed.{C_RESET}"
-        if dry_run
-        else f"{C_RED}LIVE — --live confirmed. Orders are REAL money.{C_RESET}"
-    )
+    if paper:
+        mode = f"{C_CYAN}PAPER — Full live strategy/supervisor stack on simulated CLOB/CTF venue.{C_RESET}"
+    elif dry_run:
+        mode = f"{C_YELLOW}DRY-RUN — --live was not supplied. NO real orders will be placed.{C_RESET}"
+    else:
+        mode = f"{C_RED}LIVE — --live confirmed. Orders are REAL money.{C_RESET}"
     if settlement_available and signature_type != 0:
         settlement_desc = f"{C_GREEN}Polymarket Relayer (gasless pUSD) CTF merge/redeem ENABLED{C_RESET}"
     elif settlement_available:

@@ -231,6 +231,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Force dry-run even if --live is also supplied.",
     )
     parser.add_argument(
+        "--paper",
+        action="store_true",
+        help="Run the full live strategy/supervisor pipeline against the local PaperClobClient/PaperCtfClient simulator.",
+    )
+    parser.add_argument(
+        "--no-catalyst",
+        action="store_true",
+        help="Disable Bonsai LLM catalyst research coordinator / llama-server startup.",
+    )
+    parser.add_argument(
         "--rpc-url",
         type=str,
         default=None,

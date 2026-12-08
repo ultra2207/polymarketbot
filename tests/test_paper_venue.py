@@ -1,0 +1,178 @@
+"""Tests for the unified paper venue (PaperClobClient + PaperCtfClient + live runner delegation)."""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from polymarketbot.fees import FeeSchedule, maker_fee_rebate, schedule_for_market
+from polymarketbot.live.engine import RealMoneyTradingEngine
+from polymarketbot.live.paper_venue import (
+    PaperClobClient,
+    PaperCtfClient,
+    PaperVenueState,
+)
+
+
+def _zero_fee() -> FeeSchedule:
+    return schedule_for_market({"conditionId": "0xpaper_test", "feesEnabled": False})
+
+
+def _fee_bearing() -> FeeSchedule:
+    return schedule_for_market(
+        {
+            "conditionId": "0xpaper_fee",
+            "feesEnabled": True,
+            "feeSchedule": {"rate": 0.0625, "exponent": 1, "rebateRate": 0.25},
+        }
+    )
+
+
+def test_paper_clob_rtt_refusal_and_post_only_at_landing() -> None:
+    state = PaperVenueState(initial_cash=1000.0, _injected_rtt_ms=None)
+    # Prevent fallback network probe when testing unmeasured refusal explicitly
+    state.rtt_probe = None
+    state.register_market("0xcid1", "1001", "1002", tick_size=0.01, fee_schedule=_zero_fee())
+    state.on_book("1001", bids=[(0.48, 100.0)], asks=[(0.52, 100.0)], ts=100.0)
+    clob = PaperClobClient(state)
+
+    unmeasured = clob.place_order("1001", "BUY", 0.49, 20.0, post_only=True)
+    assert not unmeasured.success
+    assert "unmeasured" in (unmeasured.error_message or "").lower()
+
+    # With measured RTT, simulate ask crossing our bid DURING flight
+    state._injected_rtt_ms = 60.0
+
+    def _cross_during_flight() -> None:
+        time.sleep(0.015)
+        state.on_book("1001", bids=[(0.48, 100.0)], asks=[(0.49, 50.0)], ts=100.02)
+
+    t = threading.Thread(target=_cross_during_flight, daemon=True)
+    t.start()
+    crossed = clob.place_order("1001", "BUY", 0.49, 20.0, post_only=True)
+    t.join(timeout=1.0)
+    assert not crossed.success
+    assert "cross" in (crossed.error_message or "").lower()
+
+
+def test_paper_engine_full_live_stack_fifo_fill_rebate_and_ctf_merge(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "polymarketbot.live.paper_venue.load_measured_block_interval_s",
+        lambda: 0.01,
+    )
+    state = PaperVenueState(initial_cash=500.0, uses_relayer=True, _injected_rtt_ms=10.0)
+    sched = _fee_bearing()
+    cid = "0xpaper_test_cid"
+    state.register_market(
+        cid,
+        "10001",
+        "10002",
+        tick_size=0.01,
+        fee_schedule=sched,
+        daily_reward_rate=50.0,
+        max_spread_cents=4.0,
+        min_size=10.0,
+    )
+
+    clob = PaperClobClient(state)
+    ctf = PaperCtfClient(state, uses_relayer=True)
+
+    eng = RealMoneyTradingEngine(
+        condition_id=cid,
+        asset_id_yes="10001",
+        asset_id_no="10002",
+        clob_client=clob,
+        ctf_client=ctf,
+        initial_cash=500.0,
+        quote_size=10.0,
+        spread_offset_cents=1.0,
+        daily_reward_rate=50.0,
+        rewards_max_spread_cents=4.0,
+        rewards_min_size=10.0,
+        auto_merge_threshold=10.0,
+        fee_schedule=sched,
+        db_path=str(tmp_path / "live_paper.db"),
+        ledger_path=str(tmp_path / "live_paper.ledger.json"),
+        dry_run=False,
+    )
+    try:
+        preflight = eng.preflight_check()
+        assert preflight.ready_for_live is True
+        assert eng.dry_run is False
+
+        now = time.time()
+        state.on_book("10001", bids=[(0.48, 20.0)], asks=[(0.52, 100.0)], ts=now)
+        state.on_book("10002", bids=[(0.48, 20.0)], asks=[(0.52, 100.0)], ts=now)
+        eng.on_book_update("YES", [(0.48, 20.0)], [(0.52, 100.0)], timestamp=now)
+        eng.on_book_update("NO", [(0.48, 20.0)], [(0.52, 100.0)], timestamp=now)
+        eng.risk_manager.record_heartbeat(now)
+        eng.trading_enabled = True
+
+        # Place resting YES and NO bids through QuoteMixin._set_quote (exact live quoting path!)
+        eng._set_quote("YES", "BUY", 0.48, 10.0, now)
+        eng._set_quote("NO", "BUY", 0.48, 10.0, now)
+        oid_y = eng.active_quotes["BUY_YES"]["order_id"]
+        oid_n = eng.active_quotes["BUY_NO"]["order_id"]
+        # Both simulated CLOB free balance and engine cash reflect locked BUY reserves immediately
+        assert clob.get_balance()["available"] == pytest.approx(500.0 - 9.60)
+        assert eng.get_cash() == pytest.approx(500.0 - 9.60)
+
+        # Print smaller than queue ahead (15 < 20) must NOT fill our resting orders
+        assert state.on_trade("10001", 0.48, 15.0, "SELL", ts=now + 1.0) == []
+        # Print clearing queue ahead (15 + 15 = 30 -> 10 overflow) fills YES 10 shares, NO fills similarly
+        fills_y = state.on_trade("10001", 0.48, 15.0, "SELL", ts=now + 2.0)
+        assert fills_y == [(oid_y, 10.0)]
+        assert state.on_trade("10002", 0.48, 30.0, "SELL", ts=now + 2.0) == [(oid_n, 10.0)]
+
+        # Cancel on an already-filled order must fail (never fake-cancel a filled order!)
+        assert clob.cancel_order(oid_y) is False
+
+        # Live OrderSyncMixin reconciles exchange fills, credits rebates, and triggers PaperCtfClient merge!
+        from polymarketbot.strategy.onchain.settlement import SettlementRoute
+
+        monkeypatch.setattr(eng, "_resolve_settlement_route", lambda: (SettlementRoute.CTF_MERGE, None))
+        reconciled = eng.sync_live_orders_and_fills(timestamp=now + 3.0)
+        assert len(reconciled) == 2
+        expected_rebate = 2.0 * maker_fee_rebate(0.48, 10.0, sched)
+        assert eng.total_merges == 1
+        assert eng.shares_yes == pytest.approx(0.0)
+        assert eng.shares_no == pytest.approx(0.0)
+        # Paid $9.60 for 10 YES+NO sets, merged for $10.00, earned rebates -> equity = $500 + $0.40 + rebates
+        assert eng.cash == pytest.approx(500.0 + 0.40 + expected_rebate)
+        assert clob.get_balance()["available"] == pytest.approx(500.0 + 0.40 + expected_rebate)
+    finally:
+        eng.close()
+
+
+def test_paper_main_delegates_to_unified_live_runner(monkeypatch, tmp_path) -> None:
+    from polymarketbot.paper import main as paper_main
+
+    captured: dict[str, object] = {}
+
+    async def _fake_runner(args) -> int:
+        captured["args"] = args
+        return 0
+
+    monkeypatch.setattr(paper_main, "run_live_runner_async", _fake_runner)
+    rc = paper_main.main(
+        [
+            "--capital", "3000",
+            "--duration", "1800",
+            "--interval", "10",
+            "--fresh",
+            "--db", str(tmp_path / "paper_engine.db"),
+        ]
+    )
+    assert rc == 0
+    ns = captured["args"]
+    assert ns.paper is True
+    assert ns.live is False
+    assert ns.dry_run is False
+    assert ns.initial_cash == pytest.approx(3000.0)
+    assert ns.duration == pytest.approx(1800.0)
+    assert ns.poll_interval == pytest.approx(10.0)
+    assert ns.multi_market is True
+    assert ns.start_bonsai_server is True
+    assert ns.no_catalyst is False

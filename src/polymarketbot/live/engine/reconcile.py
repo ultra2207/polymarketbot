@@ -92,7 +92,15 @@ class ReconcileMixin:
                     self.ctf_client.get_position_balance(self.asset_id_no, addr)
                 )
             elif route is SettlementRoute.ROUTER_MERGE:
-                self._reconcile_dataapi_positions(addr)
+                if getattr(self.ctf_client, "is_simulated", False):
+                    self.shares_yes = float(
+                        self.ctf_client.get_position_balance(self.asset_id_yes, addr)
+                    )
+                    self.shares_no = float(
+                        self.ctf_client.get_position_balance(self.asset_id_no, addr)
+                    )
+                else:
+                    self._reconcile_dataapi_positions(addr)
             else:
                 # Neg-risk positions are held in the adapter's ERC-1155, not
                 # CTF; neither read above is correct. Keep the persisted local

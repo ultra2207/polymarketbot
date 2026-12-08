@@ -157,6 +157,8 @@ class FillMixin:
                     self._merge_requested = True
 
     def _fill_mode(self) -> str:
+        if getattr(self.clob_client, "is_simulated", False):
+            return "PAPER"
         return "DRY_RUN" if self.dry_run else "LIVE"
 
     def _record_fill_observation(

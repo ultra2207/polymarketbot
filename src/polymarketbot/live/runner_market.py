@@ -464,6 +464,18 @@ def rebind_engine_to_market(
         mid_getter=engine._fresh_mid,
         lock=engine._lock,
     )
+    venue_state = getattr(getattr(engine, "clob_client", None), "state", None)
+    if venue_state is not None and hasattr(venue_state, "register_market"):
+        venue_state.register_market(
+            engine.condition_id,
+            engine.asset_id_yes,
+            engine.asset_id_no,
+            tick_size=engine.tick_size,
+            fee_schedule=fee_schedule,
+            daily_reward_rate=float(engine.daily_reward_rate or 0.0),
+            max_spread_cents=float(engine.rewards_max_spread or 0.0),
+            min_size=float(engine.rewards_min_size or 0.0),
+        )
     return unlocked_cash
 
 

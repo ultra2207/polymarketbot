@@ -515,6 +515,9 @@ async def render_tick(ctx: RunContext, now: float) -> None:
             telemetry = await asyncio.to_thread(portfolio.get_portfolio_telemetry)
         else:
             telemetry = await asyncio.to_thread(ctx.engine.get_telemetry)
+            flush_fn = getattr(ctx.engine, "flush_ledger", None)
+            if callable(flush_fn):
+                await asyncio.to_thread(flush_fn, write_snapshot=True)
         if hasattr(ctx.engine, "get_utc_day_reward_summary"):
             try:
                 sess_mode = "dry_run" if ctx.dry_run else "live"
@@ -684,13 +687,29 @@ async def run_loop(ctx: RunContext) -> int:
             )
             with suppress(AttributeError):
                 ctx.engine._active_reward_session_id = ctx._market_session_id
-        if getattr(ctx, "catalyst_coordinator", None) is None:
+        if getattr(ctx, "catalyst_coordinator", None) is None and not getattr(
+            ctx.args, "no_catalyst", False
+        ):
             cat_db = (
                 getattr(ctx, "catalyst_db_path", None)
                 or getattr(ctx.engine, "db_path", None)
                 or getattr(ctx.args, "db_path", None)
             )
             if cat_db:
+                if getattr(ctx.args, "start_bonsai_server", False) or getattr(
+                    ctx.args, "paper", False
+                ):
+                    from polymarketbot.strategy.reward.catalyst_researcher import (
+                        LocalBonsaiServer,
+                    )
+
+                    bonsai_srv = LocalBonsaiServer()
+                    ctx._bonsai_server = bonsai_srv
+                    ctx._bonsai_start_task = asyncio.create_task(
+                        asyncio.to_thread(bonsai_srv.ensure_running),
+                        name="bonsai-server-start",
+                    )
+
                 def _on_catalyst_done(cid: str, analysis: dict[str, Any]) -> None:
                     now_cb = time.time()
                     if evaluate_pre_event_exit(analysis, now_ts=now_cb) is not None:
@@ -774,6 +793,17 @@ async def run_loop(ctx: RunContext) -> int:
                 await rescan_task
             ctx.rescan_task = None
         await refit.shutdown(ctx)
+        bonsai_start_task = getattr(ctx, "_bonsai_start_task", None)
+        if bonsai_start_task is not None and not bonsai_start_task.done():
+            bonsai_start_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await bonsai_start_task
+        ctx._bonsai_start_task = None
+        bonsai_srv = getattr(ctx, "_bonsai_server", None)
+        if bonsai_srv is not None:
+            with suppress(Exception):
+                await asyncio.to_thread(bonsai_srv.stop)
+            ctx._bonsai_server = None
         cat_coord = getattr(ctx, "catalyst_coordinator", None)
         if cat_coord is not None:
             with suppress(Exception):

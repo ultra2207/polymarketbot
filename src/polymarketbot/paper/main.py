@@ -1,37 +1,33 @@
 #!/usr/bin/env python3
-"""Live paper trader entry point: the dual-sided reward pair.
+"""Live paper trader entry point: unified 1:1 execution on the live stack.
 
-The trader rests one bid on each outcome token of a binary market at the same
-share count, prices the pair's venue ``Q_min`` once, and replays the measured
-tape into fills on both legs. The engine charges the measured venue round trip
-for every state change, writes every trade to ``data/paper_engine.db``, and
-logs a dashboard line per interval. This file is deliberately thin: decisions
-live in ``polymarketbot.paper``.
+Runs the exact live runner, supervisor, WebSocket feed, KKT portfolio allocator,
+Bonsai catalyst researcher, microstructure gate, quoting, de-skew, and CTF
+accounting pipelines against ``PaperClobClient`` and ``PaperCtfClient`` (L3 FIFO
+queue replay + measured CLOB RTT + measured Polygon gas/block latency).
 """
 
 from __future__ import annotations
 
 import argparse
-import signal
+import asyncio
 import sys
+from pathlib import Path
 
-from polymarketbot.gamma import GammaClient
+from polymarketbot.live.runner import run_live_runner_async
+from polymarketbot.live.runner_cli import parse_args as parse_live_args
 from polymarketbot.logs import get_logger
-from polymarketbot.paper import BookFeed, PaperEngine, RttProbe, session
-from polymarketbot.paper.deskew import build_state as build_deskew_state
-from polymarketbot.paper.engine import STRATEGIES
 from polymarketbot.strategy.sizing import DEFAULT_MAX_BUDGET_PCT, resolve_sizing_cap
 
 log = get_logger(__name__)
 
 DEFAULT_DB = "data/paper_engine.db"
-CLOB = "https://clob.polymarket.com"
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Live paper trader (reward pair)")
+    parser = argparse.ArgumentParser(description="Live paper trader (unified 1:1 with live stack)")
     parser.add_argument("--capital", type=float, default=3000.0,
-                        help="Total virtual bankroll split evenly across the pillars")
+                        help="Virtual collateral bankroll in USD")
     parser.add_argument(
         "--max-budget-percentage",
         "--budget-pct",
@@ -52,13 +48,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--duration", type=float, default=None,
                         help="Stop after N seconds (default: run until interrupted)")
     parser.add_argument("--interval", type=float, default=10.0,
-                        help="Tick and snapshot period in seconds")
+                        help="Dashboard snapshot and telemetry log interval in seconds")
     parser.add_argument("--db", default=DEFAULT_DB, help="SQLite journal path")
     parser.add_argument("--fresh", action="store_true",
-                        help="Start a new ledger from --capital instead of resuming "
-                             "the last durable snapshot. The journal is append-only: "
-                             "older trades/snapshots stay in --db as history, so "
-                             "window readers must filter by ts (or rowid)")
+                        help="Start with fresh virtual collateral equal to --capital")
     parser.add_argument(
         "--no-catalyst",
         action="store_true",
@@ -82,70 +75,28 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         log.error(str(exc))
         return 2
-    if cap.used_default_pct:
-        log.info(
-            f"[SIZING CAP] Default --max-budget-percentage 85.0% applied: "
-            f"${cap.trading_bankroll:.2f} of ${args.capital:.2f} paper bankroll."
-        )
-    else:
-        log.info(
-            f"[SIZING CAP] ${cap.trading_bankroll:.2f} = {cap.budget_pct * 100.0:.1f}% of "
-            f"${args.capital:.2f} paper bankroll"
-            + (f", capped at --max-budget ${cap.max_budget:.2f}" if cap.max_budget is not None else "")
-        )
-    per_strategy = args.capital / len(STRATEGIES)
-    cash = {name: per_strategy for name in STRATEGIES}
-
-    from polymarketbot.net import install_doh_fallback
-
-    install_doh_fallback()
-    http = session()
-    rtt = RttProbe(CLOB, http)
-    measured = rtt.measure()
-    if measured is None:
-        log.error("No measured CLOB round trip; refusing to run zero-latency paper actions")
-        return 1
-    log.info(f"Measured CLOB round trip p50={measured * 1000.0:.1f}ms")
-
-    # Measure merge gas (and the de-skew calibration) before the first tick: a
-    # missing measurement disables merging/de-skewing with a stated reason
-    # rather than merging on an assumed zero.
-    deskew_state = build_deskew_state(measure_gas=True)
-
-    engine = PaperEngine(
-        cash,
-        http=http,
-        gamma=GammaClient(session=http),
-        feed=BookFeed(http),
-        rtt=rtt,
-        db_path=args.db,
-        interval=args.interval,
-        duration=args.duration,
-        resume=not args.fresh,
-        deskew=deskew_state,
-        max_budget=cap.max_budget,
-        budget_pct=cap.budget_pct,
-        start_catalyst_researcher=not args.no_catalyst,
-        start_bonsai_server=not args.no_catalyst,
+    log.info(
+        f"[PAPER SIZING CAP] ${cap.trading_bankroll:.2f} = {cap.budget_pct * 100.0:.1f}% of "
+        f"${args.capital:.2f} simulated wallet"
+        + (f", capped at --max-budget ${cap.max_budget:.2f}" if cap.max_budget is not None else "")
     )
 
-    def _stop(signum: int, _frame: object) -> None:
-        log.info(f"Signal {signum}: stopping the paper trader")
-        engine.stop()
-
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
-            signal.signal(sig, _stop)
-        except (ValueError, AttributeError):
-            pass
-
-    try:
-        engine.run()
-    finally:
-        equity = engine.ledger.snapshot()
-        log.info(f"Final equity: {equity}")
-        engine.ledger.close()
-    return 0
+    live_args = parse_live_args([])
+    live_args.paper = True
+    live_args.live = False
+    live_args.dry_run = False
+    live_args.initial_cash = float(args.capital)
+    live_args.budget_pct = args.budget_pct
+    live_args.max_budget = args.max_budget
+    live_args.duration = args.duration
+    live_args.poll_interval = float(args.interval)
+    live_args.db_path = str(args.db)
+    live_args.ledger_path = str(Path(args.db).with_suffix(".ledger.json"))
+    live_args.fresh = bool(args.fresh)
+    live_args.no_clear = True
+    live_args.no_catalyst = bool(args.no_catalyst)
+    live_args.start_bonsai_server = not bool(args.no_catalyst)
+    return asyncio.run(run_live_runner_async(live_args))
 
 
 if __name__ == "__main__":

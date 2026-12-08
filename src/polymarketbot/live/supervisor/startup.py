@@ -30,19 +30,47 @@ log = get_logger("real_money_trader")
 
 async def prepare_venue(ctx: RunContext) -> int | None:
     """Build the clients and enforce the settlement gate before any money moves."""
-    ctx.creds = ctx.deps.credentials_cls.from_env()
-    ctx.clob_client = ctx.deps.clob_cls(credentials=ctx.creds, dry_run=ctx.dry_run)
-    ctx.ctf_client = ctx.deps.ctf_cls(
-        rpc_url=ctx.args.rpc_url,
-        private_key=ctx.creds.private_key,
-        dry_run=ctx.dry_run,
-        signature_type=ctx.creds.signature_type,
-        relayer_api_key=getattr(ctx.creds, "relayer_api_key", ""),
-        relayer_api_key_address=getattr(ctx.creds, "relayer_api_key_address", ""),
-        wallet_address=(
-            getattr(ctx.creds, "wallet_address", "") or ctx.creds.address
-        ),
-    )
+    if getattr(ctx.args, "paper", False):
+        from polymarketbot.live.paper_venue import (
+            PaperClobClient,
+            PaperCtfClient,
+            PaperVenueState,
+        )
+
+        initial_cash = _coerce_float(getattr(ctx.args, "initial_cash", None))
+        if initial_cash is None or initial_cash <= 0.0:
+            log.critical(
+                f"--initial-cash/--capital must be positive for paper mode, got {getattr(ctx.args, 'initial_cash', None)!r}."
+            )
+            return 1
+        relayer_env = bool(
+            getattr(ctx.deps.credentials_cls.from_env(), "relayer_api_key", "")
+        )
+        paper_state = PaperVenueState(
+            initial_cash=float(initial_cash),
+            uses_relayer=relayer_env,
+        )
+        if paper_state.measured_rtt_seconds() is None:
+            log.critical("Paper venue refused: cannot measure live CLOB /time RTT.")
+            return 1
+        ctx.clob_client = PaperClobClient(paper_state)
+        ctx.ctf_client = PaperCtfClient(paper_state, uses_relayer=relayer_env)
+        ctx.creds = ctx.clob_client.credentials
+        ctx.dry_run = False
+    else:
+        ctx.creds = ctx.deps.credentials_cls.from_env()
+        ctx.clob_client = ctx.deps.clob_cls(credentials=ctx.creds, dry_run=ctx.dry_run)
+        ctx.ctf_client = ctx.deps.ctf_cls(
+            rpc_url=ctx.args.rpc_url,
+            private_key=ctx.creds.private_key,
+            dry_run=ctx.dry_run,
+            signature_type=ctx.creds.signature_type,
+            relayer_api_key=getattr(ctx.creds, "relayer_api_key", ""),
+            relayer_api_key_address=getattr(ctx.creds, "relayer_api_key_address", ""),
+            wallet_address=(
+                getattr(ctx.creds, "wallet_address", "") or ctx.creds.address
+            ),
+        )
     ctx.settlement_available = _settlement_available(ctx.ctf_client)
     uses_relayer = bool(getattr(ctx.ctf_client, "uses_relayer", False))
     relayer_configured = getattr(ctx.ctf_client, "relayer", None) is not None
@@ -377,6 +405,7 @@ async def start_recorder(ctx: RunContext) -> None:
         try:
             from polymarketbot.live.recorder import LiveSessionRecorder
 
+            is_simulated = bool(getattr(ctx.clob_client, "is_simulated", False))
             ctx.recorder = LiveSessionRecorder(
                 db_path=ctx.args.db_path,
                 clob=ctx.clob_client,
@@ -384,6 +413,8 @@ async def start_recorder(ctx: RunContext) -> None:
                 dry_run=ctx.dry_run,
                 ctf_client=ctx.ctf_client,
                 feed_age_fn=lambda: ctx.feed.last_message_age_seconds,
+                user_ws=not is_simulated,
+                use_data_api=not is_simulated,
                 engine_params={
                     "quote_size": ctx.quote_sz,
                     "spread_offset_cents": ctx.spread_off,
@@ -437,4 +468,5 @@ def write_run_banner(ctx: RunContext) -> None:
         max_budget=ctx.max_budget,
         condition_id=cid_label,
         relayer_configured=getattr(ctx.ctf_client, "relayer", None) is not None,
+        paper=bool(getattr(ctx.clob_client, "is_simulated", False)),
     )

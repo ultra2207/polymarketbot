@@ -60,12 +60,18 @@ def wire_feed(ctx: RunContext) -> None:
         return None
 
     def on_book(snapshot: Any) -> None:
+        venue_state = getattr(ctx.clob_client, "state", None)
+        if venue_state is not None and hasattr(venue_state, "on_book"):
+            venue_state.on_book(snapshot.asset_id, snapshot.bids, snapshot.asks)
         target = _lookup(snapshot.asset_id)
         if target is not None:
             eng, token = target
             eng.on_book_update(token, snapshot.bids, snapshot.asks)
 
     def on_trade(trade: Any) -> None:
+        venue_state = getattr(ctx.clob_client, "state", None)
+        if venue_state is not None and hasattr(venue_state, "on_trade"):
+            venue_state.on_trade(trade.asset_id, trade.price, trade.size, trade.side, trade.timestamp)
         target = _lookup(trade.asset_id)
         if target is not None:
             eng, token = target
@@ -106,8 +112,11 @@ async def seed_books(ctx: RunContext) -> None:
         tasks.append(_fetch_book(eng, "YES", tok_y))
         tasks.append(_fetch_book(eng, "NO", tok_n))
     results = await asyncio.gather(*tasks)
+    venue_state = getattr(ctx.clob_client, "state", None)
     for eng, label, snapshot in results:
         if snapshot is not None and (snapshot.bids or snapshot.asks):
+            if venue_state is not None and hasattr(venue_state, "on_book"):
+                venue_state.on_book(snapshot.asset_id, snapshot.bids, snapshot.asks)
             await asyncio.to_thread(eng.on_book_update, label, snapshot.bids, snapshot.asks)
 
 
