@@ -207,12 +207,14 @@ def make_engine(tmp_path, *, cash: float = 100.0, clob=None, ctf=None,
         dry_run=True,
         gas_fee_merge=0.01,
         auto_merge_threshold=1.0,
+        spread_offset_cents=0.50,
         # The fixture market declares fees disabled; its schedule is derived
         # from that payload (a measured zero), never assumed.
         fee_schedule=schedule_for_market(
             {"conditionId": condition_id, "feesEnabled": False}
         ),
     )
+    engine.resume_trading()
     return engine, clob, ctf
 
 
@@ -547,7 +549,10 @@ def test_oversell_is_clamped_and_never_creates_a_short(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_tier2_places_order_but_books_no_fill(tmp_path):
+def test_tier2_places_order_but_books_no_fill(tmp_path, monkeypatch):
+    from polymarketbot.live.engine import deskew as live_deskew_mod
+
+    monkeypatch.setattr(live_deskew_mod, "load_measured_block_interval_s", lambda: 0.001)
     engine, clob, _ = make_engine(tmp_path)
     go_live(engine)
     engine.cash = 100.0

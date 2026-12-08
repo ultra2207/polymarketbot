@@ -35,6 +35,8 @@ class Deps:
     optimize_spread_offset: Callable[..., Any]
     cancel_attempts: int
     cancel_backoff: float
+    find_optimal_lp_markets: Any = None
+    allow_multi_market: bool = False
 
 
 @dataclass
@@ -56,6 +58,9 @@ class RunContext:
     budget_pct: float = 0.0
     max_budget: float | None = None
     trading_bankroll: float = 0.0
+    equity_epoch: int = 0
+    rescan_plan_budget_usd: float | None = None
+    budget_rebalance_needed: bool = False
     quote_sz: float = 0.0
     spread_off: float = 0.0
     spread_policy: dict[str, Any] | None = None
@@ -65,10 +70,15 @@ class RunContext:
     competing_override: bool = False
     comp_score: float | None = None
 
-    # The market, the feed and the engine that trade it.
+    # The market, the feed and the engine that trade it (multi-market populates ``slots`` + ``portfolio``).
     market: dict[str, Any] = field(default_factory=dict)
     feed: Any = None
     engine: Any = None
+    slots: list[Any] = field(default_factory=list)
+    portfolio: Any = None
+    _feed_token_map: dict[str, tuple[Any, str]] = field(default_factory=dict)
+    _last_portfolio_rewards_sync: float = 0.0
+    _prefetched_scan_candidates: list[dict[str, Any]] | None = None
     recorder: Any = None
     order_version: int | None = None
 
@@ -82,6 +92,7 @@ class RunContext:
     last_reward_refresh: float = 0.0
     last_market_check: float = 0.0
     last_market_switch_scan: float = 0.0
+    rescan_task: Any = None
     last_render: float = 0.0
     last_quote_eval: float = 0.0
     last_redeem_attempt: float = 0.0
@@ -89,6 +100,11 @@ class RunContext:
     refit_task: Any = None
     refit_process: Any = None
     refit_failures: int = 0
+    catalyst_coordinator: Any = None
+    catalyst_db_path: str | None = None
+    marginal_opportunities: list[dict[str, Any]] = field(default_factory=list)
+    last_marginal_list_ts: float = 0.0
+    _pending_catalyst_enqueue: list[Any] = field(default_factory=list)
     feed_halt_active: bool = False
     market_halt_done: bool = False
     quotes_cancelled: bool = False

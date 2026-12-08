@@ -78,9 +78,9 @@ class FeedMixin:
         except Exception as e:  # noqa: BLE001 - risk telemetry must never block the book
             logger.debug(f"Unified risk engine book update: {e}")
 
-        # Price-jump detection uses trusted book mids, never public trade prints.
-        # A jump enters a bounded per-asset cooldown; it never halts the engine.
-        mid = self._fresh_mid(tok)
+        # Price-jump detection uses external book mids (excluding our own
+        # resting quotes so tightening a thin spread does not trip a cooldown).
+        mid = self._external_mid_excluding_own_quotes(tok)
         if mid is not None:
             asset_id = self.asset_id_yes if tok == "YES" else self.asset_id_no
             try:
@@ -94,7 +94,7 @@ class FeedMixin:
                 logger.warning(f"Failed to record mid price for {asset_id}: {e}")
             else:
                 if not healthy:
-                    logger.warning(
+                    logger.debug(
                         f"[PRICE JUMP COOLDOWN] {tok}: {message} "
                         "(quotes cool down, engine is not halted)"
                     )
@@ -109,6 +109,73 @@ class FeedMixin:
 
         # Re-evaluate quotes
         self.evaluate_quotes(timestamp=ts)
+
+    def _external_mid_excluding_own_quotes(self, token_side: str) -> float | None:
+        """Compute fresh mid excluding our direct and mirrored resting quotes."""
+        tok = str(token_side).upper()
+        partner = "NO" if tok == "YES" else "YES"
+        if not self.has_fresh_book(tok):
+            return None
+        bids_depth, asks_depth = self._book_depth.get(tok, ([], []))
+        active = getattr(self, "active_quotes", {}) or {}
+
+        own_bids: list[tuple[float, float]] = []
+        own_asks: list[tuple[float, float]] = []
+        direct_bid = active.get(f"BUY_{tok}")
+        if isinstance(direct_bid, dict) and direct_bid.get("price") is not None and direct_bid.get("size") is not None:
+            own_bids.append((float(direct_bid["price"]), float(direct_bid["size"])))
+        direct_ask = active.get(f"SELL_{tok}")
+        if isinstance(direct_ask, dict) and direct_ask.get("price") is not None and direct_ask.get("size") is not None:
+            own_asks.append((float(direct_ask["price"]), float(direct_ask["size"])))
+        # Polymarket's binary CLOB mirrors BUY on the complementary token as a SELL at (1 - price).
+        partner_bid = active.get(f"BUY_{partner}")
+        if isinstance(partner_bid, dict) and partner_bid.get("price") is not None and partner_bid.get("size") is not None:
+            mirrored_ask_px = 1.0 - float(partner_bid["price"])
+            if 0.0 < mirrored_ask_px < 1.0:
+                own_asks.append((mirrored_ask_px, float(partner_bid["size"])))
+
+        min_qual_size = max(0.0, float(getattr(self, "rewards_min_size", 0.0) or 0.0))
+
+        def _ext_best(
+            levels: list[tuple[float, float]],
+            own_orders: list[tuple[float, float]],
+            fallback: float | None,
+            *,
+            is_bid: bool,
+        ) -> float | None:
+            if not levels:
+                return None if own_orders else fallback
+            rem_orders = [[px, sz] for px, sz in own_orders if sz > 0.0]
+            kept: list[tuple[float, float]] = []
+            for px, sz in levels:
+                rem = float(sz)
+                px_f = float(px)
+                for pair in rem_orders:
+                    if pair[1] > 1e-9 and abs(px_f - pair[0]) <= 1e-6:
+                        used = min(rem, pair[1])
+                        rem -= used
+                        pair[1] -= used
+                if rem > 1e-6:
+                    kept.append((px_f, rem))
+            if not kept:
+                return None
+            ordered = sorted(kept, key=lambda item: item[0], reverse=is_bid)
+            if min_qual_size > 0.0:
+                cum = 0.0
+                for px_f, rem in ordered:
+                    cum += rem
+                    if cum >= min_qual_size - 1e-9:
+                        return px_f
+            return ordered[0][0]
+
+        ext_bid = _ext_best(bids_depth, own_bids, self._best_bids.get(tok), is_bid=True)
+        ext_ask = _ext_best(asks_depth, own_asks, self._best_asks.get(tok), is_bid=False)
+        if ext_bid is None or ext_ask is None:
+            return None
+        if not (0.0 < ext_bid < 1.0 and 0.0 < ext_ask < 1.0 and ext_bid <= ext_ask):
+            return None
+        mid = (ext_bid + ext_ask) / 2.0
+        return mid if 0.0 < mid < 1.0 else None
 
     def refresh_book_liveness(self, timestamp: float | None = None) -> None:
         """Mark known books current while the feed connection is alive.

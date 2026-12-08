@@ -50,6 +50,7 @@ class LivePolymarketFeed(
         backoff_factor: float = 1.5,
         request_timeout: float = 10.0,
         user_agent: str = "polymarketbot/rewards-scanner",
+        on_raw_event: Any = None,
     ) -> None:
         self.rest_url = rest_url.rstrip("/")
         self.ws_url = ws_url
@@ -66,6 +67,7 @@ class LivePolymarketFeed(
         # Listeners
         self._book_listeners: list[BookCallback] = []
         self._trade_listeners: list[TradeCallback] = []
+        self._raw_event_callback = on_raw_event
         self._event_queue: _EventQueue = _EventQueue()
         self._dispatch_queue: _DispatchQueue = _DispatchQueue()
         self._dispatch_task: asyncio.Task | None = None

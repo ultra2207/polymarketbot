@@ -54,7 +54,7 @@ import pytest
 
 from polymarketbot.fees import FeeSchedule, schedule_for_market
 from polymarketbot.live.base import BaseMarketMakingEngine, PositionView
-from polymarketbot.strategy.books import mid, qualifying_score
+from polymarketbot.strategy.books import mid
 from polymarketbot.strategy.reward import quote_candidates
 from polymarketbot.strategy.reward.accrual import PairLeg, measured_pair_accrual
 from polymarketbot.strategy.reward.decision import (
@@ -63,7 +63,11 @@ from polymarketbot.strategy.reward.decision import (
     reward_candidates,
 )
 from polymarketbot.strategy.reward.fill_measurement import MarketFillYield
-from polymarketbot.strategy.reward.scoring import order_spread_cents
+from polymarketbot.strategy.reward.scoring import (
+    deduplicated_pair_competing_sides,
+    effective_pair_denominator,
+    order_spread_cents,
+)
 from polymarketbot.strategy.venue.reads import Market
 
 # --- the fixture -----------------------------------------------------------
@@ -141,17 +145,23 @@ def _measured_cell() -> MarketFillYield:
 
 
 def _measured_competing_score(books: dict) -> float:
-    """The fixture's measured in-band competing score, from both token books.
+    """The fixture's measured in-band competing score, deduplicated across books.
 
     This is the denominator both paths divide by: the paper pillar measures it
-    inside ``reward_candidates``/``measured_accrual``, the live engine is given
-    it as ``competing_score_override`` (it does not measure competitor depth).
+    inside ``reward_candidates``/``measured_pair_accrual``, the live engine is
+    given it as ``competing_score_override`` (it does not measure competitor
+    depth).
     """
-    return qualifying_score(
-        books["TOK_YES"], max_spread_cents=MAX_SPREAD_CENTS, mid_price=mid(books["TOK_YES"])
-    ) + qualifying_score(
-        books["TOK_NO"], max_spread_cents=MAX_SPREAD_CENTS, mid_price=mid(books["TOK_NO"])
+    mid_yes = float(mid(books["TOK_YES"]))
+    mid_no = float(mid(books["TOK_NO"]))
+    q_one, q_two = deduplicated_pair_competing_sides(
+        books["TOK_YES"],
+        books["TOK_NO"],
+        max_spread_cents=MAX_SPREAD_CENTS,
+        mid_yes=mid_yes,
+        mid_no=mid_no,
     )
+    return effective_pair_denominator(q_one, q_two, mid_yes)
 
 
 class _HarnessEngine(BaseMarketMakingEngine):
@@ -452,7 +462,7 @@ def test_capital_below_minimum_lot_is_refused_by_both_paths(tmp_path, measured_c
 
 def test_sub_floor_pool_is_not_zeroed_at_the_instant(tmp_path, measured_cell):
     books = _books(0.42, 0.46)
-    pool = 10.0  # a day's pool this quote's share cannot lift over $1.00
+    pool = 3.0  # a day's pool this quote's share cannot lift over $1.00
     market = dataclasses.replace(_market(), daily_reward=pool)
 
     # Paper: measured_accrual reports this quote's real, unfloored share of the

@@ -66,16 +66,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--max-budget-percentage",
         "--budget-pct",
+        dest="budget_pct",
         type=float,
-        default=1.0,
-        help="Fraction of the CLOB wallet used as a sizing cap (0.20 or 20 for 20%%, default: 1.0).",
+        default=None,
+        help=(
+            "Max fraction of the CLOB wallet to deploy (0.85 or 85 for 85%%). "
+            "Defaults to 85%% only when neither --max-budget nor --max-budget-percentage is supplied."
+        ),
     )
     parser.add_argument(
         "--max-budget",
         type=float,
         default=None,
-        help="Absolute sizing-cap ceiling in USD (default: none).",
+        help="Absolute sizing-cap ceiling in USD (default: none; uses 85%% of wallet if no budget flag is passed).",
     )
     parser.add_argument(
         "--initial-cash",
@@ -139,8 +144,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--poll-interval",
         type=float,
-        default=1.0,
-        help="Dashboard render interval in seconds (default: 1.0s).",
+        default=10.0,
+        help="Dashboard render interval in seconds (default: 10.0s).",
     )
     parser.add_argument(
         "--reward-refresh-interval",
@@ -205,6 +210,20 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-clear",
         action="store_true",
         help="Disable ANSI screen clearing for log-friendly streaming.",
+    )
+    parser.add_argument(
+        "--verbose-ui",
+        action="store_true",
+        help="Print the full multi-line dashboard box every tick instead of a 1-line summary.",
+    )
+    parser.add_argument(
+        "--multi-market",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Allocate across multiple qualifying markets via KKT water-filling when no "
+            "--condition-id is pinned (default: enabled; --no-multi-market forces 1 market)."
+        ),
     )
     parser.add_argument(
         "--dry-run",

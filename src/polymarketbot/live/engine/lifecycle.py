@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from typing import Any
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.venue.clob import ClobAPIError
@@ -22,7 +23,9 @@ class LifecycleMixin:
         ``status='CANCELLING'``. Returns True only when the venue reports no
         order left for this market.
         """
+        reconciled_fills: list[Any] = []
         with self._lock:
+            now = time.time()
             for qid, qdata in list(self.active_quotes.items()):
                 order_id = str(qdata.get("order_id", "") or "")
                 if not order_id:
@@ -53,6 +56,12 @@ class LifecycleMixin:
                 if order_id and order_id in remaining_ids:
                     qdata["status"] = "CANCELLING"
                 else:
+                    if hasattr(self, "_reconcile_missing_order_before_drop"):
+                        fill_rec, _ = self._reconcile_missing_order_before_drop(
+                            qdata, now, "cancel-all final order state"
+                        )
+                        if fill_rec is not None:
+                            reconciled_fills.append(fill_rec)
                     self._release_reserved_cash(qdata)
                     self.active_quotes.pop(qid, None)
                     # The queue record must die with the order, or a later
@@ -64,6 +73,8 @@ class LifecycleMixin:
                         order_id,
                     )
             self.locked_cash = self._compute_locked_cash()
+            if reconciled_fills:
+                self.flush_ledger()
             confirmed = not remaining_ids
             if confirmed:
                 logger.info("All resting quotes confirmed cancelled by the venue")
@@ -71,7 +82,12 @@ class LifecycleMixin:
                 logger.warning(
                     f"Venue still lists {len(remaining_ids)} order(s) after cancel-all: {sorted(remaining_ids)}"
                 )
-            return confirmed
+        if reconciled_fills:
+            try:
+                self.run_pending_ctf_merge()
+            except Exception as exc:  # noqa: BLE001 - a merge failure must not lose the fill
+                logger.error(f"Deferred CTF merge after cancel-all fill failed: {exc}")
+        return confirmed
 
     def evaluate_quotes(self, timestamp: float | None = None) -> None:
         """Serialize quoting against fill/reconcile threads (RLock, re-entrant).
@@ -129,25 +145,32 @@ class LifecycleMixin:
         logger.info("Trading resumed")
         return True
 
-    def update_quote_size(self, new_quote_size: float, timestamp: float | None = None) -> bool:
-        """Apply governor sizing only when it is a material, in-limit change."""
+    def update_quote_size(
+        self,
+        new_quote_size: float,
+        timestamp: float | None = None,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Apply sizing update; governor enforces cap/25% hysteresis unless ``force=True``."""
         new_size = float(new_quote_size)
         current = float(self.quote_size)
-        max_shares = float(
-            getattr(self.risk_manager.config, "max_quote_size_shares", 0.0) or 0.0
-        )
-        if max_shares > 0.0 and new_size > max_shares:
-            logger.warning(
-                f"Governor RESIZE_QUOTE ignored: {new_size:.2f} shares exceeds "
-                f"max_quote_size_shares={max_shares:.2f}"
+        if not force:
+            max_shares = float(
+                getattr(self.risk_manager.config, "max_quote_size_shares", 0.0) or 0.0
             )
-            return False
-        if current > 0.0 and abs(new_size - current) / current < 0.25:
-            logger.info(
-                f"Governor RESIZE_QUOTE ignored: {current:.2f} -> {new_size:.2f} shares "
-                "is a <25% change"
-            )
-            return False
+            if max_shares > 0.0 and new_size > max_shares:
+                logger.warning(
+                    f"Governor RESIZE_QUOTE ignored: {new_size:.2f} shares exceeds "
+                    f"max_quote_size_shares={max_shares:.2f}"
+                )
+                return False
+            if current > 0.0 and abs(new_size - current) / current < 0.25:
+                logger.info(
+                    f"Governor RESIZE_QUOTE ignored: {current:.2f} -> {new_size:.2f} shares "
+                    "is a <25% change"
+                )
+                return False
         return super().update_quote_size(new_quote_size, timestamp=timestamp)
 
     def close(self) -> None:
@@ -163,7 +186,10 @@ class LifecycleMixin:
         except Exception as e:  # noqa: BLE001 - shutdown must reach quote cancellation
             logger.warning(f"Shutdown: markout tracker stop failed: {e}")
         try:
-            confirmed = self.cancel_all_quotes()
+            if getattr(self, "_shutdown_cancel_confirmed", False) and not getattr(self, "active_quotes", {}):
+                confirmed = True
+            else:
+                confirmed = self.cancel_all_quotes()
             if confirmed:
                 logger.info("Shutdown: venue confirmed all resting quotes are cancelled")
             else:

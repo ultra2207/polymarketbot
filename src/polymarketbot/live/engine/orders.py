@@ -85,6 +85,80 @@ class OrderSyncMixin:
             return ""
         return str(ord_info.get("status", "") or "").upper()
 
+    def _reconcile_order_from_record(
+        self,
+        qdata: dict[str, Any],
+        ord_info: dict[str, Any],
+        ts: float,
+        note: str,
+    ) -> tuple[RealMoneyFillRecord | None, bool, bool]:
+        """Reconcile one venue order dict against ``qdata``.
+
+        Returns ``(fill_record_or_None, unreadable, is_terminal)``.
+        """
+        if not self._order_matches_market(ord_info):
+            return None, True, False
+        current_matched = self._order_matched_size(ord_info)
+        if current_matched is None:
+            return None, True, False
+
+        quote_size = float(qdata.get("size", 0.0) or 0.0)
+        quote_price = float(qdata.get("price", 0.0) or 0.0)
+        side = str(qdata.get("side", "BUY")).upper()
+        tok = str(qdata.get("token_side", "YES")).upper()
+        prev_matched = float(qdata.get("size_matched", 0.0) or 0.0)
+        is_taker = bool(qdata.get("is_taker", False))
+
+        status = self._order_status(ord_info)
+        exchange_price = self._order_price(ord_info)
+        if exchange_price is None:
+            exchange_price = quote_price
+        original_size = self._order_original_size(ord_info)
+        if original_size is None or original_size <= 0.0:
+            original_size = quote_size
+        delta = min(
+            max(0.0, current_matched - prev_matched),
+            max(0.0, original_size - prev_matched),
+        )
+        fill_record: RealMoneyFillRecord | None = None
+        if delta > 1e-9 and 0.0 < exchange_price < 1.0:
+            fill_record = self._book_exchange_fill(
+                qdata, tok, side, delta, exchange_price, is_taker, ts, note
+            )
+        qdata["size_matched"] = max(prev_matched, current_matched)
+
+        terminal_statuses = {"MATCHED", "CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED", "INVALID"}
+        is_terminal = (
+            status in terminal_statuses
+            or current_matched >= original_size - 1e-9
+            or float(qdata.get("size_matched", prev_matched)) >= quote_size - 1e-9
+        )
+        return fill_record, False, is_terminal
+
+    def _reconcile_missing_order_before_drop(
+        self,
+        qdata: dict[str, Any],
+        ts: float,
+        note: str,
+    ) -> tuple[RealMoneyFillRecord | None, bool]:
+        """In live mode, read an order via ``get_order`` before dropping it so partial/full fills are never lost."""
+        if getattr(self, "dry_run", True):
+            return None, False
+        order_id = str(qdata.get("order_id", "") or "")
+        if not order_id:
+            return None, False
+        try:
+            ord_info = self.clob_client.get_order(order_id)
+        except ClobAPIError as e:
+            logger.debug(f"Final order lookup for {order_id} failed ({e})")
+            return None, False
+        if not isinstance(ord_info, dict):
+            return None, False
+        fill_record, _unreadable, is_terminal = self._reconcile_order_from_record(
+            qdata, ord_info, ts, note
+        )
+        return fill_record, is_terminal
+
     def sync_live_orders_and_fills(self, timestamp: float | None = None) -> list[RealMoneyFillRecord]:
         """Reconcile resting orders and fills strictly against confirmed exchange facts.
 
@@ -95,7 +169,6 @@ class OrderSyncMixin:
         """
         ts = timestamp or time.time()
         new_fills: list[RealMoneyFillRecord] = []
-        terminal_statuses = {"MATCHED", "CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED", "INVALID"}
 
         with self._lock:
             try:
@@ -118,11 +191,6 @@ class OrderSyncMixin:
                     continue
 
                 quote_size = float(qdata.get("size", 0.0) or 0.0)
-                quote_price = float(qdata.get("price", 0.0) or 0.0)
-                side = str(qdata.get("side", "BUY")).upper()
-                tok = str(qdata.get("token_side", "YES")).upper()
-                prev_matched = float(qdata.get("size_matched", 0.0) or 0.0)
-                is_taker = bool(qdata.get("is_taker", False))
 
                 if order_id in open_orders_by_id:
                     live_ord = open_orders_by_id[order_id]
@@ -131,46 +199,30 @@ class OrderSyncMixin:
                             f"Order {order_id} returned for a different market; skipping it"
                         )
                         continue
-                    current_matched = self._order_matched_size(live_ord)
-                    if current_matched is None:
+                    fill_rec, unreadable, is_terminal = self._reconcile_order_from_record(
+                        qdata, live_ord, ts, "order still open"
+                    )
+                    if unreadable:
                         logger.warning(
                             f"Order {order_id} carries an unreadable size_matched "
                             f"({live_ord.get('size_matched')!r}); keeping it tracked and "
                             "booking no fill until the venue reports a usable figure"
                         )
                         continue
-                    status = self._order_status(live_ord)
-                    exchange_price = self._order_price(live_ord)
-                    if exchange_price is None:
-                        exchange_price = quote_price
-                    original_size = self._order_original_size(live_ord)
-                    if original_size is None or original_size <= 0.0:
-                        original_size = quote_size
-                    delta = min(
-                        max(0.0, current_matched - prev_matched),
-                        max(0.0, original_size - prev_matched),
-                    )
-                    if delta > 1e-9 and 0.0 < exchange_price < 1.0:
-                        new_fills.append(
-                            self._book_exchange_fill(
-                                qdata, tok, side, delta, exchange_price, is_taker, ts, "order still open"
-                            )
-                        )
-                        qdata["size_matched"] = max(prev_matched, current_matched)
-                    if (
-                        current_matched >= original_size - 1e-9
-                        or status in terminal_statuses
-                        or float(qdata.get("size_matched", prev_matched)) >= quote_size - 1e-9
-                    ):
+                    if fill_rec is not None:
+                        new_fills.append(fill_rec)
+                    if is_terminal:
                         self._release_reserved_cash(qdata)
                         self.mark_quote_row(
                             qid,
-                            "FILLED" if current_matched >= original_size - 1e-9 else "CLOSED",
+                            "FILLED"
+                            if float(qdata.get("size_matched", 0.0)) >= quote_size - 1e-9
+                            else "CLOSED",
                         )
                         self.active_quotes.pop(qid, None)
-                        side = str(qdata.get("token_side", "")).upper()
+                        tok_side = str(qdata.get("token_side", "")).upper()
                         self.micro_risk.on_cancel(
-                            self.asset_id_yes if side == "YES" else self.asset_id_no,
+                            self.asset_id_yes if tok_side == "YES" else self.asset_id_no,
                             order_id,
                         )
                     continue
@@ -196,47 +248,31 @@ class OrderSyncMixin:
                     )
                     continue
 
-                current_matched = self._order_matched_size(ord_info)
-                if current_matched is None:
+                fill_rec, unreadable, is_terminal = self._reconcile_order_from_record(
+                    qdata, ord_info, ts, "final order state"
+                )
+                if unreadable:
                     logger.warning(
                         f"Resolved order {order_id} carries an unreadable size_matched "
                         f"({ord_info.get('size_matched')!r}); keeping it tracked and "
                         "booking no fill until the venue reports a usable figure"
                     )
                     continue
-                status = self._order_status(ord_info)
-                exchange_price = self._order_price(ord_info)
-                if exchange_price is None:
-                    exchange_price = quote_price
-                original_size = self._order_original_size(ord_info)
-                if original_size is None or original_size <= 0.0:
-                    original_size = quote_size
-                delta = min(
-                    max(0.0, current_matched - prev_matched),
-                    max(0.0, original_size - prev_matched),
-                )
-                if delta > 1e-9 and 0.0 < exchange_price < 1.0:
-                    new_fills.append(
-                        self._book_exchange_fill(
-                            qdata, tok, side, delta, exchange_price, is_taker, ts, "final order state"
-                        )
-                    )
-                qdata["size_matched"] = max(prev_matched, current_matched)
+                if fill_rec is not None:
+                    new_fills.append(fill_rec)
 
-                if (
-                    status in terminal_statuses
-                    or current_matched >= original_size - 1e-9
-                    or float(qdata.get("size_matched", prev_matched)) >= quote_size - 1e-9
-                ):
+                if is_terminal:
                     self._release_reserved_cash(qdata)
                     self.mark_quote_row(
                         qid,
-                        "FILLED" if current_matched >= original_size - 1e-9 else "CLOSED",
+                        "FILLED"
+                        if float(qdata.get("size_matched", 0.0)) >= quote_size - 1e-9
+                        else "CLOSED",
                     )
                     self.active_quotes.pop(qid, None)
-                    side = str(qdata.get("token_side", "")).upper()
+                    tok_side = str(qdata.get("token_side", "")).upper()
                     self.micro_risk.on_cancel(
-                        self.asset_id_yes if side == "YES" else self.asset_id_no,
+                        self.asset_id_yes if tok_side == "YES" else self.asset_id_no,
                         order_id,
                     )
 

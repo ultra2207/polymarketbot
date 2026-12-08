@@ -7,8 +7,11 @@ keeps working. Mixed into ``BaseMarketMakingEngine``.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from polymarketbot.storage import BUSY_TIMEOUT_MS
@@ -17,6 +20,22 @@ from polymarketbot.strategy.onchain.pending import (
     PENDING_SETTLEMENTS_INDEX,
     PENDING_SETTLEMENTS_UNIQUE,
 )
+
+
+def _merge_interval_seconds(intervals: list[tuple[float, float]]) -> float:
+    """Return total duration in seconds covered by the union of ``intervals``."""
+    cleaned = sorted((float(a), float(b)) for a, b in intervals if b > a)
+    if not cleaned:
+        return 0.0
+    total = 0.0
+    cur_start, cur_end = cleaned[0]
+    for start, end in cleaned[1:]:
+        if start <= cur_end:
+            cur_end = max(cur_end, end)
+        else:
+            total += cur_end - cur_start
+            cur_start, cur_end = start, end
+    return total + (cur_end - cur_start)
 
 
 class StoreMixin:
@@ -254,6 +273,46 @@ class StoreMixin:
             );
         """)
 
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS reward_market_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                utc_day TEXT NOT NULL,
+                ist_day TEXT NOT NULL,
+                condition_id TEXT NOT NULL,
+                question TEXT NOT NULL,
+                selection_reason TEXT NOT NULL,
+                daily_reward REAL,
+                expected_payout_usd REAL,
+                quote_size REAL,
+                spread_offset_cents REAL,
+                started_ts REAL NOT NULL,
+                ended_ts REAL,
+                duration_seconds REAL,
+                end_reason TEXT,
+                accrued_reward_usd REAL,
+                native_daily_rate REAL,
+                sponsored_daily_rate REAL,
+                sponsored_share REAL,
+                sponsors_count INTEGER,
+                mode TEXT NOT NULL
+            );
+        """)
+
+        _ensure_catalyst_table(self._conn)
+
+        cur.execute("PRAGMA table_info(reward_market_sessions);")
+        rms_columns = {str(row[1]) for row in cur.fetchall()}
+        for col, sql_t in (
+            ("accrued_reward_usd", "REAL"),
+            ("native_daily_rate", "REAL"),
+            ("sponsored_daily_rate", "REAL"),
+            ("sponsored_share", "REAL"),
+            ("sponsors_count", "INTEGER"),
+        ):
+            if col not in rms_columns:
+                cur.execute(f"ALTER TABLE reward_market_sessions ADD COLUMN {col} {sql_t};")
+
         # Legacy ``fills`` upgrade: add any yield column the old table lacks.
         cur.execute("PRAGMA table_info(fills);")
         existing_columns = {str(row[1]) for row in cur.fetchall()}
@@ -393,3 +452,546 @@ class StoreMixin:
             ),
         )
         self._conn.commit()
+
+    def record_reward_market_session_start(
+        self,
+        *,
+        condition_id: str,
+        question: str,
+        selection_reason: str,
+        daily_reward: float | None = None,
+        expected_payout_usd: float | None = None,
+        quote_size: float | None = None,
+        spread_offset_cents: float | None = None,
+        native_daily_rate: float | None = None,
+        sponsored_daily_rate: float | None = None,
+        sponsored_share: float | None = None,
+        sponsors_count: int | None = None,
+        started_ts: float | None = None,
+        mode: str = "live",
+    ) -> int | None:
+        """Record the start of a chosen reward-harvesting market session."""
+        ts = float(started_ts if started_ts is not None else time.time())
+        dt_utc = datetime.fromtimestamp(ts, tz=UTC)
+        dt_ist = dt_utc + timedelta(hours=5, minutes=30)
+        cur = self._conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO reward_market_sessions (
+                utc_day, ist_day, condition_id, question, selection_reason,
+                daily_reward, expected_payout_usd, quote_size, spread_offset_cents,
+                native_daily_rate, sponsored_daily_rate, sponsored_share, sponsors_count,
+                started_ts, mode
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                dt_utc.strftime("%Y-%m-%d"),
+                dt_ist.strftime("%Y-%m-%d"),
+                str(condition_id),
+                str(question),
+                str(selection_reason),
+                None if daily_reward is None else float(daily_reward),
+                None if expected_payout_usd is None else float(expected_payout_usd),
+                None if quote_size is None else float(quote_size),
+                None if spread_offset_cents is None else float(spread_offset_cents),
+                None if native_daily_rate is None else float(native_daily_rate),
+                None if sponsored_daily_rate is None else float(sponsored_daily_rate),
+                None if sponsored_share is None else float(sponsored_share),
+                None if sponsors_count is None else int(sponsors_count),
+                ts,
+                str(mode),
+            ),
+        )
+        self._conn.commit()
+        return cur.lastrowid
+
+    def get_markout_by_sponsorship_cohort(self) -> dict[str, Any]:
+        """Aggregate realized 5m/30m markout by sponsorship cohort and condition."""
+        return query_sponsorship_cohort_markouts(self._conn)
+
+    def save_catalyst_analysis(
+        self,
+        condition_id: str,
+        *,
+        question: str,
+        regime: str,
+        next_event_utc: str | None = None,
+        intermediate_swing_risks: list[dict[str, Any]] | None = None,
+        summary: dict[str, Any] | None = None,
+        model_name: str | None = None,
+        analyzed_ts: float | None = None,
+        valid_until_ts: float | None = None,
+    ) -> None:
+        """Persist a completed market catalyst analysis in SQLite for reuse."""
+        save_catalyst_analysis_to_db(
+            self._conn,
+            condition_id,
+            question=question,
+            regime=regime,
+            next_event_utc=next_event_utc,
+            intermediate_swing_risks=intermediate_swing_risks,
+            summary=summary,
+            model_name=model_name,
+            analyzed_ts=analyzed_ts,
+            valid_until_ts=valid_until_ts,
+        )
+
+    def get_catalyst_analysis(
+        self,
+        condition_id: str,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Return a non-expired cached catalyst analysis for ``condition_id``, if any."""
+        return get_cached_catalyst_analysis(self._conn, condition_id, now=now)
+
+    def update_reward_market_session_accrued(
+        self,
+        session_id: int | None,
+        *,
+        accrued_reward_usd: float,
+    ) -> None:
+        """Update live accrued reward USD on an open reward-harvesting session."""
+        if session_id is None:
+            return
+        cur = self._conn.cursor()
+        cur.execute(
+            """
+            UPDATE reward_market_sessions
+               SET accrued_reward_usd = ?
+             WHERE id = ?
+            """,
+            (float(accrued_reward_usd), int(session_id)),
+        )
+        self._conn.commit()
+
+    def close_reward_market_session(
+        self,
+        session_id: int | None,
+        *,
+        ended_ts: float | None = None,
+        end_reason: str = "shutdown",
+        accrued_reward_usd: float | None = None,
+    ) -> None:
+        """Close an open reward-harvesting market session and record its duration."""
+        if session_id is None:
+            return
+        ts = float(ended_ts if ended_ts is not None else time.time())
+        cur = self._conn.cursor()
+        cur.execute(
+            """
+            UPDATE reward_market_sessions
+               SET ended_ts = ?,
+                   duration_seconds = MAX(0.0, ? - started_ts),
+                   end_reason = ?,
+                   accrued_reward_usd = COALESCE(?, accrued_reward_usd)
+             WHERE id = ? AND ended_ts IS NULL
+            """,
+            (
+                ts,
+                ts,
+                str(end_reason),
+                None if accrued_reward_usd is None else float(accrued_reward_usd),
+                int(session_id),
+            ),
+        )
+        self._conn.commit()
+
+    def get_utc_day_reward_summary(
+        self,
+        condition_id: str,
+        *,
+        condition_ids: Any = None,
+        utc_day: str | None = None,
+        mode: str | None = None,
+        now_ts: float | None = None,
+        session_start_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Summarise same-UTC-day active session durations and prior trading net."""
+        target_cids = (
+            {str(cid) for cid in condition_ids}
+            if condition_ids
+            else {str(condition_id)}
+        )
+        t_now = float(now_ts if now_ts is not None else time.time())
+        dt_utc = datetime.fromtimestamp(t_now, tz=UTC)
+        day_str = str(utc_day or dt_utc.strftime("%Y-%m-%d"))
+        day_start_ts = datetime(
+            dt_utc.year, dt_utc.month, dt_utc.day, 0, 0, tzinfo=UTC
+        ).timestamp()
+        day_end_ts = day_start_ts + 86_400.0
+        sess_mode = None if mode is None else str(mode)
+        fill_mode = None
+        if sess_mode is not None:
+            fill_mode = "DRY_RUN" if sess_mode == "dry_run" else "LIVE"
+
+        mkt_intervals: list[tuple[float, float]] = []
+        day_intervals: list[tuple[float, float]] = []
+        session_count = 0
+        expected_payout_usd: float | None = None
+        prior_trading_net_usd = 0.0
+
+        cur = self._conn.cursor()
+        try:
+            if sess_mode is not None:
+                cur.execute(
+                    """
+                    SELECT condition_id, started_ts, ended_ts, expected_payout_usd
+                      FROM reward_market_sessions
+                     WHERE utc_day = ? AND mode = ?
+                     ORDER BY started_ts ASC
+                    """,
+                    (day_str, sess_mode),
+                )
+            else:
+                cur.execute(
+                    """
+                    SELECT condition_id, started_ts, ended_ts, expected_payout_usd
+                      FROM reward_market_sessions
+                     WHERE utc_day = ?
+                     ORDER BY started_ts ASC
+                    """,
+                    (day_str,),
+                )
+            for row_cid, s_ts, e_ts, exp_usd in cur.fetchall():
+                session_count += 1
+                s_val = max(day_start_ts, float(s_ts or day_start_ts))
+                e_val = min(day_end_ts, float(e_ts) if e_ts is not None else t_now)
+                if e_val > s_val:
+                    day_intervals.append((s_val, e_val))
+                    if str(row_cid) in target_cids:
+                        mkt_intervals.append((s_val, e_val))
+                if str(row_cid) in target_cids and exp_usd is not None:
+                    expected_payout_usd = float(exp_usd)
+        except sqlite3.Error:
+            pass
+
+        cutoff_ts = float(session_start_ts) if session_start_ts is not None else t_now
+        if cutoff_ts > day_start_ts:
+            try:
+                if fill_mode is not None:
+                    cur.execute(
+                        """
+                        SELECT COALESCE(SUM(COALESCE(realized_pnl, 0.0) - COALESCE(fee_usd, 0.0)), 0.0)
+                          FROM fills
+                         WHERE ts >= ? AND ts < ? AND mode = ?
+                        """,
+                        (day_start_ts, cutoff_ts, fill_mode),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        SELECT COALESCE(SUM(COALESCE(realized_pnl, 0.0) - COALESCE(fee_usd, 0.0)), 0.0)
+                          FROM fills
+                         WHERE ts >= ? AND ts < ?
+                        """,
+                        (day_start_ts, cutoff_ts),
+                    )
+                row = cur.fetchone()
+                if row and row[0] is not None:
+                    prior_trading_net_usd += float(row[0])
+            except sqlite3.Error:
+                pass
+
+            if fill_mode in (None, "LIVE"):
+                try:
+                    cur.execute(
+                        """
+                        SELECT COALESCE(SUM(COALESCE(realized_gain, 0.0)), 0.0)
+                          FROM ctf_merges
+                         WHERE timestamp >= ? AND timestamp < ?
+                        """,
+                        (day_start_ts, cutoff_ts),
+                    )
+                    row = cur.fetchone()
+                    if row and row[0] is not None:
+                        prior_trading_net_usd += float(row[0])
+                except sqlite3.Error:
+                    pass
+
+        return {
+            "utc_day": day_str,
+            "mkt_elapsed_seconds": _merge_interval_seconds(mkt_intervals),
+            "day_elapsed_seconds": _merge_interval_seconds(day_intervals),
+            "session_count_today": session_count,
+            "mkt_expected_payout_usd": expected_payout_usd,
+            "prior_trading_net_usd": prior_trading_net_usd,
+        }
+
+
+def query_sponsorship_cohort_markouts(conn_or_path: Any) -> dict[str, Any]:
+    """Summarize realized 5m and 30m post-fill markout split by native vs sponsored pools."""
+    empty: dict[str, Any] = {
+        "native": {"count": 0, "avg_markout_5m": None, "avg_markout_30m": None},
+        "sponsored": {"count": 0, "avg_markout_5m": None, "avg_markout_30m": None},
+        "by_condition": {},
+    }
+    owns_conn = False
+    conn: sqlite3.Connection | None = None
+    try:
+        if isinstance(conn_or_path, sqlite3.Connection):
+            conn = conn_or_path
+        else:
+            from pathlib import Path
+
+            path = Path(conn_or_path)
+            if not path.exists():
+                return empty
+            conn = sqlite3.connect(str(path), check_same_thread=False)
+            owns_conn = True
+
+        cur = conn.cursor()
+        cur.execute("PRAGMA table_info(fills);")
+        fill_cols = {str(r[1]) for r in cur.fetchall()}
+        ts_expr = "COALESCE(f.ts, f.timestamp)" if ("ts" in fill_cols and "timestamp" in fill_cols) else ("f.ts" if "ts" in fill_cols else "f.timestamp")
+        cur.execute(
+            f"""
+            SELECT CASE
+                     WHEN COALESCE(s.sponsored_share, 0.0) > 0.0 THEN 'sponsored'
+                     ELSE 'native'
+                   END AS cohort,
+                   COUNT(*),
+                   AVG(f.markout_5m),
+                   AVG(f.markout_30m)
+              FROM fills f
+              LEFT JOIN reward_market_sessions s
+                ON s.id = (
+                    SELECT MAX(s2.id)
+                      FROM reward_market_sessions s2
+                     WHERE s2.condition_id = f.condition_id
+                       AND s2.started_ts <= {ts_expr}
+                )
+             WHERE f.markout_5m IS NOT NULL OR f.markout_30m IS NOT NULL
+             GROUP BY cohort
+            """
+        )
+        for cohort, cnt, m5, m30 in cur.fetchall():
+            if cohort in ("native", "sponsored"):
+                empty[cohort] = {
+                    "count": int(cnt or 0),
+                    "avg_markout_5m": None if m5 is None else float(m5),
+                    "avg_markout_30m": None if m30 is None else float(m30),
+                }
+
+        cur.execute(
+            """
+            SELECT condition_id, COUNT(*), AVG(markout_5m), AVG(markout_30m)
+              FROM fills
+             WHERE condition_id IS NOT NULL
+               AND (markout_5m IS NOT NULL OR markout_30m IS NOT NULL)
+             GROUP BY condition_id
+            """
+        )
+        by_cond: dict[str, dict[str, Any]] = {}
+        for cid, cnt, m5, m30 in cur.fetchall():
+            by_cond[str(cid)] = {
+                "count": int(cnt or 0),
+                "avg_markout_5m": None if m5 is None else float(m5),
+                "avg_markout_30m": None if m30 is None else float(m30),
+            }
+        empty["by_condition"] = by_cond
+    except sqlite3.Error:
+        return empty
+    finally:
+        if owns_conn and conn is not None:
+            conn.close()
+    return empty
+
+
+def _parse_iso_utc_ts(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _ensure_catalyst_table(conn: sqlite3.Connection) -> None:
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS market_catalyst_analyses (
+            condition_id TEXT PRIMARY KEY,
+            question TEXT NOT NULL,
+            regime TEXT NOT NULL,
+            next_event_utc TEXT,
+            next_event_ts REAL,
+            intermediate_swing_risks_json TEXT NOT NULL,
+            summary_json TEXT NOT NULL,
+            model_name TEXT,
+            analyzed_ts REAL NOT NULL,
+            valid_until_ts REAL
+        );
+    """
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_catalyst_valid_until ON market_catalyst_analyses(valid_until_ts);"
+    )
+
+
+def save_catalyst_analysis_to_db(
+    conn_or_path: Any,
+    condition_id: str,
+    *,
+    question: str,
+    regime: str,
+    next_event_utc: str | None = None,
+    intermediate_swing_risks: list[dict[str, Any]] | None = None,
+    summary: dict[str, Any] | None = None,
+    model_name: str | None = None,
+    analyzed_ts: float | None = None,
+    valid_until_ts: float | None = None,
+) -> None:
+    """Persist a market catalyst analysis row to SQLite so repeat scans skip re-analysis."""
+    cid = str(condition_id or "").strip()
+    if not cid:
+        return
+    owns_conn = False
+    conn: sqlite3.Connection | None = None
+    try:
+        if isinstance(conn_or_path, sqlite3.Connection):
+            conn = conn_or_path
+        else:
+            path = Path(conn_or_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(path), check_same_thread=False)
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
+            owns_conn = True
+        _ensure_catalyst_table(conn)
+        ts = float(analyzed_ts if analyzed_ts is not None else time.time())
+        next_ts = _parse_iso_utc_ts(next_event_utc)
+        eff_valid_until = valid_until_ts
+        if eff_valid_until is None and next_ts is not None:
+            eff_valid_until = next_ts
+        risks_list = list(intermediate_swing_risks or [])
+        payload_dict = dict(summary or {
+            "regime": str(regime),
+            "next_event_utc": next_event_utc,
+            "intermediate_swing_risks": risks_list,
+        })
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO market_catalyst_analyses (
+                condition_id, question, regime, next_event_utc, next_event_ts,
+                intermediate_swing_risks_json, summary_json, model_name,
+                analyzed_ts, valid_until_ts
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                cid,
+                str(question),
+                str(regime),
+                None if next_event_utc is None else str(next_event_utc),
+                next_ts,
+                json.dumps(risks_list, ensure_ascii=False),
+                json.dumps(payload_dict, ensure_ascii=False),
+                None if model_name is None else str(model_name),
+                ts,
+                None if eff_valid_until is None else float(eff_valid_until),
+            ),
+        )
+        conn.commit()
+    finally:
+        if owns_conn and conn is not None:
+            conn.close()
+
+
+def _decode_catalyst_row(
+    cid: str,
+    row: tuple[Any, ...],
+    *,
+    now_ts: float,
+) -> dict[str, Any] | None:
+    (
+        question,
+        regime,
+        next_event_utc,
+        next_event_ts,
+        risks_json,
+        summary_json,
+        model_name,
+        analyzed_ts,
+        valid_until_ts,
+    ) = row
+    if valid_until_ts is not None and now_ts >= float(valid_until_ts):
+        return None
+    if next_event_ts is not None and now_ts >= float(next_event_ts):
+        return None
+    return {
+        "condition_id": cid,
+        "question": str(question),
+        "regime": str(regime),
+        "next_event_utc": next_event_utc,
+        "next_event_ts": None if next_event_ts is None else float(next_event_ts),
+        "intermediate_swing_risks": json.loads(risks_json or "[]"),
+        "summary": json.loads(summary_json or "{}"),
+        "model_name": model_name,
+        "analyzed_ts": float(analyzed_ts),
+        "valid_until_ts": None if valid_until_ts is None else float(valid_until_ts),
+    }
+
+
+def get_cached_catalyst_analyses_bulk(
+    conn_or_path: Any,
+    condition_ids: list[str] | set[str] | tuple[str, ...],
+    *,
+    now: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Fetch valid cached catalyst analyses for many ``condition_ids`` in one SQLite round trip."""
+    cids = sorted({str(c or "").strip() for c in condition_ids if str(c or "").strip()})
+    if not cids:
+        return {}
+    now_ts = float(now if now is not None else time.time())
+    owns_conn = False
+    conn: sqlite3.Connection | None = None
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        if isinstance(conn_or_path, sqlite3.Connection):
+            conn = conn_or_path
+        else:
+            path = Path(conn_or_path)
+            if not path.exists():
+                return out
+            conn = sqlite3.connect(str(path), check_same_thread=False)
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
+            owns_conn = True
+        cur = conn.cursor()
+        placeholders = ",".join("?" for _ in cids)
+        cur.execute(
+            f"""
+            SELECT condition_id, question, regime, next_event_utc, next_event_ts,
+                   intermediate_swing_risks_json, summary_json, model_name,
+                   analyzed_ts, valid_until_ts
+              FROM market_catalyst_analyses
+             WHERE condition_id IN ({placeholders})
+            """,
+            cids,
+        )
+        for row in cur.fetchall():
+            cid = str(row[0])
+            decoded = _decode_catalyst_row(cid, row[1:], now_ts=now_ts)
+            if decoded is not None:
+                out[cid] = decoded
+        return out
+    except (sqlite3.Error, ValueError, TypeError):
+        return {}
+    finally:
+        if owns_conn and conn is not None:
+            conn.close()
+
+
+def get_cached_catalyst_analysis(
+    conn_or_path: Any,
+    condition_id: str,
+    *,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Load cached catalyst analysis if present and still valid at ``now``."""
+    cid = str(condition_id or "").strip()
+    if not cid:
+        return None
+    return get_cached_catalyst_analyses_bulk(conn_or_path, [cid], now=now).get(cid)

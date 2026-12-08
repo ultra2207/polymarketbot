@@ -218,34 +218,35 @@ class DeskewMixin:
                 )
         return None
 
-    def _execute_tier2_taker_deskew(self, decision: DeSkewDecision, ts: float) -> None:
+    def _execute_tier2_taker_deskew(self, decision: DeSkewDecision, ts: float) -> bool:
         """Execute Tier 2 emergency cross-spread taker execution on CLOB.
 
-        Placement is not a fill: the order is registered as a taker quote and
-        booked only by reconciliation against confirmed exchange state.
+        Returns ``True`` if handled (or suppressed by cooldown/caps), or
+        ``False`` when an empty bid-ask vacuum makes crossing destructive so
+        the caller can fall back to passive de-skew.
         """
         target_token = str(decision.target_token).upper()
         target_side = str(decision.action_side).upper()
         if target_token not in ("YES", "NO") or target_side not in ("BUY", "SELL"):
-            return
+            return True
 
         if self.dry_run:
             self._execute_tier2_dry_run(decision, ts)
-            return
+            return True
 
         if not self.trading_enabled or self.market_closed:
-            return
+            return True
         if not self.has_fresh_book(target_token):
             logger.warning(
                 f"Tier 2 de-skew skipped for {self.condition_id[:12]}: {target_token} book is stale"
             )
-            return
+            return True
 
         # Never stack taker orders: resolve the in-flight one first.
         if self._deskew_order is not None:
             age = ts - float(self._deskew_order.get("timestamp", 0.0) or 0.0)
             if age < self.deskew_min_interval_s:
-                return
+                return True
             qid = str(self._deskew_order.get("quote_id", "") or "")
             tracked = self.active_quotes.get(qid)
             if tracked is None or str(tracked.get("order_id", "")) != str(
@@ -272,21 +273,21 @@ class DeskewMixin:
                     if self._deskew_order is not None and qid not in self.active_quotes:
                         self._deskew_order = None
                     if self._deskew_order is not None:
-                        return
+                        return True
 
         if ts - self._last_deskew_attempt_ts < self.deskew_min_interval_s:
-            return
+            return True
 
         marketable = self._marketable_price(target_token, target_side)
         if marketable is None:
             logger.warning(f"Tier 2 de-skew skipped: no valid {target_side} price for {target_token}")
-            return
+            return True
 
         # The taker leg cannot land at decision time: pay the measured flight,
         # then price against the book that exists on arrival.
         flight_s = self._await_tier2_landing(decision.pathway)
         if flight_s is None:
-            return
+            return True
         landing_ts = ts + flight_s
         landing_price = self._marketable_price(target_token, target_side)
         if landing_price is None:
@@ -294,7 +295,20 @@ class DeskewMixin:
                 f"Tier 2 de-skew skipped: {target_token} book has no valid "
                 f"{target_side} price at landing"
             )
-            return
+            return True
+        # Never market-dump into an empty spread vacuum (e.g., $0.04 bid vs $0.39 ask);
+        # defer to passive Tier-1 ask/bid placement instead.
+        if decision.pathway == DeSkewPathway.DIRECT_CROSS and target_side == "SELL":
+            b_now, a_now = self.get_best_bid_ask(target_token)
+            if b_now is not None and a_now is not None:
+                spread_now = float(a_now) - float(b_now)
+                max_cross_spread = max(0.05, float(getattr(self, "rewards_max_spread", 4.5)) / 100.0)
+                if spread_now > max_cross_spread + 1e-9:
+                    logger.warning(
+                        f"Tier 2 DIRECT_CROSS skipped on {target_token}: spread "
+                        f"${spread_now:.3f} > ${max_cross_spread:.3f}; falling back to passive unwind"
+                    )
+                    return False
         target_price = self.round_quote_price(landing_price, target_token)
 
         target_size = self._tier2_target_size(decision, target_token, target_side)
@@ -302,14 +316,14 @@ class DeskewMixin:
             logger.warning(
                 f"Tier 2 de-skew skipped: size after caps is {target_size:.4f} for {target_token}"
             )
-            return
+            return True
 
         refusal = self._taker_risk_refusal(
             target_token, target_side, target_size, target_price
         )
         if refusal is not None:
             logger.warning(f"Tier 2 de-skew refused: {refusal}")
-            return
+            return True
 
         self._record_deskew_event(decision, landing_ts)
         taker_fee = self._taker_fee(target_size, target_price)
@@ -344,7 +358,7 @@ class DeskewMixin:
         if not res.success:
             logger.warning(f"Tier 2 taker order rejected: {res.error_message}")
             self._deskew_order = None
-            return
+            return True
 
         self._reserve_cash_for_buy(target_size, target_price)
 
@@ -377,6 +391,7 @@ class DeskewMixin:
             "side": target_side,
         }
         self.locked_cash = self._compute_locked_cash()
+        return True
 
     def _execute_tier2_dry_run(self, decision: DeSkewDecision, ts: float) -> None:
         """Simulated tier-2 cross for dry-run only: books the modelled fill."""

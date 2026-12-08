@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from typing import Any
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.scoring import (
@@ -59,6 +60,47 @@ class QuoteMixin:
             )
             self._cancel_quote(qid)
             return
+        existing = self.active_quotes.get(qid)
+        replaceable_lock = 0.0
+        if (
+            side == "BUY"
+            and existing
+            and str(existing.get("side", "")).upper() == "BUY"
+        ):
+            ex_sz = float(existing.get("size", 0.0) or 0.0)
+            ex_matched = float(existing.get("size_matched", 0.0) or 0.0)
+            ex_px = float(existing.get("price", 0.0) or 0.0)
+            replaceable_lock = max(0.0, ex_sz - ex_matched) * ex_px
+
+        available_cash = self.get_cash() + replaceable_lock
+        enforce_budget_cap = (
+            (not self.dry_run)
+            or getattr(self, "max_budget", None) is not None
+            or float(getattr(self, "budget_pct", 1.0) or 1.0) < 1.0
+        )
+        if side == "BUY" and enforce_budget_cap:
+            inv_cost = (
+                max(0.0, float(self.shares_yes)) * float(self.avg_cost_yes)
+                + max(0.0, float(self.shares_no)) * float(self.avg_cost_no)
+            )
+            other_locked = max(0.0, self.get_locked_cash() - replaceable_lock)
+            cap_override = getattr(self, "_dynamic_budget_cap", None)
+            if cap_override is not None:
+                pnl_delta = (
+                    float(self.realized_pnl)
+                    - float(self.fees_paid_usd)
+                    - float(getattr(self, "_dynamic_pnl_baseline", 0.0) or 0.0)
+                )
+                cap_base = float(cap_override) + pnl_delta
+            else:
+                cap_base = (
+                    float(self.initial_cash)
+                    + float(self.realized_pnl)
+                    - float(self.fees_paid_usd)
+                )
+            cap_headroom = max(0.0, cap_base - inv_cost - other_locked)
+            available_cash = min(available_cash, cap_headroom)
+
         allowed, reason, approved_size, approved_price = self.risk_manager.validate_quote(
             asset_id=token_id,
             condition_id=self.condition_id,
@@ -68,7 +110,7 @@ class QuoteMixin:
             current_pos_shares=token_pos,
             current_pos_cost=abs(token_pos * token_avg),
             current_portfolio_inventory_usd=self._inventory_value(),
-            current_cash_usd=self.get_cash(),
+            current_cash_usd=available_cash,
             mid_price=token_mid,
             tick_size=self.tick_size,
             timestamp=ts,
@@ -106,19 +148,15 @@ class QuoteMixin:
 
         existing = self.active_quotes.get(qid)
         if existing and str(existing.get("status", "")).upper() == "CANCELLING":
-            # The previous cancel was never confirmed: the venue may still hold
-            # this order, so neither re-placing nor pretending it rests is safe.
-            # Retry the cancel and re-place only once the venue confirms it.
-            old_oid = str(existing.get("order_id", "") or "")
-            if old_oid and not self.clob_client.cancel_order(old_oid):
+            # The previous cancel was never confirmed: reconcile first in case it filled,
+            # or retry cancel before sending a replacement.
+            if not self._try_clear_existing_quote(qid, existing, token_id, ts, "retry cancel state", emit_event=False):
+                old_oid = str(existing.get("order_id", "") or "")
                 logger.warning(
                     f"Quote {qid} order {old_oid} is still un-cancelled; retrying the "
                     "cancel and sending no replacement this tick"
                 )
                 return
-            self._release_reserved_cash(existing)
-            self.active_quotes.pop(qid, None)
-            self.micro_risk.on_cancel(token_id, old_oid)
             existing = None
         if existing and (
             abs(float(existing.get("price", 0.0)) - price) < 1e-9
@@ -140,17 +178,19 @@ class QuoteMixin:
 
         # Cancel previous resting order if modifying price or size. Never place a
         # replacement while the old order's cancel is unconfirmed.
-        if existing and existing.get("order_id"):
+        was_replacement = bool(existing and existing.get("order_id"))
+        if was_replacement:
             old_oid = str(existing["order_id"])
-            if not self.clob_client.cancel_order(old_oid):
-                existing["status"] = "CANCELLING"
+            prev_matched = float(existing.get("size_matched", 0.0) or 0.0)
+            if not self._try_clear_existing_quote(qid, existing, token_id, ts, "replace-cancel order state", emit_event=False):
                 logger.warning(
                     f"Cancel of {qid} order {old_oid} not confirmed; refusing to stack a replacement"
                 )
                 return
-            self._release_reserved_cash(existing)
-            self.active_quotes.pop(qid, None)
-            self.micro_risk.on_cancel(token_id, old_oid)
+            # If the old order actually filled while we tried to replace it, abort this
+            # stale quote evaluation so the next tick prices with updated inventory!
+            if float(existing.get("size_matched", 0.0) or 0.0) > prev_matched + 1e-9:
+                return
 
         place_started = time.perf_counter()
         res = self.clob_client.place_order(
@@ -204,6 +244,11 @@ class QuoteMixin:
                     # The endpoint includes the reserve, so undo the local
                     # reservation made while the mode was still unknown.
                     self.cash += expected_reserve
+                coord = getattr(self, "_portfolio_coordinator", None)
+                if coord is not None:
+                    coord.on_locked_mode_calibrated(
+                        self._locked_already_in_balance, expected_reserve
+                    )
                 logger.info(
                     f"Locked-cash calibration: available {pre_available:.4f} -> {post_available:.4f} "
                     f"after BUY {requested_size:.2f}@{price:.4f}; balance "
@@ -280,6 +325,8 @@ class QuoteMixin:
         }
 
         self.locked_cash = self._compute_locked_cash()
+        if was_replacement and hasattr(self, "_market_reprice_timestamps"):
+            self._market_reprice_timestamps.append(float(ts))
         self._emit_event(
             "quote_placed",
             {
@@ -318,38 +365,66 @@ class QuoteMixin:
         )
         self._conn.commit()
 
+    def _try_clear_existing_quote(
+        self,
+        qid: str,
+        quote_data: dict[str, Any],
+        token_id: str,
+        ts: float,
+        note: str,
+        *,
+        emit_event: bool = True,
+    ) -> bool:
+        """Cancel ``quote_data`` and reconcile any partial/full fill before removing it."""
+        order_id = str(quote_data.get("order_id", "") or "")
+        if not order_id:
+            self.active_quotes.pop(qid, None)
+            return True
+        cancel_started = time.perf_counter()
+        cancelled = self.clob_client.cancel_order(order_id)
+        cancel_rtt_ms = (time.perf_counter() - cancel_started) * 1000.0
+        reconciled_fill = None
+        is_terminal = False
+        if hasattr(self, "_reconcile_missing_order_before_drop"):
+            reconciled_fill, is_terminal = self._reconcile_missing_order_before_drop(
+                quote_data, ts, note
+            )
+        if reconciled_fill is not None:
+            self.flush_ledger()
+        if cancelled or is_terminal:
+            self._release_reserved_cash(quote_data)
+            self.mark_quote_row(qid, "FILLED" if (is_terminal and not cancelled) else "CANCELLED")
+            self.active_quotes.pop(qid, None)
+            if token_id:
+                self.micro_risk.on_cancel(token_id, order_id)
+            self.locked_cash = self._compute_locked_cash()
+            if emit_event:
+                self._emit_event(
+                    "quote_cancelled",
+                    {
+                        "quote_id": qid,
+                        "order_id": order_id,
+                        "asset_id": quote_data.get("token_side"),
+                        "cancel_rtt_ms": round(cancel_rtt_ms, 3),
+                    },
+                )
+            return True
+        quote_data["status"] = "CANCELLING"
+        return False
+
     def _cancel_quote(self, qid: str) -> None:
         """Cancel one resting quote, removing it from local state only on confirmation."""
         quote_data = self.active_quotes.get(qid)
         if not quote_data:
             return
+        token_side = str(quote_data.get("token_side", "")).upper()
+        token_id = (
+            self.asset_id_yes
+            if token_side == "YES"
+            else (self.asset_id_no if token_side == "NO" else "")
+        )
         order_id = str(quote_data.get("order_id", "") or "")
-        if not order_id:
-            self.active_quotes.pop(qid, None)
-            return
-        cancel_started = time.perf_counter()
-        cancelled = self.clob_client.cancel_order(order_id)
-        cancel_rtt_ms = (time.perf_counter() - cancel_started) * 1000.0
-        if cancelled:
-            self._release_reserved_cash(quote_data)
-            self.mark_quote_row(qid, "CANCELLED")
-            self.active_quotes.pop(qid, None)
-            token_side = str(quote_data.get("token_side", "")).upper()
-            if token_side in ("YES", "NO"):
-                self.micro_risk.on_cancel(
-                    self.asset_id_yes if token_side == "YES" else self.asset_id_no,
-                    order_id,
-                )
-            self.locked_cash = self._compute_locked_cash()
-            self._emit_event(
-                "quote_cancelled",
-                {
-                    "quote_id": qid,
-                    "order_id": order_id,
-                    "asset_id": quote_data.get("token_side"),
-                    "cancel_rtt_ms": round(cancel_rtt_ms, 3),
-                },
-            )
-        else:
-            quote_data["status"] = "CANCELLING"
+        if not self._try_clear_existing_quote(
+            qid, quote_data, token_id, time.time(), "pre-cancel order state", emit_event=True
+        ):
             logger.warning(f"Cancel of order {order_id} ({qid}) was not confirmed; keeping local tracking")

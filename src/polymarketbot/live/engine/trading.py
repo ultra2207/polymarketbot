@@ -120,17 +120,14 @@ class RealMoneyTradingEngine(
         )
         self.merge_cooldown_seconds: float = float(merge_cooldown_seconds)
 
-        # Sizing caps are built from the seed bankroll only. In live mode the
-        # true equity baseline comes from reconcile_startup(), never from this.
-        derived_position_cap = RiskConfig(total_bankroll_usd=init_cash).max_position_cost_per_market
-        # A per-order share cap must be a share count. The sizer measures the
-        # size this market supports, so that is the cap; until it does, None
-        # makes RiskConfig derive the share ceiling from the cost cap. Reading
-        # the dollar cost cap as a share count made a $100 cap 100 shares.
+        # Sizing caps are built from the seed bankroll (the user's --max-budget or
+        # --max-budget-percentage cap). A single-market engine can deploy up to
+        # its full budget cap symmetrically on both legs.
         if quote_size is not None and float(quote_size) > 0.0:
             quote_share_cap = float(quote_size)
         else:
             quote_share_cap = None
+        share_cap = max(float(quote_share_cap or 0.0), round(init_cash / 0.01, 1))
         rm = risk_manager or RiskManager(
             RiskConfig(
                 total_bankroll_usd=init_cash,
@@ -144,9 +141,11 @@ class RealMoneyTradingEngine(
                 allow_short=False,
                 min_merge_notional_usd=1.0,
                 max_quote_size_shares=quote_share_cap,
-                max_position_cost_per_market=min(
-                    float(derived_position_cap or init_cash), init_cash
-                ),
+                max_position_cost_per_market=init_cash,
+                max_portfolio_inventory_usd=init_cash,
+                max_event_inventory_usd=init_cash,
+                max_event_position_cost_usd=init_cash,
+                max_position_shares_per_token=share_cap,
             )
         )
         rm.portfolio_state.bankroll_usd = init_cash
@@ -165,6 +164,28 @@ class RealMoneyTradingEngine(
                 "reserve, so the de-skew optimizer has no budget to spend"
             )
 
+        self.dry_run = bool(dry_run)
+        self.clob_client = clob_client or LiveClobClient(dry_run=self.dry_run)
+        self.ctf_client = ctf_client or PolygonCtfClient(dry_run=self.dry_run)
+        if self.clob_client.dry_run or self.ctf_client.dry_run:
+            self.dry_run = True
+
+        effective_gas_fee = gas_fee_merge
+        if effective_gas_fee is None:
+            effective_gas_fee = self.ctf_client.estimate_merge_cost_usd()
+            if effective_gas_fee is None:
+                from polymarketbot.strategy.onchain.ctf import GasUnmeasured
+
+                raise GasUnmeasured(
+                    "on-chain merge gas is unmeasured; refusing to construct the live "
+                    "engine on a guessed fee"
+                )
+        effective_merge_threshold = auto_merge_threshold
+        if effective_merge_threshold is None:
+            effective_merge_threshold = self.ctf_client.calculate_optimal_merge_threshold(
+                gas_cost_usd=float(effective_gas_fee)
+            )
+
         super().__init__(
             condition_id=condition_id,
             asset_id_yes=asset_id_yes,
@@ -174,8 +195,8 @@ class RealMoneyTradingEngine(
             daily_reward_rate=daily_reward_rate,
             rewards_max_spread_cents=rewards_max_spread_cents,
             rewards_min_size=rewards_min_size,
-            auto_merge_threshold=auto_merge_threshold,
-            gas_fee_merge=gas_fee_merge,
+            auto_merge_threshold=float(effective_merge_threshold),
+            gas_fee_merge=float(effective_gas_fee),
             institutional_mode=institutional_mode,
             gamma=gamma,
             competing_score_override=competing_score_override,
@@ -203,11 +224,6 @@ class RealMoneyTradingEngine(
         )
         self.trading_bankroll: float = init_cash
         self.isolated_cash: float = max(0.0, self.total_wallet_balance - init_cash)
-        self.dry_run = bool(dry_run)
-
-        # Clients
-        self.clob_client = clob_client or LiveClobClient(dry_run=self.dry_run)
-        self.ctf_client = ctf_client or PolygonCtfClient(dry_run=self.dry_run)
 
         # Wire Self-Trade Prevention (Wash Trading Guard)
         guard = getattr(self.clob_client, "self_trade_guard", None)
@@ -227,26 +243,6 @@ class RealMoneyTradingEngine(
         # restart and is resolved by hash instead of being merged again.
         if hasattr(self.ctf_client, "settlement_store"):
             self.ctf_client.settlement_store = PendingSettlementStore(self._conn)
-
-        # Re-sync dynamic gas fee and merge threshold if not explicitly set
-        if gas_fee_merge is None:
-            measured_gas = self.ctf_client.estimate_merge_cost_usd()
-            if measured_gas is None:
-                from polymarketbot.strategy.onchain.ctf import GasUnmeasured
-
-                raise GasUnmeasured(
-                    "on-chain merge gas is unmeasured; refusing to construct the live "
-                    "engine on a guessed fee"
-                )
-            self.gas_fee_merge = float(measured_gas)
-        if auto_merge_threshold is None:
-            self.auto_merge_threshold = self.ctf_client.calculate_optimal_merge_threshold(
-                gas_cost_usd=self.gas_fee_merge
-            )
-
-        # Re-sync dry_run mode from clients
-        if self.clob_client.dry_run or self.ctf_client.dry_run:
-            self.dry_run = True
 
         if self.dry_run and hasattr(self.clob_client, "_mock_balance_usd"):
             self.clob_client._mock_balance_usd = self.total_wallet_balance
@@ -309,6 +305,10 @@ class RealMoneyTradingEngine(
         self.actual_rewards_usd: float = 0.0
         self.actual_rebates_usd: float = 0.0
         self.actual_daily_rewards_usd: float = 0.0
+        self.actual_market_reward_usd: float = 0.0
+        self.actual_market_rewards_by_condition: dict[str, float] = {}
+        self._active_reward_session_id: int | None = None
+        self._last_logged_daily_rewards_usd: float | None = None
         self.reward_source: str = "simulated" if self.dry_run else "uninitialized"
         self.verified_scoring_orders: dict[str, bool] = {}
 

@@ -40,22 +40,27 @@ import argparse
 import asyncio
 import json
 import os
+import threading
 import time
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from polymarketbot.gamma import GammaClient
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from polymarketbot.gamma import GammaClient, GammaError
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.venue.feed import LivePolymarketFeed
 from polymarketbot.tools.expiry import parse_expiry_ms
-from polymarketbot.tools.tape_buffer import MinuteParquetBuffer
+from polymarketbot.tools.tape_buffer import MinuteParquetBuffer, minute_part
 
 log = get_logger("reward_tape")
 
 ROOT = Path(__file__).resolve().parents[3]
 TAPE = ROOT / "data" / "tape" / "clob_trades"
+EVENTS_TAPE = ROOT / "data" / "tape" / "clob_events"
 #: Resumable discovery state: the keyset cursor plus the markets found so far.
 CURSOR_PATH = ROOT / "data" / "derived" / "reward_tape_cursor.json"
 
@@ -219,6 +224,101 @@ class RewardUniverse:
         return markets[: self.max_markets]
 
 
+_LEVEL_STRUCT = pa.struct([("price", pa.float64()), ("size", pa.float64())])
+_CHANGE_STRUCT = pa.struct([
+    ("asset_id", pa.string()),
+    ("price", pa.float64()),
+    ("size", pa.float64()),
+    ("side", pa.string()),
+    ("best_bid", pa.float64()),
+    ("best_ask", pa.float64()),
+])
+EVENTS_SCHEMA = pa.schema([
+    ("recv_ts_ns", pa.int64()),
+    ("asset_id", pa.string()),
+    ("event_type", pa.string()),
+    ("bids", pa.list_(_LEVEL_STRUCT)),
+    ("asks", pa.list_(_LEVEL_STRUCT)),
+    ("price_changes", pa.list_(_CHANGE_STRUCT)),
+    ("best_bid", pa.float64()),
+    ("best_ask", pa.float64()),
+])
+
+
+def _f(val: Any) -> float:
+    try:
+        return float(val) if val is not None else float("nan")
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def _norm_levels(levels: list[Any]) -> list[dict[str, float]]:
+    out: list[dict[str, float]] = []
+    for lv in levels:
+        if isinstance(lv, dict):
+            out.append({"price": _f(lv.get("price")), "size": _f(lv.get("size"))})
+    return out
+
+
+def _norm_changes(changes: list[Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for ch in changes:
+        if isinstance(ch, dict):
+            out.append({
+                "asset_id": str(ch.get("asset_id") or ch.get("assetId") or ""),
+                "price": _f(ch.get("price")),
+                "size": _f(ch.get("size")),
+                "side": str(ch.get("side") or "").upper(),
+                "best_bid": _f(ch.get("best_bid") or ch.get("bestBid")),
+                "best_ask": _f(ch.get("best_ask") or ch.get("bestAsk")),
+            })
+    return out
+
+
+class EventParquetBuffer:
+    """Buffer raw L2 book/price_change/best_bid_ask events to minute parquet parts."""
+
+    def __init__(self, out: Path) -> None:
+        self.out = out
+        self.rows: list[dict[str, Any]] = []
+        self.written = 0
+        self._lock = threading.Lock()
+
+    def add(self, ev: dict[str, Any]) -> None:
+        row = {
+            "recv_ts_ns": int(ev["recv_ts_ns"]),
+            "asset_id": str(ev.get("asset_id") or ""),
+            "event_type": str(ev.get("event_type") or ""),
+            "bids": _norm_levels(ev.get("bids") or []),
+            "asks": _norm_levels(ev.get("asks") or []),
+            "price_changes": _norm_changes(ev.get("price_changes") or []),
+            "best_bid": float(ev["best_bid"]) if ev.get("best_bid") is not None else None,
+            "best_ask": float(ev["best_ask"]) if ev.get("best_ask") is not None else None,
+        }
+        with self._lock:
+            self.rows.append(row)
+
+    def flush(self, now: float | None = None) -> int:
+        with self._lock:
+            if not self.rows:
+                return 0
+            batch = self.rows
+            self.rows = []
+        path = minute_part(self.out, time.time() if now is None else now)
+        table = pa.Table.from_pylist(batch, schema=EVENTS_SCHEMA)
+        if path.exists():
+            try:
+                prev = pq.read_table(path)
+                table = pa.concat_tables([prev, table])
+            except Exception as exc:  # noqa: BLE001
+                log.warning(f"corrupt events part {path.name} ({exc}); overwriting")
+        tmp = path.with_name(f".{path.stem}.tmp")
+        pq.write_table(table, tmp)
+        os.replace(tmp, path)
+        self.written += len(batch)
+        return len(batch)
+
+
 def _meta(markets: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     return {
         tok: {"condition_id": m["condition_id"], "asset_id": tok,
@@ -239,6 +339,9 @@ async def run(args: argparse.Namespace) -> int:
     """
     TAPE.mkdir(parents=True, exist_ok=True)
     buf = MinuteParquetBuffer(TAPE, COLUMNS, DTYPES)
+    ev_buf = EventParquetBuffer(EVENTS_TAPE) if args.with_events else None
+    if ev_buf is not None:
+        EVENTS_TAPE.mkdir(parents=True, exist_ok=True)
     universe = RewardUniverse(
         GammaClient(), args.min_rate, args.max_markets, args.max_pages,
         cursor_path=None if args.no_cursor else args.cursor,
@@ -288,7 +391,10 @@ async def run(args: argparse.Namespace) -> int:
             return None
         if shards:
             await asyncio.sleep(args.shard_stagger)
-        feed = LivePolymarketFeed(fallback_poll_interval=args.poll_interval)
+        feed = LivePolymarketFeed(
+            fallback_poll_interval=args.poll_interval,
+            on_raw_event=ev_buf.add if ev_buf is not None else None,
+        )
         await stack.enter_async_context(feed)
         index = len(shards)
         shard = {"feed": feed, "index": index, "tokens": set(),
@@ -308,54 +414,68 @@ async def run(args: argparse.Namespace) -> int:
             now = time.time()
 
             if now - state["last_discover"] >= args.rediscover:
-                markets = await asyncio.to_thread(universe.discover, now)
-                meta = _meta(markets)
-                buf.set_meta(meta)
-                want = sorted(meta)
-                per = max(1, args.tokens_per_shard)
-                chunks = [want[i:i + per] for i in range(0, len(want), per)]
-                if len(chunks) > args.max_shards:
-                    # `add_shard` refuses past the cap, so the old
-                    # `while len(shards) < len(chunks)` never terminated once
-                    # the universe needed more chunks than shards allowed.
-                    unrecorded = sum(len(chunk) for chunk in chunks[args.max_shards:])
+                try:
+                    markets = await asyncio.to_thread(universe.discover, now)
+                except GammaError as exc:
+                    has_tokens = any(s["tokens"] for s in shards)
+                    retry_in = args.rediscover if has_tokens else min(30.0, args.rediscover)
                     log.warning(
-                        f"{len(chunks)} token chunks for {args.max_shards} shard(s): "
-                        f"{unrecorded} tokens will not be recorded (raise --max-shards "
-                        "or --tokens-per-shard)"
+                        f"discover failed ({exc}); keeping current subscriptions and retrying in {retry_in:.0f}s"
                     )
-                    chunks = chunks[: args.max_shards]
-                while len(shards) < len(chunks):
-                    await add_shard(stack)
-                assigned = set()
-                for i, chunk in enumerate(chunks):
-                    shard = shards[i]
-                    target = set(chunk)
-                    if len(target - shard["tokens"]) + len(shard["tokens"] - target) > args.tokens_per_shard:
-                        log.warning(f"shard {i + 1} churn {len(target)} tokens exceeds "
-                                    f"{args.tokens_per_shard}; re-subscribing in place")
-                    new = target - shard["tokens"]
-                    drop = shard["tokens"] - target
-                    if new:
-                        shard["feed"].subscribe(sorted(new))
-                    if drop:
-                        shard["feed"].unsubscribe(sorted(drop))
-                    shard["tokens"] = target
-                    assigned |= target
-                for shard in shards[len(chunks):]:
-                    if shard["tokens"]:
-                        shard["feed"].unsubscribe(sorted(shard["tokens"]))
-                        shard["tokens"] = set()
-                state["last_discover"] = now
-                top = markets[0]["reward_rate"] if markets else 0.0
-                log.info(f"discover: {len(markets)} markets (top ${top:.0f}/day), "
-                         f"{len(assigned)} tokens over {len(chunks)} shard(s)")
+                    state["last_discover"] = now - args.rediscover + retry_in
+                    markets = None
+                if markets is not None:
+                    meta = _meta(markets)
+                    buf.set_meta(meta)
+                    want = sorted(meta)
+                    per = max(1, args.tokens_per_shard)
+                    chunks = [want[i:i + per] for i in range(0, len(want), per)]
+                    if len(chunks) > args.max_shards:
+                        # `add_shard` refuses past the cap, so the old
+                        # `while len(shards) < len(chunks)` never terminated once
+                        # the universe needed more chunks than shards allowed.
+                        unrecorded = sum(len(chunk) for chunk in chunks[args.max_shards:])
+                        log.warning(
+                            f"{len(chunks)} token chunks for {args.max_shards} shard(s): "
+                            f"{unrecorded} tokens will not be recorded (raise --max-shards "
+                            "or --tokens-per-shard)"
+                        )
+                        chunks = chunks[: args.max_shards]
+                    while len(shards) < len(chunks):
+                        await add_shard(stack)
+                    assigned = set()
+                    for i, chunk in enumerate(chunks):
+                        shard = shards[i]
+                        target = set(chunk)
+                        if len(target - shard["tokens"]) + len(shard["tokens"] - target) > args.tokens_per_shard:
+                            log.warning(f"shard {i + 1} churn {len(target)} tokens exceeds "
+                                        f"{args.tokens_per_shard}; re-subscribing in place")
+                        new = target - shard["tokens"]
+                        drop = shard["tokens"] - target
+                        if new:
+                            shard["feed"].subscribe(sorted(new))
+                        if drop:
+                            shard["feed"].unsubscribe(sorted(drop))
+                        shard["tokens"] = target
+                        assigned |= target
+                    for shard in shards[len(chunks):]:
+                        if shard["tokens"]:
+                            shard["feed"].unsubscribe(sorted(shard["tokens"]))
+                            shard["tokens"] = set()
+                    state["last_discover"] = now
+                    top = markets[0]["reward_rate"] if markets else 0.0
+                    log.info(f"discover: {len(markets)} markets (top ${top:.0f}/day), "
+                             f"{len(assigned)} tokens over {len(chunks)} shard(s)")
 
             if now - state["last_flush"] >= args.flush:
                 n = await asyncio.to_thread(buf.flush)
+                ne = await asyncio.to_thread(ev_buf.flush) if ev_buf is not None else 0
                 state["last_flush"] = now
-                if n:
-                    log.info(f"flush: {n} trades (total {buf.written})")
+                if n or ne:
+                    log.info(
+                        f"flush: {n} trades (total {buf.written})"
+                        + (f", {ne} events (total {ev_buf.written})" if ev_buf is not None else "")
+                    )
 
             if now - state["last_report"] >= 60:
                 state["last_report"] = now
@@ -371,7 +491,13 @@ async def run(args: argparse.Namespace) -> int:
         for shard in shards:
             shard["task"].cancel()
     await asyncio.to_thread(buf.flush)
-    log.info(f"done: {buf.written} trades after {time.time() - started:.0f}s")
+    if ev_buf is not None:
+        await asyncio.to_thread(ev_buf.flush)
+    log.info(
+        f"done: {buf.written} trades"
+        + (f", {ev_buf.written} events" if ev_buf is not None else "")
+        + f" after {time.time() - started:.0f}s"
+    )
     return 0
 
 
@@ -414,6 +540,8 @@ def main() -> int:
     ap.add_argument("--shard-stagger", type=float, default=2.0,
                     help="seconds between connections; the venue resets bursts")
     ap.add_argument("--poll-interval", type=float, default=2.0)
+    ap.add_argument("--with-events", action="store_true",
+                    help="also record raw L2 book/price_change/best_bid_ask events to data/tape/clob_events")
     ap.add_argument("--probe", action="store_true", help="discovery only, then exit")
     a = ap.parse_args()
     if a.max_shards < 1 or a.tokens_per_shard < 1:

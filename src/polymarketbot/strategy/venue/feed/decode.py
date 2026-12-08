@@ -74,6 +74,18 @@ class _DecodeMixin:
                 )
                 self._reset_book(asset_id, snapshot)
                 await self._dispatch_book(snapshot)
+                cb = getattr(self, "_raw_event_callback", None)
+                if cb is not None:
+                    cb({
+                        "recv_ts_ns": time.time_ns(),
+                        "asset_id": str(asset_id),
+                        "event_type": "book",
+                        "bids": bids if isinstance(bids, list) else [],
+                        "asks": asks if isinstance(asks, list) else [],
+                        "price_changes": [],
+                        "best_bid": None,
+                        "best_ask": None,
+                    })
 
             # 2. Best bid/ask top of book update (deep levels are preserved)
             elif ev_type == "best_bid_ask" and asset_id:
@@ -85,6 +97,18 @@ class _DecodeMixin:
                 ts = (_parse_float(ts_raw) / 1000.0) if ts_raw else time.time()
                 snapshot = self._update_book_top(asset_id, bb, ba, ts)
                 await self._dispatch_book(snapshot)
+                cb = getattr(self, "_raw_event_callback", None)
+                if cb is not None:
+                    cb({
+                        "recv_ts_ns": time.time_ns(),
+                        "asset_id": str(asset_id),
+                        "event_type": "best_bid_ask",
+                        "bids": [],
+                        "asks": [],
+                        "price_changes": [],
+                        "best_bid": bb,
+                        "best_ask": ba,
+                    })
 
             # 3. Price change / batch delta: `size` is the new aggregate size at
             # `price` on the `side` ladder (BUY = bids, SELL = asks); 0 removes it.
@@ -98,6 +122,18 @@ class _DecodeMixin:
                 for changed_asset, ts in updated.items():
                     snapshot = self._snapshot_from_book(changed_asset, timestamp=ts, source="ws")
                     await self._dispatch_book(snapshot)
+                cb = getattr(self, "_raw_event_callback", None)
+                if cb is not None and changes:
+                    cb({
+                        "recv_ts_ns": time.time_ns(),
+                        "asset_id": str(asset_id or ""),
+                        "event_type": "price_change",
+                        "bids": [],
+                        "asks": [],
+                        "price_changes": changes,
+                        "best_bid": None,
+                        "best_ask": None,
+                    })
 
             # 4. Public trade stream
             elif ev_type in ("last_trade_price", "trade") and asset_id:

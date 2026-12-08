@@ -7,7 +7,10 @@ from typing import Any
 import requests
 
 from polymarketbot.logs import get_logger
-from polymarketbot.strategy.reward.scanner import get_real_l2_score
+from polymarketbot.strategy.reward.scanner import (
+    compute_pair_competing_score,
+    get_real_l2_score,
+)
 
 log = get_logger("real_money_trader")
 
@@ -40,20 +43,29 @@ def _compute_competing_score(
     book is missing data, never a zero contribution.
     """
     try:
-        score, _, _ = get_real_l2_score(session, token_yes, max_spread_cents)
+        score, qual_yes, mid_yes = get_real_l2_score(session, token_yes, max_spread_cents)
     except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
         log.warning(f"L2 competing-score refresh failed: {exc}")
         return None
     if score is None:
         return None
-    total = float(score)
+    score_no: float | None = None
+    qual_no: float | None = None
     if token_no:
         try:
-            score_no, _, _ = get_real_l2_score(session, token_no, max_spread_cents)
+            score_no, qual_no, _ = get_real_l2_score(session, token_no, max_spread_cents)
         except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
             log.warning(f"L2 competing-score refresh failed for the NO book: {exc}")
             return None
         if score_no is None:
             return None
-        total += float(score_no)
+    total, _ = compute_pair_competing_score(
+        yes_token=token_yes,
+        no_token=token_no,
+        score_yes=float(score),
+        qual_yes=float(qual_yes or 0.0),
+        score_no=float(score_no) if score_no is not None else None,
+        qual_no=float(qual_no) if qual_no is not None else None,
+        mid_yes=mid_yes,
+    )
     return total if total > 0 else None

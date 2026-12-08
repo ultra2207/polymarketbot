@@ -72,6 +72,8 @@ def calculate_min_floor_capital(
     marginal condition, not to a constant.
     """
     target = float(floor_target)
+    if target <= 0.0:
+        return 0.0 if (daily_pool > 0.0 and alpha > 0.0) else float("inf")
     if daily_pool <= target or alpha <= 0.0:
         return float("inf")
     excess_pool_ratio = (daily_pool / target) - 1.0
@@ -85,6 +87,8 @@ def evaluate_market_payout(
     daily_pool: float | None,
     competing_score: float | None,
     alpha: float,
+    *,
+    min_daily_payout: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
 ) -> float | None:
     """Evaluate non-linear daily cash payout function R_i(c_i).
 
@@ -115,8 +119,10 @@ def evaluate_market_payout(
     if denom <= 0.0:
         return None
     raw_payout = pool * (user_score / denom)
-    # Documented venue floor: below it the market pays nothing.
-    return raw_payout if raw_payout >= PROTOCOL_MIN_DAILY_PAYOUT_USD else 0.0
+    # Documented venue floor: below it an isolated market pays nothing unless
+    # aggregated across markets (``min_daily_payout=0.0`` for portfolio solvers).
+    floor = float(min_daily_payout)
+    return raw_payout if raw_payout >= floor else 0.0
 
 
 def marginal_payout(
@@ -143,6 +149,8 @@ def evaluate_market_total_yield(
     alpha: float,
     stay_fraction: float,
     fill_yield_usd_per_usd_per_day: float,
+    *,
+    min_daily_payout: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
 ) -> float | None:
     """Expected **total** yield of ``capital`` in one market, USD per day.
 
@@ -159,7 +167,13 @@ def evaluate_market_total_yield(
     :func:`evaluate_market_payout` does: a missing denominator is missing
     data, never zero.
     """
-    accrual = evaluate_market_payout(capital, daily_pool, competing_score, alpha)
+    accrual = evaluate_market_payout(
+        capital,
+        daily_pool,
+        competing_score,
+        alpha,
+        min_daily_payout=min_daily_payout,
+    )
     if accrual is None:
         return None
     return float(accrual) * float(stay_fraction) + float(
@@ -208,7 +222,10 @@ def fill_side(cand: dict[str, Any]) -> tuple[float, float] | None:
 
 
 def allocation_for_capital(
-    m: dict[str, Any], cap: float
+    m: dict[str, Any],
+    cap: float,
+    *,
+    min_daily_payout: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
 ) -> tuple[MarketAllocation, float] | None:
     """The per-market statement for ``cap``, and the unrounded payout behind it.
 
@@ -217,7 +234,9 @@ def allocation_for_capital(
     guess. The caller sums the unrounded payout, so it is returned rather than
     read back off the rounded statement.
     """
-    payout = evaluate_market_payout(cap, m["P"], m["D"], m["alpha"])
+    payout = evaluate_market_payout(
+        cap, m["P"], m["D"], m["alpha"], min_daily_payout=min_daily_payout
+    )
     if payout is None:
         log.warning(
             f"allocator: refusing {m['cand'].get('condition_id', '')[:10]} - "

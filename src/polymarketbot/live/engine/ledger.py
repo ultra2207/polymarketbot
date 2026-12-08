@@ -54,36 +54,39 @@ class LedgerMixin:
         except Exception as exc:  # noqa: BLE001 - telemetry must never block an order
             logger.warning(f"Could not mark quote row {quote_id} as {status}: {exc}")
 
-    def flush_ledger(self) -> None:
+    def flush_ledger(self, *, write_snapshot: bool = True) -> None:
         """Write atomic state snapshot to SQLite and JSON ledger."""
         cash_val, locked_val, inventory_val = self._accounting_snapshot()
         equity_val = cash_val + locked_val + inventory_val
         pos = self.get_position(self.condition_id)
         total_pnl_val = equity_val - self.initial_equity
 
+        coord = getattr(self, "_portfolio_coordinator", None)
+        should_write_portfolio = write_snapshot and coord is None
         cur = self._conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO portfolio_snapshots (
-                timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
-                total_pnl, total_rewards, total_gas_fees, total_merges, total_splits, total_volume
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                time.time(),
-                cash_val,
-                inventory_val,
-                equity_val,
-                self._unrealized_pnl(),
-                pos.realized_pnl,
-                total_pnl_val,
-                self.total_rewards_credited,
-                self.total_gas_fees,
-                self.total_merges,
-                self.total_splits,
-                self.total_volume_traded_usd,
-            ),
-        )
+        if should_write_portfolio:
+            cur.execute(
+                """
+                INSERT INTO portfolio_snapshots (
+                    timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
+                    total_pnl, total_rewards, total_gas_fees, total_merges, total_splits, total_volume
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    time.time(),
+                    cash_val,
+                    inventory_val,
+                    equity_val,
+                    self._unrealized_pnl(),
+                    pos.realized_pnl,
+                    total_pnl_val,
+                    self.total_rewards_credited,
+                    self.total_gas_fees,
+                    self.total_merges,
+                    self.total_splits,
+                    self.total_volume_traded_usd,
+                ),
+            )
 
         cur.execute(
             """
@@ -105,6 +108,10 @@ class LedgerMixin:
             ),
         )
         self._conn.commit()
+        if not should_write_portfolio:
+            if coord is not None and write_snapshot:
+                coord.flush_portfolio_ledger()
+            return
 
         ledger_data = {
             "updated_at": time.time(),
@@ -221,6 +228,8 @@ class LedgerMixin:
             "actual_rewards_usd": round(self.actual_rewards_usd, 4),
             "actual_rebates_usd": round(self.actual_rebates_usd, 4),
             "actual_daily_rewards_usd": round(self.actual_daily_rewards_usd, 4),
+            "actual_market_reward_usd": round(float(getattr(self, "actual_market_reward_usd", 0.0)), 4),
+            "actual_market_rewards_by_condition": dict(getattr(self, "actual_market_rewards_by_condition", {})),
             "actual_total_payout_usd": round(self.actual_rewards_usd + self.actual_rebates_usd, 4),
             "reward_source": self.reward_source,
             "verified_scoring_orders": dict(self.verified_scoring_orders),

@@ -746,6 +746,7 @@ class TestRealMoneyTradingEngine:
                     ledger_path=ledger_path,
                     dry_run=True,
                 )
+                eng.resume_trading()
                 try:
                     yield eng
                 finally:
@@ -1227,6 +1228,7 @@ def test_real_money_max_drawdown_circuit_breaker():
             )
 
         try:
+            engine.resume_trading()
             # Quotes are only placed against a fresh book, so seed both legs now.
             ts = time.time()
             engine.on_book_update(
@@ -1321,6 +1323,7 @@ def test_order_book_levels_dataclass_ingestion():
             )
 
         try:
+            engine.resume_trading()
             # Feed uses OrderBookLevel objects
             bids = [OrderBookLevel(price=0.48, size=150.0), OrderBookLevel(price=0.47, size=200.0)]
             asks = [OrderBookLevel(price=0.52, size=120.0), OrderBookLevel(price=0.53, size=180.0)]
@@ -1382,6 +1385,7 @@ def test_live_vs_dry_run_trade_update_fill_behavior():
             )
 
         try:
+            engine_dry.resume_trading()
             # The quote gate needs both snapshots fresh; the NO order it
             # produces is cancelled because this test tracks only the YES leg.
             _seed_no_book(engine_dry)
@@ -1460,6 +1464,7 @@ def test_live_vs_dry_run_trade_update_fill_behavior():
             )
 
             try:
+                engine_live.resume_trading()
                 assert engine_live.dry_run is False
                 # Startup reconciliation ran against an empty venue order list.
                 assert engine_live.cash == pytest.approx(100.0)
@@ -1527,6 +1532,7 @@ def test_sync_live_orders_and_fills_partial_and_full():
             )
 
         try:
+            engine.resume_trading()
             # The quote gate needs both snapshots fresh; the NO order it
             # produces is cancelled because this test tracks only the YES leg.
             _seed_no_book(engine)
@@ -1772,6 +1778,7 @@ def test_safe_ctf_merge_complete_set_verification():
                 dry_run=False,
             )
             try:
+                engine_live.resume_trading()
                 assert engine_live.dry_run is False
                 assert engine_live.shares_yes == 10.0
                 assert engine_live.shares_no == 10.0
@@ -1980,22 +1987,36 @@ def test_dynamic_budget_percentage_allocation_and_isolation():
 
 
 def test_trading_runner_cli_budget_args():
-    """Verify CLI argument parsing and normalization for --budget-pct and --max-budget."""
+    """Verify CLI argument parsing for --max-budget-percentage, --budget-pct, and --max-budget."""
     import sys
 
     from polymarketbot.live.runner import parse_args
 
-    test_args = ["runner", "--budget-pct", "0.20", "--max-budget", "70.0", "--initial-cash", "50.0"]
+    test_args = [
+        "runner",
+        "--max-budget-percentage",
+        "85",
+        "--max-budget",
+        "70.0",
+        "--initial-cash",
+        "50.0",
+    ]
     with patch.object(sys, "argv", test_args):
         args = parse_args()
-        assert args.budget_pct == 0.20
+        assert args.budget_pct == 85.0
         assert args.max_budget == 70.0
         assert args.initial_cash == 50.0
 
-    # Test defaults
+    # Legacy alias --budget-pct remains supported
+    with patch.object(sys, "argv", ["runner", "--budget-pct", "0.20"]):
+        args_alias = parse_args()
+        assert args_alias.budget_pct == 0.20
+        assert args_alias.max_budget is None
+
+    # Passing neither budget flag leaves both None so apply_sizing_cap uses & logs 85% default
     with patch.object(sys, "argv", ["runner"]):
         args_default = parse_args()
-        assert args_default.budget_pct == 1.0
+        assert args_default.budget_pct is None
         assert args_default.max_budget is None
         assert args_default.initial_cash == 100.0
 

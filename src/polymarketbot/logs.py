@@ -42,6 +42,7 @@ import shutil
 import sys
 import threading
 import time
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -74,12 +75,46 @@ _FORMAT = (
     "{time:YYYY-MM-DD HH:mm:ss} IST | {level: <7} | {extra[name]} | "
     "{file.name}:{line} | {message}"
 )
+_CONSOLE_FORMAT = (
+    "<green>{time:YYYY-MM-DD HH:mm:ss} IST</green> | "
+    "<level>{level: <7}</level> | "
+    "<cyan>{extra[name]}</cyan> | "
+    "<dim>{file.name}:{line}</dim> | "
+    "<level>{message}</level>"
+)
 
 _ROTATION = os.environ.get("LOG_ROTATION", "10 MB")
 _RETENTION = int(os.environ.get("LOG_RETENTION", "3"))
 _COMPRESSION = os.environ.get("LOG_COMPRESSION", "gz")
 _FILE_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
 _APP_LEVEL = os.environ.get("LOG_APP_LEVEL", _FILE_LEVEL)
+_CONSOLE_QUIET_LOGGERS: dict[str, int] = {}
+_CONSOLE_IMPORTANT_ONLY: bool = False
+_IMPORTANT_MARKERS = (
+    "Default --max-budget-percentage",
+    "Auto-selected:",
+    "[MARKET SWITCH] SWITCH",
+    "[STATUS]",
+    "Tier 2",
+    "mergePositions",
+    "CTF merge",
+    "Maker fill",
+    "Filled ",
+    "All resting quotes cancelled",
+    "Real-Money Trading Engine shut down",
+)
+
+
+def set_console_quiet_loggers(names: Iterable[str], *, min_level: int = 30) -> None:
+    """Restrict named loggers to ``min_level``+ on stderr while keeping full file logs."""
+    for n in names:
+        _CONSOLE_QUIET_LOGGERS[str(n)] = int(min_level)
+
+
+def set_console_important_only(enabled: bool = True) -> None:
+    """Restrict stderr to ERROR+ plus crucial INFO milestones (full INFO stays in file logs)."""
+    global _CONSOLE_IMPORTANT_ONLY
+    _CONSOLE_IMPORTANT_ONLY = bool(enabled)
 
 #: How many times a rotation rename is retried before it is deferred. Bounded so
 #: a second process holding the file cannot stall a logging call.
@@ -370,17 +405,39 @@ def get_logger(
 
     with _SINK_LOCK:
         if source not in _SINKS:
-            def only(record: Any, _slug: str = log_name) -> bool:
+            def only_file(record: Any, _slug: str = log_name) -> bool:
                 return record["extra"].get("_sink") == _slug
+
+            def only_stderr(record: Any, _slug: str = log_name) -> bool:
+                if record["extra"].get("_sink") != _slug:
+                    return False
+                if _CONSOLE_IMPORTANT_ONLY:
+                    lvl = record["level"].no
+                    if lvl >= 40:  # ERROR / CRITICAL
+                        return True
+                    msg = record["message"]
+                    if lvl >= 30 and (
+                        "[PRICE JUMP" in msg
+                        or "[VOLATILITY" in msg
+                        or "DEGRADED:" in msg
+                        or "Failed to place" in msg
+                        or "QUOTE CANCELLATION" in msg
+                    ):
+                        return True
+                    return any(m in msg for m in _IMPORTANT_MARKERS)
+                min_lvl = _CONSOLE_QUIET_LOGGERS.get(record["extra"].get("name"))
+                if min_lvl is not None:
+                    return record["level"].no >= min_lvl
+                return True
 
             stderr_id: int | None = None
             if sys.stderr is not None:
                 stderr_id = logger.add(
-                    sys.stderr,
+                    lambda msg: sys.stderr.write(msg) if sys.stderr is not None else None,
                     level=effective_level,
-                    format=_FORMAT,
+                    format=_CONSOLE_FORMAT,
                     colorize=True,
-                    filter=only,
+                    filter=only_stderr,
                 )
             file_id: int | None = None
             try:
@@ -397,7 +454,7 @@ def get_logger(
                     # The sink itself is locked, so synchronous writes from
                     # several threads are still safe.
                     enqueue=False,
-                    filter=only,
+                    filter=only_file,
                 )
             except OSError as exc:
                 # Same contract as the aggregate sink: a read-only checkout

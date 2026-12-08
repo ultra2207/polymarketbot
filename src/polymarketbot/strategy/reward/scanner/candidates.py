@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from polymarketbot.logs import get_logger
@@ -135,6 +135,60 @@ def infer_market_category(question: str) -> str:
     return "default"
 
 
+_CATALYST_QUESTION_RE = re.compile(
+    r"\b(?:say|says|mention|mentions|tweet|tweets|post|posts|hearing|press\s+conference|speech|debate|interview|opening\s+weekend|box\s+office|domestic\s+gross)\b",
+    re.IGNORECASE,
+)
+
+_DEADLINE_MONTH_RE = re.compile(
+    r"\b(?:by|before|on)\s+"
+    r"(January|February|March|April|May|June|July|August|September|October|November|December|"
+    r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+"
+    r"(\d{1,2})(?:st|nd|rd|th)?(?:,\s*(\d{4}))?\b",
+    re.IGNORECASE,
+)
+
+_MONTH_NUM: dict[str, int] = {
+    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+    "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
+    "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
+    "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
+}
+
+
+def _is_catalyst_cliff_question(question: str) -> bool:
+    """Return True if the question tracks a single-moment speech or box-office catalyst."""
+    return bool(_CATALYST_QUESTION_RE.search(question or ""))
+
+
+def _parse_question_deadline(question: str, now_utc: datetime) -> datetime | None:
+    """Extract an explicit calendar deadline from the question text when present."""
+    matches = list(_DEADLINE_MONTH_RE.finditer(question or ""))
+    if not matches:
+        return None
+    best: datetime | None = None
+    for m in matches:
+        month = _MONTH_NUM.get(m.group(1).lower())
+        day = int(m.group(2))
+        year_str = m.group(3)
+        if month is None or not (1 <= day <= 31):
+            continue
+        year = int(year_str) if year_str else now_utc.year
+        try:
+            cand = datetime(year, month, day, 23, 59, 59, tzinfo=UTC)
+        except ValueError:
+            continue
+        # If year was omitted and the parsed month/day already passed > 180d ago, assume next year.
+        if year_str is None and (cand - now_utc).total_seconds() < -180 * 86400:
+            try:
+                cand = datetime(year + 1, month, day, 23, 59, 59, tzinfo=UTC)
+            except ValueError:
+                continue
+        if best is None or cand < best:
+            best = cand
+    return best
+
+
 def _screen_lp_candidate(
     raw_market: dict[str, Any],
     *,
@@ -143,12 +197,15 @@ def _screen_lp_candidate(
     min_mid_price: float,
     max_mid_price: float,
     bankroll_usd: float,
+    exclude_catalysts: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     """Filter one raw reward pool. Returns (candidate, "") or (None, "code: reason")."""
     condition_id = raw_market.get("condition_id")
     if not isinstance(condition_id, str) or not condition_id.strip():
         return None, "condition_id: missing condition_id"
     question = raw_market.get("question") or "Unknown"
+    if exclude_catalysts and _is_catalyst_cliff_question(str(question)):
+        return None, "catalyst: single-moment speech/catalyst market excluded"
 
     daily_pool = _extract_daily_pool(raw_market)
     if daily_pool is None:
@@ -201,7 +258,9 @@ def _screen_lp_candidate(
     end_date_raw = raw_market.get("end_date_iso") or raw_market.get("end_date")
     end_date = _parse_iso_datetime(end_date_raw)
     if end_date is not None:
-        days_left = (end_date - now_utc).total_seconds() / 86400.0
+        q_deadline = _parse_question_deadline(str(question), now_utc)
+        effective_end = min(end_date, q_deadline) if q_deadline is not None else end_date
+        days_left = (effective_end - now_utc).total_seconds() / 86400.0
         if days_left <= 0.0:
             return None, f"expired: already ended ({days_left:.1f} days)"
         if days_left < min_days_to_expiry:

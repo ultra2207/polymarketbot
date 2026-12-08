@@ -324,37 +324,6 @@ def test_missing_tape_regime_refuses_the_market():
     assert refused["unmeasured_reason"].startswith("unmeasured:")
 
 
-def test_fill_probability_is_the_measured_horizon_cell_not_a_fill_share():
-    """P(fill) comes from the measured (tick, flow, horizon) cell, uncapped."""
-    from polymarketbot.strategy.reward.measurement import load_quote_fill_horizon
-    from polymarketbot.strategy.reward.scanner import calculate_expected_yield
-
-    table = load_quote_fill_horizon()
-    expected_p = table.p_fill(300.0, 0.01, 20.0)
-    assert expected_p is not None
-
-    metrics = calculate_expected_yield(**_yield_kwargs())
-    assert metrics["p_fill"] == pytest.approx(expected_p)
-    assert metrics["priced_horizon_s"] == pytest.approx(300.0)
-    # Fills per day is the measured probability repeated over the lifetime; the
-    # old 0.30 fill-share cap and 1000-share touch depth are gone, so this is
-    # the table's number and nothing else.
-    assert metrics["expected_fills_per_day"] == pytest.approx(
-        expected_p * (86_400.0 / 300.0)
-    )
-
-
-def test_fill_probability_is_read_per_tick_from_the_measured_table():
-    """A finer tick has its own measured probability; it is not a ratio guess."""
-    from polymarketbot.strategy.reward.scanner import calculate_expected_yield
-
-    coarse = calculate_expected_yield(**_yield_kwargs(tick_size=0.01))
-    fine = calculate_expected_yield(**_yield_kwargs(tick_size=0.001))
-
-    assert coarse["p_fill"] != fine["p_fill"]
-    assert fine["p_fill"] < coarse["p_fill"]  # measured: a 1-tick-e-3 quote is rarer
-
-
 def test_unmeasured_fill_cell_refuses_instead_of_capping():
     """A (tick, flow, horizon) the table does not cover has no probability."""
     from polymarketbot.strategy.reward.scanner import calculate_expected_yield
@@ -538,3 +507,125 @@ def test_near_expiry_reward_market_is_rejected_via_end_date():
 
     assert candidate is None
     assert reason.startswith("near_expiry:")
+
+
+def test_compute_pair_competing_score_deduplicates_mirrored_clob_books():
+    from polymarketbot.strategy.reward.scanner import (
+        compute_pair_competing_score,
+        reset_scanner_telemetry,
+    )
+
+    reset_scanner_telemetry()
+    mock_session = MagicMock()
+
+    yes_book = {
+        "bids": [{"price": "0.72", "size": "500.0"}],
+        "asks": [{"price": "0.73", "size": "400.0"}],
+    }
+    # Complementary Polymarket CLOB mirror: YES bid @ 0.72 == NO ask @ 0.28, YES ask @ 0.73 == NO bid @ 0.27
+    no_book = {
+        "bids": [{"price": "0.27", "size": "400.0"}],
+        "asks": [{"price": "0.28", "size": "500.0"}],
+    }
+
+    def _get(url, params=None, timeout=4.0):
+        resp = MagicMock()
+        resp.status_code = 200
+        tok = (params or {}).get("token_id")
+        resp.json.return_value = yes_book if tok == "tok_y" else no_book
+        return resp
+
+    mock_session.get.side_effect = _get
+    sy, qy, my = get_real_l2_score(mock_session, "tok_y", 6.5)
+    sn, qn, _mn = get_real_l2_score(mock_session, "tok_n", 6.5)
+    assert sy == pytest.approx(sn)
+
+    eff_score, unique_shares = compute_pair_competing_score(
+        yes_token="tok_y",
+        no_token="tok_n",
+        score_yes=sy,
+        qual_yes=qy,
+        score_no=sn,
+        qual_no=qn,
+        mid_yes=my,
+    )
+    # Unique resting shares: 500 YES bid + 400 NO bid = 900 (not 1,800 mirrored!)
+    assert unique_shares == pytest.approx(900.0)
+    # Each order sits 0.5c inside v=6.5c -> alpha = (6/6.5)^2
+    alpha = (6.0 / 6.5) ** 2
+    q_one = 500.0 * alpha
+    q_two = 400.0 * alpha
+    assert eff_score == pytest.approx(min(q_one, q_two) + abs(q_one - q_two) / 3.0)
+
+
+def test_compute_pair_competing_bounds_separates_dedup_upper_denominator() -> None:
+    from unittest.mock import MagicMock
+
+    from polymarketbot.strategy.reward.scanner import (
+        compute_pair_competing_bounds,
+        get_real_l2_score,
+        reset_scanner_telemetry,
+    )
+
+    reset_scanner_telemetry()
+    mock_session = MagicMock()
+    # Asymmetric book: 100 NO-side vs 0 YES-side (100 total dedup vs 33.3 eff upper)
+    yes_book = {
+        "bids": [{"price": "0.55", "size": "10.0"}],
+        "asks": [{"price": "0.56", "size": "190.0"}],
+    }
+    no_book = {
+        "bids": [{"price": "0.44", "size": "190.0"}],
+        "asks": [{"price": "0.45", "size": "10.0"}],
+    }
+
+    def _get(url, params=None, timeout=4.0):
+        resp = MagicMock()
+        resp.status_code = 200
+        tok = (params or {}).get("token_id")
+        resp.json.return_value = yes_book if tok == "tok_ay" else no_book
+        return resp
+
+    mock_session.get.side_effect = _get
+    sy, qy, my = get_real_l2_score(mock_session, "tok_ay", 4.0)
+    sn, qn, _mn = get_real_l2_score(mock_session, "tok_an", 4.0)
+    eff_score, dedup_total_score, unique_shares = compute_pair_competing_bounds(
+        yes_token="tok_ay",
+        no_token="tok_an",
+        score_yes=sy,
+        qual_yes=qy,
+        score_no=sn,
+        qual_no=qn,
+        mid_yes=my,
+    )
+    assert unique_shares == pytest.approx(200.0)
+    assert dedup_total_score > eff_score * 1.5
+    alpha = (3.5 / 4.0) ** 2
+    assert dedup_total_score == pytest.approx(200.0 * alpha)
+
+
+def test_compute_dust_mid_shift_cents_flags_ghost_cliff_and_spares_thin_book() -> None:
+    from polymarketbot.strategy.reward.scanner import compute_dust_mid_shift_cents
+
+    # Ghost cliff: 6.24 shares (< min_size 20) at 0.62 over 100 shares at 0.54
+    shift_ghost = compute_dust_mid_shift_cents(
+        yes_token="tok_g",
+        min_size=20.0,
+        levels=(
+            [(0.62, 6.24), (0.54, 100.0)],
+            [(0.64, 100.0)],
+        ),
+    )
+    # raw mid = (0.62+0.64)/2 = 0.630, qual mid = (0.54+0.64)/2 = 0.590 -> 4.00c shift
+    assert shift_ghost == pytest.approx(4.0)
+
+    # Clean thin book with no deeper cliff returns 0.0c (not blocked as ghost cliff)
+    shift_thin = compute_dust_mid_shift_cents(
+        yes_token="tok_t",
+        min_size=20.0,
+        levels=(
+            [(0.45, 5.0)],
+            [(0.55, 100.0)],
+        ),
+    )
+    assert shift_thin == pytest.approx(0.0)

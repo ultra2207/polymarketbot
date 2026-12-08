@@ -257,7 +257,13 @@ class LiquidityRewardsAllocator:
             max_active_markets,
         )
         if funded is None:
-            return self._solve_water_filling(parsed_candidates, bankroll_usd, usable_capital, cash_reserve)
+            return self._solve_water_filling(
+                parsed_candidates,
+                bankroll_usd,
+                usable_capital,
+                cash_reserve,
+                floor_target=float(floor_target),
+            )
 
         # Extract solution
         allocations: list[MarketAllocation] = []
@@ -265,7 +271,9 @@ class LiquidityRewardsAllocator:
         total_payout = 0.0
 
         for m, cap in funded:
-            priced = allocation_for_capital(m, cap)
+            priced = allocation_for_capital(
+                m, cap, min_daily_payout=float(floor_target)
+            )
             if priced is None:
                 continue
             allocation, payout = priced
@@ -303,10 +311,16 @@ class LiquidityRewardsAllocator:
         bankroll_usd: float,
         usable_capital: float,
         cash_reserve: float,
+        *,
+        floor_target: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
     ) -> PortfolioAllocationResult:
         """Delegate to the exact KKT water-filling solver."""
         return solve_water_filling(
-            parsed_candidates, bankroll_usd, usable_capital, cash_reserve
+            parsed_candidates,
+            bankroll_usd,
+            usable_capital,
+            cash_reserve,
+            floor_target=float(floor_target),
         )
 
     def calculate_endogenous_reserve(

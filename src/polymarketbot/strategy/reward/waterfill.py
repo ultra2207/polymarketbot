@@ -13,9 +13,11 @@ from typing import Any
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.marginal import (
+    PROTOCOL_MIN_DAILY_PAYOUT_USD,
     _fill_side_of,
     allocation_for_capital,
     evaluate_market_total_yield,
+    marginal_total_yield,
 )
 from polymarketbot.strategy.reward.models import (
     MarketAllocation,
@@ -30,6 +32,8 @@ def solve_water_filling(
     bankroll_usd: float,
     usable_capital: float,
     cash_reserve: float,
+    *,
+    floor_target: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
 ) -> PortfolioAllocationResult:
     """Exact KKT water-filling for the separable concave allocation.
 
@@ -58,10 +62,22 @@ def solve_water_filling(
     # accrual and still lose money on every fill.
     viable: list[dict[str, Any]] = []
     for m in free:
+        if m["c_min"] <= 0.0:
+            # Incremental slice above existing capital has zero lot barrier; keep if positive marginal yield at 0
+            stay, fill = _fill_side_of(m)
+            if marginal_total_yield(0.0, m["P"], m["D"], m["alpha"], stay, fill) > 0.0:
+                viable.append(m)
+            continue
         total_at_lot = evaluate_market_total_yield(
-            m["c_min"], m["P"], m["D"], m["alpha"], *_fill_side_of(m)
+            m["c_min"],
+            m["P"],
+            m["D"],
+            m["alpha"],
+            *_fill_side_of(m),
+            min_daily_payout=floor_target,
         )
-        if total_at_lot is None or total_at_lot <= 0.0:
+        entry_cost = float(m.get("amortized_entry_cost_usd") or 0.0)
+        if total_at_lot is None or (total_at_lot - entry_cost) <= 0.0:
             continue
         viable.append(m)
     free = viable
@@ -81,10 +97,14 @@ def solve_water_filling(
             market["D"],
             market["alpha"],
             *_fill_side_of(market),
+            min_daily_payout=floor_target,
         )
-        if lot_yield is None or market["c_min"] <= 0.0:
+        if lot_yield is None:
             return 0.0
-        return float(lot_yield) / float(market["c_min"])
+        if market["c_min"] <= 0.0:
+            stay, fill = _fill_side_of(market)
+            return float(marginal_total_yield(0.0, market["P"], market["D"], market["alpha"], stay, fill))
+        return max(0.0, float(lot_yield) - float(market.get("amortized_entry_cost_usd") or 0.0)) / float(market["c_min"])
 
     while free and remaining > 1e-9:
         caps = water_level_caps(free, remaining)
@@ -137,7 +157,7 @@ def solve_water_filling(
     total_payout = 0.0
     for m, cap in funded:
         cap = max(0.0, min(cap, usable_capital))
-        priced = allocation_for_capital(m, cap)
+        priced = allocation_for_capital(m, cap, min_daily_payout=floor_target)
         if priced is None:
             continue
         allocation, payout = priced
@@ -184,7 +204,10 @@ def water_level_caps(markets: list[dict[str, Any]], budget: float) -> list[float
                 out.append(0.0)
                 continue
             base = m["P"] * m["alpha"] * m["D"] * stay / excess
-            out.append(max(0.0, (math.sqrt(base) - m["D"]) / m["alpha"]))
+            cap = max(0.0, (math.sqrt(base) - m["D"]) / m["alpha"])
+            if m.get("c_max") is not None:
+                cap = min(cap, max(0.0, float(m["c_max"])))
+            out.append(cap)
         return out
 
     lo, hi = 1e-18, 1.0

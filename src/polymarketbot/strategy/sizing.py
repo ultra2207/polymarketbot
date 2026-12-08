@@ -39,7 +39,6 @@ from pathlib import Path
 from typing import Any
 
 from polymarketbot.logs import get_logger
-from polymarketbot.strategy.reward.allocator import MIN_RESERVE_PCT
 from polymarketbot.strategy.reward.marginal import PROTOCOL_MIN_DAILY_PAYOUT_USD
 
 logger = get_logger("strategy.sizing")
@@ -152,26 +151,18 @@ def derive_quote_size(
     p_no = 1.0 - p_yes
     worst_side_price = max(p_yes, p_no)
 
-    # Available capital after the operator's minimum liquid reserve. Above
-    # the 5% floor the allocator decides how much to deploy.
+    # Deploy the full supplied budget unless caller explicitly passes a reserve/cycles split.
     if reserve_pct is None:
-        avail_cash = initial_cash * (1.0 - MIN_RESERVE_PCT)
+        avail_cash = float(initial_cash)
     else:
-        avail_cash = initial_cash * max(0.10, 1.0 - reserve_pct)
+        avail_cash = float(initial_cash) * max(0.0, 1.0 - float(reserve_pct))
 
-    # Collateral for 2-sided quoting ~ $1.00 per share set
-    # Dividing by cycles_budget prevents depleting bankroll on first asymmetric fill
     if cycles_budget is None:
-        target_size = quote_size if quote_size is not None else (min_size if min_size > 0.0 else 50.0)
-        cycles_budget = calculate_dynamic_cycles_budget(
-            alloc_capital=avail_cash,
-            quote_size=target_size,
-            price=worst_side_price,
-        )
+        cycles_budget = 1.0
     else:
         cycles_budget = max(1.0, float(cycles_budget))
 
-    budget_size = avail_cash / max(1.0, cycles_budget)
+    budget_size = avail_cash / cycles_budget
 
     # The venue's order minimum is a USDC notional per order, and both legs
     # quote the same share count. A matched pair at that count costs
@@ -506,20 +497,458 @@ def spread_policy_table(
     return rows
 
 
-def _choose_depth(rows: list[dict[str, Any]], tolerance: float = 1e-9) -> tuple[int, list[int]]:
+def resolve_min_k_ticks(
+    *,
+    max_spread_cents: float,
+    tick_size_cents: float,
+    range_1h_cents: float | None = None,
+    range_24h_cents: float | None = None,
+) -> int:
+    """Return the minimum depth offset ``k`` in ticks allowed for a market.
+
+    Flat calm markets (``range_1h_cents <= 0.5`` and ``range_24h_cents <= 15.0``)
+    are allowed to quote at ``k = 0`` because quiet wide-touch books often have
+    ``reward_daily == 0`` or sharply worse net EV at deeper ticks, whereas active
+    markets stay shielded by at least one tick when ``max_ticks >= 2``.
+    """
+    max_ticks = (
+        math.floor(float(max_spread_cents) / float(tick_size_cents) + 1e-9)
+        if float(tick_size_cents) > 0.0
+        else 0
+    )
+    is_flat_calm = (
+        range_1h_cents is not None
+        and float(range_1h_cents) <= 0.5
+        and (range_24h_cents is None or float(range_24h_cents) <= 15.0)
+    )
+    return 0 if is_flat_calm else (1 if max_ticks >= 2 else 0)
+
+
+def _choose_depth(
+    rows: list[dict[str, Any]],
+    tolerance: float = 1e-9,
+    min_k_ticks: int = 0,
+) -> tuple[int, list[int]]:
     """Argmax depth, taking the interior of a plateau of numerically tied depths.
 
-    A plateau is a set of depths whose nets tie to ``tolerance``: the reward
-    scores sit on a tick grid and a measured zero fill probability can be
-    identical at several depths, so the tie is real rather than noise. The
-    interior is the rounded midpoint of the plateau, which avoids resting at a
-    plateau edge (the shallowest edge fills more cheaply, the deepest edge earns
-    less reward).
+    When ``min_k_ticks > 0``, candidates shallower than ``min_k_ticks`` are
+    excluded (if deeper rewarded rows exist) so low-flow markets stay shielded
+    behind the front touch instead of resting at 0.00c. Rows earning ``$0.00``
+    rewards (below the daily payout floor or outside ``max_spread``) are excluded
+    whenever any rewarded depth exists so a RewardHarvester quote never takes
+    fill risk for zero rewards.
     """
-    best = max(row["net_daily"] for row in rows)
-    plateau = [int(row["k_ticks"]) for row in rows if best - row["net_daily"] <= tolerance]
+    eligible = [
+        row
+        for row in rows
+        if int(row["k_ticks"]) >= int(min_k_ticks)
+        and float(row.get("reward_daily") or 0.0) > 0.0
+    ]
+    if eligible:
+        pool = eligible
+    else:
+        any_rewarded = [
+            row for row in rows if float(row.get("reward_daily") or 0.0) > 0.0
+        ]
+        pool = any_rewarded or rows
+    best = max(row["net_daily"] for row in pool)
+    plateau = [int(row["k_ticks"]) for row in pool if best - row["net_daily"] <= tolerance]
     interior = math.floor((plateau[0] + plateau[-1]) / 2.0 + 0.5)
     return interior, plateau
+
+
+def conservative_spread_summary(
+    *,
+    max_spread_cents: float,
+    tick_size_cents: float,
+    daily_reward_pool: float,
+    quote_size: float,
+    competing_score: float,
+    mid_price: float,
+    capital_usd: float,
+    maker_fee_usd_per_share: float,
+    trades_per_min: float,
+    fill_rows: FillPolicyTable | None,
+    range_1h_cents: float | None = None,
+    range_24h_cents: float | None = None,
+) -> dict[str, float | int] | None:
+    """Evaluate conservative reward EV without crediting negative fill markout.
+
+    Returns ``None`` if the measured fill table does not cover the market's
+    tick/band. Negative ``adverse_daily`` (historical spread mean reversion)
+    is clamped to ``0.0`` fill risk so high-churn low-reward markets cannot
+    outrank genuine quiet reward pools on assumed passive fill profits.
+    """
+    if fill_rows is None or float(competing_score) <= 0.0:
+        return None
+    try:
+        rows = spread_policy_table(
+            max_spread_cents=max_spread_cents,
+            tick_size_cents=tick_size_cents,
+            daily_reward_pool=daily_reward_pool,
+            quote_size=quote_size,
+            competing_score=competing_score,
+            mid_price=mid_price,
+            capital_usd=capital_usd,
+            maker_fee_usd_per_share=maker_fee_usd_per_share,
+            trades_per_min=trades_per_min,
+            fill_rows=fill_rows,
+        )
+    except SizingInputsUnmeasured:
+        return None
+    min_k = resolve_min_k_ticks(
+        max_spread_cents=max_spread_cents,
+        tick_size_cents=tick_size_cents,
+        range_1h_cents=range_1h_cents,
+        range_24h_cents=range_24h_cents,
+    )
+    rewarded = [
+        row
+        for row in rows
+        if int(row["k_ticks"]) >= min_k and float(row.get("reward_daily") or 0.0) > 0.0
+    ]
+    pool = rewarded or [row for row in rows if float(row.get("reward_daily") or 0.0) > 0.0] or rows
+    best = max(
+        pool,
+        key=lambda row: (
+            float(row["reward_daily"])
+            - max(0.0, float(row["adverse_daily"]))
+            - float(row["fees_daily"])
+        ),
+    )
+    fill_risk = max(0.0, float(best["adverse_daily"]))
+    fees = float(best["fees_daily"])
+    reward = float(best["reward_daily"])
+    return {
+        "k_ticks": int(best["k_ticks"]),
+        "s_cents": float(best["s_cents"]),
+        "reward_daily": reward,
+        "fill_risk_daily": fill_risk,
+        "fees_daily": fees,
+        "conservative_net_daily": reward - fill_risk - fees,
+    }
+
+
+def _walk_bid_exit_cost(
+    bids: list[tuple[float, float]], quote_px: float, qty: float, taker_fee_rate: float = 0.0
+) -> float:
+    """Slippage + taker fee per share to unwind ``qty`` into live bids below ``quote_px``."""
+    rem = float(qty)
+    cost = 0.0
+    for px, sz in bids:
+        if px >= quote_px:
+            continue
+        take = min(rem, sz)
+        cost += take * ((quote_px - px) + px * taker_fee_rate)
+        rem -= take
+        if rem <= 1e-9:
+            break
+    if rem > 1e-9:
+        floor_px = bids[-1][0] * 0.5 if bids else 0.01
+        cost += rem * (max(0.0, quote_px - floor_px) + floor_px * taker_fee_rate)
+    return cost / max(float(qty), 1e-9)
+
+
+def _walk_opp_hedge_cost(
+    opp_asks: list[tuple[float, float]],
+    quote_px: float,
+    qty: float,
+    taker_fee_rate: float = 0.0,
+    gas_merge_usd: float = 0.0,
+) -> float:
+    """Cost per share to buy opposite-leg asks and merge complete $1.00 sets."""
+    rem = float(qty)
+    cost = 0.0
+    for px, sz in opp_asks:
+        take = min(rem, sz)
+        pair_cost = quote_px + px * (1.0 + taker_fee_rate)
+        cost += take * max(0.0, pair_cost - 1.0)
+        rem -= take
+        if rem <= 1e-9:
+            break
+    if rem > 1e-9:
+        cost += rem * max(0.0, quote_px)
+    return (cost + max(0.0, float(gas_merge_usd))) / max(float(qty), 1e-9)
+
+
+def summarize_live_trades(
+    rows: list[dict[str, Any]],
+    *,
+    now: float,
+    fallback_size: float,
+) -> dict[str, float]:
+    """Extract directional flow, queue-depletion volume, VPIN toxicity and jump steps."""
+    cutoff_24h = now - 86_400.0
+    cutoff_1h = now - 3_600.0
+    recent = sorted(
+        (r for r in rows if r.get("timestamp") is not None and float(r["timestamp"]) >= cutoff_24h),
+        key=lambda r: float(r["timestamp"]),
+    )
+    # Data API returns up to ~100 rows/page; only contract the window below 24h
+    # when the page buffer saturated inside the 24h window.
+    if len(rows) >= 190 and recent:
+        oldest = min(float(r["timestamp"]) for r in recent)
+        win_min = max(1.0, (now - oldest) / 60.0)
+    else:
+        win_min = 1440.0
+    scale_day = 1440.0 / win_min
+    sizes: list[float] = []
+    pxs_y: list[float] = []
+    ts_list: list[float] = []
+    sell_y_vol = 0.0
+    sell_y_prints = 0.0
+    sell_n_vol = 0.0
+    sell_n_prints = 0.0
+    sell_y_vol_1h = 0.0
+    sell_y_prints_1h = 0.0
+    sell_n_vol_1h = 0.0
+    sell_n_prints_1h = 0.0
+    for r in recent:
+        px_raw = r.get("price")
+        sz_raw = r.get("size")
+        if px_raw is None:
+            continue
+        p = float(px_raw)
+        sz = float(sz_raw) if sz_raw is not None else float(fallback_size)
+        ts_val = float(r["timestamp"])
+        sizes.append(sz)
+        out = str(r.get("outcome", "")).lower()
+        side = str(r.get("side", "")).upper()
+        py = (1.0 - p) if out == "no" else p
+        pxs_y.append(py)
+        ts_list.append(ts_val)
+        is_yes_sell = (out == "yes" and side == "SELL") or (out == "no" and side == "BUY")
+        if is_yes_sell:
+            sell_y_vol += sz * scale_day
+            sell_y_prints += scale_day
+            if ts_val >= cutoff_1h:
+                sell_y_vol_1h += sz * 24.0
+                sell_y_prints_1h += 24.0
+        else:
+            sell_n_vol += sz * scale_day
+            sell_n_prints += scale_day
+            if ts_val >= cutoff_1h:
+                sell_n_vol_1h += sz * 24.0
+                sell_n_prints_1h += 24.0
+
+    sizes_sorted = sorted(sizes)
+    med_sz = sizes_sorted[len(sizes_sorted) // 2] if sizes_sorted else float(fallback_size)
+    steps: list[float] = []
+    steps_1h_nonzero = 0
+    for i in range(1, len(pxs_y)):
+        d = abs(pxs_y[i] - pxs_y[i - 1])
+        steps.append(d)
+        if d > 1e-6 and ts_list[i] >= cutoff_1h:
+            steps_1h_nonzero += 1
+    steps_sorted = sorted(steps)
+    med_step = steps_sorted[len(steps_sorted) // 2] if steps_sorted else 0.0
+    mean_step = (sum(steps) / len(steps)) if steps else 0.0
+    rms_step = math.sqrt(sum(s * s for s in steps) / len(steps)) if steps else 0.0
+    tot_vol = sell_y_vol + sell_n_vol
+    vpin_imbalance = abs(sell_y_vol - sell_n_vol) / tot_vol if tot_vol > 1e-9 else 0.0
+    return {
+        "trades_per_min": len(recent) / win_min,
+        "sell_y_prints_day": sell_y_prints,
+        "sell_y_vol_day": sell_y_vol,
+        "sell_n_prints_day": sell_n_prints,
+        "sell_n_vol_day": sell_n_vol,
+        "sell_y_prints_1h_day": sell_y_prints_1h if steps_1h_nonzero >= 1 else 0.0,
+        "sell_y_vol_1h_day": sell_y_vol_1h if steps_1h_nonzero >= 1 else 0.0,
+        "sell_n_prints_1h_day": sell_n_prints_1h if steps_1h_nonzero >= 1 else 0.0,
+        "sell_n_vol_1h_day": sell_n_vol_1h if steps_1h_nonzero >= 1 else 0.0,
+        "med_trade_size": med_sz,
+        "med_trade_step": med_step,
+        "mean_trade_step": mean_step,
+        "rms_trade_step": rms_step,
+        "vpin_imbalance": vpin_imbalance,
+        "jumps_1h_moving_day": float(steps_1h_nonzero * 24) if steps_1h_nonzero >= 1 else 0.0,
+    }
+
+
+def live_microstructure_summary(
+    *,
+    yes_bids: list[tuple[float, float]],
+    yes_asks: list[tuple[float, float]],
+    no_bids: list[tuple[float, float]],
+    no_asks: list[tuple[float, float]],
+    trade_stats: dict[str, float],
+    max_spread_cents: float,
+    tick_size_cents: float,
+    daily_reward_pool: float,
+    quote_size: float,
+    competing_score: float,
+    maker_fee_usd_per_share: float = 0.0,
+    taker_fee_rate: float = 0.0,
+    gas_merge_usd: float = 0.0,
+    range_1h_cents: float | None = None,
+    range_24h_cents: float | None = None,
+    sponsored_share: float = 0.0,
+    native_daily_rate: float | None = None,
+    realized_markout_usd_per_share: float | None = None,
+) -> dict[str, float | int | None] | None:
+    """Price optimal quoting depth purely from this market's live L2 book and trade flow.
+
+    Replaces static historical markout/P(fill) tables with:
+    1. Live L2 exit friction (cheaper of walking bids below quote or crossing opposite asks),
+       plus 0.5x median observed trade-to-trade price step as adverse drift.
+    2. Live queue-aware directional fill rate (directional 24h volume depleting queue
+       ahead at tick ``k``, scaled by depth relative to the live touch spread).
+    """
+    if not yes_bids or not yes_asks or not no_bids or not no_asks:
+        return None
+    if float(competing_score) <= 0.0 or float(tick_size_cents) <= 0.0 or float(max_spread_cents) <= 0.0:
+        return None
+
+    tick = float(tick_size_cents) / 100.0
+    max_spr = float(max_spread_cents)
+    qty = float(quote_size)
+    pool = float(daily_reward_pool)
+    comp = float(competing_score)
+    mid_y = (yes_bids[0][0] + yes_asks[0][0]) / 2.0
+    mid_n = 1.0 - mid_y
+    touch_c = max(0.5, (yes_asks[0][0] - yes_bids[0][0]) * 100.0)
+
+    min_k = resolve_min_k_ticks(
+        max_spread_cents=max_spr,
+        tick_size_cents=float(tick_size_cents),
+        range_1h_cents=range_1h_cents,
+        range_24h_cents=range_24h_cents,
+    )
+    max_k = math.floor(max_spr / float(tick_size_cents) + 1e-9)
+    med_sz = max(1.0, float(trade_stats.get("med_trade_size", qty)))
+    med_step = max(0.0, float(trade_stats.get("med_trade_step", 0.0)))
+    mean_step = max(med_step, float(trade_stats.get("mean_trade_step", med_step)))
+    rms_step = max(mean_step, float(trade_stats.get("rms_trade_step", mean_step)))
+    vpin = min(1.0, max(0.0, float(trade_stats.get("vpin_imbalance", 0.0))))
+    sell_y_prints = max(
+        0.0,
+        max(
+            float(trade_stats.get("sell_y_prints_day", 0.0)),
+            float(trade_stats.get("sell_y_prints_1h_day", 0.0)),
+        ),
+    )
+    sell_y_vol = max(
+        0.0,
+        max(
+            float(trade_stats.get("sell_y_vol_day", 0.0)),
+            float(trade_stats.get("sell_y_vol_1h_day", 0.0)),
+        ),
+    )
+    sell_n_prints = max(
+        0.0,
+        max(
+            float(trade_stats.get("sell_n_prints_day", 0.0)),
+            float(trade_stats.get("sell_n_prints_1h_day", 0.0)),
+        ),
+    )
+    sell_n_vol = max(
+        0.0,
+        max(
+            float(trade_stats.get("sell_n_vol_day", 0.0)),
+            float(trade_stats.get("sell_n_vol_1h_day", 0.0)),
+        ),
+    )
+    jumps_1h_day = max(0.0, float(trade_stats.get("jumps_1h_moving_day", 0.0)))
+    rng_1h_c = max(0.0, float(range_1h_cents or 0.0))
+    sh_per_fill = min(qty, med_sz)
+
+    best: dict[str, float | int] | None = None
+    for k in range(max_k + 1):
+        qy = round(math.floor((mid_y - k * tick) / tick + 1e-9) * tick, 6)
+        if qy >= yes_asks[0][0] - 1e-9:
+            qy = round(yes_asks[0][0] - tick, 6)
+        qn = round(math.floor((mid_n - k * tick) / tick + 1e-9) * tick, 6)
+        if qn >= no_asks[0][0] - 1e-9:
+            qn = round(no_asks[0][0] - tick, 6)
+        if qy <= 0.0 or qn <= 0.0:
+            continue
+
+        s_y_c = max(0.0, (mid_y - qy) * 100.0)
+        s_n_c = max(0.0, (mid_n - qn) * 100.0)
+        s_eff_c = max(s_y_c, s_n_c)
+        if s_eff_c >= max_spr:
+            continue
+
+        ratio = (max_spr - s_eff_c) / max_spr
+        our_score = (ratio**2) * qty
+        rew = pool * (our_score / (comp + our_score))
+        if rew <= 0.0:
+            continue
+
+        qa_y = sum(sz for px, sz in yes_bids if px > qy + 1e-9) + 0.5 * sum(
+            sz for px, sz in yes_bids if abs(px - qy) <= 1e-9
+        )
+        qa_n = sum(sz for px, sz in no_bids if px > qn + 1e-9) + 0.5 * sum(
+            sz for px, sz in no_bids if abs(px - qn) <= 1e-9
+        )
+
+        exit_y = min(
+            _walk_bid_exit_cost(yes_bids, qy, qty, taker_fee_rate),
+            _walk_opp_hedge_cost(no_asks, qy, qty, taker_fee_rate, gas_merge_usd),
+        )
+        exit_n = min(
+            _walk_bid_exit_cost(no_bids, qn, qty, taker_fee_rate),
+            _walk_opp_hedge_cost(yes_asks, qn, qty, taker_fee_rate, gas_merge_usd),
+        )
+        # Expected adverse selection per fill scales with VPIN flow toxicity
+        # (balanced two-way noise -> 0.5x step; 100% one-sided sweep -> 1.0x step)
+        # plus excess RMS tail jump dispersion (rms_step - mean_step).
+        # Externally sponsored pools exhibiting one-sided sweep imbalance carry
+        # elevated inventory-dump toxicity scaled proportionally by
+        # (1 + sponsored_share * vpin); empirical negative post-fill markout
+        # sets a hard measured floor on per-share drift.
+        spon_share = min(1.0, max(0.0, float(sponsored_share or 0.0)))
+        adverse_drift = (0.5 + 0.5 * vpin) * mean_step + max(0.0, rms_step - mean_step)
+        if spon_share > 0.0:
+            adverse_drift *= 1.0 + spon_share * vpin
+        if realized_markout_usd_per_share is not None and float(realized_markout_usd_per_share) < 0.0:
+            adverse_drift = max(adverse_drift, abs(float(realized_markout_usd_per_share)))
+        cost_y_sh = exit_y + adverse_drift
+        cost_n_sh = exit_n + adverse_drift
+
+        decay_y = math.exp(-max(0.0, s_y_c - 0.5 * touch_c) / max(1.0, touch_c))
+        decay_n = math.exp(-max(0.0, s_n_c - 0.5 * touch_c) / max(1.0, touch_c))
+        fills_y = min(sell_y_prints, sell_y_vol / max(qty, qa_y + qty)) * decay_y
+        fills_n = min(sell_n_prints, sell_n_vol / max(qty, qa_n + qty)) * decay_n
+
+        # Jump-diffusion overshoot: when the trailing 1h range exceeds our quote
+        # distance s, a jump punches past the quote without spread decay and
+        # incurs instantaneous gap overshoot scaled by measured burst arrival.
+        jump_overshoot_y = max(0.0, (rng_1h_c - s_y_c) / 100.0)
+        jump_overshoot_n = max(0.0, (rng_1h_c - s_n_c) / 100.0)
+        burst_y = max(fills_y, min(jumps_1h_day, sell_y_vol / max(qty, qa_y + qty)))
+        burst_n = max(fills_n, min(jumps_1h_day, sell_n_vol / max(qty, qa_n + qty)))
+        jump_loss_day = (
+            burst_y * jump_overshoot_y + burst_n * jump_overshoot_n
+        ) * sh_per_fill * (0.5 + 0.5 * vpin)
+
+        fills_day = fills_y + fills_n
+        base_loss_day = (fills_y * cost_y_sh + fills_n * cost_n_sh) * sh_per_fill
+        loss_day = base_loss_day + jump_loss_day
+        fees_day = fills_day * sh_per_fill * float(maker_fee_usd_per_share)
+        live_net = rew - loss_day - fees_day
+        cand_row: dict[str, float | int | None] = {
+            "k_ticks": int(k),
+            "s_cents": float(round(s_eff_c, 6)),
+            "reward_daily": float(rew),
+            "fill_risk_daily": float(loss_day),
+            "jump_risk_daily": float(jump_loss_day),
+            "vpin_imbalance": float(round(vpin, 4)),
+            "sponsored_share": float(round(spon_share, 4)),
+            "native_daily_rate": None if native_daily_rate is None else float(native_daily_rate),
+            "fees_daily": float(fees_day),
+            "conservative_net_daily": float(live_net),
+            "live_net_daily": float(live_net),
+            "fills_per_day": float(fills_day),
+            "cost_per_fill_usd": float(loss_day / fills_day) if fills_day > 0.0 else 0.0,
+        }
+        if (k >= min_k or best is None) and (
+            best is None
+            or (int(best["k_ticks"]) < min_k and k >= min_k)
+            or live_net > float(best["live_net_daily"])
+        ):
+            best = cand_row
+    return best
 
 
 def optimize_spread_offset(
@@ -534,6 +963,7 @@ def optimize_spread_offset(
     maker_fee_usd_per_share: float,
     trades_per_min: float,
     fill_rows: FillPolicyTable,
+    min_k_ticks: int = 0,
 ) -> tuple[float, dict[str, Any]]:
     """Pick the half-spread to rest at, in whole ticks, from measured inputs.
 
@@ -586,7 +1016,7 @@ def optimize_spread_offset(
         trades_per_min=trades_per_min,
         fill_rows=fill_rows,
     )
-    best_k, plateau = _choose_depth(rows)
+    best_k, plateau = _choose_depth(rows, min_k_ticks=min_k_ticks)
     chosen = rows[best_k]
     by_depth = {int(row["k_ticks"]): row for row in rows}
     lower = by_depth.get(best_k - 1)
@@ -627,10 +1057,77 @@ def optimize_spread_offset(
         f"k={row['k_ticks']}: net=${row['net_daily']:.4f}/d" for row in rows
     )
     logger.info(
-        f"Spread policy: k*={best_k} tick(s) = {chosen['s_cents']:.2f}c from mid "
-        f"(band {max_spread_cents:g}c, tick {tick_size_cents:g}c, "
-        f"competing score {competing_score:.1f}) -> "
-        f"net ${chosen['net_daily']:.4f}/d, reward ${chosen['reward_daily']:.4f}/d, "
-        f"adverse ${chosen['adverse_daily']:.4f}/d, P(fill)={chosen['p_fill']:.5f}. {mounted}"
+        f"Quote pricing: {chosen['s_cents']:.2f}c from mid "
+        f"(offset k*={best_k} ticks, max spread {max_spread_cents:g}c) | "
+        f"Est. net ${chosen['net_daily']:.2f}/day "
+        f"(${chosen['reward_daily']:.2f} rewards - ${abs(chosen['adverse_daily']):.2f} fill risk)"
     )
+    logger.debug(f"Spread policy grid: {mounted} | P(fill)={chosen['p_fill']:.5f}")
     return chosen["s_cents"], telemetry
+
+
+DEFAULT_MAX_BUDGET_PCT = 0.85
+
+
+@dataclass(frozen=True)
+class SizingCapResult:
+    """Resolved deployable capital ceiling shared between live and paper traders."""
+
+    total_wallet_usd: float
+    trading_bankroll: float
+    budget_pct: float
+    max_budget: float | None
+    used_default_pct: bool
+
+
+def resolve_sizing_cap(
+    total_wallet: float,
+    max_budget: Any = None,
+    budget_pct: Any = None,
+    *,
+    default_pct: float = DEFAULT_MAX_BUDGET_PCT,
+) -> SizingCapResult:
+    """Resolve wallet equity + ``--max-budget`` / ``--max-budget-percentage`` into a sizing limit."""
+    wallet = float(total_wallet)
+    parsed_max: float | None = None
+    if max_budget is not None:
+        try:
+            parsed_max = float(max_budget)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"--max-budget must be a finite number, got {max_budget!r}."
+            ) from exc
+        if not math.isfinite(parsed_max):
+            raise ValueError(f"--max-budget must be a finite number, got {max_budget!r}.")
+        if parsed_max <= 0.0:
+            raise ValueError(f"--max-budget must be positive, got {parsed_max:.2f}.")
+
+    used_default_pct = budget_pct is None and parsed_max is None
+    if budget_pct is None:
+        raw_pct = float(default_pct) if used_default_pct else 1.0
+    else:
+        try:
+            raw_pct = float(budget_pct)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"--max-budget-percentage must be a finite number, got {budget_pct!r}."
+            ) from exc
+        if not math.isfinite(raw_pct):
+            raise ValueError(
+                f"--max-budget-percentage must be a finite number, got {budget_pct!r}."
+            )
+        if raw_pct > 1.0:
+            raw_pct /= 100.0
+    clamped_pct = max(0.01, min(1.0, raw_pct))
+
+    bankroll = wallet * clamped_pct
+    if parsed_max is not None:
+        bankroll = min(bankroll, parsed_max)
+    bankroll = round(max(0.0, bankroll), 2)
+    return SizingCapResult(
+        total_wallet_usd=wallet,
+        trading_bankroll=bankroll,
+        budget_pct=clamped_pct,
+        max_budget=parsed_max,
+        used_default_pct=used_default_pct,
+    )

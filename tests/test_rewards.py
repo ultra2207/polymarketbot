@@ -722,28 +722,44 @@ def test_quote_resting_past_eligibility_accrues_the_eligible_interval(
 
 
 def test_runner_settles_completed_days_at_the_venue_floor(monkeypatch, tmp_path) -> None:
-    """At rollover the day clears: >= $1.00 pays, below $1.00 pays nothing."""
+    """At rollover the combined UTC-day payout clears if >= $1.00 across markets."""
     now = _utc(2026, 11, 11, 0, second=5.0)
     market = _accrual_market()
     ledger = Ledger({"RewardHarvester": 1_000.0}, tmp_path / "ledger.db")
     engine = _Engine(ledger, market, {}, now)
     yesterday = _utc(2026, 11, 10, 1)
 
-    clears = RewardDayAccrual("0xpays")
-    clears.record(_utc(2026, 11, 10), 0.0)
-    clears.record(yesterday, 48.0)  # $2.00 over the hour
-    short = RewardDayAccrual("0xshort")
-    short.record(_utc(2026, 11, 10), 0.0)
-    short.record(yesterday, 12.0)  # $0.50 over the hour
-    engine._reward_accruals = {"0xpays": clears, "0xshort": short}
+    mkt_a = RewardDayAccrual("0xmkt_a")
+    mkt_a.record(_utc(2026, 11, 10), 0.0)
+    mkt_a.record(yesterday, 14.4)  # $0.60 over the hour
+    mkt_b = RewardDayAccrual("0xmkt_b")
+    mkt_b.record(_utc(2026, 11, 10), 0.0)
+    mkt_b.record(yesterday, 14.4)  # $0.60 over the hour -> $1.20 combined >= $1.00
+    engine._reward_accruals = {"0xmkt_a": mkt_a, "0xmkt_b": mkt_b}
     _stub_plan(monkeypatch, now, [])
 
     reward_runner.run_reward(engine, {}, [])
 
-    assert ledger.cash("RewardHarvester") == pytest.approx(1_002.0)
-    assert clears.pending_days() == ()
-    assert short.pending_days() == ()
+    assert ledger.cash("RewardHarvester") == pytest.approx(1_001.20)
+    assert mkt_a.pending_days() == ()
+    assert mkt_b.pending_days() == ()
     ledger.close()
+
+    # Sub-$1.00 combined day across markets settles to $0.00.
+    ledger2 = Ledger({"RewardHarvester": 1_000.0}, tmp_path / "ledger2.db")
+    engine2 = _Engine(ledger2, market, {}, now)
+    small_a = RewardDayAccrual("0xsmall_a")
+    small_a.record(_utc(2026, 11, 10), 0.0)
+    small_a.record(yesterday, 9.6)  # $0.40
+    small_b = RewardDayAccrual("0xsmall_b")
+    small_b.record(_utc(2026, 11, 10), 0.0)
+    small_b.record(yesterday, 12.0)  # $0.50 -> $0.90 combined < $1.00
+    engine2._reward_accruals = {"0xsmall_a": small_a, "0xsmall_b": small_b}
+    reward_runner.run_reward(engine2, {}, [])
+    assert ledger2.cash("RewardHarvester") == pytest.approx(1_000.0)
+    assert small_a.pending_days() == ()
+    assert small_b.pending_days() == ()
+    ledger2.close()
 
 
 def test_fully_filled_quote_is_re_placed(monkeypatch, tmp_path) -> None:
@@ -909,3 +925,50 @@ def test_fifo_print_through_the_bid_fills_the_order(tmp_path) -> None:
     assert len(lots) == 1
     assert lots[0].shares == pytest.approx(100.0)
     ledger.close()
+
+
+def test_allocate_combines_sub_dollar_markets_to_clear_account_floor() -> None:
+    """Multiple sub-$1/day markets fund together when their combined payout >= $1/day."""
+    base = {
+        "question": "Sub-dollar pair",
+        "max_spread": 3.0,
+        "min_size": 10.0,
+        "real_mid": 0.50,
+        "spread_offset_cents": 1.0,
+        "quote_price": 0.98,
+        "competing_score": 100.0,
+        "score_per_usd": 1.0,
+    }
+    # At $30 capital ($15/market -> alpha*15 = 0.444*15 = 6.67 score, share = 6.25%):
+    # each pool of $11/day pays ~$0.69/day alone, but $1.38/day combined >= $1.00.
+    cands = [
+        {**base, "condition_id": "0xsub_a", "daily_pool": 11.0},
+        {**base, "condition_id": "0xsub_b", "daily_pool": 11.0},
+    ]
+    combined = reward.allocate(cands, bankroll_usd=35.0)
+    assert combined.active_markets_count == 2
+    assert combined.total_daily_payout >= 1.0
+
+    # When the entire combined portfolio cannot reach $1/day, refuse allocation.
+    tiny = reward.allocate([{**base, "condition_id": "0xsub_only", "daily_pool": 5.0}], bankroll_usd=20.0)
+    assert tiny.allocations == []
+    assert tiny.solver_name == "BELOW_DAILY_PAYOUT_FLOOR"
+
+
+def test_paper_cli_shares_live_default_sizing_cap() -> None:
+    """Paper CLI applies the same 85% default cap and honors --max-budget flags."""
+    from polymarketbot.paper.main import build_parser
+    from polymarketbot.strategy.sizing import resolve_sizing_cap
+
+    parser = build_parser()
+    default_args = parser.parse_args(["--capital", "1000"])
+    cap_default = resolve_sizing_cap(
+        default_args.capital, default_args.max_budget, default_args.budget_pct
+    )
+    assert cap_default.trading_bankroll == pytest.approx(850.0)
+
+    capped_args = parser.parse_args(["--capital", "1000", "--max-budget", "400"])
+    cap_explicit = resolve_sizing_cap(
+        capped_args.capital, capped_args.max_budget, capped_args.budget_pct
+    )
+    assert cap_explicit.trading_bankroll == pytest.approx(400.0)

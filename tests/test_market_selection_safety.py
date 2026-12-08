@@ -311,3 +311,106 @@ def test_validate_market_for_live_uses_supplied_now() -> None:
     )
     assert ok is False
     assert "already ended" in reason
+
+
+def test_ghost_book_rejected_when_in_band_bid_depth_below_min_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reset_scanner_telemetry()
+    ghost_mkt = {
+        "condition_id": "0xghost",
+        "question": "Will s1mple retire in 2026?",
+        "end_date_iso": "2027-01-15T00:00:00Z",
+        "neg_risk": False,
+        "rewards_config": [{"rate_per_day": 20.0}],
+        "rewards_min_size": 20.0,
+        "rewards_max_spread": 4.5,
+        "tokens": [
+            {"token_id": "111001", "outcome": "Yes", "price": 0.29},
+            {"token_id": "111002", "outcome": "No", "price": 0.71},
+        ],
+    }
+    session = MagicMock()
+
+    def fake_get(url, params=None, timeout=10):
+        resp = MagicMock()
+        resp.status_code = 200
+        if "rewards/markets/multi" in url:
+            resp.json.return_value = {"data": [ghost_mkt], "next_cursor": "LTE="}
+        elif "/tick-size" in url:
+            resp.json.return_value = {"minimum_tick_size": 0.001}
+        elif "/book" in url:
+            tok = (params or {}).get("token_id")
+            if tok == "111001":
+                # Ghost YES side: only 5.0 shares in-band bids (< min_size 20.0)
+                resp.json.return_value = {
+                    "bids": [{"price": "0.290", "size": "5.0"}, {"price": "0.039", "size": "50.0"}],
+                    "asks": [{"price": "0.291", "size": "20.0"}],
+                }
+            else:
+                resp.json.return_value = {
+                    "bids": [{"price": "0.709", "size": "20.0"}],
+                    "asks": [{"price": "0.710", "size": "5.0"}],
+                }
+        return resp
+
+    session.get.side_effect = fake_get
+    monkeypatch.setattr(scanner.state, "_get_scanner_session", lambda: session)
+    res = find_optimal_lp_markets(
+        bankroll_usd=43.5,
+        max_candidates=10,
+        min_in_band_bid_ratio=1.0,
+    )
+    assert res == []
+
+
+def test_single_level_fragile_book_rejected_when_two_levels_required(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    reset_scanner_telemetry()
+    fragile_mkt = {
+        "condition_id": "0xfragile",
+        "question": "Will Heated Rivalry rank top 5?",
+        "end_date_iso": "2027-01-15T00:00:00Z",
+        "neg_risk": False,
+        "rewards_config": [{"rate_per_day": 6.0}],
+        "rewards_min_size": 20.0,
+        "rewards_max_spread": 6.5,
+        "tokens": [
+            {"token_id": "222001", "outcome": "Yes", "price": 0.42},
+            {"token_id": "222002", "outcome": "No", "price": 0.58},
+        ],
+    }
+    session = MagicMock()
+
+    def fake_get(url, params=None, timeout=10):
+        resp = MagicMock()
+        resp.status_code = 200
+        if "rewards/markets/multi" in url:
+            resp.json.return_value = {"data": [fragile_mkt], "next_cursor": "LTE="}
+        elif "/tick-size" in url:
+            resp.json.return_value = {"minimum_tick_size": 0.01}
+        elif "/book" in url:
+            tok = (params or {}).get("token_id")
+            if tok == "222001":
+                # Only 1 level inside 6.5c band; next bid is 20c lower at 0.22
+                resp.json.return_value = {
+                    "bids": [{"price": "0.40", "size": "45.0"}, {"price": "0.22", "size": "250.0"}],
+                    "asks": [{"price": "0.44", "size": "50.0"}],
+                }
+            else:
+                resp.json.return_value = {
+                    "bids": [{"price": "0.56", "size": "50.0"}],
+                    "asks": [{"price": "0.60", "size": "45.0"}],
+                }
+        return resp
+
+    session.get.side_effect = fake_get
+    monkeypatch.setattr(scanner.state, "_get_scanner_session", lambda: session)
+    res = find_optimal_lp_markets(
+        bankroll_usd=40.0,
+        max_candidates=10,
+        min_in_band_bid_ratio=1.0,
+        min_in_band_bid_levels=2,
+    )
+    assert res == []

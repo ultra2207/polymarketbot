@@ -111,18 +111,39 @@ __all__ = [
 
 
 def allocate(
-    candidates: list[dict[str, Any]], bankroll_usd: float
+    candidates: list[dict[str, Any]],
+    bankroll_usd: float,
+    *,
+    floor_target: float = 0.0,
 ) -> PortfolioAllocationResult:
     """Run the package optimizer over ``candidates`` with ``bankroll_usd``.
 
-    Returns the optimizer's statement unchanged: the reserve policy, the MILP
-    and its fallbacks are the allocator's, not this pillar's.  Units:
-    ``bankroll_usd`` and every returned capital/payout figure are USDC;
-    ``candidates`` carry the units documented on :func:`reward_candidates`.
+    Polymarket's $1.00 minimum payout applies to the combined UTC-day payout
+    across markets rather than each market individually, so ``floor_target``
+    defaults to ``0.0`` per market while an entire portfolio earning below
+    ``PROTOCOL_MIN_DAILY_PAYOUT_USD`` is still refused.
     """
-    return LiquidityRewardsAllocator().optimize_allocation_milp(
-        candidates, bankroll_usd=bankroll_usd
+    result = LiquidityRewardsAllocator().optimize_allocation_milp(
+        candidates,
+        bankroll_usd=bankroll_usd,
+        floor_target=float(floor_target),
     )
+    if result.allocations and result.total_daily_payout < PROTOCOL_MIN_DAILY_PAYOUT_USD:
+        return PortfolioAllocationResult(
+            bankroll_usd=result.bankroll_usd,
+            usable_capital=result.usable_capital,
+            cash_reserve=result.cash_reserve,
+            total_allocated=0.0,
+            total_daily_payout=0.0,
+            total_monthly_payout=0.0,
+            portfolio_daily_roi_pct=0.0,
+            portfolio_monthly_roi_pct=0.0,
+            active_markets_count=0,
+            allocations=[],
+            solver_name="BELOW_DAILY_PAYOUT_FLOOR",
+            shadow_yield_floor_usd_per_usd_per_day=result.shadow_yield_floor_usd_per_usd_per_day,
+        )
+    return result
 
 
 def plan_quotes(

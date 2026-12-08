@@ -40,17 +40,17 @@ def solve_milp(
     seg_vars = {}  # Continuous: capital in piecewise segment k
 
     for i, m in enumerate(parsed_candidates):
+        c_upper = min(usable_capital, float(m.get("c_max") or usable_capital))
         x_vars[i] = solver.BoolVar(f"x_{i}")
-        c_vars[i] = solver.NumVar(0.0, usable_capital, f"c_{i}")
+        c_vars[i] = solver.NumVar(0.0, c_upper, f"c_{i}")
 
         # Link capital to binary activation
         solver.Add(c_vars[i] >= m["c_min"] * x_vars[i])
-        solver.Add(c_vars[i] <= usable_capital * x_vars[i])
+        solver.Add(c_vars[i] <= c_upper * x_vars[i])
 
         # Piecewise linear discretization of concave payout function R_i(c)
         # R(c) = P * (alpha * c) / (D + alpha * c)
-        c_upper = usable_capital
-        c_step = (c_upper - m["c_min"]) / max(1, num_segments)
+        c_step = max(0.0, c_upper - m["c_min"]) / max(1, num_segments)
 
         seg_vars[i] = []
         for k in range(num_segments):
@@ -81,17 +81,19 @@ def solve_milp(
         # which is linear in capital and enters the base and every slope.
         stay, fill = _fill_side_of(m)
 
-        # Base payout at c_min
+        # Base payout at c_min minus any fixed amortized entry friction
         base_payout = P * (alpha * m["c_min"]) / (D + alpha * m["c_min"])
-        objective.SetCoefficient(x_vars[i], base_payout * stay + fill * m["c_min"])
+        entry_cost = float(m.get("amortized_entry_cost_usd") or 0.0)
+        objective.SetCoefficient(x_vars[i], base_payout * stay + fill * m["c_min"] - entry_cost)
 
-        c_step = (usable_capital - m["c_min"]) / max(1, num_segments)
+        c_upper = min(usable_capital, float(m.get("c_max") or usable_capital))
+        c_step = max(0.0, c_upper - m["c_min"]) / max(1, num_segments)
         for k in range(num_segments):
             c_start = m["c_min"] + k * c_step
             c_end = c_start + c_step
             r_start = P * (alpha * c_start) / (D + alpha * c_start)
             r_end = P * (alpha * c_end) / (D + alpha * c_end)
-            slope = (r_end - r_start) / max(1e-6, c_step)
+            slope = (r_end - r_start) / max(1e-6, c_step) if c_step > 1e-9 else 0.0
             objective.SetCoefficient(seg_vars[i][k], slope * stay + fill)
 
     status = solver.Solve()

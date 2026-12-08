@@ -20,6 +20,7 @@ from polymarketbot.logs import get_logger
 from polymarketbot.paper import BookFeed, PaperEngine, RttProbe, session
 from polymarketbot.paper.deskew import build_state as build_deskew_state
 from polymarketbot.paper.engine import STRATEGIES
+from polymarketbot.strategy.sizing import DEFAULT_MAX_BUDGET_PCT, resolve_sizing_cap
 
 log = get_logger(__name__)
 
@@ -31,6 +32,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Live paper trader (reward pair)")
     parser.add_argument("--capital", type=float, default=3000.0,
                         help="Total virtual bankroll split evenly across the pillars")
+    parser.add_argument(
+        "--max-budget-percentage",
+        "--budget-pct",
+        dest="budget_pct",
+        type=float,
+        default=None,
+        help=(
+            "Max fraction of paper bankroll to deploy (0.85 or 85 for 85%%). "
+            "Defaults to 85%% only when neither --max-budget nor --max-budget-percentage is supplied."
+        ),
+    )
+    parser.add_argument(
+        "--max-budget",
+        type=float,
+        default=None,
+        help="Absolute sizing-cap ceiling in USD (default: none; uses 85%% of bankroll if no budget flag is passed).",
+    )
     parser.add_argument("--duration", type=float, default=None,
                         help="Stop after N seconds (default: run until interrupted)")
     parser.add_argument("--interval", type=float, default=10.0,
@@ -49,9 +67,33 @@ def main(argv: list[str] | None = None) -> int:
     if args.capital <= 0.0:
         log.error("--capital must be positive")
         return 2
+    try:
+        cap = resolve_sizing_cap(
+            args.capital,
+            max_budget=args.max_budget,
+            budget_pct=args.budget_pct,
+            default_pct=DEFAULT_MAX_BUDGET_PCT,
+        )
+    except ValueError as exc:
+        log.error(str(exc))
+        return 2
+    if cap.used_default_pct:
+        log.info(
+            f"[SIZING CAP] Default --max-budget-percentage 85.0% applied: "
+            f"${cap.trading_bankroll:.2f} of ${args.capital:.2f} paper bankroll."
+        )
+    else:
+        log.info(
+            f"[SIZING CAP] ${cap.trading_bankroll:.2f} = {cap.budget_pct * 100.0:.1f}% of "
+            f"${args.capital:.2f} paper bankroll"
+            + (f", capped at --max-budget ${cap.max_budget:.2f}" if cap.max_budget is not None else "")
+        )
     per_strategy = args.capital / len(STRATEGIES)
     cash = {name: per_strategy for name in STRATEGIES}
 
+    from polymarketbot.net import install_doh_fallback
+
+    install_doh_fallback()
     http = session()
     rtt = RttProbe(CLOB, http)
     measured = rtt.measure()
@@ -76,6 +118,8 @@ def main(argv: list[str] | None = None) -> int:
         duration=args.duration,
         resume=not args.fresh,
         deskew=deskew_state,
+        max_budget=cap.max_budget,
+        budget_pct=cap.budget_pct,
     )
 
     def _stop(signum: int, _frame: object) -> None:

@@ -380,6 +380,7 @@ def measure_regimes(
 
 _REGIME_CACHE: dict[str, RegimeMeasurement] = {}
 _REGIME_CACHE_AT: dict[str, float] = {}
+_LIVE_TPM_CACHE: dict[str, tuple[float, float | None]] = {}
 _REGIME_LOCK = threading.Lock()
 
 
@@ -418,8 +419,64 @@ def measure_regimes_cached(
     return measured
 
 
+def measure_live_trades_per_min_cached(
+    condition_id: str,
+    *,
+    ttl_seconds: float = 1800.0,
+) -> float | None:
+    """Measure trailing 24h trades/min from Polymarket Data API v2, memoised."""
+    cid = str(condition_id or "")
+    if not (cid.startswith("0x") and len(cid) == 66):
+        return None
+    now = time.time()
+    with _REGIME_LOCK:
+        entry = _LIVE_TPM_CACHE.get(cid)
+        if entry is not None and (now - entry[0]) < ttl_seconds:
+            return entry[1]
+
+    from polymarketbot.dataapi import DataAPIClient
+
+    tpm: float | None
+    try:
+        rows = DataAPIClient().trades(
+            condition=cid,
+            start=int(now - 86_400),
+            max_pages=2,
+        )
+    except Exception as exc:  # noqa: BLE001 - network failure means unmeasured
+        logger.warning(f"Live Data API trade lookup failed for {cid[:12]}: {exc}")
+        tpm = None
+    else:
+        if not rows:
+            tpm = 0.0
+        else:
+            cutoff_24h = now - 86_400.0
+            stamps = [
+                float(r["timestamp"])
+                for r in rows
+                if r.get("timestamp") is not None and float(r["timestamp"]) >= cutoff_24h
+            ]
+            if not stamps:
+                tpm = 0.0
+            else:
+                if len(rows) >= 190:
+                    oldest = min(stamps)
+                    span_min = max(1.0, (now - oldest) / 60.0)
+                else:
+                    span_min = 1440.0
+                tpm = float(len(stamps)) / span_min
+
+    # Cache valid results for ttl_seconds; cache transient failures briefly (60s)
+    # so book ticks do not hammer the API on network errors.
+    stored_ts = now if tpm is not None else (now - ttl_seconds + 60.0)
+    with _REGIME_LOCK:
+        _LIVE_TPM_CACHE[cid] = (stored_ts, tpm)
+    return tpm
+
+
 def reset_regime_cache() -> None:
     """Drop the cached measurements (test isolation)."""
     with _REGIME_LOCK:
         _REGIME_CACHE.clear()
         _REGIME_CACHE_AT.clear()
+        _LIVE_TPM_CACHE.clear()

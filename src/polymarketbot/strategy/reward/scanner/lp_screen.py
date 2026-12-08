@@ -18,11 +18,18 @@ from polymarketbot.strategy.reward.scoring import (
     quadratic_order_score,
     single_sided_score_fraction,
 )
-from polymarketbot.strategy.sizing import load_fill_policy_table
 
 from . import state
 from .candidates import _screen_lp_candidate
-from .venue import fetch_tick_size, get_real_l2_score
+from .venue import (
+    compute_dust_mid_shift_cents,
+    compute_pair_competing_bounds,
+    fetch_tick_size,
+    get_real_l2_score,
+    prefetch_books_into_cache,
+)
+
+_ORIG_GET_REAL_L2_SCORE = get_real_l2_score
 
 logger = get_logger("rewards_scanner")
 
@@ -30,9 +37,84 @@ logger = get_logger("rewards_scanner")
 @lru_cache(maxsize=32)
 def _fill_policy(tick_size_cents: float, max_spread_cents: float):
     """The measured fill/markout table for one (tick, band), cached per scan."""
+    from polymarketbot.strategy.sizing import load_fill_policy_table
+
     return load_fill_policy_table(
         tick_size_cents=tick_size_cents, max_spread_cents=max_spread_cents
     )
+
+
+@lru_cache(maxsize=1)
+def _maker_fee_usd() -> float | None:
+    """Published maker fee per share from ``configs/fees.yaml``, or ``None``."""
+    import yaml
+
+    from polymarketbot import fees as fees_config
+
+    try:
+        payload = yaml.safe_load(fees_config.CONFIG.read_text(encoding="utf-8"))
+        val = float((payload or {}).get("formula", {}).get("maker_fee"))
+    except (OSError, TypeError, ValueError):
+        return None
+    return val if val >= 0.0 else None
+
+
+def _fetch_sponsored_metadata(session: requests.Session) -> dict[str, dict[str, Any]]:
+    """Query ``/rewards/markets/current?sponsored=true`` for native vs external pool splits."""
+    cache_key = "clob_sponsored_metadata"
+    cached = state._cache_get_fresh(state._SCANNER_CACHE, cache_key, state.SCANNER_CACHE_TTL_SECONDS)
+    if cached is not None and isinstance(cached, list) and cached and isinstance(cached[0], dict):
+        return dict(cached[0])
+    out: dict[str, dict[str, Any]] = {}
+    url = f"{state.CLOB_REST_URL}/rewards/markets/current"
+    cursor: str | None = None
+    seen: set[str] = set()
+    try:
+        while True:
+            params: dict[str, Any] = {"sponsored": "true"}
+            if cursor:
+                params["next_cursor"] = cursor
+            resp = session.get(url, params=params, timeout=10.0)
+            if resp.status_code != 200:
+                break
+            payload = resp.json()
+            rows = payload.get("data", []) if isinstance(payload, dict) else (payload if isinstance(payload, list) else [])
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                cid = str(row.get("condition_id") or "")
+                if not cid:
+                    continue
+                native_rate = float(row.get("native_daily_rate") or 0.0)
+                spon_rate = float(row.get("sponsored_daily_rate") or 0.0)
+                tot_rate = float(row.get("total_daily_rate") or (native_rate + spon_rate))
+                share = (spon_rate / tot_rate) if tot_rate > 0.0 else (1.0 if spon_rate > 0.0 else 0.0)
+                cfgs = [c for c in (row.get("rewards_config") or []) if isinstance(c, dict)]
+                starts = [str(c["start_date"]) for c in cfgs if c.get("start_date")]
+                cohort = (
+                    "sponsored_only"
+                    if native_rate <= 0.0 and spon_rate > 0.0
+                    else ("hybrid" if spon_rate > 0.0 else "native")
+                )
+                out[cid] = {
+                    "native_daily_rate": round(native_rate, 6),
+                    "sponsored_daily_rate": round(spon_rate, 6),
+                    "total_daily_rate": round(tot_rate, 6),
+                    "sponsored_share": round(share, 4),
+                    "sponsors_count": int(row.get("sponsors_count") or 0),
+                    "sponsorship_cohort": cohort,
+                    "sponsored_start_date": min(starts) if starts else None,
+                }
+            cursor = payload.get("next_cursor") if isinstance(payload, dict) else None
+            if not cursor or cursor == "LTE=" or cursor in seen:
+                break
+            seen.add(str(cursor))
+    except (requests.RequestException, ValueError, TypeError, KeyError) as exc:
+        logger.debug(f"Sponsored pool metadata unavailable ({exc}); continuing with /multi rates only.")
+        return out
+    if out:
+        state._cache_put(state._SCANNER_CACHE, cache_key, [out], state._SCANNER_CACHE_MAX_ENTRIES)
+    return out
 
 
 def find_optimal_lp_markets(
@@ -40,8 +122,18 @@ def find_optimal_lp_markets(
     min_days_to_expiry: float = 7.0,
     min_mid_price: float = 0.12,
     max_mid_price: float = 0.88,
-    max_candidates: int = 250,
+    max_candidates: int = 3000,
     limit_output: int = 15,
+    exclude_catalysts: bool = False,
+    max_touch_spread_ratio: float | None = None,
+    max_range_1h_cents: float | None = None,
+    max_range_24h_cents: float | None = None,
+    max_trades_per_min: float | None = None,
+    require_positive_net: bool = False,
+    min_in_band_bid_ratio: float | None = None,
+    min_in_band_bid_levels: int | None = None,
+    max_dust_mid_shift_ratio: float | None = None,
+    use_live_microstructure: bool = False,
 ) -> list[dict[str, Any]]:
     """Scan all reward pools and rank by Net Daily ROI (%) on deployed capital.
 
@@ -60,7 +152,13 @@ def find_optimal_lp_markets(
     with state._TELEMETRY_LOCK:
         state.GLOBAL_SCANNER_TELEMETRY.total_scans += 1
     now = time.time()
-    cache_key = f"{round(bankroll_usd, 2)}_{min_days_to_expiry}_{min_mid_price}_{max_mid_price}_{max_candidates}_{limit_output}"
+    cache_key = (
+        f"{round(bankroll_usd, 2)}_{min_days_to_expiry}_{min_mid_price}_{max_mid_price}"
+        f"_{max_candidates}_{limit_output}_{exclude_catalysts}"
+        f"_{max_touch_spread_ratio}_{max_range_1h_cents}"
+        f"_{max_range_24h_cents}_{max_trades_per_min}_{require_positive_net}"
+        f"_{min_in_band_bid_ratio}_{min_in_band_bid_levels}_{max_dust_mid_shift_ratio}_{use_live_microstructure}"
+    )
 
     # 1. 5-Second TTL In-Memory Opportunity Cache Check
     cached_markets = state._cache_get_fresh(state._SCANNER_CACHE, cache_key, state.SCANNER_CACHE_TTL_SECONDS)
@@ -81,26 +179,61 @@ def find_optimal_lp_markets(
     session = state._get_scanner_session()
 
     url = f"{state.CLOB_REST_URL}/rewards/markets/multi"
-    params = {"order_by": "rate_per_day", "position": "DESC", "page_size": min(500, max_candidates)}
-
-    logger.info(f"Querying top {max_candidates} reward pools from Polymarket CLOB...")
+    logger.info(f"Querying up to {max_candidates} reward pools from Polymarket CLOB...")
+    raw_markets: list[dict[str, Any]] = []
+    next_cursor: str | None = None
+    seen_cursors: set[str] = set()
     try:
-        resp = session.get(url, params=params, timeout=15.0)
-        if resp.status_code == 429:
-            with state._TELEMETRY_LOCK:
-                state.GLOBAL_SCANNER_TELEMETRY.http_429_errors += 1
-                state.GLOBAL_SCANNER_TELEMETRY.last_error_time = now
-                state.GLOBAL_SCANNER_TELEMETRY.last_error_message = (
-                    "HTTP 429 Too Many Requests on /rewards/markets/multi"
-                )
-            logger.error("[SCANNER HTTP 429] Rate limit reached on CLOB multi-rewards endpoint.")
-            stale = state._cache_get_stale(state._SCANNER_CACHE, cache_key)
-            if stale is not None:
-                logger.warning("[SCANNER STALE CACHE FALLBACK] Returning stale cached candidates due to HTTP 429.")
-                return [dict(m) for m in stale]
-            return []
-        resp.raise_for_status()
-        raw_markets = resp.json().get("data", [])
+        while len(raw_markets) < max_candidates:
+            page_sz = min(500, max_candidates - len(raw_markets))
+            params: dict[str, Any] = {
+                "order_by": "rate_per_day",
+                "position": "DESC",
+                "page_size": page_sz,
+            }
+            if next_cursor:
+                params["next_cursor"] = next_cursor
+            try:
+                resp = session.get(url, params=params, timeout=15.0)
+            except requests.RequestException:
+                # Retry once briefly on transient DNS / socket hiccups.
+                time.sleep(0.3)
+                resp = session.get(url, params=params, timeout=15.0)
+            if resp.status_code == 429:
+                with state._TELEMETRY_LOCK:
+                    state.GLOBAL_SCANNER_TELEMETRY.http_429_errors += 1
+                    state.GLOBAL_SCANNER_TELEMETRY.last_error_time = now
+                    state.GLOBAL_SCANNER_TELEMETRY.last_error_message = (
+                        "HTTP 429 Too Many Requests on /rewards/markets/multi"
+                    )
+                logger.error("[SCANNER HTTP 429] Rate limit reached on CLOB multi-rewards endpoint.")
+                if not raw_markets:
+                    stale = state._cache_get_stale(state._SCANNER_CACHE, cache_key)
+                    if stale is not None:
+                        logger.warning("[SCANNER STALE CACHE FALLBACK] Returning stale cached candidates due to HTTP 429.")
+                        return [dict(m) for m in stale]
+                    return []
+                break
+            resp.raise_for_status()
+            payload = resp.json()
+            page_data = payload.get("data", []) or []
+            if not page_data:
+                break
+            raw_markets.extend(page_data)
+            next_cursor = payload.get("next_cursor")
+            max_rate_on_page = max(
+                sum(float(cfg.get("rate_per_day", 0) or 0) for cfg in (m.get("rewards_config") or []))
+                for m in page_data
+                if isinstance(m, dict)
+            )
+            if (
+                not next_cursor
+                or next_cursor == "LTE="
+                or next_cursor in seen_cursors
+                or max_rate_on_page < PROTOCOL_MIN_DAILY_PAYOUT_USD
+            ):
+                break
+            seen_cursors.add(str(next_cursor))
     except requests.exceptions.RequestException as e:
         with state._TELEMETRY_LOCK:
             state.GLOBAL_SCANNER_TELEMETRY.network_errors += 1
@@ -126,6 +259,7 @@ def find_optimal_lp_markets(
     candidates: list[dict[str, Any]] = []
     rejection_counts: Counter[str] = Counter()
     now_utc = datetime.now(UTC)
+    sponsored_meta = _fetch_sponsored_metadata(session)
 
     for raw_market in raw_markets:
         if not isinstance(raw_market, dict):
@@ -139,6 +273,7 @@ def find_optimal_lp_markets(
             min_mid_price=min_mid_price,
             max_mid_price=max_mid_price,
             bankroll_usd=bankroll_usd,
+            exclude_catalysts=exclude_catalysts,
         )
         if candidate is None:
             rejection_counts[reason.split(":", 1)[0]] += 1
@@ -147,6 +282,17 @@ def find_optimal_lp_markets(
                 f"({str(raw_market.get('question') or 'Unknown')[:60]!r}): {reason}"
             )
             continue
+        smeta = sponsored_meta.get(str(candidate["condition_id"]))
+        if smeta is not None:
+            candidate.update(smeta)
+        else:
+            candidate["native_daily_rate"] = round(float(candidate["daily_pool"]), 6)
+            candidate["sponsored_daily_rate"] = 0.0
+            candidate["total_daily_rate"] = round(float(candidate["daily_pool"]), 6)
+            candidate["sponsored_share"] = 0.0
+            candidate["sponsors_count"] = 0
+            candidate["sponsorship_cohort"] = "native"
+            candidate["sponsored_start_date"] = None
         candidates.append(candidate)
 
     rejected_total = sum(rejection_counts.values())
@@ -158,6 +304,27 @@ def find_optimal_lp_markets(
         f"(rejected {rejected_total}: {rejection_summary}). Auditing full L2 depth in parallel..."
     )
 
+    prefetched_books: dict[str, tuple[float | None, float | None, float | None]] = {}
+    prefetched_ticks: dict[str, float] = {}
+    prefetched_spreads: dict[str, float] = {}
+    prefetched_bid_depths: dict[str, tuple[float, int]] = {}
+    prefetched_levels: dict[str, tuple[list[tuple[float, float]], list[tuple[float, float]]]] = {}
+    if candidates and get_real_l2_score is _ORIG_GET_REAL_L2_SCORE and len(candidates) > 10:
+        batch_pairs: list[tuple[str, float]] = []
+        for c in candidates:
+            spr = float(c["max_spread"])
+            batch_pairs.append((str(c["yes_token"]), spr))
+            if c.get("no_token"):
+                batch_pairs.append((str(c["no_token"]), spr))
+        prefetch_books_into_cache(
+            batch_pairs,
+            out_books=prefetched_books,
+            out_ticks=prefetched_ticks,
+            out_spreads=prefetched_spreads,
+            out_bid_depths=prefetched_bid_depths,
+            out_levels=prefetched_levels,
+        )
+
     # The reward-campaign endpoint publishes no price tick, and the tick is the
     # grid every quote distance (and so every alpha) is measured on. Read the
     # venue's published value per surviving market instead of assuming one; a
@@ -166,7 +333,17 @@ def find_optimal_lp_markets(
     def hydrate_tick(cand: dict[str, Any]) -> dict[str, Any] | None:
         if cand.get("tick_size") is not None and cand.get("our_score") is not None:
             return cand
-        tick = fetch_tick_size(state._get_scanner_session(), str(cand["yes_token"]))
+        yes_tok = str(cand["yes_token"])
+        no_tok = str(cand.get("no_token") or "")
+        # Skip markets already known from POST /books to have empty/missing orderbooks
+        # so we don't fire hundreds of doomed GET /tick-size HTTP requests.
+        if (yes_tok in prefetched_books and prefetched_books[yes_tok][0] is None) or (
+            no_tok and no_tok in prefetched_books and prefetched_books[no_tok][0] is None
+        ):
+            return None
+        tick = prefetched_ticks.get(yes_tok)
+        if tick is None:
+            tick = fetch_tick_size(state._get_scanner_session(), yes_tok)
         if tick is None:
             return None
         cand["tick_size"] = tick
@@ -211,19 +388,27 @@ def find_optimal_lp_markets(
 
     def audit_market(cand: dict[str, Any]) -> dict[str, Any]:
         s = state._get_scanner_session()
-        score_yes, qual_yes, real_mid_yes = get_real_l2_score(
-            session=s,
-            token_id=cand["yes_token"],
-            max_spread_cents=cand["max_spread"],
-        )
-        score_no: float | None = None
-        qual_no: float | None = None
-        if cand.get("no_token"):
-            score_no, qual_no, _ = get_real_l2_score(
+        yes_tok = str(cand["yes_token"])
+        no_tok = str(cand.get("no_token") or "")
+        if yes_tok in prefetched_books:
+            score_yes, qual_yes, real_mid_yes = prefetched_books[yes_tok]
+        else:
+            score_yes, qual_yes, real_mid_yes = get_real_l2_score(
                 session=s,
-                token_id=cand["no_token"],
+                token_id=yes_tok,
                 max_spread_cents=cand["max_spread"],
             )
+        score_no: float | None = None
+        qual_no: float | None = None
+        if no_tok:
+            if no_tok in prefetched_books:
+                score_no, qual_no, _ = prefetched_books[no_tok]
+            else:
+                score_no, qual_no, _ = get_real_l2_score(
+                    session=s,
+                    token_id=no_tok,
+                    max_spread_cents=cand["max_spread"],
+                )
 
         # The market's competing score is the qual in-band depth of BOTH token
         # books - the pool is divided against the pair, not against one leg.
@@ -246,13 +431,86 @@ def find_optimal_lp_markets(
             cand["monthly_roi_pct"] = 0.0
             cand["clears_floor"] = False
             return cand
-        audited_comp_score = score_yes + score_no
-        qual_shares = (qual_yes or 0.0) + (qual_no or 0.0)
+        audited_comp_score, dedup_comp_score, qual_shares = compute_pair_competing_bounds(
+            yes_token=yes_tok,
+            no_token=no_tok or None,
+            score_yes=float(score_yes),
+            qual_yes=float(qual_yes or 0.0),
+            score_no=float(score_no) if score_no is not None else None,
+            qual_no=float(qual_no) if qual_no is not None else None,
+            mid_yes=real_mid_yes,
+        )
         comp_score = audited_comp_score
 
         cand["competing_score"] = comp_score
+        cand["conservative_competing_score"] = dedup_comp_score
         cand["qualifying_shares"] = qual_shares
         cand["real_mid"] = real_mid_yes
+        cand["touch_spread_cents"] = prefetched_spreads.get(yes_tok)
+        if cand["touch_spread_cents"] is None:
+            cand["touch_spread_cents"] = state._cache_get_fresh(
+                state._SPREAD_CACHE, yes_tok, state.SCANNER_CACHE_TTL_SECONDS
+            )
+        bid_info_yes = prefetched_bid_depths.get(yes_tok)
+        if bid_info_yes is None:
+            bid_info_yes = state._cache_get_fresh(
+                state._BID_DEPTH_CACHE, yes_tok, state.SCANNER_CACHE_TTL_SECONDS
+            )
+        bid_info_no = prefetched_bid_depths.get(no_tok) if no_tok else None
+        if no_tok and bid_info_no is None:
+            bid_info_no = state._cache_get_fresh(
+                state._BID_DEPTH_CACHE, no_tok, state.SCANNER_CACHE_TTL_SECONDS
+            )
+        bid_yes = float(bid_info_yes[0]) if bid_info_yes is not None else None
+        lvls_yes = int(bid_info_yes[1]) if bid_info_yes is not None else None
+        bid_no = float(bid_info_no[0]) if bid_info_no is not None else None
+        lvls_no = int(bid_info_no[1]) if bid_info_no is not None else None
+        if bid_yes is not None:
+            cand["qual_bid_yes_shares"] = bid_yes
+            cand["qual_bid_yes_levels"] = lvls_yes
+        if bid_no is not None:
+            cand["qual_bid_no_shares"] = bid_no
+            cand["qual_bid_no_levels"] = lvls_no
+        lvl_yes_early = prefetched_levels.get(yes_tok) or state._cache_get_stale(
+            state._BOOK_LEVELS_CACHE, yes_tok
+        )
+        dust_shift_c = compute_dust_mid_shift_cents(
+            yes_token=yes_tok,
+            min_size=float(cand.get("min_size") or 0.0),
+            levels=lvl_yes_early,
+        )
+        if dust_shift_c is not None:
+            cand["dust_mid_shift_cents"] = round(dust_shift_c, 4)
+        if (
+            max_dust_mid_shift_ratio is not None
+            and dust_shift_c is not None
+            and float(cand.get("max_spread") or 0.0) > 0.0
+            and dust_shift_c >= float(cand["max_spread"]) * float(max_dust_mid_shift_ratio)
+        ):
+            cand["clears_floor"] = False
+            cand["ghost_book_rejected"] = True
+            return cand
+        if (
+            min_in_band_bid_ratio is not None
+            and float(cand.get("min_size") or 0.0) > 0.0
+            and bid_yes is not None
+            and (not no_tok or bid_no is not None)
+        ):
+            required_bid = float(cand["min_size"]) * float(min_in_band_bid_ratio)
+            if bid_yes < required_bid or (no_tok and (bid_no or 0.0) < required_bid):
+                cand["clears_floor"] = False
+                cand["ghost_book_rejected"] = True
+                return cand
+        if (
+            min_in_band_bid_levels is not None
+            and lvls_yes is not None
+            and (not no_tok or lvls_no is not None)
+        ):
+            req_lvls = int(min_in_band_bid_levels)
+            if lvls_yes < req_lvls or (no_tok and (lvls_no or 0) < req_lvls):
+                cand["clears_floor"] = False
+                cand["ghost_book_rejected"] = True
+                return cand
 
         # The venue pays Q_min = min(Q_one, Q_two) to a two-sided maker, so one
         # side's raw score is the right payout numerator only when both legs
@@ -276,11 +534,8 @@ def find_optimal_lp_markets(
         raw_payout = cand["daily_pool"] * (our_score / total_score)
 
         cand["raw_daily_payout"] = raw_payout
-        # The only payout hurdle is the documented venue floor: a market that
-        # would pay less than $1.00 in a day pays nothing at all. The old $1.20
-        # was a hand-set 20 % buffer on top of it.
         cand["clears_floor"] = raw_payout >= PROTOCOL_MIN_DAILY_PAYOUT_USD
-        cand["real_daily_payout"] = raw_payout if cand["clears_floor"] else 0.0
+        cand["real_daily_payout"] = raw_payout
         cand["daily_roi_pct"] = (cand["real_daily_payout"] / cand["capital_required"]) * 100.0
         cand["monthly_roi_pct"] = cand["daily_roi_pct"] * 30.0
         return cand
@@ -294,13 +549,216 @@ def find_optimal_lp_markets(
         if (
             res.get("competing_score") is not None
             and res.get("real_mid") is not None
+            and not res.get("ghost_book_rejected")
             and min_mid_price <= res["real_mid"] <= max_mid_price
         ):
+            touch = res.get("touch_spread_cents")
+            if (
+                max_touch_spread_ratio is not None
+                and touch is not None
+                and float(touch) > float(res["max_spread"]) * float(max_touch_spread_ratio)
+            ):
+                continue
             scored.append(res)
 
-    # Sort primarily by floor clearance, then Daily ROI descending
+    if scored and (
+        use_live_microstructure
+        or max_range_1h_cents is not None
+        or max_range_24h_cents is not None
+        or max_trades_per_min is not None
+        or require_positive_net
+    ):
+        from polymarketbot.dataapi import DataAPIClient
+        from polymarketbot.strategy.sizing import (
+            conservative_spread_summary,
+            live_microstructure_summary,
+            summarize_live_trades,
+        )
+
+        cutoff_1h = now - 3600.0
+        cutoff_24h = now - 86_400.0
+        import threading
+
+        da_local = threading.local()
+        maker_fee = _maker_fee_usd()
+        calm_rejects: Counter[str] = Counter()
+        from pathlib import Path
+        from polymarketbot.live.store import query_sponsorship_cohort_markouts
+
+        cohort_markouts = query_sponsorship_cohort_markouts(Path("data/live_trading.db"))
+
+        def _client() -> DataAPIClient:
+            client = getattr(da_local, "client", None)
+            if client is None:
+                client = DataAPIClient(
+                    session=state._get_scanner_session(),
+                    min_interval_s=0.35,
+                )
+                da_local.client = client
+            return client
+
+        def _evaluate_candidate_flow(cand: dict[str, Any]) -> dict[str, Any] | None:
+            cid = str(cand["condition_id"])
+            rows = state._cache_get_fresh(
+                state._TRADES_CACHE, cid, state.TRADES_CACHE_TTL_SECONDS
+            )
+            if rows is None:
+                try:
+                    rows = _client().trades(
+                        condition=cid,
+                        start=int(cutoff_24h),
+                        max_pages=2,
+                    )
+                    state._cache_put(
+                        state._TRADES_CACHE,
+                        cid,
+                        rows,
+                        state._TRADES_CACHE_MAX_ENTRIES,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"1h range check skipped for {cid[:12]}: {exc}")
+                    calm_rejects["trades_error"] += 1
+                    return None
+            pxs_1h: list[float] = []
+            pxs_24h: list[float] = []
+            for row in rows:
+                px = row.get("price")
+                ts_raw = row.get("timestamp")
+                if px is None or ts_raw is None:
+                    continue
+                ts_val = float(ts_raw)
+                val = float(px)
+                if str(row.get("outcome", "")).lower() == "no":
+                    val = 1.0 - val
+                if ts_val >= cutoff_24h:
+                    pxs_24h.append(val)
+                if ts_val >= cutoff_1h:
+                    pxs_1h.append(val)
+            rng_1h = (max(pxs_1h) - min(pxs_1h)) * 100.0 if len(pxs_1h) >= 2 else 0.0
+            rng_24h = (max(pxs_24h) - min(pxs_24h)) * 100.0 if len(pxs_24h) >= 2 else 0.0
+            trade_stats = summarize_live_trades(
+                rows,
+                now=now,
+                fallback_size=float(cand.get("quote_size") or 20.0),
+            )
+            tpm_24h = float(trade_stats["trades_per_min"])
+            cand["range_1h_cents"] = round(rng_1h, 2)
+            cand["range_24h_cents"] = round(rng_24h, 2)
+            cand["trades_per_min_24h"] = round(tpm_24h, 4)
+            if max_range_1h_cents is not None and rng_1h > float(max_range_1h_cents):
+                calm_rejects["range_1h"] += 1
+                return None
+            if max_range_24h_cents is not None and rng_24h > float(max_range_24h_cents):
+                calm_rejects["range_24h"] += 1
+                return None
+            if max_trades_per_min is not None and tpm_24h > float(max_trades_per_min):
+                calm_rejects["trades_per_min"] += 1
+                return None
+
+            tick_c = float(cand.get("tick_size") or 0.0) * 100.0
+            yes_tok = str(cand["yes_token"])
+            no_tok = str(cand.get("no_token") or "")
+            lvl_yes = prefetched_levels.get(yes_tok) or state._cache_get_stale(
+                state._BOOK_LEVELS_CACHE, yes_tok
+            )
+            lvl_no = (
+                prefetched_levels.get(no_tok) or state._cache_get_stale(state._BOOK_LEVELS_CACHE, no_tok)
+                if no_tok
+                else None
+            )
+            taker_rate = float(cand.get("fee_rate_bps") or 0.0) / 10_000.0
+            cons_comp_score = float(
+                cand.get("conservative_competing_score") or cand["competing_score"]
+            )
+            spon_share = float(cand.get("sponsored_share") or 0.0)
+            nat_rate = cand.get("native_daily_rate")
+            by_cond_m = (cohort_markouts.get("by_condition") or {}).get(cid) or {}
+            cohort_key = "sponsored" if spon_share > 0.0 else "native"
+            cohort_m = cohort_markouts.get(cohort_key) or {}
+            realized_m5 = (
+                by_cond_m.get("avg_markout_5m")
+                if by_cond_m.get("avg_markout_5m") is not None
+                else cohort_m.get("avg_markout_5m")
+            )
+            cand["realized_cohort_markout_5m"] = realized_m5
+            summary: dict[str, float | int | None] | None = None
+            if maker_fee is not None and tick_c > 0.0 and lvl_yes is not None and lvl_no is not None:
+                summary = live_microstructure_summary(
+                    yes_bids=lvl_yes[0],
+                    yes_asks=lvl_yes[1],
+                    no_bids=lvl_no[0],
+                    no_asks=lvl_no[1],
+                    trade_stats=trade_stats,
+                    max_spread_cents=float(cand["max_spread"]),
+                    tick_size_cents=tick_c,
+                    daily_reward_pool=float(cand["daily_pool"]),
+                    quote_size=float(cand["quote_size"]),
+                    competing_score=cons_comp_score,
+                    maker_fee_usd_per_share=float(maker_fee),
+                    taker_fee_rate=taker_rate,
+                    range_1h_cents=rng_1h,
+                    range_24h_cents=rng_24h,
+                    sponsored_share=spon_share,
+                    native_daily_rate=None if nat_rate is None else float(nat_rate),
+                    realized_markout_usd_per_share=realized_m5,
+                )
+            elif maker_fee is not None and tick_c > 0.0:
+                fill_rows = _fill_policy(tick_c, float(cand["max_spread"]))
+                summary = conservative_spread_summary(
+                    max_spread_cents=float(cand["max_spread"]),
+                    tick_size_cents=tick_c,
+                    daily_reward_pool=float(cand["daily_pool"]),
+                    quote_size=float(cand["quote_size"]),
+                    competing_score=cons_comp_score,
+                    mid_price=float(cand["real_mid"]),
+                    capital_usd=float(cand["capital_required"]),
+                    maker_fee_usd_per_share=float(maker_fee),
+                    trades_per_min=tpm_24h,
+                    fill_rows=fill_rows,
+                    range_1h_cents=rng_1h,
+                    range_24h_cents=rng_24h,
+                )
+
+            if summary is not None:
+                effective_daily = float(summary["conservative_net_daily"])
+                cand["conservative_net_daily"] = round(effective_daily, 2)
+                cand["fill_risk_daily"] = round(float(summary["fill_risk_daily"]), 2)
+                cand["opt_reward_daily"] = round(float(summary["reward_daily"]), 2)
+                cand["opt_k_ticks"] = int(summary["k_ticks"])
+                cand["live_spread_policy"] = dict(summary)
+            else:
+                effective_daily = float(cand.get("real_daily_payout") or 0.0)
+
+            fee_penalty = 1.5 if float(cand.get("fee_rate_bps") or 0) > 0 else 1.0
+            effective_roi_pct = (effective_daily / max(float(cand["capital_required"]), 1e-6)) * 100.0
+            # Expected fill, VPIN drift, and 1h jump overshoot losses are already
+            # deducted inside conservative_net_daily (`effective_daily`).
+            cand["risk_adjusted_score"] = effective_roi_pct / fee_penalty
+            if require_positive_net and summary is not None and effective_daily <= 0.0:
+                calm_rejects["neg_net"] += 1
+                return None
+            return cand
+
+        with ThreadPoolExecutor(max_workers=12, thread_name_prefix="vol-1h") as vol_pool:
+            checked = list(vol_pool.map(_evaluate_candidate_flow, scored))
+        calm = [c for c in checked if c is not None]
+        if calm:
+            scored = calm
+        elif require_positive_net and any(
+            k in calm_rejects for k in ("neg_net", "range_1h", "range_24h", "trades_per_min")
+        ):
+            logger.info(
+                f"Live microstructure filter rejected all candidates ({dict(calm_rejects)}); returning empty set rather than negative-EV markets."
+            )
+            scored = []
+
+    # Sort by risk-adjusted score (when active) or Daily ROI descending.
     scored.sort(
-        key=lambda x: (x["clears_floor"], x["daily_roi_pct"], x["raw_daily_payout"]),
+        key=lambda x: (
+            x.get("risk_adjusted_score", x["daily_roi_pct"]),
+            x["daily_roi_pct"],
+            x["raw_daily_payout"],
+        ),
         reverse=True,
     )
 

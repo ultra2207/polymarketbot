@@ -80,7 +80,13 @@ from .state import (
 from .state import (
     logger as logger,
 )
-from .venue import fetch_tick_size, get_real_l2_score
+from .venue import (
+    compute_dust_mid_shift_cents,
+    compute_pair_competing_bounds,
+    compute_pair_competing_score,
+    fetch_tick_size,
+    get_real_l2_score,
+)
 
 __all__ = [
     "CLOB_REST_URL",
@@ -90,6 +96,9 @@ __all__ = [
     "OpportunityScanner",
     "ScannerTelemetry",
     "calculate_expected_yield",
+    "compute_dust_mid_shift_cents",
+    "compute_pair_competing_bounds",
+    "compute_pair_competing_score",
     "fetch_tick_size",
     "find_optimal_lp_markets",
     "get_real_l2_score",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.venue.clob import ClobAPIError
@@ -28,20 +29,12 @@ class PreflightReport:
     order_version: int = 0
 
     def summary(self) -> str:
+        total = self.free_cash + self.locked_cash
         lines = [
             f"Preflight Check: {'READY FOR LIVE' if self.ready_for_live else 'DRY-RUN / ACTION REQUIRED'}",
-            f"  - Wallet: {self.wallet_address}",
-            f"  - CLOB API Credentials: {'CONFIGURED' if self.api_key_configured else 'UNCONFIGURED (Dry-Run)'}",
-            f"  - Polygon RPC: {'CONNECTED' if self.rpc_connected else 'FAILED / DISCONNECTED'}",
-            f"  - Free Cash: ${self.free_cash:.2f}",
-            f"  - Locked (resting BUY notional): ${self.locked_cash:.2f}",
-            f"  - USDC Balance: ${self.usdc_balance:.2f}",
-            "  - POL Gas Balance: "
-            + (f"{self.pol_balance:.4f} POL" if self.pol_balance is not None else "unmeasured"),
-            f"  - CLOB Order Version: {self.order_version}",
-            f"  - CTF Allowances: {'APPROVED' if self.allowances_approved else 'UNAPPROVED / PENDING'}",
+            f"  - Free Cash: ${self.free_cash:.2f} | Locked: ${self.locked_cash:.2f} | Total: ${total:.2f} (USDC Balance: ${self.usdc_balance:.2f})",
         ]
-        if self.recommendations:
+        if not self.ready_for_live and self.recommendations:
             lines.append("  Recommendations:")
             for rec in self.recommendations:
                 lines.append(f"    * {rec}")
@@ -72,6 +65,8 @@ class PreflightMixin:
 
         addr = str(getattr(self.clob_client, "maker_address", "") or "")
         uses_relayer = bool(getattr(self.ctf_client, "uses_relayer", False))
+        relayer_configured = getattr(self.ctf_client, "relayer", None) is not None
+        gasless_relayer = uses_relayer or (self.dry_run and relayer_configured)
 
         rpc_ok = False
         rpc_reason = "Polygon RPC connection failed. Check POLYGON_RPC_URL or network connection."
@@ -125,7 +120,7 @@ class PreflightMixin:
         if allowance_error is not None:
             ready = False
             recs.append(f"CLOB allowance query failed: {allowance_error}")
-        if not rpc_ok and not uses_relayer:
+        if not rpc_ok and not gasless_relayer:
             ready = False
             recs.append(rpc_reason)
         elif not rpc_ok:
@@ -139,7 +134,7 @@ class PreflightMixin:
                 f"CLOB free collateral is $0.00. Fund the maker wallet ({addr}) on Polymarket to begin quoting."
             )
         pol_error_ok = True
-        if addr and not uses_relayer:
+        if addr and not gasless_relayer:
             try:
                 pol = self.ctf_client.get_pol_balance(addr)
             except Exception as e:  # noqa: BLE001 - a preflight report must never raise
@@ -156,11 +151,11 @@ class PreflightMixin:
                 else:
                     self.pol_balance = float(pol)
         current_pol = self.pol_balance
-        if not uses_relayer and current_pol is not None and current_pol < 0.05:
+        if not gasless_relayer and current_pol is not None and current_pol < 0.05:
             recs.append(
                 f"POL Gas balance is low ({current_pol:.4f} POL). Deposit at least 1-2 POL for CTF merges."
             )
-        if uses_relayer:
+        if gasless_relayer:
             recs.append(
                 "Polymarket Relayer sponsors settlement gas; no POL balance is required."
             )
@@ -174,7 +169,12 @@ class PreflightMixin:
             recs.append(
                 f"CLOB order version {order_version or 'unknown'} is not supported; expected 1 or 2."
             )
-        if not bool(getattr(self.ctf_client, "is_settlement_enabled", False)):
+        if self.dry_run and relayer_configured:
+            recs.append(
+                "Dry-run preview mode: Polymarket Relayer is configured for --live CTF merges; "
+                "on-chain settlement is simulated only."
+            )
+        elif not bool(getattr(self.ctf_client, "is_settlement_enabled", False)):
             recs.append(
                 "Settlement is disabled (dry-run, missing signer, or no relayer for a "
                 "smart wallet): complete-set merges will be refused; quoting is unaffected."
@@ -195,7 +195,12 @@ class PreflightMixin:
             order_version=order_version,
         )
 
-    def sync_live_balances(self) -> dict[str, float]:
+    def sync_live_balances(
+        self,
+        *,
+        balance_data: dict[str, Any] | None = None,
+        skip_rewards: bool = False,
+    ) -> dict[str, float]:
         """Synchronize CLOB free collateral, locked notional, POL, and token shares.
 
         ``cash`` is the CLOB available collateral only. ``budget_pct`` and
@@ -209,19 +214,25 @@ class PreflightMixin:
         }
         if not self.dry_run:
             try:
-                bal_data = self.clob_client.get_balance()
+                bal_data = (
+                    balance_data
+                    if balance_data is not None
+                    else self.clob_client.get_balance()
+                )
                 self.cash = float(bal_data["available"])
             except ClobAPIError as e:
                 logger.error(
                     f"Failed to read CLOB collateral balance ({e}); cash unchanged at ${self.cash:.2f}"
                 )
-                self.sync_rewards()
+                if not skip_rewards:
+                    self.sync_rewards()
                 return balances
             except (KeyError, TypeError, ValueError) as e:
                 logger.error(
                     f"CLOB balance response was not a usable collateral figure ({e}); cash unchanged"
                 )
-                self.sync_rewards()
+                if not skip_rewards:
+                    self.sync_rewards()
                 return balances
 
         self.locked_cash = self._compute_locked_cash()
@@ -251,7 +262,8 @@ class PreflightMixin:
         balances["cash"] = self.cash
         balances["locked"] = self.locked_cash
         balances["pol"] = self.pol_balance
-        self.sync_rewards()
+        if not skip_rewards:
+            self.sync_rewards()
         return balances
 
     def sync_balances(self) -> None:

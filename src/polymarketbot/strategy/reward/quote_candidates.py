@@ -186,6 +186,9 @@ def reward_candidates(
         detail = market_competing_detail(market, books)
         if detail is None:
             continue
+        denominator = detail.effective_denominator
+        if denominator <= 0.0:
+            continue
         estimate: CompetingEstimate | None = None
         if competitor is not None:
             if now is None:
@@ -194,8 +197,8 @@ def reward_candidates(
                     "competitor window is supplied: a timestamp invented here "
                     "would place the reading in the wrong epoch"
                 )
-            estimate = competitor.observe(market.condition_id, detail.total, float(now))
-        score = detail.total if estimate is None else estimate.mean
+            estimate = competitor.observe(market.condition_id, denominator, float(now))
+        score = denominator if estimate is None else estimate.mean
         samples = 1 if estimate is None else estimate.samples
         low_confidence = True if estimate is None else estimate.low_confidence
         min_size = max(market.reward_min_size, market.min_order)
@@ -254,7 +257,7 @@ def reward_candidates(
                 # Provenance of the denominator: how many venue-cadence
                 # readings the mean came from, their variance, and whether a
                 # single snapshot is all the evidence there is.
-                "competing_snapshot": detail.total,
+                "competing_snapshot": denominator,
                 "competing_samples": samples,
                 "competing_variance": None if estimate is None else estimate.variance,
                 "competing_low_confidence": low_confidence,

@@ -89,7 +89,7 @@ from polymarketbot.live.supervisor.markets import (
     _compute_competing_score,
     _format_open_order_ids,
 )
-from polymarketbot.logs import get_logger
+from polymarketbot.logs import get_logger, set_console_important_only
 from polymarketbot.strategy.onchain.ctf import PolygonCtfClient
 from polymarketbot.strategy.reward.scanner import (
     find_optimal_lp_markets,
@@ -174,6 +174,7 @@ def resolve_market_details(
     max_spread: float | None = None,
     daily_reward: float | None = None,
     gamma: Any | None = None,
+    find_markets: Any | None = None,
 ) -> dict[str, Any]:
     """Resolve the market, real token ids and execution metadata.
 
@@ -191,7 +192,7 @@ def resolve_market_details(
         min_size,
         max_spread,
         daily_reward,
-        find_markets=find_optimal_lp_markets,
+        find_markets=find_markets or find_optimal_lp_markets,
         # The fee curve, the venue order minimum and the reward campaign config
         # are Gamma-only; the live path refuses rather than price them at zero.
         gamma=gamma if gamma is not None else GammaClient(),
@@ -201,6 +202,9 @@ def resolve_market_details(
 # ---------------------------------------------------------------------------
 # Orchestration
 # ---------------------------------------------------------------------------
+_FACADE_RESOLVE_MARKET = resolve_market_details
+
+
 def _phase_deps() -> Deps:
     """Bind the collaborators this module may be overridden on, at run entry.
 
@@ -219,12 +223,16 @@ def _phase_deps() -> Deps:
         optimize_spread_offset=optimize_spread_offset,
         cancel_attempts=CANCEL_RETRY_ATTEMPTS,
         cancel_backoff=CANCEL_RETRY_BACKOFF_SECONDS,
+        find_optimal_lp_markets=find_optimal_lp_markets,
+        allow_multi_market=resolve_market_details is _FACADE_RESOLVE_MARKET,
     )
 
 
 async def run_live_runner_async(args: argparse.Namespace) -> int:
     """Async supervision loop for the real-money engine."""
     dry_run = not bool(args.live)
+    if not getattr(args, "verbose_ui", False):
+        set_console_important_only(True)
     if args.live and args.dry_run:
         log.warning("Both --live and --dry-run were supplied: forcing dry-run. No real orders.")
         dry_run = True
@@ -241,13 +249,15 @@ async def run_live_runner_async(args: argparse.Namespace) -> int:
     if abort is not None:
         return abort
     _feed_phases.create_feed(ctx)
-    abort = await _startup.resolve_market(ctx)
-    if abort is not None:
-        return abort
-    abort = _sizing.apply_quote_sizing(ctx)
-    if abort is not None:
-        return abort
-    _startup.build_engine(ctx)
+    multi_built = await _startup.resolve_and_build_portfolio(ctx)
+    if not multi_built:
+        abort = await _startup.resolve_market(ctx)
+        if abort is not None:
+            return abort
+        abort = _sizing.apply_quote_sizing(ctx)
+        if abort is not None:
+            return abort
+        _startup.build_engine(ctx)
     abort = await _startup.run_startup_check(ctx)
     if abort is not None:
         return abort

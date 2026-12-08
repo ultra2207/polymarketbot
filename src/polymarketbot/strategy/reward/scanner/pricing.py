@@ -320,9 +320,9 @@ def calculate_expected_yield(
     # Gross payout
     gross_payout = reward_share * daily_rate
 
-    # Strict $1.00 floor enforcement
+    # Daily payout contribution (the $1.00 minimum is evaluated on the day's total).
     passed_floor = gross_payout >= 1.00
-    daily_reward_payout = gross_payout if passed_floor else 0.0
+    daily_reward_payout = gross_payout
 
     # 3. Expected Spread Capture E[Spread Capture]
     #

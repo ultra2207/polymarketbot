@@ -2,21 +2,28 @@
 
 from __future__ import annotations
 
+import time
 from collections import Counter
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
 from polymarketbot.logs import get_logger
 from polymarketbot.market import TokenConfig
-from polymarketbot.net import install_doh_fallback
+from polymarketbot.net import install_doh_fallback, invalidate_host
 from polymarketbot.strategy.reward.regime import MarketRegime, measure_regimes_cached
 
 from . import state
 from .candidates import MarketOpportunity, infer_market_category
 from .payload import _coerce_float, _extract_daily_pool, _extract_market_metadata
 from .pricing import calculate_expected_yield
-from .venue import fetch_book_spread_cents, fetch_tick_size, get_real_l2_score
+from .venue import (
+    compute_pair_competing_score,
+    fetch_book_spread_cents,
+    fetch_tick_size,
+    get_real_l2_score,
+)
 
 logger = get_logger("rewards_scanner")
 
@@ -30,6 +37,7 @@ class OpportunityScanner:
         session: requests.Session | None = None,
     ) -> None:
         self.rest_url = rest_url
+        self._owns_session = session is None
         self.session = session or requests.Session()
         self.session.headers.update({"User-Agent": "polymarketbot/rewards-scanner"})
         install_doh_fallback()
@@ -43,8 +51,28 @@ class OpportunityScanner:
             "page_size": max(limit, 20),
         }
         logger.info(f"Scanning CLOB REST for reward pools: {url} (limit={limit})")
-        resp = self.session.get(url, params=params, timeout=15.0)
-        resp.raise_for_status()
+        resp = None
+        for attempt in range(3):
+            try:
+                resp = self.session.get(url, params=params, timeout=15.0)
+                resp.raise_for_status()
+                break
+            except requests.RequestException:
+                if self._owns_session:
+                    try:
+                        self.session.close()
+                    except Exception:  # noqa: BLE001, S110 - best-effort reset
+                        pass
+                    self.session = requests.Session()
+                    self.session.headers.update({"User-Agent": "polymarketbot/rewards-scanner"})
+                if attempt >= 2:
+                    raise
+                if attempt >= 1:
+                    host = urlsplit(self.rest_url).hostname
+                    if host:
+                        invalidate_host(host)
+                time.sleep(0.2 * (attempt + 1))
+        assert resp is not None
         data = resp.json().get("data", [])
         logger.info(f"Retrieved {len(data)} raw reward market candidates.")
         return data
@@ -178,27 +206,43 @@ class OpportunityScanner:
 
         measured_competing = competing_score
         if measured_competing is None:
-            score_total = 0.0
-            for token_id in (yes_token, no_token):
-                if token_id is None:
-                    logger.warning(
-                        f"reward market {cid!r} does not publish both tokens; "
-                        "competing depth unmeasurable"
-                    )
-                    return None
-                score, _shares, _mid = get_real_l2_score(
-                    session=self.session,
-                    token_id=token_id,
-                    max_spread_cents=max_spread,
+            if yes_token is None or no_token is None:
+                logger.warning(
+                    f"reward market {cid!r} does not publish both tokens; "
+                    "competing depth unmeasurable"
                 )
-                if score is None:
-                    logger.warning(
-                        f"competing depth unmeasurable for {cid!r} "
-                        f"(token {token_id[:14]}); not scoreable"
-                    )
-                    return None
-                score_total += score
-            measured_competing = score_total
+                return None
+            score_yes, qual_yes, mid_y = get_real_l2_score(
+                session=self.session,
+                token_id=yes_token,
+                max_spread_cents=max_spread,
+            )
+            if score_yes is None:
+                logger.warning(
+                    f"competing depth unmeasurable for {cid!r} "
+                    f"(token {yes_token[:14]}); not scoreable"
+                )
+                return None
+            score_no, qual_no, _mid_n = get_real_l2_score(
+                session=self.session,
+                token_id=no_token,
+                max_spread_cents=max_spread,
+            )
+            if score_no is None:
+                logger.warning(
+                    f"competing depth unmeasurable for {cid!r} "
+                    f"(token {no_token[:14]}); not scoreable"
+                )
+                return None
+            measured_competing, _ = compute_pair_competing_score(
+                yes_token=yes_token,
+                no_token=no_token,
+                score_yes=float(score_yes),
+                qual_yes=float(qual_yes or 0.0),
+                score_no=float(score_no),
+                qual_no=float(qual_no or 0.0),
+                mid_yes=mid_y if mid_y is not None else mid,
+            )
         if measured_competing <= 0.0:
             logger.debug(
                 f"measured competing score for {cid!r} is {measured_competing}; "
@@ -337,7 +381,7 @@ class OpportunityScanner:
         )
 
         # Rank descending by net yield per dollar (and net yield)
-        scored.sort(key=lambda o: (o.passed_payout_floor, o.net_yield_per_dollar, o.net_expected_yield), reverse=True)
+        scored.sort(key=lambda o: (o.net_yield_per_dollar, o.net_expected_yield), reverse=True)
         logger.info(
             f"Ranked {len(scored)} active reward markets. Top market: "
             f"'{scored[0].question[:40]}' with net yield ${scored[0].net_expected_yield:.2f}/day "

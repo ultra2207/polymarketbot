@@ -30,14 +30,16 @@ class AccountingMixin:
 
     def _reserve_cash_for_buy(self, size: float, price: float) -> None:
         """Reserve collateral for a resting maker BUY when the endpoint reports free cash."""
+        notional = float(size) * float(price)
+        coord = getattr(self, "_portfolio_coordinator", None)
+        if coord is not None:
+            coord.on_buy_reserved(self, notional)
         if self.dry_run or self._locked_already_in_balance is True:
             return
-        self.cash -= float(size) * float(price)
+        self.cash -= notional
 
     def _release_reserved_cash(self, qdata: dict[str, Any]) -> None:
         """Return reserved collateral for a resting maker BUY that is confirmed cancelled."""
-        if self.dry_run or self._locked_already_in_balance is True:
-            return
         if str(qdata.get("side", "")).upper() != "BUY":
             return
         size = float(qdata.get("size", 0.0) or 0.0)
@@ -45,11 +47,20 @@ class AccountingMixin:
         price = float(qdata.get("price", 0.0) or 0.0)
         remaining = max(0.0, size - matched)
         if remaining > 0.0 and 0.0 < price < 1.0:
-            self.cash += remaining * price
+            notional = remaining * price
+            coord = getattr(self, "_portfolio_coordinator", None)
+            if coord is not None:
+                coord.on_buy_released(self, notional)
+            if self.dry_run or self._locked_already_in_balance is True:
+                return
+            self.cash += notional
 
     def get_cash(self) -> float:
         """Free collateral: reserved BUY notional removed when the endpoint includes it."""
         self.locked_cash = self._compute_locked_cash()
+        coord = getattr(self, "_portfolio_coordinator", None)
+        if coord is not None:
+            return coord.available_cash_for_engine(self)
         if self._locked_already_in_balance:
             return max(0.0, self.cash - self.locked_cash)
         return self.cash

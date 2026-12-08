@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
 from polymarketbot.logs import get_logger
+from polymarketbot.net import invalidate_host
 from polymarketbot.strategy.venue.clob.common import (
     END_CURSOR,
     USER_AGENT,
@@ -34,6 +37,21 @@ class HttpMixin:
             with self._sessions_lock:
                 self._sessions.append(session)
         return session
+
+    def _reset_thread_session(self) -> None:
+        """Close and drop the calling thread's cached session (evicting dead sockets)."""
+        old = getattr(self._session_local, "session", None)
+        if old is not None:
+            self._session_local.session = None
+            with self._sessions_lock:
+                if old in self._sessions:
+                    self._sessions.remove(old)
+            close_fn = getattr(old, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:  # noqa: BLE001, S110 - best-effort socket teardown
+                    pass
 
     @property
     def session(self) -> requests.Session:
@@ -83,23 +101,34 @@ class HttpMixin:
         if body is not None:
             kwargs["data"] = body
 
-        session = self._get_session()
         url = f"{self.base_url}{path}"
-        try:
-            if method == "GET":
-                resp = session.get(url, **kwargs)
-            elif method == "POST":
-                resp = session.post(url, **kwargs)
-            elif method == "DELETE":
-                resp = session.delete(url, **kwargs)
-            else:
-                resp = session.request(method, url, **kwargs)
-        except requests.RequestException as e:
-            raise ClobAPIError(
-                f"{method} {path} transport error: {e}",
-                status_code=0,
-                path=path,
-            ) from e
+        max_attempts = 3 if method == "GET" else 1
+        resp = None
+        for attempt in range(max_attempts):
+            session = self._get_session()
+            try:
+                if method == "GET":
+                    resp = session.get(url, **kwargs)
+                elif method == "POST":
+                    resp = session.post(url, **kwargs)
+                elif method == "DELETE":
+                    resp = session.delete(url, **kwargs)
+                else:
+                    resp = session.request(method, url, **kwargs)
+                break
+            except requests.RequestException as e:
+                self._reset_thread_session()
+                if attempt + 1 >= max_attempts:
+                    raise ClobAPIError(
+                        f"{method} {path} transport error: {e}",
+                        status_code=0,
+                        path=path,
+                    ) from e
+                if attempt >= 1:
+                    host = urlsplit(self.base_url).hostname
+                    if host:
+                        invalidate_host(host)
+                time.sleep(0.15 * (attempt + 1))
 
         text = getattr(resp, "text", "") or ""
         if not 200 <= resp.status_code < 300:

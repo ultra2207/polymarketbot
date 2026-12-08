@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterable
 from typing import Any
 
 import requests
@@ -15,6 +16,7 @@ from polymarketbot.risk.fast_signer import (
     DEFAULT_CTF_EXCHANGE,
     DEFAULT_CTF_EXCHANGE_V2,
     V2_NEG_RISK_CTF_EXCHANGE,
+    V3_CTF_EXCHANGE,
     FastEIP712Signer,
     FastEIP712SignerV2,
     private_key_to_address,
@@ -122,6 +124,7 @@ class LiveClobClient(
         )
         self._signers: dict[str, FastOrderSigner | FastEIP712SignerV2] = {}
         self._signer_lock = threading.Lock()
+        self._v3_tokens: set[str] = set()
         self._sign_lock = threading.Lock()
 
         # V1 signer kept as `self.signer` for backwards compatibility; V2 signers
@@ -195,11 +198,14 @@ class LiveClobClient(
             signer = self._signers.get(cache_key)
             if signer is None:
                 signer_cls = FastEIP712SignerV2 if version == 2 else FastOrderSigner
-                signer = signer_cls(
-                    private_key=self._signing_key or None,
-                    verifying_contract=verifying_contract,
-                    chain_id=self.chain_id,
-                )
+                kwargs: dict[str, Any] = {
+                    "private_key": self._signing_key or None,
+                    "verifying_contract": verifying_contract,
+                    "chain_id": self.chain_id,
+                }
+                if version == 2 and str(verifying_contract).lower() == V3_CTF_EXCHANGE.lower():
+                    kwargs["domain_version"] = "3"
+                signer = signer_cls(**kwargs)
                 self._signers[cache_key] = signer
             return signer
 
@@ -275,8 +281,23 @@ class LiveClobClient(
                 return self._order_version
         return self.order_version
 
-    def _exchange_contract(self, order_version: int, neg_risk: bool) -> str:
+    def mark_v3_tokens(self, token_ids: Iterable[str]) -> None:
+        """Register tokens that trade on ExchangeV3 (PositionManager / Poly v2)."""
+        for tid in token_ids:
+            cleaned = str(tid or "").strip()
+            if cleaned.isdigit():
+                self._v3_tokens.add(cleaned)
+
+    def _exchange_contract(
+        self, order_version: int, neg_risk: bool, token_id: str | None = None
+    ) -> str:
         """EIP-712 verifying contract for an order version / market type."""
         if int(order_version) == 2:
-            return V2_NEG_RISK_CTF_EXCHANGE if neg_risk else DEFAULT_CTF_EXCHANGE_V2
+            # Protocol V2 (PositionManager) routes both BinaryModule and
+            # NegRiskModule outcomes through unified ExchangeV3 (domain v3).
+            if token_id and token_id in self._v3_tokens:
+                return V3_CTF_EXCHANGE
+            if neg_risk:
+                return V2_NEG_RISK_CTF_EXCHANGE
+            return DEFAULT_CTF_EXCHANGE_V2
         return NEG_RISK_CTF_EXCHANGE if neg_risk else self.verifying_contract

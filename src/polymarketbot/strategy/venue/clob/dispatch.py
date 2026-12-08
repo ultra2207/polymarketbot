@@ -91,6 +91,7 @@ class DispatchMixin:
         metadata: str,
         builder_code: str,
         post_only: bool,
+        suppress_sig_mismatch_error: bool = False,
     ) -> OrderPlacementResult:
         """Send the signed order: dry-run mock, HFT pool, or REST with one retry."""
         token_str = prepared.token_id
@@ -205,6 +206,15 @@ class DispatchMixin:
                     logger.warning(
                         f"CLOB order not accepted ({status}): {e}"
                         + (f"; venue asked for {delay:.1f}s" if delay is not None else "")
+                    )
+                elif (
+                    suppress_sig_mismatch_error
+                    and order_version == 2
+                    and "signature does not match order hash" in str(e).lower()
+                ):
+                    logger.debug(
+                        f"Exchange domain signature mismatch for {token_str[:12]}...; "
+                        f"retrying alternate exchange contract: {e}"
                     )
                 else:
                     logger.error(f"CLOB order placement failed: {e}")

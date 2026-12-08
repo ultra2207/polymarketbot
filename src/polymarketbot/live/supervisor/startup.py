@@ -8,8 +8,9 @@ ordering are the original supervision coroutine's.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from polymarketbot.fees import FeeSchedule, FeeScheduleUnreadable, schedule_for_market
 from polymarketbot.live.runner_market import _coerce_float, _settlement_available
@@ -44,16 +45,17 @@ async def prepare_venue(ctx: RunContext) -> int | None:
     )
     ctx.settlement_available = _settlement_available(ctx.ctf_client)
     uses_relayer = bool(getattr(ctx.ctf_client, "uses_relayer", False))
-    log.info(
-        "[SETTLEMENT] On-chain CTF merge/redeem path: "
-        + (
-            "ENABLED (Polymarket Relayer, gasless pUSD)."
-            if ctx.settlement_available and uses_relayer
-            else "ENABLED (EOA signer)."
-            if ctx.settlement_available
-            else "REFUSED (no relayer, no signing key, or dry-run)."
-        )
-    )
+    relayer_configured = getattr(ctx.ctf_client, "relayer", None) is not None
+    if ctx.settlement_available and uses_relayer:
+        log.trace("[SETTLEMENT] On-chain CTF merge/redeem path: ENABLED (Polymarket Relayer, gasless pUSD).")
+    elif ctx.settlement_available:
+        log.trace("[SETTLEMENT] On-chain CTF merge/redeem path: ENABLED (EOA signer).")
+    elif ctx.dry_run and relayer_configured:
+        log.info("[SETTLEMENT] On-chain CTF merge/redeem path: SIMULATED (dry-run; Polymarket Relayer ready for --live).")
+    elif ctx.dry_run:
+        log.info("[SETTLEMENT] On-chain CTF merge/redeem path: SIMULATED (dry-run; no live settlement path configured).")
+    else:
+        log.error("[SETTLEMENT] On-chain CTF merge/redeem path: REFUSED (no relayer or no signing key).")
     if not ctx.dry_run and not ctx.settlement_available and not ctx.args.allow_no_settlement:
         log.critical(
             "Refusing live trading: no settlement path is available for this account "
@@ -130,8 +132,97 @@ async def resolve_wallet(ctx: RunContext) -> int | None:
     return None
 
 
+async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
+    """Plan and construct multiple slots via KKT water-filling when enabled.
+
+    Returns ``True`` when ``>= 2`` slots were built, leaving single-market
+    resolution/construction to the standard path whenever only 1 market fits or
+    multi-market mode is disabled.
+    """
+    use_multi = bool(
+        getattr(ctx.args, "multi_market", True)
+        and getattr(ctx.deps, "allow_multi_market", False)
+        and not ctx.args.condition_id
+        and not ctx.args.token_yes
+        and not ctx.args.token_no
+        and ctx.args.quote_size is None
+    )
+    if not use_multi:
+        return False
+
+    from polymarketbot.live.supervisor.portfolio import (
+        MarketSlot,
+        PortfolioCoordinator,
+        build_engine_for_market,
+        plan_live_portfolio,
+    )
+
+    planned = await asyncio.to_thread(
+        plan_live_portfolio,
+        ctx,
+        find_markets=getattr(ctx.deps, "find_optimal_lp_markets", None),
+    )
+    if len(planned) <= 1:
+        return False
+
+    total_allocated = sum(float(item["allocated_capital_usd"]) for item in planned)
+    coord = PortfolioCoordinator(
+        budget_cap_usd=float(ctx.trading_bankroll),
+        effective_portfolio_cap=max(
+            float(ctx.trading_bankroll),
+            min(float(ctx.total_wallet), round(total_allocated, 2)),
+        ),
+        total_wallet_usd=float(ctx.total_wallet),
+        venue_free_cash=float(ctx.total_wallet),
+        dry_run=ctx.dry_run,
+    )
+    slots: list[MarketSlot] = []
+    for item in planned:
+        eng = build_engine_for_market(
+            ctx,
+            market=item["market"],
+            allocated_capital_usd=float(item["allocated_capital_usd"]),
+            quote_sz=float(item["quote_sz"]),
+            spread_off=float(item["spread_off"]),
+            comp_score=item["comp_score"],
+        )
+        slot = MarketSlot(
+            market=item["market"],
+            engine=eng,
+            allocated_capital_usd=float(item["allocated_capital_usd"]),
+            quote_sz=float(item["quote_sz"]),
+            spread_off=float(item["spread_off"]),
+            spread_policy=item["spread_policy"],
+            comp_score=item["comp_score"],
+        )
+        coord.attach_slot(slot)
+        slots.append(slot)
+
+    ctx.portfolio = coord
+    ctx.slots = slots
+    ctx.market = slots[0].market
+    ctx.engine = slots[0].engine
+    ctx.quote_sz = slots[0].quote_sz
+    ctx.spread_off = slots[0].spread_off
+    ctx.spread_policy = slots[0].spread_policy
+    ctx.comp_score = slots[0].comp_score
+    ctx.daily_rew = sum(float(s.market["daily_reward"]) for s in slots)
+    ctx.max_spr = float(slots[0].market["max_spread"])
+    ctx.min_sz = float(slots[0].market["min_size"])
+    return True
+
+
 async def resolve_market(ctx: RunContext) -> int | None:
     """Resolve the market and its real token ids, refusing an unmergeable one."""
+    resolve_kwargs: dict[str, Any] = {}
+    cached_scan = getattr(ctx, "_prefetched_scan_candidates", None)
+    if cached_scan and ctx.args.condition_id is None:
+        try:
+            sig = inspect.signature(ctx.deps.resolve_market_details)
+            if "find_markets" in sig.parameters:
+                resolve_kwargs["find_markets"] = lambda **_kw: list(cached_scan)
+        except (TypeError, ValueError):
+            pass
     ctx.market = await asyncio.to_thread(
         ctx.deps.resolve_market_details,
         ctx.feed,
@@ -143,6 +234,7 @@ async def resolve_market(ctx: RunContext) -> int | None:
         ctx.args.min_size,
         ctx.args.max_spread,
         ctx.args.daily_reward,
+        **resolve_kwargs,
     )
 
     if (
@@ -219,33 +311,41 @@ def build_engine(ctx: RunContext) -> None:
 
 async def run_startup_check(ctx: RunContext) -> int | None:
     """Reconcile against venue truth and refuse to trade on an unready preflight."""
-    # A missing fitted calibration leaves the microstructure gate unwired; the
-    # hard breakers still run, but live quoting would skip the toxic-flow /
-    # queue / adverse-fill veto entirely. That is a fail-open state, so a live
-    # run refuses instead of trading with a guard the operator believes is on.
-    # BaseMarketMakingEngine always exposes the flag; engines that do not are
-    # test doubles, not a second live implementation.
-    if not ctx.dry_run and not bool(getattr(ctx.engine, "micro_gate_active", True)):
+    engines = [s.engine for s in ctx.slots] if getattr(ctx, "slots", None) else [ctx.engine]
+
+    async def _abort_all() -> None:
+        for eng in engines:
+            await _close_engine_quietly(eng)
+
+    if not ctx.dry_run and any(not bool(getattr(eng, "micro_gate_active", True)) for eng in engines):
         log.critical(
             "Microstructure risk gate is disabled (no fitted risk calibration); "
             "refusing to trade live. Fit data/derived/risk_calibration.json or "
             "run dry-run explicitly."
         )
-        await _close_engine_quietly(ctx.engine)
+        await _abort_all()
         return 1
 
     # -- Startup reconciliation (venue truth) -------------------------------
-    try:
-        await asyncio.to_thread(ctx.engine.reconcile_startup)
-    except Exception as exc:  # noqa: BLE001 - any reconciliation failure must refuse live
-        if ctx.dry_run:
-            log.warning(f"Startup reconciliation failed in dry-run ({exc}); continuing to inspect.")
-        else:
-            log.critical(f"Startup reconciliation failed; refusing to trade live: {exc}")
-            await _close_engine_quietly(ctx.engine)
-            return 1
+    for eng in engines:
+        try:
+            await asyncio.to_thread(eng.reconcile_startup)
+        except Exception as exc:  # noqa: BLE001 - any reconciliation failure must refuse live
+            if ctx.dry_run:
+                log.warning(f"Startup reconciliation failed in dry-run ({exc}); continuing to inspect.")
+            else:
+                log.critical(f"Startup reconciliation failed; refusing to trade live: {exc}")
+                await _abort_all()
+                return 1
+
+    if getattr(ctx, "portfolio", None) is not None and engines:
+        ctx.portfolio.venue_free_cash = float(getattr(engines[0], "cash", ctx.total_wallet) or 0.0)
+        for eng in engines:
+            eng.cash = ctx.portfolio.venue_free_cash
 
     preflight = await asyncio.to_thread(ctx.engine.preflight_check)
+    if getattr(preflight, "order_version", None) in (1, 2):
+        ctx.order_version = int(preflight.order_version)
     sys.stdout.write(f"\n{preflight.summary()}\n")
     sys.stdout.flush()
     if not ctx.dry_run and not preflight.ready_for_live:
@@ -253,12 +353,14 @@ async def run_startup_check(ctx: RunContext) -> int | None:
             "Preflight is NOT ready for live trading. Aborting without placing orders; "
             "the runner does not downgrade to dry-run."
         )
-        await _close_engine_quietly(ctx.engine)
+        await _abort_all()
         return 1
 
     # Rewards are paid per UTC day behind a $1 floor: settle any day that
     # already rolled over before the first quote, never mid-day.
-    rewards_settled = await asyncio.to_thread(ctx.engine.settle_completed_reward_days)
+    rewards_settled = 0.0
+    for eng in engines:
+        rewards_settled += float(await asyncio.to_thread(eng.settle_completed_reward_days) or 0.0)
     if rewards_settled > 0.0:
         log.info(f"Startup: settled rolled-over reward days for ${rewards_settled:.2f}")
     return None
@@ -291,7 +393,8 @@ async def start_recorder(ctx: RunContext) -> None:
                 },
             )
             await asyncio.to_thread(ctx.recorder.start)
-            ctx.engine.event_hook = ctx.recorder.record_event
+            for eng in ([s.engine for s in ctx.slots] if getattr(ctx, "slots", None) else [ctx.engine]):
+                eng.event_hook = ctx.recorder.record_event
             log.info(f"Live session recording -> {ctx.recorder.out_dir}")
         except Exception as exc:  # noqa: BLE001 - recording must never stop the run
             log.error(f"Live session recorder failed to start; continuing without it: {exc}")
@@ -300,6 +403,8 @@ async def start_recorder(ctx: RunContext) -> None:
 
 async def resolve_order_version(ctx: RunContext) -> None:
     """Find the CLOB order version without letting a dry-run touch the venue."""
+    if getattr(ctx, "order_version", None) in (1, 2):
+        return
     ctx.order_version = None
     try:
         if ctx.dry_run:
@@ -314,15 +419,22 @@ async def resolve_order_version(ctx: RunContext) -> None:
 
 def write_run_banner(ctx: RunContext) -> None:
     """Print the operator banner that states what this run may actually do."""
+    slots = getattr(ctx, "slots", None) or []
+    cid_label = (
+        f"{len(slots)} markets (KKT water-filling)"
+        if len(slots) > 1
+        else str(ctx.market["condition_id"])
+    )
     write_banner(
         dry_run=ctx.dry_run,
         order_version=ctx.order_version,
         signature_type=int(getattr(ctx.creds, "signature_type", 0) or 0),
         settlement_available=ctx.settlement_available,
-        neg_risk=bool(ctx.market["neg_risk"]),
+        neg_risk=any(bool(s.market["neg_risk"]) for s in slots) if slots else bool(ctx.market["neg_risk"]),
         total_wallet=ctx.total_wallet,
         trading_bankroll=ctx.trading_bankroll,
         budget_pct=ctx.budget_pct,
         max_budget=ctx.max_budget,
-        condition_id=ctx.market["condition_id"],
+        condition_id=cid_label,
+        relayer_configured=getattr(ctx.ctf_client, "relayer", None) is not None,
     )

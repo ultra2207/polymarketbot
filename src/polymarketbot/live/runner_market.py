@@ -9,6 +9,7 @@ re-exports the names it uses.
 
 from __future__ import annotations
 
+import inspect
 import math
 import re
 import time
@@ -422,6 +423,13 @@ def rebind_engine_to_market(
     engine.days_to_resolution = float(details["days_to_resolution"])
     engine.competing_score_override = details.get("competing_score_override")
     engine.market_closed = False
+    breakdown = getattr(engine, "actual_market_rewards_by_condition", None)
+    engine.actual_market_reward_usd = (
+        float(breakdown.get(engine.condition_id, 0.0) or 0.0)
+        if isinstance(breakdown, dict)
+        else 0.0
+    )
+    engine._last_settled_reward_daily_usd = 0.0
     # The old market is verified flat, so its cost basis must not carry over.
     engine.avg_cost_yes = 0.0
     engine.avg_cost_no = 0.0
@@ -431,6 +439,11 @@ def rebind_engine_to_market(
     engine._book_ts = {"YES": 0.0, "NO": 0.0}
     engine._rolling_price_ticks.clear()
     engine._volatility_cooldown_until = 0.0
+    if hasattr(engine, "_market_reprice_timestamps"):
+        engine._market_reprice_timestamps.clear()
+    if hasattr(engine, "_market_suppress_timestamps"):
+        engine._market_suppress_timestamps.clear()
+    engine._market_entry_ts = time.time()
     engine._trigger_instant_scan = False
     engine._deskew_order = None
     engine._last_deskew_attempt_ts = 0.0
@@ -520,9 +533,19 @@ def resolve_market_details(
     # ``clob.dry_run`` is False only in a real-money run. The neg-risk skip is
     # live-only: a dry-run has no settlement path to refuse.
     live = not bool(getattr(clob, "dry_run", True))
+    creds = getattr(clob, "credentials", None)
+    relayer_negrisk_ok = bool(
+        getattr(creds, "signature_type", 0) != 0
+        and getattr(creds, "relayer_api_key", "")
+    )
+    skip_neg_risk = live and not relayer_negrisk_ok
     target_market: dict[str, Any] | None = None
     competing_score_override: float | None = None
     daily_reward_override: float | None = None
+    selected_range_1h: float | None = None
+    selected_range_24h: float | None = None
+    selected_spread_policy: dict[str, Any] | None = None
+    selected_expected_payout: float | None = None
 
     if requested_cid:
         requested_lower = requested_cid.strip().lower()
@@ -541,7 +564,25 @@ def resolve_market_details(
             f"${bankroll:.2f} sizing cap..."
         )
         try:
-            optimal_markets = scan_markets(bankroll_usd=bankroll, limit_output=5)
+            scan_kwargs: dict[str, Any] = {"bankroll_usd": bankroll, "limit_output": 15}
+            sig = inspect.signature(scan_markets)
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            calm_opts: dict[str, Any] = {
+                "max_candidates": 3000,
+                "min_days_to_expiry": 14.0,
+                "exclude_catalysts": True,
+                "max_touch_spread_ratio": 2.0,
+                "max_range_1h_cents": None,
+                "max_dust_mid_shift_ratio": 1.0,
+                "use_live_microstructure": True,
+                "require_positive_net": True,
+            }
+            for k, v in calm_opts.items():
+                if accepts_var_kw or k in sig.parameters:
+                    scan_kwargs[k] = v
+            optimal_markets = scan_markets(**scan_kwargs)
         except Exception as exc:  # noqa: BLE001 - caller-supplied scan; fall back to rate sort
             log.warning(f"Optimal market scan failed ({exc}); falling back to the rewards rate sort.")
             optimal_markets = []
@@ -554,7 +595,7 @@ def resolve_market_details(
                     candidate
                     for candidate in optimal_markets
                     if not (
-                        live
+                        skip_neg_risk
                         and _payload_is_neg_risk(candidate.get("raw_market"))
                     )
                 ),
@@ -562,20 +603,29 @@ def resolve_market_details(
             )
             if best is not None:
                 target_market = best.get("raw_market")
-                competing_score_override = _coerce_float(best.get("competing_score"))
+                competing_score_override = _coerce_float(
+                    best.get("conservative_competing_score") or best.get("competing_score")
+                )
                 daily_reward_override = _coerce_float(best.get("daily_pool"))
+                selected_range_1h = _coerce_float(best.get("range_1h_cents"))
+                selected_range_24h = _coerce_float(best.get("range_24h_cents"))
+                live_pol = best.get("live_spread_policy")
+                if isinstance(live_pol, dict):
+                    selected_spread_policy = dict(live_pol)
+                selected_expected_payout = _coerce_float(
+                    best.get("conservative_net_daily") or best.get("real_daily_payout")
+                )
                 log.info(
-                    f"[OPTIMAL SWEET SPOT DETECTED] Auto-selected: '{best.get('question', 'n/a')}' "
+                    f"Auto-selected: '{best.get('question', 'n/a')}' "
                     f"(Pool: ${daily_reward_override or 0.0:,.2f}/day, "
-                    f"Competing depth: {best.get('qualifying_shares', 0.0):,.0f} sh, "
-                    f"Expected payout: ${best.get('real_daily_payout', 0.0):.2f}/day)"
+                    f"Competing depth: {best.get('qualifying_shares', 0.0):,.0f} sh)"
                 )
         if target_market is None and markets:
             skipped_neg_risk = 0
             for market in sorted(markets, key=_reward_rate, reverse=True):
                 if market.get("closed") is True or market.get("archived") is True:
                     continue
-                if live and _payload_is_neg_risk(market):
+                if skip_neg_risk and _payload_is_neg_risk(market):
                     skipped_neg_risk += 1
                     continue
                 tokens = market.get("tokens") or []
@@ -820,6 +870,18 @@ def resolve_market_details(
         market_spread_cents = tick_size * 100.0
         log.debug(f"No market spread in the payload for {cid}; using one tick as the estimate.")
 
+    market_version = _first_string(
+        detail_raw.get("version") if isinstance(detail_raw, dict) else None,
+        detail.get("version") if isinstance(detail, dict) else None,
+        raw_market.get("version"),
+    )
+    if (
+        market_version is not None
+        and market_version.strip().lower() == "v2"
+        and callable(getattr(clob, "mark_v3_tokens", None))
+    ):
+        clob.mark_v3_tokens((token_yes, token_no))
+
     return {
         "condition_id": cid,
         "question": question,
@@ -842,5 +904,9 @@ def resolve_market_details(
         "days_to_resolution": days_to_resolution,
         "category": _market_category(question),
         "competing_score_override": competing_score_override,
+        "range_1h_cents": selected_range_1h,
+        "range_24h_cents": selected_range_24h,
+        "live_spread_policy": selected_spread_policy,
+        "expected_payout_usd": selected_expected_payout,
         "raw_market": validated_payload,
     }

@@ -10,19 +10,30 @@ from polymarketbot.logs import get_logger
 from polymarketbot.strategy.venue.clob import ClobAPIError
 
 logger = get_logger("real_money_engine")
+REWARD_SYNC_INTERVAL_S = 60.0
 
 
 class RewardMixin:
     """Venue reward telemetry and modelled reward credit."""
 
-    def sync_rewards(self, force: bool = False) -> None:
+    def sync_rewards(
+        self,
+        force: bool = False,
+        *,
+        total_data: dict[str, Any] | None = None,
+        daily_data: dict[str, Any] | None = None,
+    ) -> None:
         """Synchronize ground-truth reward telemetry (throttled to once per 60 s)."""
         now = time.time()
-        if not force and (now - self._last_reward_sync) < 60.0:
+        if not force and (now - self._last_reward_sync) < REWARD_SYNC_INTERVAL_S:
             return
         self._last_reward_sync = now
         try:
-            rew_data = self.clob_client.get_total_rewards()
+            rew_data = (
+                total_data
+                if total_data is not None
+                else self.clob_client.get_total_rewards()
+            )
             if rew_data:
                 self.actual_rewards_usd = float(rew_data.get("reward_income_usd", 0.0) or 0.0)
                 venue_rebates = float(rew_data.get("maker_rebates_usd", 0.0) or 0.0)
@@ -41,7 +52,11 @@ class RewardMixin:
                 self.actual_rebates_usd = venue_rebates
                 self.reward_source = str(rew_data.get("source", self.reward_source))
 
-            daily_data = self.clob_client.get_daily_rewards()
+            daily_data = (
+                daily_data
+                if daily_data is not None
+                else self.clob_client.get_daily_rewards()
+            )
             if daily_data:
                 source = str(daily_data.get("source", "") or "")
                 if source and source != "unavailable":
@@ -49,10 +64,44 @@ class RewardMixin:
                 self.actual_daily_rewards_usd = float(
                     daily_data.get("daily_combined_usd", 0.0) or 0.0
                 )
+                breakdown_map: dict[str, float] = {}
+                for row in daily_data.get("market_breakdown") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    cid = row.get("condition_id") or row.get("asset_address")
+                    usd = row.get("earned_usd")
+                    if usd is None:
+                        usd = row.get("earnings_usd")
+                    if cid and usd is not None:
+                        try:
+                            breakdown_map[str(cid)] = breakdown_map.get(str(cid), 0.0) + float(usd)
+                        except (TypeError, ValueError):
+                            pass
+                if breakdown_map:
+                    self.actual_market_rewards_by_condition = breakdown_map
+                    self.actual_market_reward_usd = float(
+                        breakdown_map.get(self.condition_id, 0.0)
+                    )
                 # Only a real venue answer is persisted; an unavailable or
                 # simulated response writes nothing (never a fabricated zero).
                 if source not in ("", "unavailable", "simulated"):
                     self._record_reward_payouts(daily_data, source)
+                    sess_id = getattr(self, "_active_reward_session_id", None)
+                    if sess_id is not None and hasattr(self, "update_reward_market_session_accrued"):
+                        self.update_reward_market_session_accrued(
+                            sess_id,
+                            accrued_reward_usd=self.actual_market_reward_usd,
+                        )
+                    prev = getattr(self, "_last_logged_daily_rewards_usd", None)
+                    if self.actual_daily_rewards_usd > 0.0 and (
+                        prev is None or abs(self.actual_daily_rewards_usd - prev) >= 0.0001
+                    ):
+                        self._last_logged_daily_rewards_usd = self.actual_daily_rewards_usd
+                        logger.info(
+                            f"Accrued rewards: market=${self.actual_market_reward_usd:.4f} | "
+                            f"today=${self.actual_daily_rewards_usd:.4f} "
+                            f"({len(breakdown_map)} market(s))"
+                        )
 
             # Check scoring status for resting quotes
             for qid, qdata in list(self.active_quotes.items()):

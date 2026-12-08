@@ -160,7 +160,7 @@ class SignedOrderMixin:
             side_norm, size_f, price_f, tick_size
         )
         order_salt = generate_order_salt() if salt is None else int(salt)
-        contract = self._exchange_contract(version, neg_risk)
+        contract = self._exchange_contract(version, neg_risk, token_str)
         signer = self._signer_for(version, contract)
         # POLY_1271: the Deposit Wallet verifies the signature via EIP-1271, so the
         # order `signer` is the wallet itself, not the owning EOA.

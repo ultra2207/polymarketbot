@@ -89,7 +89,12 @@ class CtfBalanceMixin:
     def _position_balance_raw(self, token_id: str, address: str) -> int:
         """Raw 6-decimal CTF balanceOf(address,uint256). Raises on RPC failure."""
         try:
-            token_int = token_id if isinstance(token_id, int) else int(str(token_id), 16)
+            if isinstance(token_id, int):
+                token_int = token_id
+            else:
+                raw = str(token_id).strip()
+                base = 16 if (raw.lower().startswith("0x") or any(ch in "abcdefABCDEF" for ch in raw)) else 10
+                token_int = int(raw, base)
         except ValueError as exc:
             raise ValueError(f"Invalid CTF token id: {token_id!r}") from exc
         if token_int < 0 or token_int >= 2**256:

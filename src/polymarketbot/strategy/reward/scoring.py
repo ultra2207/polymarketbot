@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -224,6 +225,91 @@ def normalize_sample_score(
     if all_makers_q_min_sum <= 0.0 or maker_q_min <= 0.0:
         return 0.0
     return maker_q_min / all_makers_q_min_sum
+
+
+def book_side_qualifying_scores(
+    book: dict[str, Any] | None,
+    *,
+    max_spread_cents: float,
+    mid_price: float,
+) -> tuple[float, float]:
+    """Return ``(bid_score, ask_score)`` for one token's L2 book inside ``max_spread_cents``."""
+    if not isinstance(book, dict) or max_spread_cents <= 0.0:
+        return 0.0, 0.0
+    band = float(max_spread_cents)
+    mid_val = float(mid_price)
+    out: list[float] = []
+    for side in ("bids", "asks"):
+        levels = book.get(side)
+        if not isinstance(levels, (list, tuple)):
+            out.append(0.0)
+            continue
+        score = 0.0
+        for level in levels:
+            try:
+                price = float(level["price"])
+                size = float(level["size"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (0.0 < price < 1.0) or size <= 0.0:
+                continue
+            distance = abs(price - mid_val) * 100.0
+            if distance > band:
+                continue
+            score += size * ((band - distance) / band) ** 2
+        out.append(score)
+    return out[0], out[1]
+
+
+def deduplicated_pair_competing_sides(
+    yes_book: dict[str, Any] | None,
+    no_book: dict[str, Any] | None,
+    *,
+    max_spread_cents: float,
+    mid_yes: float,
+    mid_no: float,
+) -> tuple[float, float]:
+    """Deduplicate mirrored YES/NO CLOB books into ``(q_one, q_two)``.
+
+    Polymarket mirrors YES bids onto NO asks and NO bids onto YES asks, so taking
+    ``max(yes_bids, no_asks)`` and ``max(no_bids, yes_asks)`` removes the CLOB
+    mirror duplicate without shrinking unmirrored liquidity.
+    """
+    yes_bids, yes_asks = book_side_qualifying_scores(
+        yes_book, max_spread_cents=max_spread_cents, mid_price=mid_yes
+    )
+    no_bids, no_asks = book_side_qualifying_scores(
+        no_book, max_spread_cents=max_spread_cents, mid_price=mid_no
+    )
+    return max(yes_bids, no_asks), max(no_bids, yes_asks)
+
+
+def effective_pair_denominator(
+    q_one: float,
+    q_two: float,
+    midpoint_yes: float | None,
+    single_sided_c: float = SINGLE_SIDED_PENALTY,
+) -> float:
+    """Tight Q_min upper bound for a market pair from deduplicated side scores.
+
+    Computes ``min(q_one, q_two) + |q_one - q_two| / c`` when ``midpoint_yes``
+    lies inside ``[0.10, 0.90]``, and ``min(q_one, q_two)`` outside it (with
+    one-sided fallback if ``min(q_one, q_two) == 0``).
+    """
+    q1 = max(0.0, float(q_one))
+    q2 = max(0.0, float(q_two))
+    in_band = (
+        True
+        if midpoint_yes is None
+        else TWO_SIDED_MIDPOINT_LOW <= float(midpoint_yes) <= TWO_SIDED_MIDPOINT_HIGH
+    )
+    c_div = max(1.0, float(single_sided_c))
+    paired = min(q1, q2)
+    excess = abs(q1 - q2)
+    eff = paired + (excess / c_div if in_band else 0.0)
+    if eff <= 0.0 and (q1 + q2) > 0.0:
+        eff = (q1 + q2) / c_div if in_band else (q1 + q2)
+    return float(eff)
 
 
 def calculate_epoch_payout(

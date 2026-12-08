@@ -90,8 +90,12 @@ class PaperEngine:
         book_max_age_s: float | None = None,
         deskew: paper_deskew.DeskewState | None = None,
         risk_manager: RiskManager | None = None,
+        max_budget: float | None = None,
+        budget_pct: float | None = None,
     ) -> None:
         self.interval = max(1.0, float(interval))
+        self.max_budget = max_budget
+        self.budget_pct = budget_pct
         #: A book older than three decision cycles cannot price a decision that
         #: re-solves every cycle. The fetch window refreshes held/resting and
         #: rewarded tokens first, so this bound does not starve the tradable
@@ -162,6 +166,21 @@ class PaperEngine:
     # -- lifecycle -------------------------------------------------------
     def stop(self) -> None:
         self._stop.set()
+
+    def reward_budget_usd(self, free_cash: float) -> float:
+        """Return deployable reward capital respecting the configured sizing cap."""
+        cash = max(0.0, float(free_cash))
+        if self.max_budget is None and self.budget_pct is None:
+            return cash
+        from polymarketbot.strategy.sizing import resolve_sizing_cap
+
+        equity = max(cash, float(self.ledger.equity().get("RewardHarvester", cash)))
+        cap = resolve_sizing_cap(
+            equity,
+            max_budget=self.max_budget,
+            budget_pct=self.budget_pct,
+        )
+        return min(cash, cap.trading_bankroll)
 
     def run(self) -> None:
         started = time.time()

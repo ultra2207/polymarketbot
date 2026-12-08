@@ -63,7 +63,10 @@ from polymarketbot.strategy.reward.queue import (
     QueuePriorityValuationModel,
     SwitchingCostDecomposition,
 )
-from polymarketbot.strategy.reward.regime import measure_regimes_cached
+from polymarketbot.strategy.reward.regime import (
+    measure_live_trades_per_min_cached,
+    measure_regimes_cached,
+)
 from polymarketbot.strategy.reward.scoring import (
     PROTOCOL_EPOCH_SAMPLES,
     normalize_sample_score,
@@ -640,6 +643,9 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         self._volatility_cooldown_until: float = 0.0
         self._trigger_instant_scan: bool = False
         self._last_cooldown_log_time: float = 0.0
+        self._market_reprice_timestamps: deque[float] = deque(maxlen=128)
+        self._market_suppress_timestamps: deque[float] = deque(maxlen=128)
+        self._market_entry_ts: float = time.time()
 
         # Best bid/ask cache: token_side -> (bid, ask)
         self._best_bids: dict[str, float] = {}
@@ -770,26 +776,33 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
                 self._deskew_disabled_logged = True
             return None
 
-        try:
-            measurement = measure_regimes_cached(
-                {self.condition_id: float(self.rewards_max_spread)}
-            )
-        except Exception as exc:  # noqa: BLE001 - a failed tape read is missing data
-            if not self._deskew_disabled_logged:
-                logger.warning(
-                    f"de-skew disabled: tape regime measurement failed for "
-                    f"{self.condition_id[:12]}: {exc}"
+        trades_per_min: float | None = None
+        reason = "unmeasured"
+        live_tpm = measure_live_trades_per_min_cached(self.condition_id)
+        if live_tpm is not None:
+            if live_tpm > 0.0:
+                trades_per_min = float(live_tpm)
+            else:
+                reason = "measured zero prints per minute in Data API v2"
+        else:
+            try:
+                measurement = measure_regimes_cached(
+                    {self.condition_id: float(self.rewards_max_spread)}
                 )
-                self._deskew_disabled_logged = True
-            return None
-        regime = measurement.regimes.get(self.condition_id)
-        if regime is None or not regime.trades_per_min > 0.0:
+                regime = measurement.regimes.get(self.condition_id)
+                if regime is not None and regime.trades_per_min > 0.0:
+                    trades_per_min = float(regime.trades_per_min)
+                else:
+                    reason = (
+                        measurement.reason_for(self.condition_id)
+                        if regime is None
+                        else "measured zero prints per minute"
+                    )
+            except Exception as exc:  # noqa: BLE001 - missing tape regime leaves de-skew off
+                reason = f"tape regime measurement failed: {exc}"
+
+        if trades_per_min is None:
             if not self._deskew_disabled_logged:
-                reason = (
-                    measurement.reason_for(self.condition_id)
-                    if regime is None
-                    else "measured zero prints per minute"
-                )
                 logger.info(
                     f"de-skew disabled for {self.condition_id[:12]}: {reason}"
                 )
@@ -807,7 +820,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             time_to_resolution_days=days,
             spread_cents=spread_cents,
             gas_cost_usd=float(self.gas_fee_merge),
-            trades_per_min=float(regime.trades_per_min),
+            trades_per_min=trades_per_min,
             rewards_min_size=float(self.rewards_min_size),
             time_to_expiry_seconds=days * 86_400.0,
         )
@@ -991,14 +1004,23 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         self._trigger_instant_scan = True
 
     def _check_volatility_breaker(self, mid_yes: float, ts: float | None = None) -> bool:
-        """Track rolling price ticks. If mid jumps > 2.0c within 60s, cancel quotes and cool down for 300s."""
+        """Track rolling price ticks. If mid jumps > threshold within 60s, cancel quotes and cool down."""
         now = ts if ts is not None else time.time()
+        if hasattr(self, "_external_mid_excluding_own_quotes"):
+            ext_mid = self._external_mid_excluding_own_quotes("YES")
+            if ext_mid is None:
+                if now < self._volatility_cooldown_until:
+                    if self.active_quotes:
+                        self.cancel_all_quotes()
+                    return True
+                return False
+            mid_yes = ext_mid
 
         if now < self._volatility_cooldown_until:
             if self.active_quotes:
                 self.cancel_all_quotes()
-            # Throttle repetitive logging to once every 5.0 seconds
-            if now - self._last_cooldown_log_time >= 5.0:
+            # Throttle repetitive logging to once every 60.0 seconds
+            if now - self._last_cooldown_log_time >= 60.0:
                 self._last_cooldown_log_time = now
                 logger.warning(
                     f"[ASYMMETRIC TOXICITY DEFENSE] Volatility cooldown active for condition {self.condition_id} "
@@ -1024,7 +1046,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         else:
             dyn_thresh = compute_dynamic_volatility_breaker_threshold(mid_price=float(mid_yes), spread_cents=1.0)
 
-        if jump_cents > dyn_thresh:
+        if jump_cents > dyn_thresh + 1e-9:
             if self.cooldown_duration_seconds is not None:
                 cooldown_dur = self.cooldown_duration_seconds
             else:

@@ -125,7 +125,8 @@ def test_deposit_wallet_merge_uses_relayer_and_zero_gas():
     assert submitted["depositWalletParams"]["calls"][0]["target"] == CTF_COLLATERAL_ADAPTER
 
 
-def test_paper_is_gasless_only_with_deposit_wallet_and_relayer(monkeypatch):
+def test_paper_is_gasless_only_with_deposit_wallet_and_relayer(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("POLY_SIGNATURE_TYPE", "3")
     monkeypatch.setenv("POLYMARKET_WALLET_ADDRESS", WALLET)
     monkeypatch.setenv("POLYMARKET_RELAYER_API_KEY", "relay-key")

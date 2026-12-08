@@ -56,6 +56,7 @@ def _stub(engine: UnifiedRiskEngine, *, dry_run: bool = False) -> types.SimpleNa
         if stub._best_bids.get(tok) is None or stub._best_asks.get(tok) is None
         else (stub._best_bids[tok] + stub._best_asks[tok]) / 2.0
     )
+    stub._external_mid_excluding_own_quotes = lambda tok: stub._fresh_mid(tok)
     stub.evaluate_quotes = lambda timestamp=None: None
     stub.cancel_all_quotes = lambda: None
     return stub

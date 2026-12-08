@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import requests
 
@@ -93,6 +95,161 @@ def fetch_book_spread_cents(
     return spread_cents
 
 
+def _score_book_payload(
+    data: dict[str, Any],
+    token_id: str,
+    max_spread_cents: float,
+) -> tuple[float | None, float | None, float | None]:
+    """Score one parsed CLOB ``/book`` dict and populate spread/tick caches."""
+    tick_val = _coerce_float(data.get("tick_size"))
+    if tick_val is not None and tick_val > 0.0:
+        state._cache_put(state._TICK_CACHE, token_id, tick_val, state._BOOK_CACHE_MAX_ENTRIES)
+    bids = data.get("bids") or []
+    asks = data.get("asks") or []
+    if not bids and not asks:
+        return None, None, None
+    best_bid = max(float(b.get("price", 0.0)) for b in bids) if bids else None
+    best_ask = min(float(a.get("price", 1.0)) for a in asks) if asks else None
+    if (
+        bids
+        and asks
+        and best_bid is not None
+        and best_ask is not None
+        and best_bid >= best_ask
+    ):
+        logger.debug(
+            f"[L2 BOOK CROSSED] bid {best_bid} >= ask {best_ask} for "
+            f"{str(token_id)[:14]}; refusing to score"
+        )
+        return None, None, None
+    if best_bid is None or best_ask is None or not 0.0 < best_bid < best_ask < 1.0:
+        return None, None, None
+    mid = (best_bid + best_ask) / 2.0
+    state._cache_put(
+        state._SPREAD_CACHE,
+        token_id,
+        (best_ask - best_bid) * 100.0,
+        state._BOOK_CACHE_MAX_ENTRIES,
+    )
+
+    bids_sorted = sorted(
+        [(float(b.get("price", 0.0)), float(b.get("size", 0.0))) for b in bids if float(b.get("size", 0.0)) > 0.0],
+        reverse=True,
+    )
+    asks_sorted = sorted(
+        [(float(a.get("price", 0.0)), float(a.get("size", 0.0))) for a in asks if float(a.get("size", 0.0)) > 0.0]
+    )
+    bid_score = 0.0
+    ask_score = 0.0
+    qual_bid_shares = 0.0
+    qual_ask_shares = 0.0
+    qual_bid_prices: set[float] = set()
+    for p, sz in bids_sorted:
+        spread_c = (mid - p) * 100.0
+        if 0.0 <= spread_c <= max_spread_cents:
+            bid_score += quadratic_order_score(max_spread_cents, spread_c, sz)
+            qual_bid_shares += sz
+            qual_bid_prices.add(round(p, 6))
+    for p, sz in asks_sorted:
+        spread_c = (p - mid) * 100.0
+        if 0.0 <= spread_c <= max_spread_cents:
+            ask_score += quadratic_order_score(max_spread_cents, spread_c, sz)
+            qual_ask_shares += sz
+    comp_score = bid_score + ask_score
+    total_qual_shares = qual_bid_shares + qual_ask_shares
+    res = (comp_score, total_qual_shares, mid)
+    state._cache_put(state._BOOK_CACHE, token_id, res, state._BOOK_CACHE_MAX_ENTRIES)
+    state._cache_put(
+        state._SIDE_SCORE_CACHE,
+        token_id,
+        (bid_score, ask_score, qual_bid_shares, qual_ask_shares, mid),
+        state._BOOK_CACHE_MAX_ENTRIES,
+    )
+    state._cache_put(
+        state._BID_DEPTH_CACHE,
+        token_id,
+        (qual_bid_shares, len(qual_bid_prices)),
+        state._BOOK_CACHE_MAX_ENTRIES,
+    )
+    state._cache_put(
+        state._BOOK_LEVELS_CACHE,
+        token_id,
+        (bids_sorted[:20], asks_sorted[:20]),
+        state._BOOK_CACHE_MAX_ENTRIES,
+    )
+    return res
+
+
+def prefetch_books_into_cache(
+    tokens_and_spreads: list[tuple[str, float]],
+    *,
+    chunk_size: int = 100,
+    timeout: float = 15.0,
+    out_books: dict[str, tuple[float | None, float | None, float | None]] | None = None,
+    out_ticks: dict[str, float] | None = None,
+    out_spreads: dict[str, float] | None = None,
+    out_bid_depths: dict[str, tuple[float, int]] | None = None,
+    out_levels: dict[str, tuple[list[tuple[float, float]], list[tuple[float, float]]]] | None = None,
+) -> int:
+    """Batch-fetch CLOB books via ``POST /books`` and warm tick/spread/L2 caches."""
+    spread_by_tok: dict[str, float] = {}
+    for tok, spr in tokens_and_spreads:
+        if tok and spr > 0.0:
+            spread_by_tok[str(tok)] = float(spr)
+    all_tokens = list(spread_by_tok.keys())
+    if not all_tokens:
+        return 0
+    chunks = [all_tokens[i : i + chunk_size] for i in range(0, len(all_tokens), chunk_size)]
+
+    def _fetch_chunk(chunk: list[str]) -> tuple[list[str], bool, list[dict[str, Any]]]:
+        sess = state._get_scanner_session()
+        try:
+            resp = sess.post(
+                f"{state.CLOB_REST_URL}/books",
+                json=[{"token_id": tid} for tid in chunk],
+                timeout=timeout,
+            )
+        except Exception:  # noqa: BLE001 - fall back to per-token queries
+            return chunk, False, []
+        if resp.status_code != 200:
+            return chunk, False, []
+        body = resp.json()
+        return chunk, True, [b for b in body if isinstance(b, dict)] if isinstance(body, list) else []
+
+    populated = 0
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="books-batch") as pool:
+        for chunk, ok, book_list in pool.map(_fetch_chunk, chunks):
+            if ok and out_books is not None:
+                for tid in chunk:
+                    out_books[tid] = (None, None, None)
+            for bk in book_list:
+                tid = str(bk.get("asset_id") or "")
+                spr = spread_by_tok.get(tid)
+                if tid and spr is not None:
+                    if out_ticks is not None:
+                        tick_val = _coerce_float(bk.get("tick_size"))
+                        if tick_val is not None and tick_val > 0.0:
+                            out_ticks[tid] = tick_val
+                    res = _score_book_payload(bk, tid, spr)
+                    if out_books is not None:
+                        out_books[tid] = res
+                    if res[0] is not None:
+                        populated += 1
+                        if out_spreads is not None:
+                            spr_c = state._cache_get_stale(state._SPREAD_CACHE, tid)
+                            if spr_c is not None:
+                                out_spreads[tid] = float(spr_c)
+                        if out_bid_depths is not None:
+                            bid_info = state._cache_get_stale(state._BID_DEPTH_CACHE, tid)
+                            if isinstance(bid_info, tuple) and len(bid_info) == 2:
+                                out_bid_depths[tid] = (float(bid_info[0]), int(bid_info[1]))
+                        if out_levels is not None:
+                            lvl_info = state._cache_get_stale(state._BOOK_LEVELS_CACHE, tid)
+                            if isinstance(lvl_info, tuple) and len(lvl_info) == 2:
+                                out_levels[tid] = lvl_info
+    return populated
+
+
 def get_real_l2_score(
     session: requests.Session,
     token_id: str,
@@ -146,61 +303,11 @@ def get_real_l2_score(
             return unknown
 
         data = r.json()
-        bids = data.get("bids", [])
-        asks = data.get("asks", [])
-        if not bids and not asks:
-            # An empty book publishes no mid: it has neither a measurable score
-            # nor a measurable midpoint, so the caller must refuse it rather
-            # than receive a 0.50 stand-in.
-            return unknown
-
-        best_bid = max(float(b.get("price", 0.0)) for b in bids) if bids else None
-        best_ask = min(float(a.get("price", 1.0)) for a in asks) if asks else None
-
-        # A crossed book (best_bid >= best_ask) cannot be scored without inventing a midpoint.
-        if (
-            bids
-            and asks
-            and best_bid is not None
-            and best_ask is not None
-            and best_bid >= best_ask
-        ):
-            logger.debug(
-                f"[L2 BOOK CROSSED] bid {best_bid} >= ask {best_ask} for "
-                f"{str(token_id)[:14]}; refusing to score"
-            )
+        res = _score_book_payload(data, token_id, max_spread_cents)
+        if res[0] is None:
             stale = state._cache_get_stale(state._BOOK_CACHE, token_id)
             if stale is not None:
                 return stale
-            return unknown
-
-        # The band is measured from the midpoint, so a book with one side (or a
-        # locked one) has no midpoint and no score.
-        if best_bid is None or best_ask is None or not 0.0 < best_bid < best_ask < 1.0:
-            return unknown
-        mid = (best_bid + best_ask) / 2.0
-
-        comp_score = 0.0
-        total_qual_shares = 0.0
-
-        for b in bids:
-            p = float(b.get("price", 0.0))
-            sz = float(b.get("size", 0.0))
-            spread_c = (mid - p) * 100.0
-            if 0.0 <= spread_c <= max_spread_cents:
-                comp_score += quadratic_order_score(max_spread_cents, spread_c, sz)
-                total_qual_shares += sz
-
-        for a in asks:
-            p = float(a.get("price", 0.0))
-            sz = float(a.get("size", 0.0))
-            spread_c = (p - mid) * 100.0
-            if 0.0 <= spread_c <= max_spread_cents:
-                comp_score += quadratic_order_score(max_spread_cents, spread_c, sz)
-                total_qual_shares += sz
-
-        res = (comp_score, total_qual_shares, mid)
-        state._cache_put(state._BOOK_CACHE, token_id, res, state._BOOK_CACHE_MAX_ENTRIES)
         return res
     except requests.exceptions.RequestException as e:
         with state._TELEMETRY_LOCK:
@@ -217,3 +324,139 @@ def get_real_l2_score(
     except (ValueError, KeyError, TypeError) as e:
         logger.debug(f"Error fetching order book for {token_id[:14]}: {e}")
         return unknown
+
+
+def compute_pair_competing_bounds(
+    *,
+    yes_token: str,
+    no_token: str | None,
+    score_yes: float,
+    qual_yes: float,
+    score_no: float | None,
+    qual_no: float | None,
+    mid_yes: float | None = None,
+    single_sided_c: float = 3.0,
+) -> tuple[float, float, float]:
+    """Return ``(effective_upper_score, dedup_total_score, unique_shares)``.
+
+    Polymarket mirrors resting YES bids onto NO asks and NO bids onto YES asks,
+    so summing both ``/book`` payloads counts every resting order twice. Taking
+    ``q_one = max(yes_bids, no_asks)`` and ``q_two = max(no_bids, yes_asks)``
+    removes the CLOB mirror duplicate.
+
+    - ``effective_upper_score`` applies ``min(q_one, q_two) + abs(q_one - q_two) / c``
+      (when single-sided makers dominate an asymmetric book this assumes excess
+      competing flow contributes only ``1/c`` to ``sum_m Q_min(m)``).
+    - ``dedup_total_score`` is ``q_one + q_two``, the unshrunk deduplicated
+      competing score sum (matching paired competition / observed epoch denominators).
+    """
+    side_y = state._cache_get_stale(state._SIDE_SCORE_CACHE, str(yes_token))
+    side_n = (
+        state._cache_get_stale(state._SIDE_SCORE_CACHE, str(no_token))
+        if no_token
+        else None
+    )
+    y_matches = (
+        side_y is not None
+        and abs((float(side_y[0]) + float(side_y[1])) - float(score_yes)) <= 1e-6
+    )
+    n_matches = (
+        side_n is not None
+        and score_no is not None
+        and abs((float(side_n[0]) + float(side_n[1])) - float(score_no)) <= 1e-6
+    )
+    if not y_matches or (no_token and not n_matches):
+        fallback_score = float(score_yes) + float(score_no or 0.0)
+        return fallback_score, fallback_score, float(qual_yes) + float(qual_no or 0.0)
+
+    assert side_y is not None
+    if side_n is not None:
+        q_one = max(float(side_y[0]), float(side_n[1]))
+        q_two = max(float(side_n[0]), float(side_y[1]))
+        sh_one = max(float(side_y[2]), float(side_n[3]))
+        sh_two = max(float(side_n[2]), float(side_y[3]))
+    else:
+        q_one = float(side_y[0])
+        q_two = float(side_y[1])
+        sh_one = float(side_y[2])
+        sh_two = float(side_y[3])
+
+    unique_shares = sh_one + sh_two
+    dedup_total_score = q_one + q_two
+    mid = float(mid_yes if mid_yes is not None else side_y[4])
+    from polymarketbot.strategy.reward.scoring import effective_pair_denominator
+
+    eff_score = effective_pair_denominator(
+        q_one,
+        q_two,
+        mid,
+        single_sided_c=float(single_sided_c),
+    )
+    return float(eff_score), float(dedup_total_score), float(unique_shares)
+
+
+def compute_pair_competing_score(
+    *,
+    yes_token: str,
+    no_token: str | None,
+    score_yes: float,
+    qual_yes: float,
+    score_no: float | None,
+    qual_no: float | None,
+    mid_yes: float | None = None,
+    single_sided_c: float = 3.0,
+) -> tuple[float, float]:
+    """Deduplicate mirrored YES/NO CLOB books and return ``(eff_score, unique_shares)``."""
+    eff_score, _dedup_total_score, unique_shares = compute_pair_competing_bounds(
+        yes_token=yes_token,
+        no_token=no_token,
+        score_yes=score_yes,
+        qual_yes=qual_yes,
+        score_no=score_no,
+        qual_no=qual_no,
+        mid_yes=mid_yes,
+        single_sided_c=single_sided_c,
+    )
+    return float(eff_score), float(unique_shares)
+
+
+def compute_dust_mid_shift_cents(
+    *,
+    yes_token: str,
+    min_size: float,
+    levels: tuple[list[tuple[float, float]], list[tuple[float, float]]] | None = None,
+) -> float | None:
+    """Measure midpoint shift (cents) when stripping sub-``min_size`` touch dust.
+
+    Returns ``None`` if L2 levels are unavailable, or ``0.0`` when touch levels
+    are already backed by ``>= min_size`` cumulative depth (or when total depth
+    on a thin side is cleanly below ``min_size`` without a deeper cliff).
+    """
+    book = levels if levels is not None else state._cache_get_stale(state._BOOK_LEVELS_CACHE, str(yes_token))
+    if book is None:
+        return None
+    bids, asks = book
+    if not bids or not asks:
+        return None
+    raw_bid = float(bids[0][0])
+    raw_ask = float(asks[0][0])
+    if raw_bid <= 0.0 or raw_ask <= raw_bid or raw_ask >= 1.0:
+        return None
+    raw_mid = (raw_bid + raw_ask) / 2.0
+
+    req = float(min_size or 0.0)
+    if req <= 0.0:
+        return 0.0
+
+    def _qual_px(side_levels: list[tuple[float, float]], fallback: float) -> float:
+        cum = 0.0
+        for px, sz in side_levels:
+            cum += float(sz)
+            if cum >= req - 1e-9:
+                return float(px)
+        return fallback
+
+    qual_bid = _qual_px(bids, raw_bid)
+    qual_ask = _qual_px(asks, raw_ask)
+    qual_mid = (qual_bid + qual_ask) / 2.0
+    return abs(raw_mid - qual_mid) * 100.0

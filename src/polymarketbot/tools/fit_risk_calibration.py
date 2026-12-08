@@ -1599,6 +1599,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--horizon", type=float, default=DEFAULT_HORIZON_S)
     parser.add_argument("--max-files", type=int, default=None)
+    parser.add_argument(
+        "--min-flow",
+        type=float,
+        default=None,
+        help="minimum trade flow (shares) for fill replay and streak analysis (default: smallest measured table flow)",
+    )
+    parser.add_argument(
+        "--streak-horizon",
+        type=float,
+        default=None,
+        help="horizon (s) for each streak-analysis quote placement (default: --streak-grid)",
+    )
     parser.add_argument("--streak-hours", nargs="+", default=None)
     parser.add_argument("--streak-grid", type=float, default=None)
     parser.add_argument("--rebuild", action="store_true")
@@ -1636,7 +1648,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     action_horizon = _deepest_horizon(markout)
     # The fill model's minimum order size: the smallest flow the repo's
     # measured fill table prices, so the replay uses the same execution.
-    min_flow = float(DEFAULT_MIN_FLOWS[0])
+    min_flow = float(args.min_flow) if args.min_flow is not None else float(DEFAULT_MIN_FLOWS[0])
     # Reward accrual a resting bid earns per share per second, measured by the
     # queue-value replay in queue_fit.json. A pull forgoes it while it is out
     # of the book; with no measured rate the pull branch is missing that cost
@@ -1689,9 +1701,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     # One placement per horizon: the grid is the shortest measured markout
     # horizon, so a print cannot fill two placements of the same token.
     streak_grid = float(args.streak_grid or markout_horizon)
+    streak_horizon = float(args.streak_horizon or streak_grid)
     if args.rebuild:
         for date, hour in streak_hours:
-            _streak_cache_path(date, hour, streak_grid, streak_grid).unlink(
+            _streak_cache_path(date, hour, streak_grid, streak_horizon).unlink(
                 missing_ok=True
             )
     # The fill replay runs first: it is the other full read of the hour, it is
@@ -1701,7 +1714,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     records, streak_complete = fill_sequences(
         streak_hours,
         grid_s=streak_grid,
-        horizon_s=streak_grid,
+        horizon_s=streak_horizon,
         min_flow=min_flow,
         workers=args.workers,
         deadline=deadline,
@@ -1789,7 +1802,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     c_depth = ofi_fit.get("c_depth")
     v_ref = ofi_fit.get("v_ref")
     beta_vol = ofi_fit.get("beta_vol")
-    if not all(v is not None and np.isfinite(v) and v > 0 for v in (c_depth, v_ref, beta_vol)):
+    if (
+        not all(v is not None and np.isfinite(v) and v > 0 for v in (c_depth, v_ref))
+        or beta_vol is None
+        or not np.isfinite(beta_vol)
+    ):
         print(
             "not identified: impact/volume coefficients are missing -> "
             f"c_depth={c_depth} v_ref={v_ref} beta_vol={beta_vol}"

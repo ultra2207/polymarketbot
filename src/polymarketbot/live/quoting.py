@@ -169,8 +169,16 @@ class QuotingMixin:
 
         mid_yes = (b_yes + a_yes) / 2.0
 
-        # Check Price Jump Volatility Circuit Breaker
-        if self._check_volatility_breaker(mid_yes, ts):
+        # Check Price Jump Volatility Circuit Breaker against external mid (excluding our own quotes)
+        ext_mid_yes = (
+            self._external_mid_excluding_own_quotes("YES")
+            if hasattr(self, "_external_mid_excluding_own_quotes")
+            else mid_yes
+        )
+        if ext_mid_yes is not None:
+            if self._check_volatility_breaker(ext_mid_yes, ts):
+                return
+        elif ts < getattr(self, "_volatility_cooldown_until", 0.0):
             return
 
         # Microstructure signals
@@ -184,7 +192,9 @@ class QuotingMixin:
         optimizer = self.deskew_optimizer
         if optimizer is None:
             if not self._deskew_skip_logged:
-                logger.warning(
+                has_unbalanced_inv = abs(pos.shares_yes - pos.shares_no) > 1e-12
+                log_fn = logger.warning if has_unbalanced_inv else logger.debug
+                log_fn(
                     f"DEGRADED: de-skew step skipped for {self.condition_id} "
                     "(no optimizer); quoting neutral two-sided"
                 )
@@ -208,7 +218,9 @@ class QuotingMixin:
 
         # Tier 2: Emergency Taker
         if decision.pathway in (DeSkewPathway.SYNTHETIC_MERGE, DeSkewPathway.DIRECT_CROSS):
-            self._execute_tier2_taker_deskew(decision, ts)
+            if self._execute_tier2_taker_deskew(decision, ts):
+                return
+            self._execute_tier1_passive_fade(decision, mid_yes, b_yes, a_yes, ts)
             return
 
         # Tier 1: Passive Avellaneda-Stoikov Quote Fading
@@ -217,12 +229,10 @@ class QuotingMixin:
             if abs(net_q) >= optimizer.q_soft:
                 self._execute_tier1_passive_fade(decision, mid_yes, b_yes, a_yes, ts)
                 return
-            else:
-                self._record_deskew_event(decision, ts)
-                logger.warning(
-                    f"[ASYMMETRIC TOXICITY DEFENSE] {decision.reason} "
-                    f"(fading {decision.action_side} {decision.target_token})"
-                )
+            logger.debug(
+                f"[ASYMMETRIC TOXICITY DEFENSE] {decision.reason} "
+                f"(fading {decision.action_side} {decision.target_token})"
+            )
 
         # Neutral Two-Sided Maker Quoting around Mid
         self._execute_neutral_maker_quoting(mid_yes, b_yes, a_yes, ts)
@@ -312,22 +322,27 @@ class QuotingMixin:
             offset = self.spread_offset_cents / 100.0
             tick = self.quote_tick_size if self.quote_tick_size > 0 else 0.001
             _, best_ask_no = self.get_best_bid_ask("NO")
-            max_bid_yes = self.round_quote_price(best_ask_yes - tick, "YES")
             if best_ask_no is None:
                 logger.debug(
                     f"No NO book for {self.condition_id}; skipping tier-1 fade"
                 )
                 return
-            max_bid_no = self.round_quote_price(best_ask_no - tick, "NO")
 
             if net_q > 0:
                 # Long YES -> tighten NO bid to complete sets; fade/widen YES bid
                 target_bid_no = self.round_quote_price(
                     1.00 - max(best_bid_yes + tick, decision.target_price), "NO"
                 )
-                target_bid_no = min(target_bid_no, max_bid_no)
-                faded_bid_yes = min(
-                    self.round_quote_price(r_yes - offset - 0.01, "YES"), max_bid_yes
+                faded_bid_yes = self.round_quote_price(r_yes - offset - 0.01, "YES")
+                best_bid_no, _ = self.get_best_bid_ask("NO")
+                faded_bid_yes, target_bid_no = self._clamp_dual_bids_no_cross(
+                    faded_bid_yes,
+                    target_bid_no,
+                    best_bid_yes=best_bid_yes,
+                    best_ask_yes=best_ask_yes,
+                    best_bid_no=best_bid_no,
+                    best_ask_no=best_ask_no,
+                    tick=tick,
                 )
                 deskew_size = max(self.quote_size, net_q)
                 if self.should_reprice(self.active_quotes.get("BUY_NO"), target_bid_no, deskew_size, ts):
@@ -338,11 +353,17 @@ class QuotingMixin:
                     self._set_quote("YES", "BUY", faded_bid_yes, self.quote_size, ts)
             elif net_q < 0:
                 # Long NO -> tighten YES bid to complete sets; fade/widen NO bid
-                target_bid_yes = min(
-                    self.round_quote_price(decision.target_price, "YES"), max_bid_yes
-                )
-                faded_bid_no = min(
-                    self.round_quote_price(1.00 - (r_yes + offset + 0.01), "NO"), max_bid_no
+                target_bid_yes = self.round_quote_price(decision.target_price, "YES")
+                faded_bid_no = self.round_quote_price(1.00 - (r_yes + offset + 0.01), "NO")
+                best_bid_no, _ = self.get_best_bid_ask("NO")
+                target_bid_yes, faded_bid_no = self._clamp_dual_bids_no_cross(
+                    target_bid_yes,
+                    faded_bid_no,
+                    best_bid_yes=best_bid_yes,
+                    best_ask_yes=best_ask_yes,
+                    best_bid_no=best_bid_no,
+                    best_ask_no=best_ask_no,
+                    tick=tick,
                 )
                 deskew_size = max(self.quote_size, abs(net_q))
                 if self.should_reprice(
@@ -386,6 +407,31 @@ class QuotingMixin:
             self._cancel_quote("ASK_YES")
             self._cancel_quote("SELL_YES")
 
+    def _clamp_dual_bids_no_cross(
+        self,
+        bid_yes: float,
+        bid_no: float,
+        *,
+        best_bid_yes: float | None,
+        best_ask_yes: float,
+        best_bid_no: float | None,
+        best_ask_no: float,
+        tick: float,
+    ) -> tuple[float, float]:
+        """Ensure neither BUY quote crosses its own ask, mirrored bid, or partner bid."""
+        max_yes = self.round_quote_price(best_ask_yes - tick, "YES")
+        max_no = self.round_quote_price(best_ask_no - tick, "NO")
+        if best_bid_no is not None:
+            max_yes = min(max_yes, self.round_quote_price(1.0 - best_bid_no - tick, "YES"))
+        if best_bid_yes is not None:
+            max_no = min(max_no, self.round_quote_price(1.0 - best_bid_yes - tick, "NO"))
+        out_yes = min(bid_yes, max_yes)
+        out_no = min(bid_no, max_no)
+        # On Polymarket's unified binary CLOB, BUY YES + BUY NO >= 1.00 matches immediately.
+        if out_yes + out_no >= 1.0 - 1e-9:
+            out_no = min(out_no, self.round_quote_price(1.0 - out_yes - tick, "NO"))
+        return out_yes, out_no
+
     def _execute_neutral_maker_quoting(
         self,
         mid_yes: float,
@@ -394,8 +440,6 @@ class QuotingMixin:
         ts: float,
     ) -> None:
         """Standard two-sided maker quotes with per-leg microstructure risk decisions."""
-        if self._check_volatility_breaker(mid_yes, ts):
-            return
 
         offset = self.spread_offset_cents / 100.0
 
@@ -418,13 +462,11 @@ class QuotingMixin:
             )
 
             best_bid_no, best_ask_no = self.get_best_bid_ask("NO")
-            max_bid_yes = self.round_quote_price(best_ask_yes - tick, "YES")
             if best_ask_no is None or best_bid_no is None:
                 logger.debug(
                     f"No NO book for {self.condition_id}; skipping neutral quoting"
                 )
                 return
-            max_bid_no = self.round_quote_price(best_ask_no - tick, "NO")
             min_ask_yes = self.round_quote_price(best_bid_yes + tick, "YES")
 
             # Inventory skew is price impact, not a policy constant: one share
@@ -433,18 +475,21 @@ class QuotingMixin:
             # no measured impact, so no skew is applied (and the quote keeps its
             # plain reservation price) instead of using a hand-set 0.0005.
             skew_adj = net_q * self._inventory_impact_per_share("YES")
-            target_bid_yes = min(
-                self.round_quote_price(r_yes - bid_offset - max(0.0, skew_adj), "YES"),
-                max_bid_yes,
-            )
+            target_bid_yes = self.round_quote_price(r_yes - bid_offset - max(0.0, skew_adj), "YES")
             target_ask_yes = max(
                 self.round_quote_price(r_yes + ask_offset - min(0.0, skew_adj), "YES"),
                 min_ask_yes,
             )
-            # Derive the NO bid from the synthetic YES ask, then never cross the NO book.
-            target_bid_no = min(
-                self.round_quote_price(1.00 - target_ask_yes, "NO"),
-                max_bid_no,
+            # Derive the NO bid from the synthetic YES ask, then prevent post-only crossing.
+            target_bid_no = self.round_quote_price(1.00 - target_ask_yes, "NO")
+            target_bid_yes, target_bid_no = self._clamp_dual_bids_no_cross(
+                target_bid_yes,
+                target_bid_no,
+                best_bid_yes=best_bid_yes,
+                best_ask_yes=best_ask_yes,
+                best_bid_no=best_bid_no,
+                best_ask_no=best_ask_no,
+                tick=tick,
             )
 
             # One engine decides each leg on its own queue position and flow.
@@ -459,20 +504,23 @@ class QuotingMixin:
             suppress_ask = suppress_ask or no_pull
             if bid_widen_cents:
                 bid_offset += bid_widen_cents / 100.0
-                target_bid_yes = min(
-                    self.round_quote_price(r_yes - bid_offset - max(0.0, skew_adj), "YES"),
-                    max_bid_yes,
-                )
+                target_bid_yes = self.round_quote_price(r_yes - bid_offset - max(0.0, skew_adj), "YES")
             if no_widen_cents:
                 ask_offset += no_widen_cents / 100.0
                 target_ask_yes = max(
                     self.round_quote_price(r_yes + ask_offset - min(0.0, skew_adj), "YES"),
                     min_ask_yes,
                 )
-                target_bid_no = min(
-                    self.round_quote_price(1.00 - target_ask_yes, "NO"),
-                    max_bid_no,
-                )
+                target_bid_no = self.round_quote_price(1.00 - target_ask_yes, "NO")
+            target_bid_yes, target_bid_no = self._clamp_dual_bids_no_cross(
+                target_bid_yes,
+                target_bid_no,
+                best_bid_yes=best_bid_yes,
+                best_ask_yes=best_ask_yes,
+                best_bid_no=best_bid_no,
+                best_ask_no=best_ask_no,
+                tick=tick,
+            )
 
             # Enforce the rewards minimum size: a sub-minimum order earns nothing and
             # only adds fill risk, so suppress quoting entirely instead of emitting it.
@@ -636,6 +684,8 @@ class QuotingMixin:
             {"token_id": token_id, "leg": leg, **decision.as_record()},
         )
         if decision.action in (RiskAction.PULL, RiskAction.SUPPRESS):
+            if hasattr(self, "_market_suppress_timestamps"):
+                self._market_suppress_timestamps.append(float(ts))
             logger.warning(f"[MICRO RISK] Pulling {leg} quote: {decision.reason}")
             return True, 0.0, 1.0
         if decision.action is RiskAction.WIDEN:
@@ -647,17 +697,18 @@ class QuotingMixin:
         return False, 0.0, float(decision.size_multiplier)
 
     def update_quote_size(self, new_quote_size: float, timestamp: float | None = None) -> bool:
-        """Safely update quote size and re-evaluate active quotes if changed by >= 5.0 shares."""
-        new_size = round(max(5.0, float(new_quote_size)), 1)
+        """Safely update symmetric whole-share quote size and re-evaluate active quotes."""
+        min_floor = float(getattr(self, "rewards_min_size", 0.0) or 0.0)
+        new_size = round(max(min_floor, float(new_quote_size)), 1)
         size_diff = abs(new_size - self.quote_size)
         old_size = self.quote_size
         self.quote_size = new_size
 
-        if size_diff >= 5.0:
+        if size_diff >= 1.0 - 1e-6:
             ts = timestamp or time.time()
             logger.info(
-                f"Quote size compounded: {old_size:.1f} -> {new_size:.1f} shares "
-                f"(diff={size_diff:.1f} >= 5.0). Re-evaluating active quotes."
+                f"Quote size rebalanced: {old_size:.1f} -> {new_size:.1f} shares "
+                f"(diff={size_diff:.1f}). Re-evaluating active two-sided quotes."
             )
             self.evaluate_quotes(timestamp=ts)
             return True

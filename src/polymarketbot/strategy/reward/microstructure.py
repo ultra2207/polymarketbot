@@ -240,7 +240,7 @@ class MicrostructureEngine:
         deliberately no defaults: an invented number would silently become the
         pull/widen decision.
         """
-        if c_depth <= 0.0 or z_score <= 0.0 or v_ref <= 0.0 or beta_vol <= 0.0:
+        if c_depth <= 0.0 or z_score <= 0.0 or v_ref <= 0.0 or not math.isfinite(beta_vol):
             raise ValueError("OFI fit coefficients must be positive")
         if pull_multiplier <= 0.0:
             raise ValueError("pull multiplier must be positive")

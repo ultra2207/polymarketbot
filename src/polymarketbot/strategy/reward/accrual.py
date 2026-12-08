@@ -14,6 +14,8 @@ from polymarketbot.strategy.reward.scoring import (
     OrderQuote,
     compute_book_side_scores,
     compute_minimum_score,
+    deduplicated_pair_competing_sides,
+    effective_pair_denominator,
     order_spread_cents,
     quadratic_order_score,
     single_sided_score_fraction,
@@ -96,6 +98,13 @@ class RewardDayAccrual:
     def pending_days(self) -> tuple[date, ...]:
         """Every UTC day with unsettled accrual, oldest first."""
         return tuple(sorted(day for day, usd in self._pending.items() if usd != 0.0))
+
+    def pop_utc_day(self, day: date) -> float:
+        """Consume and return the raw accrued USD for ``day`` without flooring."""
+        if day in self._settled:
+            return 0.0
+        self._settled.add(day)
+        return float(self._pending.pop(day, 0.0))
 
     def settle_utc_day(self, day: date) -> float:
         """Settle ``day`` against the venue's minimum payout.
@@ -351,11 +360,14 @@ def measured_pair_accrual(
     mid_no = mid(no_book)
     if mid_yes is None or mid_no is None:
         return None
-    snapshot = qualifying_score(
-        yes_book, max_spread_cents=max_spread_cents, mid_price=mid_yes
-    ) + qualifying_score(
-        no_book, max_spread_cents=max_spread_cents, mid_price=mid_no
+    q_one_comp, q_two_comp = deduplicated_pair_competing_sides(
+        yes_book,
+        no_book,
+        max_spread_cents=float(max_spread_cents),
+        mid_yes=float(mid_yes),
+        mid_no=float(mid_no),
     )
+    snapshot = effective_pair_denominator(q_one_comp, q_two_comp, float(mid_yes))
     if competing is not None:
         denominator = float(competing.mean)
         samples = competing.samples

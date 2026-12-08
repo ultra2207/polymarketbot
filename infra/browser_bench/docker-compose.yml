@@ -1,0 +1,41 @@
+# Optional Docker Compose stack for 3-tier browser/crawler benchmarking + Surfshark Gluetun VPN.
+# Copy .env.example to .env and start with: docker compose up -d
+services:
+  # Optional Surfshark WireGuard gateway + HTTP (:8888) / SOCKS5 (:8388) proxy
+  # Enable profile "vpn" after adding SURFSHARK_WIREGUARD_PRIVATE_KEY to .env
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    container_name: surfshark-gluetun
+    profiles: ["vpn"]
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    ports:
+      - "127.0.0.1:8888:8888/tcp"   # HTTP proxy for Python / Moli / Obscura / Lightpanda
+      - "127.0.0.1:8388:8388/tcp"   # Shadowsocks
+    environment:
+      - VPN_SERVICE_PROVIDER=surfshark
+      - VPN_TYPE=wireguard
+      - WIREGUARD_PRIVATE_KEY=${SURFSHARK_WIREGUARD_PRIVATE_KEY:-}
+      - SERVER_COUNTRIES=${SURFSHARK_COUNTRY:-Netherlands}
+      - HTTPPROXY=on
+      - HTTPPROXY_LOG=on
+    restart: unless-stopped
+
+  crawl4ai:
+    image: unclecode/crawl4ai:latest
+    container_name: crawl4ai-api
+    shm_size: "1g"
+    ports:
+      - "127.0.0.1:11235:11235"
+    environment:
+      - CRAWL4AI_API_TOKEN=${CRAWL4AI_API_TOKEN:-local-bench-token}
+    restart: unless-stopped
+
+  lightpanda:
+    image: lightpanda/browser:latest
+    container_name: lightpanda-cdp
+    ports:
+      - "127.0.0.1:9222:9222"
+    restart: unless-stopped

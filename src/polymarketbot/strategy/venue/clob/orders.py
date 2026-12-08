@@ -259,7 +259,8 @@ class OrderMixin:
             logger.error(f"Failed to generate signed order payload: {e}")
             return self._placement_failure("ERROR", str(e), side, price, size)
 
-        return self._dispatch_order(
+        can_retry_exchange = signed.order_version == 2
+        result = self._dispatch_order(
             prepared,
             signed,
             fee_rate_bps=fee_bps,
@@ -268,4 +269,40 @@ class OrderMixin:
             metadata=metadata,
             builder_code=builder_code,
             post_only=post_only,
+            suppress_sig_mismatch_error=can_retry_exchange,
         )
+        if (
+            not result.success
+            and can_retry_exchange
+            and "signature does not match order hash" in (result.error_message or "").lower()
+        ):
+            if prepared.token_id not in self._v3_tokens:
+                logger.debug(
+                    f"Retrying token {prepared.token_id[:12]}... against ExchangeV3 (domain v3)"
+                )
+                self._v3_tokens.add(prepared.token_id)
+            else:
+                logger.debug(
+                    f"Retrying token {prepared.token_id[:12]}... against ExchangeV2 (domain v2)"
+                )
+                self._v3_tokens.discard(prepared.token_id)
+            signed = self._sign_order(
+                prepared,
+                fee_rate_bps=fee_bps,
+                expiration=int(expiration),
+                order_type=order_type,
+                metadata=metadata,
+                builder_code=builder_code,
+                post_only=post_only,
+            )
+            result = self._dispatch_order(
+                prepared,
+                signed,
+                fee_rate_bps=fee_bps,
+                expiration=int(expiration),
+                order_type=order_type,
+                metadata=metadata,
+                builder_code=builder_code,
+                post_only=post_only,
+            )
+        return result

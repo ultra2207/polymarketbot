@@ -159,7 +159,9 @@ def run_reward(engine, books: dict[str, dict], prints: list[venue.Print]) -> Non
             estimate: reward.CompetingEstimate | None = None
             detail = reward.market_competing_detail(market, books)
             if detail is not None:
-                estimate = window_scores.observe(condition_id, detail.total, now)
+                estimate = window_scores.observe(
+                    condition_id, detail.effective_denominator, now
+                )
             share = reward.measured_pair_accrual(
                 pool_usd_per_day=market.daily_reward,
                 max_spread_cents=market.reward_max_spread_cents,
@@ -206,13 +208,14 @@ def run_reward(engine, books: dict[str, dict], prints: list[venue.Print]) -> Non
             # anchor is the later landing: charging the pair rate while one leg
             # is still inside the pre-eligibility interval would claim a
             # two-sided score for a one-sided book.
-            eligible_from = max(
-                float(quote.placed) + REWARD_ELIGIBILITY_SECONDS
-                for quote in pair_quotes
-            )
-            if now > eligible_from:
-                rates[condition_id] = share.usd_per_day
-                anchors[condition_id] = eligible_from
+            if all(float(quote.placed) > 0.0 for quote in pair_quotes):
+                eligible_from = max(
+                    float(quote.placed) + REWARD_ELIGIBILITY_SECONDS
+                    for quote in pair_quotes
+                )
+                if now > eligible_from:
+                    rates[condition_id] = share.usd_per_day
+                    anchors[condition_id] = eligible_from
             top.append((share.usd_per_day, condition_id,
                         share.competing_score, share.share))
         # Record every resting condition, including the measured zeros: an
@@ -246,13 +249,22 @@ def run_reward(engine, books: dict[str, dict], prints: list[venue.Print]) -> Non
                 # evidence, and a missing row would be indistinguishable from a
                 # market never priced.
                 journal.setdefault((day, condition_id), 0.0)
-        # Settle every completed UTC day. The $1.00 minimum is applied to the
-        # day's total here, at rollover, and nowhere else.
-        for condition_id, account in accruals.items():
-            for accrual_day in account.pending_days():
-                if accrual_day >= today:
-                    continue
-                usd = account.settle_utc_day(accrual_day)
+        # Settle every completed UTC day. Polymarket applies the $1.00 minimum to
+        # the combined day total across all markets at rollover, not per market.
+        completed_days = sorted({
+            accrual_day
+            for account in accruals.values()
+            for accrual_day in account.pending_days()
+            if accrual_day < today
+        })
+        for accrual_day in completed_days:
+            by_condition = {
+                condition_id: account.pop_utc_day(accrual_day)
+                for condition_id, account in accruals.items()
+            }
+            if sum(by_condition.values()) < reward.PROTOCOL_MIN_DAILY_PAYOUT_USD:
+                continue
+            for condition_id, usd in by_condition.items():
                 if usd <= 0.0:
                     continue
                 settled += usd
@@ -330,7 +342,7 @@ def run_reward(engine, books: dict[str, dict], prints: list[venue.Print]) -> Non
                 f"${window_notional:,.2f} resting "
                 f"({window_implied / window_notional * 100.0 if window_notional > 0 else 0.0:.2f}%/day); "
                 f"settled ${window_settled:,.4f} at UTC rollover ($1.00 daily "
-                f"floor applied per market); "
+                f"floor applied account-wide); "
                 f"equity moved ${equity_delta:+,.4f} = ${equity_rate:,.2f}/day "
                 f"({100.0 * equity_rate / window_implied - 100.0 if window_implied > 0 else 0.0:+.1f}% "
                 f"vs pending, same window) | ${window_implied / venue_pool * 100.0 if venue_pool > 0 else 0.0:.3f}% of the "
@@ -386,11 +398,17 @@ def run_reward(engine, books: dict[str, dict], prints: list[venue.Print]) -> Non
     # simultaneous fill set would be refused by the ledger after the
     # decision to take it had already been made.
     shadow_state: dict = {}
+    free_cash = max(0.0, engine.ledger.cash("RewardHarvester"))
+    reward_cash = (
+        engine.reward_budget_usd(free_cash)
+        if hasattr(engine, "reward_budget_usd")
+        else free_cash
+    )
     wanted = {
         q.token_id: q
         for q in reward.plan_quotes(
             candidates,
-            max(0.0, engine.ledger.cash("RewardHarvester")),
+            reward_cash,
             {
                 token_id: (quote.price, quote.shares)
                 for token_id, quote in engine.reward_quotes.items()

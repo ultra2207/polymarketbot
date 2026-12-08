@@ -440,6 +440,7 @@ def test_unmeasured_gas_refuses_merges_and_crosses(tmp_path, monkeypatch):
     messages: list[str] = []
     sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
     try:
+        monkeypatch.setattr(deskew_mod, "polymarket_wallet_gasless", lambda: False)
         monkeypatch.setattr(deskew_mod, "load_deskew_calibration", lambda *a, **k: _calibration())
         monkeypatch.setattr(deskew_mod, "load_measured_merge_gas_usd", lambda *a, **k: None)
         state = deskew_mod.build_state()
@@ -500,7 +501,8 @@ def test_missing_calibration_refuses_merges(tmp_path, monkeypatch):
     engine.ledger.close()
 
 
-def test_stale_persisted_gas_is_unmeasured(tmp_path):
+def test_stale_persisted_gas_is_unmeasured(tmp_path, monkeypatch):
+    monkeypatch.setattr(deskew_mod, "polymarket_wallet_gasless", lambda: False)
     gas_file = tmp_path / "gas.json"
     pol_file = tmp_path / "pol.json"
     gas_file.write_text('{"gwei": 279.0, "ts": 1000.0}', encoding="utf-8")

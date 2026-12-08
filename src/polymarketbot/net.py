@@ -18,6 +18,7 @@ It is deliberately explicit: call it from scripts, not on import.
 from __future__ import annotations
 
 import socket
+import ssl
 import threading
 import time
 
@@ -72,12 +73,36 @@ def _tcp_reachable(ip: str, port: int = 443, timeout: float = 2.0) -> bool:
         return False
 
 
+def _tls_reachable(ip: str, host: str, port: int = 443, timeout: float = 2.0) -> bool:
+    """Return True if a TCP + TLS handshake to ``ip:port`` for ``host`` succeeds.
+
+    Regional ISP/DPI blocks pass TCP SYN-ACK and reset during TLS handshake
+    (WinError 10054), so probing TLS stops a bad edge from being pinned for
+    the full cache TTL.
+    """
+    try:
+        ctx = ssl.create_default_context()
+        with (
+            socket.create_connection((ip, port), timeout=timeout) as sock,
+            ctx.wrap_socket(sock, server_hostname=host),
+        ):
+            return True
+    except OSError:
+        return False
+
+
+def invalidate_host(host: str) -> None:
+    """Evict a cached DoH resolution so the next request re-probes."""
+    with _LOCK:
+        _CACHE.pop(host, None)
+
+
 def resolve_ipv4(host: str, depth: int = 0) -> str:
     """Resolve a host to an IPv4 address, following CNAME chains."""
-    if host in _CACHE:
-        expires, ip = _CACHE[host]
-        if expires > time.time():
-            return ip
+    with _LOCK:
+        cached = _CACHE.get(host)
+        if cached is not None and cached[0] > time.time():
+            return cached[1]
 
     if depth > 5:
         raise RuntimeError(f"CNAME loop resolving {host}")
@@ -96,13 +121,19 @@ def resolve_ipv4(host: str, depth: int = 0) -> str:
             if ip not in candidates:
                 candidates.append(ip)
     for ip in candidates:
-        if _tcp_reachable(ip):
-            _CACHE[host] = (time.time() + 300, ip)
+        if _tls_reachable(ip, host):
+            with _LOCK:
+                _CACHE[host] = (time.time() + 300, ip)
             return ip
+    if RESILIENT_CF_FALLBACK not in candidates and _tls_reachable(RESILIENT_CF_FALLBACK, host):
+        with _LOCK:
+            _CACHE[host] = (time.time() + 300, RESILIENT_CF_FALLBACK)
+        return RESILIENT_CF_FALLBACK
     if candidates:
         # Every edge refused the probe: cache the first anyway so callers get a
         # fast, explicit failure instead of re-running DoH on every connection.
-        _CACHE[host] = (time.time() + 300, candidates[0])
+        with _LOCK:
+            _CACHE[host] = (time.time() + 300, candidates[0])
         return candidates[0]
 
     for a in answers:
@@ -111,7 +142,8 @@ def resolve_ipv4(host: str, depth: int = 0) -> str:
             ip = resolve_ipv4(target, depth + 1)
             if ip in BLOCKED_IPS:
                 ip = RESILIENT_CF_FALLBACK
-            _CACHE[host] = (time.time() + 300, ip)
+            with _LOCK:
+                _CACHE[host] = (time.time() + 300, ip)
             return ip
 
     raise RuntimeError(f"DoH returned no A record for {host}: {answers}")

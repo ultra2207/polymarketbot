@@ -8,6 +8,7 @@ cancelled and its inventory verified flat.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -15,15 +16,25 @@ from polymarketbot.live.runner_market import (
     MARKET_STATUS_INTERVAL,
     MarketSwitchBlocked,
     build_switching_engine,
+    market_opportunity,
     rebind_engine_to_market,
 )
+from polymarketbot.live.store import (
+    get_cached_catalyst_analyses_bulk,
+    get_cached_catalyst_analysis,
+)
 from polymarketbot.live.supervisor.sizing import (
+    fit_pair_to_budget,
     matched_pair_quote_size,
     measure_crossing_friction_pct,
     measure_spread_inputs,
 )
 from polymarketbot.logs import get_logger
+from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
+from polymarketbot.strategy.reward.catalyst_researcher import evaluate_pre_event_exit
+from polymarketbot.strategy.reward.marginal import calculate_alpha, marginal_total_yield
 from polymarketbot.strategy.reward.switching import SwitchDecision, SwitchEvent
+from polymarketbot.strategy.sizing import resolve_min_k_ticks
 
 if TYPE_CHECKING:  # the run record only appears in annotations
     from polymarketbot.live.supervisor.context import RunContext
@@ -37,6 +48,9 @@ def init_switcher(ctx: RunContext) -> None:
     # Candidates the live engine refused (neg-risk, invalid, unsizable) are
     # filtered from later scans so the next-best market can be considered.
     ctx.switch_excluded_conditions = set()
+    if getattr(ctx, "portfolio", None) is not None and len(getattr(ctx, "slots", []) or []) > 1:
+        # Multi-market mode rebalances via KKT water-filling directly across slots.
+        return
     if ctx.market.get("auto_selected"):
         try:
             live_yield = float(ctx.engine.get_current_daily_yield())
@@ -48,16 +62,353 @@ def init_switcher(ctx: RunContext) -> None:
             bankroll_usd=ctx.trading_bankroll,
             live_yield=live_yield,
         )
-        if ctx.switcher is not None:
-            log.info(
-                f"[MARKET SWITCH] Rewards universe re-scan every "
-                f"{MARKET_STATUS_INTERVAL:.0f}s on the market-lifecycle timer. "
-                "The measured switching cost is the hurdle; no extra margin is applied."
+
+
+def _candidate_to_opportunity(c: dict[str, Any]) -> Any:
+    """Convert one ``find_optimal_lp_markets`` candidate into a ``MarketOpportunity``."""
+    raw_mkt = c.get("raw_market") or {}
+    net_est = float(c.get("conservative_net_daily") or c.get("real_daily_payout") or 0.0)
+    opp_details = {
+        "condition_id": str(c.get("condition_id") or ""),
+        "question": str(c.get("question") or c.get("condition_id") or ""),
+        "token_yes": str(c.get("yes_token") or ""),
+        "token_no": str(c.get("no_token") or ""),
+        "daily_reward": float(c.get("daily_pool") or 0.0),
+        "max_spread": float(c.get("max_spread") or 0.0),
+        "min_size": float(c.get("min_size") or 0.0),
+        "mid_price": float(c.get("real_mid") or 0.5),
+        "end_timestamp": c.get("end_timestamp"),
+        "category": raw_mkt.get("category") or "general",
+    }
+    opp = market_opportunity(opp_details, net_expected_yield=net_est)
+    if raw_mkt.get("event_id") is not None:
+        opp.event_id = str(raw_mkt.get("event_id"))
+    return opp
+
+
+def _skip_neg_risk_for_ctx(ctx: RunContext) -> bool:
+    live = not bool(getattr(ctx.clob_client, "dry_run", True))
+    creds = getattr(ctx.clob_client, "credentials", None)
+    relayer_ok = bool(
+        getattr(creds, "signature_type", 0) != 0 and getattr(creds, "relayer_api_key", "")
+    )
+    return live and not relayer_ok
+
+
+def _supported_scan_kwargs(fn: Any, raw_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Filter scanner kwargs to those accepted by ``fn`` so test stubs stay compatible."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return raw_kwargs
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return raw_kwargs
+    return {k: v for k, v in raw_kwargs.items() if k in sig.parameters}
+
+
+def _resolve_catalyst_db_path(ctx: RunContext) -> str | None:
+    """Resolve the SQLite path storing catalyst analyses, if configured."""
+    explicit = getattr(ctx, "catalyst_db_path", None)
+    if explicit:
+        return str(explicit)
+    eng = getattr(ctx, "engine", None)
+    dbp = getattr(eng, "db_path", None)
+    if dbp:
+        return str(dbp)
+    args = getattr(ctx, "args", None)
+    arg_db = getattr(args, "db_path", None)
+    return str(arg_db) if arg_db else None
+
+
+def _active_catalyst_exit_reason(ctx: RunContext, cid: str, now: float) -> str | None:
+    """Return pre-event exit reason if ``cid`` has a cached event within exit lead time."""
+    db_path = _resolve_catalyst_db_path(ctx)
+    if not db_path or not cid:
+        return None
+    cached = get_cached_catalyst_analysis(db_path, str(cid), now=now)
+    return evaluate_pre_event_exit(cached, now_ts=now)
+
+
+def _active_invested_by_cid(ctx: RunContext) -> dict[str, float]:
+    """Return currently allocated USD per condition_id across live slots or active switcher market."""
+    invested: dict[str, float] = {}
+    for slot in getattr(ctx, "slots", []) or []:
+        if getattr(slot, "draining", False) or getattr(slot, "market_halt_done", False):
+            continue
+        cid = str(getattr(slot, "condition_id", "") or "")
+        cap = float(getattr(slot, "allocated_capital_usd", 0.0) or 0.0)
+        if cid and cap > 0.0:
+            invested[cid] = invested.get(cid, 0.0) + cap
+    switcher = getattr(ctx, "switcher", None)
+    active = getattr(switcher, "active_opportunity", None) if switcher is not None else None
+    if active is not None:
+        cid = str(getattr(active, "condition_id", "") or "")
+        cap = float(
+            getattr(active, "allocated_capital_usd", None)
+            or getattr(switcher, "allocated_capital_usd", 0.0)
+            or 0.0
+        )
+        if cid and cap > 0.0 and cid not in invested:
+            invested[cid] = cap
+    return invested
+
+
+def compute_marginal_opportunity_score(
+    item: Any,
+    current_invested_usd: float = 0.0,
+) -> float:
+    """Compute marginal next-dollar daily yield dE[yield]/dc at ``current_invested_usd``."""
+    if isinstance(item, dict):
+        daily_pool = item.get("daily_pool", item.get("daily_reward"))
+        competing = item.get("competing_score")
+        max_spr = item.get("max_spread", item.get("rewards_max_spread"))
+        spread_off = item.get("spread_offset_cents")
+        mid = item.get("real_mid", item.get("mid_yes", item.get("mid_price")))
+        quote_price = item.get("quote_price")
+        stay = item.get("stay_fraction")
+        fill_y = item.get("fill_yield_usd_per_usd_per_day")
+        score_per_usd = float(item.get("score_per_usd", 1.0) or 1.0)
+        fallback_per_dollar = item.get("net_yield_per_dollar")
+        if fallback_per_dollar is None:
+            ny = item.get("net_expected_yield")
+            ac = item.get("allocated_capital_usd") or 1.0
+            fallback_per_dollar = (float(ny) / max(float(ac), 1.0)) if ny is not None else 0.0
+    else:
+        daily_pool = getattr(item, "daily_reward", None)
+        competing = getattr(item, "competing_score", None)
+        max_spr = getattr(item, "max_spread_cents", None)
+        spread_off = getattr(item, "spread_offset_cents", None)
+        mid = getattr(item, "mid_price", None)
+        quote_price = None
+        measured_in = getattr(item, "measured_inputs", None) or {}
+        stay = measured_in.get("stay_fraction")
+        fill_y = measured_in.get("fill_yield_usd_per_usd_per_day")
+        score_per_usd = 1.0
+        fallback_per_dollar = getattr(item, "net_yield_per_dollar", None)
+        if fallback_per_dollar is None:
+            ny = getattr(item, "net_expected_yield", 0.0) or 0.0
+            ac = getattr(item, "allocated_capital_usd", None) or 1.0
+            fallback_per_dollar = float(ny) / max(float(ac), 1.0)
+
+    if spread_off is None and quote_price is not None and mid is not None:
+        spread_off = abs(float(quote_price) - float(mid)) * 100.0
+    try:
+        p = float(daily_pool) if daily_pool is not None else 0.0
+        d = float(competing) if competing is not None else 0.0
+        v = float(max_spr) if max_spr is not None else 0.0
+        s = float(spread_off) if spread_off is not None else 0.5
+        if p > 0.0 and d > 0.0 and v > 0.0 and 0.0 <= s < v and score_per_usd > 0.0:
+            alpha = calculate_alpha(v, s) * score_per_usd
+            if alpha > 0.0:
+                # Evaluate the next-$1 marginal derivative (marginal_payout returns 0.0 at c == 0.0).
+                probe_cap = max(0.0, float(current_invested_usd)) + 1.0
+                return float(
+                    marginal_total_yield(
+                        probe_cap,
+                        p,
+                        d,
+                        alpha,
+                        float(stay) if stay is not None else 1.0,
+                        float(fill_y) if fill_y is not None else 0.0,
+                    )
+                )
+    except (TypeError, ValueError):
+        pass
+    return float(fallback_per_dollar or 0.0)
+
+
+def refresh_marginal_opportunities(
+    ctx: RunContext,
+    items: list[Any],
+    *,
+    now: float | None = None,
+) -> tuple[list[Any], list[tuple[str, str, float]]]:
+    """Maintain ``ctx.marginal_opportunities`` sorted dynamically by next-dollar marginal yield."""
+    ts = float(now if now is not None else time.time())
+    invested_by_cid = _active_invested_by_cid(ctx)
+    excluded = getattr(ctx, "switch_excluded_conditions", set()) or set()
+
+    scored: list[tuple[float, float, Any, dict[str, Any]]] = []
+    for item in items:
+        if isinstance(item, dict):
+            cid = str(item.get("condition_id") or "")
+            question = str(item.get("question") or "")
+            cur_inv = float(item.get("existing_capital_usd") or invested_by_cid.get(cid, 0.0))
+            headline = float(item.get("net_yield_per_dollar") or item.get("net_expected_yield") or 0.0)
+        else:
+            cid = str(getattr(item, "condition_id", "") or "")
+            question = str(getattr(item, "question", "") or "")
+            cur_inv = float(invested_by_cid.get(cid, 0.0))
+            headline = float(
+                getattr(item, "net_yield_per_dollar", None)
+                or getattr(item, "net_expected_yield", 0.0)
+                or 0.0
             )
+        if not cid or cid in excluded:
+            continue
+        marg = compute_marginal_opportunity_score(item, current_invested_usd=cur_inv)
+        if isinstance(item, dict):
+            item["current_invested_usd"] = cur_inv
+            item["marginal_yield_per_dollar_day"] = marg
+        entry = {
+            "condition_id": cid,
+            "question": question,
+            "current_invested_usd": round(cur_inv, 2),
+            "marginal_yield_per_dollar_day": marg,
+            "headline_yield": headline,
+            "updated_ts": ts,
+        }
+        scored.append((marg, headline, item, entry))
+
+    scored.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    ctx.marginal_opportunities = [row[3] for row in scored]
+    ctx.last_marginal_list_ts = ts
+    ordered_items = [row[2] for row in scored]
+    priority_targets = [
+        (row[3]["condition_id"], row[3]["question"], row[0])
+        for row in scored
+        if row[3]["question"]
+    ]
+    return ordered_items, priority_targets
+
+
+def filter_candidates_optimistic_catalyst(
+    ctx: RunContext,
+    items: list[Any],
+    *,
+    now: float,
+) -> tuple[list[Any], list[tuple[str, str]]]:
+    """Screen candidates against SQLite catalyst cache in one bulk query without blocking.
+
+    - Cached + inside ``recommended_pre_event_exit_minutes`` -> excluded immediately.
+    - Cached + safe -> kept immediately.
+    - Cache miss -> **Optimistic Entry**: kept eligible now, returned in ``missing``
+      ordered by real-time next-dollar marginal yield (with full priority tuples cached
+      on ``ctx._pending_catalyst_targets``) for async 4-slot background verification.
+    """
+    if not items:
+        ctx._pending_catalyst_targets = []
+        return [], []
+    ordered_items, _targets = refresh_marginal_opportunities(ctx, items, now=now)
+    db_path = _resolve_catalyst_db_path(ctx)
+    parsed_ids: list[tuple[Any, str, str, float]] = []
+    all_cids: list[str] = []
+    for item in ordered_items:
+        if isinstance(item, dict):
+            cid = str(item.get("condition_id") or "")
+            question = str(item.get("question") or "")
+            prio = float(item.get("marginal_yield_per_dollar_day") or 0.0)
+        else:
+            cid = str(getattr(item, "condition_id", "") or "")
+            question = str(getattr(item, "question", "") or "")
+            prio = compute_marginal_opportunity_score(item)
+        parsed_ids.append((item, cid, question, prio))
+        if cid:
+            all_cids.append(cid)
+
+    cached_map = get_cached_catalyst_analyses_bulk(db_path, all_cids, now=now) if (db_path and all_cids) else {}
+    kept: list[Any] = []
+    missing: list[tuple[str, str]] = []
+    targets: list[tuple[str, str, float]] = []
+    for item, cid, question, prio in parsed_ids:
+        if not cid:
+            kept.append(item)
+            continue
+        cached = cached_map.get(cid)
+        if cached is not None:
+            exit_reason = evaluate_pre_event_exit(cached, now_ts=now)
+            if exit_reason is not None:
+                log.info(f"[CATALYST] Excluding {cid[:12]} from switch candidates: {exit_reason}")
+                continue
+            if isinstance(item, dict):
+                item["catalyst_analysis"] = cached
+        elif question:
+            missing.append((cid, question))
+            targets.append((cid, question, prio))
+        kept.append(item)
+    ctx._pending_catalyst_targets = targets
+    return kept, missing
+
+
+def _enqueue_missing_catalysts(
+    ctx: RunContext,
+    missing: list[Any],
+    now: float,
+    *,
+    replace_pending: bool = True,
+) -> None:
+    coord = getattr(ctx, "catalyst_coordinator", None)
+    if coord is not None and missing:
+        targets = getattr(ctx, "_pending_catalyst_targets", None)
+        payload = targets if (targets and len(targets) == len(missing)) else missing
+        try:
+            coord.enqueue(payload, replace_pending=replace_pending, now_ts=now)
+        except TypeError:
+            coord.enqueue([(x[0], x[1]) for x in missing], now_ts=now)
+
+
+def _cooldown_eviction_decision(
+    ctx: RunContext,
+    *,
+    old_cid: str,
+    old_question: str,
+    excluded: set[str],
+    reason: str = "volatility_cooldown_eviction",
+) -> SwitchDecision | None:
+    """Find the best replacement market directly via live microstructure scan on eviction."""
+    from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
+
+    skip_neg_risk = _skip_neg_risk_for_ctx(ctx)
+    scan_kwargs = _supported_scan_kwargs(
+        find_optimal_lp_markets,
+        {
+            "bankroll_usd": ctx.trading_bankroll,
+            "max_candidates": 3000,
+            "limit_output": 15,
+            "min_days_to_expiry": 14.0,
+            "exclude_catalysts": True,
+            "max_touch_spread_ratio": 2.0,
+            "max_range_1h_cents": None,
+            "max_dust_mid_shift_ratio": 1.0,
+            "use_live_microstructure": True,
+            "require_positive_net": True,
+        },
+    )
+    cands = find_optimal_lp_markets(**scan_kwargs)
+    for c in cands:
+        cid = str(c.get("condition_id") or "")
+        raw_mkt = c.get("raw_market") or {}
+        if not cid or cid in excluded:
+            continue
+        if skip_neg_risk and bool(raw_mkt.get("neg_risk")):
+            continue
+        opp = _candidate_to_opportunity(c)
+        net_est = float(opp.net_expected_yield)
+        return SwitchDecision(
+            timestamp=time.time(),
+            should_switch=True,
+            from_condition_id=old_cid,
+            to_condition_id=cid,
+            from_question=old_question,
+            to_question=opp.question,
+            y_net_from=0.0,
+            y_net_to=net_est,
+            expected_gain_per_day=net_est,
+            switching_cost_usd=0.0,
+            amortized_cost_per_day=0.0,
+            hurdle_threshold=0.0,
+            reason=reason,
+            candidate=opp,
+        )
+    return None
 
 
 def _rescan_with_measured_friction(
-    ctx: RunContext, live_yield: float | None
+    ctx: RunContext,
+    live_yield: float | None,
+    *,
+    force_cooldown_evict: bool = False,
+    evict_reason: str = "volatility_cooldown_eviction",
 ) -> SwitchDecision | None:
     """Rank candidates, price the crossing into the best one, then apply the hurdle.
 
@@ -68,27 +419,96 @@ def _rescan_with_measured_friction(
     market: the refusal is the correct answer, and the log names the missing
     input.
     """
+    from polymarketbot.strategy.reward.scanner import (
+        OpportunityScanner,
+        find_optimal_lp_markets,
+    )
+
     switcher = ctx.switcher
     if switcher is None:
         return None
-    ranked = switcher.scanner.scan_and_rank_markets(
-        allocated_capital_usd=switcher.allocated_capital_usd,
-        quote_horizon_s=switcher.quote_horizon_s,
+    is_plain_opp_scanner = (
+        type(switcher.scanner) is OpportunityScanner
+        and getattr(switcher.scanner.scan_and_rank_markets, "__func__", None)
+        is OpportunityScanner.scan_and_rank_markets
     )
-    # Keep the active market's own yield current exactly as the engine's
-    # rescan does, so both sides of the comparison come from one scan.
+    ranked: list[Any] = []
+    if not is_plain_opp_scanner:
+        ranked = list(
+            switcher.scanner.scan_and_rank_markets(
+                allocated_capital_usd=switcher.allocated_capital_usd,
+                quote_horizon_s=switcher.quote_horizon_s,
+            )
+        )
+    if isinstance(switcher.scanner, OpportunityScanner):
+        lp_fn = getattr(getattr(ctx, "deps", None), "find_optimal_lp_markets", None) or find_optimal_lp_markets
+        try:
+            lp_kwargs = _supported_scan_kwargs(
+                lp_fn,
+                {
+                    "bankroll_usd": switcher.allocated_capital_usd,
+                    "max_candidates": 3000,
+                    "limit_output": 15,
+                    "min_days_to_expiry": 14.0,
+                    "exclude_catalysts": True,
+                    "max_touch_spread_ratio": 2.0,
+                    "max_range_1h_cents": None,
+                    "max_dust_mid_shift_ratio": 1.0,
+                    "use_live_microstructure": True,
+                    "require_positive_net": True,
+                },
+            )
+            full_cands = lp_fn(**lp_kwargs) or []
+        except Exception as exc:  # noqa: BLE001 - keep fallback results if universe scan errors
+            log.debug(f"[MARKET SWITCH] Full-universe rescan supplement failed: {exc}")
+            full_cands = []
+        if is_plain_opp_scanner and not full_cands:
+            ranked = list(
+                switcher.scanner.scan_and_rank_markets(
+                    allocated_capital_usd=switcher.allocated_capital_usd,
+                    quote_horizon_s=switcher.quote_horizon_s,
+                )
+            )
+        skip_neg_risk = _skip_neg_risk_for_ctx(ctx)
+        by_cid = {opp.condition_id: opp for opp in ranked}
+        for c in full_cands:
+            cid = str(c.get("condition_id") or "")
+            raw_mkt = c.get("raw_market") or {}
+            if not cid:
+                continue
+            if skip_neg_risk and bool(raw_mkt.get("neg_risk") if isinstance(raw_mkt, dict) else False):
+                continue
+            opp = _candidate_to_opportunity(c)
+            prev = by_cid.get(cid)
+            if prev is None or opp.net_expected_yield > prev.net_expected_yield:
+                by_cid[cid] = opp
+        ranked = sorted(
+            by_cid.values(), key=lambda item: float(item.net_expected_yield), reverse=True
+        )
+    ranked, missing_catalysts = filter_candidates_optimistic_catalyst(ctx, ranked, now=time.time())
+    ctx._pending_catalyst_enqueue = missing_catalysts
+    # Keep the active market's own yield current when it is actively quoting,
+    # so both sides of the comparison come from one scan. When volatility
+    # cooldown has paused quoting (`force_cooldown_evict`), its realized
+    # earn rate is 0 rather than the unpaused scanner projection.
     active = switcher.active_opportunity
     if active is not None:
-        measured = next(
-            (opp for opp in ranked if opp.condition_id == active.condition_id), None
-        )
-        if measured is not None:
-            switcher.refresh_active_market(measured)
-        elif live_yield is not None:
-            active.net_expected_yield = float(live_yield)
+        if force_cooldown_evict:
+            active.net_expected_yield = float(live_yield if live_yield is not None else 0.0)
+        else:
+            measured = next(
+                (opp for opp in ranked if opp.condition_id == active.condition_id), None
+            )
+            if measured is not None:
+                switcher.refresh_active_market(measured)
+            elif live_yield is not None:
+                active.net_expected_yield = float(live_yield)
 
     excluded = ctx.switch_excluded_conditions
-    top = next((opp for opp in ranked if opp.condition_id not in excluded), None)
+    eval_excluded = set(excluded)
+    if force_cooldown_evict and active is not None and active.condition_id:
+        eval_excluded.add(active.condition_id)
+    top = next((opp for opp in ranked if opp.condition_id not in eval_excluded), None)
     if top is not None and (active is None or top.condition_id != active.condition_id):
         token_yes = str(top.tokens[0].token_id) if top.tokens else ""
         switcher.config.crossing_spread_friction_pct = measure_crossing_friction_pct(
@@ -96,29 +516,413 @@ def _rescan_with_measured_friction(
             token_yes=token_yes,
             http_session=ctx.l2_session,
         )
-    switcher.check_opportunity_switch(ranked, exclude_condition_ids=excluded)
-    return switcher.last_decision
+    switcher.check_opportunity_switch(ranked, exclude_condition_ids=eval_excluded)
+    decision = switcher.last_decision
+    if force_cooldown_evict and (decision is None or not decision.should_switch):
+        fallback = _cooldown_eviction_decision(
+            ctx,
+            old_cid=str(ctx.market.get("condition_id") or ""),
+            old_question=str(ctx.market.get("question") or ""),
+            excluded=eval_excluded,
+            reason=evict_reason,
+        )
+        if fallback is not None:
+            return fallback
+    return decision
+
+
+def _hostile_market_reason_for_engine(
+    engine: Any, market: dict[str, Any], now: float
+) -> str | None:
+    """Detect cooldown or hostile post-open bot churn on a flat zero-reward market."""
+    if not market.get("auto_selected") or engine is None:
+        return None
+    cid = str(market.get("condition_id") or "")
+    pos = engine.get_position(cid) if cid and hasattr(engine, "get_position") else None
+    is_flat = bool(pos is None or (abs(pos.shares_yes) < 1e-6 and abs(pos.shares_no) < 1e-6))
+    accrued = float(getattr(engine, "actual_market_reward_usd", 0.0) or 0.0)
+    if not (is_flat and accrued <= 0.0):
+        return None
+
+    rm = getattr(engine, "risk_manager", None)
+    if rm is not None and callable(getattr(rm, "is_in_cooldown", None)):
+        in_cooldown = bool(
+            rm.is_in_cooldown(market.get("token_yes", ""), now)
+            or rm.is_in_cooldown(market.get("token_no", ""), now)
+        )
+        if in_cooldown:
+            return "volatility_cooldown"
+
+    entry_ts = float(getattr(engine, "_market_entry_ts", now) or now)
+    window_s = float(MARKET_STATUS_INTERVAL)
+    if now - entry_ts < window_s:
+        return None
+
+    cutoff = now - window_s
+    cadence_s = max(float(getattr(engine, "min_reprice_interval_s", 2.0) or 2.0), 1.0)
+    replaces = sum(
+        1
+        for t in (getattr(engine, "_market_reprice_timestamps", None) or ())
+        if float(t) >= cutoff
+    )
+    # Each live replacement destroys at least (3.5s eligibility reset + reprice cadence)
+    # of earning time; if trailing replacements consume the full window, a hostile
+    # bot or book flicker is starving Q_min.
+    if float(replaces) * (float(REWARD_ELIGIBILITY_SECONDS) + cadence_s) > window_s:
+        return "hostile_bot_churn"
+
+    suppresses = sum(
+        1
+        for t in (getattr(engine, "_market_suppress_timestamps", None) or ())
+        if float(t) >= cutoff
+    )
+    if float(suppresses) * cadence_s > 0.5 * window_s:
+        return "toxic_flow_suppression"
+    return None
+
+
+def _is_flat_zero_reward_cooldown(ctx: RunContext, now: float) -> bool:
+    """True when volatility cooldown or hostile bot churn emptied flat unrewarded quotes."""
+    return _hostile_market_reason_for_engine(ctx.engine, ctx.market, now) is not None
+
+
+async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: bool) -> None:
+    """Cleanly close drained slots once flat and fill free budget via KKT."""
+    from polymarketbot.live.supervisor.feed import sync_feed_token_map
+    from polymarketbot.live.supervisor.helpers import _close_engine_quietly
+    from polymarketbot.live.supervisor.portfolio import (
+        MarketSlot,
+        build_engine_for_market,
+        rebalance_active_portfolio,
+        rotate_crowded_slots,
+        size_market_for_allocation,
+    )
+    from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
+
+    portfolio = ctx.portfolio
+    if portfolio is None:
+        return
+
+    # 1. Finalize any slots marked for draining once quotes are cancelled & flat.
+    removed_any = False
+    for slot in list(ctx.slots):
+        if not slot.draining:
+            continue
+        if not slot.quotes_cancelled:
+            try:
+                slot.quotes_cancelled = bool(await asyncio.to_thread(slot.engine.cancel_all_quotes))
+            except Exception as exc:  # noqa: BLE001
+                log.warning(f"[PORTFOLIO] Drain cancel failed for {slot.condition_id[:12]}: {exc}")
+        if not slot.quotes_cancelled:
+            continue
+        pos = slot.engine.get_position(slot.condition_id) if hasattr(slot.engine, "get_position") else None
+        is_flat = bool(pos is None or (abs(pos.shares_yes) <= 1e-6 and abs(pos.shares_no) <= 1e-6))
+        if not is_flat:
+            continue
+        if hasattr(slot.engine, "close_reward_market_session"):
+            await asyncio.to_thread(
+                slot.engine.close_reward_market_session,
+                slot.market_session_id,
+                ended_ts=now,
+                end_reason=slot.drain_reason or "portfolio_rebalance",
+                accrued_reward_usd=getattr(slot.engine, "actual_market_reward_usd", None),
+            )
+        await _close_engine_quietly(slot.engine)
+        portfolio.detach_slot(slot.condition_id)
+        if slot in ctx.slots:
+            ctx.slots.remove(slot)
+        removed_any = True
+        log.info(f"[PORTFOLIO] Closed drained slot {slot.condition_id[:12]} ({slot.drain_reason or 'rebalance'}).")
+
+    if removed_any and ctx.slots:
+        ctx.market = ctx.slots[0].market
+        ctx.engine = ctx.slots[0].engine
+        sync_feed_token_map(ctx)
+
+    force_rebalance = bool(getattr(ctx, "budget_rebalance_needed", False))
+    if not force_rebalance and (now - ctx.last_market_switch_scan) < MARKET_STATUS_INTERVAL:
+        return
+    ctx.last_market_switch_scan = now
+    ctx.budget_rebalance_needed = False
+    if feed_stale:
+        return
+
+    # 2. Mark flat/unrewarded slots on cooldown, hostile bot churn, or catalyst pre-event window for clean exit.
+    cat_db_path = _resolve_catalyst_db_path(ctx)
+    live_slot_cids = [s.condition_id for s in ctx.slots if not s.draining and not s.market_halt_done and s.condition_id]
+    slot_cat_map = (
+        get_cached_catalyst_analyses_bulk(cat_db_path, live_slot_cids, now=now)
+        if (cat_db_path and live_slot_cids)
+        else {}
+    )
+    for slot in list(ctx.slots):
+        if slot.draining or slot.market_halt_done:
+            continue
+        reason = _hostile_market_reason_for_engine(slot.engine, slot.market, now)
+        pre_event_reason = evaluate_pre_event_exit(slot_cat_map.get(slot.condition_id), now_ts=now)
+        drain_why = reason or pre_event_reason
+        if drain_why is not None:
+            slot.draining = True
+            slot.drain_reason = drain_why
+            slot.engine.halt_trading(drain_why.replace("_", " "), cancel=False)
+            ctx.switch_excluded_conditions.add(slot.condition_id)
+            log.info(
+                f"[PORTFOLIO] Draining {drain_why} slot {slot.condition_id[:12]}."
+            )
+
+    active_slots = [s for s in ctx.slots if not s.draining and not s.market_halt_done]
+    committed_cap = sum(float(s.allocated_capital_usd) for s in active_slots)
+    creds = getattr(ctx.clob_client, "credentials", None)
+    relayer_ok = bool(
+        getattr(creds, "signature_type", 0) != 0 and getattr(creds, "relayer_api_key", "")
+    )
+    skip_neg_risk = (not ctx.dry_run) and (not relayer_ok)
+
+    # Fast drawdown path: cut two-sidedly immediately without waiting on a universe scan.
+    if committed_cap > float(ctx.trading_bankroll) + 1e-6:
+        await asyncio.to_thread(
+            rebalance_active_portfolio,
+            ctx,
+            new_candidates=[],
+            skip_neg_risk=skip_neg_risk,
+            now=now,
+        )
+        return
+
+    free_cap = round(max(0.0, float(ctx.trading_bankroll) - committed_cap), 2)
+    scan_budget = (
+        free_cap
+        if free_cap >= 1.0
+        else max(
+            (float(s.allocated_capital_usd) for s in active_slots),
+            default=float(ctx.trading_bankroll or 0.0),
+        )
+    )
+    if scan_budget < 1.0:
+        return
+
+    scanner = getattr(ctx.deps, "find_optimal_lp_markets", None) or find_optimal_lp_markets
+    active_cids = {s.condition_id for s in ctx.slots}
+    try:
+        free_kwargs = _supported_scan_kwargs(
+            scanner,
+            {
+                "bankroll_usd": scan_budget,
+                "max_candidates": 3000,
+                "limit_output": 40,
+                "min_days_to_expiry": 14.0,
+                "exclude_catalysts": True,
+                "max_touch_spread_ratio": 2.0,
+                "max_range_1h_cents": None,
+                "max_dust_mid_shift_ratio": 1.0,
+                "use_live_microstructure": True,
+                "require_positive_net": True,
+            },
+        )
+        candidates = await asyncio.to_thread(
+            scanner,
+            **free_kwargs,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning(f"[PORTFOLIO] Freed-capital scan failed: {exc}")
+        return
+    # Guard against concurrent equity change landing while the universe scan was in flight.
+    if (
+        getattr(ctx, "rescan_plan_budget_usd", None) is not None
+        and abs(float(ctx.trading_bankroll) - float(ctx.rescan_plan_budget_usd)) > 1e-6
+    ):
+        log.info(
+            "[PORTFOLIO BUDGET] Target budget shifted mid-scan "
+            f"(${float(ctx.rescan_plan_budget_usd):.2f} -> ${float(ctx.trading_bankroll):.2f}); "
+            "deferring stale deployment until re-planned."
+        )
+        ctx.budget_rebalance_needed = True
+        return
+    filtered_cands, missing_cands = filter_candidates_optimistic_catalyst(
+        ctx, list(candidates or []), now=now
+    )
+    _enqueue_missing_catalysts(ctx, missing_cands, now, replace_pending=True)
+    await asyncio.to_thread(
+        rotate_crowded_slots,
+        ctx,
+        candidates=filtered_cands,
+        skip_neg_risk=skip_neg_risk,
+        now=now,
+    )
+    if free_cap < 1.0:
+        return
+    plans = await asyncio.to_thread(
+        rebalance_active_portfolio,
+        ctx,
+        new_candidates=[
+            c for c in filtered_cands if str(c.get("condition_id") or "") not in (ctx.switch_excluded_conditions | active_cids)
+        ],
+        skip_neg_risk=skip_neg_risk,
+        now=now,
+    )
+    if not plans:
+        return
+
+    mode = "dry_run" if (ctx.args.dry_run or not ctx.args.live) else "live"
+    added = False
+    for plan in plans:
+        cid = plan["condition_id"]
+        cand = plan["candidate"]
+        try:
+            mkt = await asyncio.to_thread(
+                ctx.deps.resolve_market_details,
+                ctx.feed,
+                ctx.clob_client,
+                cid,
+                None,
+                None,
+                float(plan["allocated_capital_usd"]),
+                None,
+                None,
+                None,
+            )
+        except (SystemExit, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
+            ctx.switch_excluded_conditions.add(cid)
+            log.warning(f"[PORTFOLIO] Cannot resolve replacement {cid[:12]}: {exc}")
+            continue
+        if cand:
+            mkt.setdefault("competing_score_override", cand.get("competing_score"))
+            mkt["range_1h_cents"] = cand.get("range_1h_cents")
+            mkt["range_24h_cents"] = cand.get("range_24h_cents")
+            mkt["native_daily_rate"] = cand.get("native_daily_rate")
+            mkt["sponsored_daily_rate"] = cand.get("sponsored_daily_rate")
+            mkt["sponsored_share"] = cand.get("sponsored_share")
+            mkt["sponsors_count"] = cand.get("sponsors_count")
+        sized = await asyncio.to_thread(
+            size_market_for_allocation,
+            ctx,
+            market=mkt,
+            allocation_usd=float(plan["allocated_capital_usd"]),
+            remaining_wallet_slack_usd=0.0,
+            http_session=ctx.l2_session,
+        )
+        if sized is None:
+            continue
+        quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
+        mkt["expected_payout_usd"] = plan["expected_net_daily"]
+        eng = build_engine_for_market(
+            ctx,
+            market=mkt,
+            allocated_capital_usd=effective_cap,
+            quote_sz=quote_sz,
+            spread_off=spread_off,
+            comp_score=comp_score,
+        )
+        try:
+            await asyncio.to_thread(eng.reconcile_startup)
+        except Exception as exc:  # noqa: BLE001
+            log.warning(f"[PORTFOLIO] Reconcile failed for {cid[:12]}: {exc}")
+            await _close_engine_quietly(eng)
+            continue
+        for tok_label, tok_id in (("YES", mkt["token_yes"]), ("NO", mkt["token_no"])):
+            try:
+                snap = await asyncio.to_thread(ctx.feed.get_book_sync, tok_id)
+                if snap is not None and (snap.bids or snap.asks):
+                    await asyncio.to_thread(eng.on_book_update, tok_label, snap.bids, snap.asks)
+            except Exception as exc:  # noqa: BLE001
+                log.debug(f"[PORTFOLIO] Initial {tok_label} book sync failed for {cid[:12]}: {exc}")
+        finalize = getattr(eng, "finalize_initial_baseline", None)
+        if callable(finalize) and not finalize():
+            await _close_engine_quietly(eng)
+            continue
+        if ctx.recorder is not None:
+            eng.event_hook = ctx.recorder.record_event
+        sess_id = None
+        if hasattr(eng, "record_reward_market_session_start"):
+            sess_id = await asyncio.to_thread(
+                eng.record_reward_market_session_start,
+                condition_id=cid,
+                question=str(mkt.get("question", "")),
+                selection_reason="portfolio_kkt_deploy",
+                daily_reward=mkt.get("daily_reward"),
+                expected_payout_usd=mkt.get("expected_payout_usd"),
+                quote_size=quote_sz,
+                spread_offset_cents=spread_off,
+                native_daily_rate=mkt.get("native_daily_rate"),
+                sponsored_daily_rate=mkt.get("sponsored_daily_rate"),
+                sponsored_share=mkt.get("sponsored_share"),
+                sponsors_count=mkt.get("sponsors_count"),
+                started_ts=now,
+                mode=mode,
+            )
+            try:
+                eng._active_reward_session_id = sess_id
+            except AttributeError:
+                pass
+        slot = MarketSlot(
+            market=mkt,
+            engine=eng,
+            allocated_capital_usd=effective_cap,
+            quote_sz=quote_sz,
+            spread_off=spread_off,
+            spread_policy=spread_policy,
+            comp_score=comp_score,
+            market_session_id=sess_id,
+        )
+        portfolio.attach_slot(slot)
+        ctx.slots.append(slot)
+        eng.trading_enabled = not feed_stale and bool(ctx.feed.is_ws_connected)
+        added = True
+        log.info(
+            f"[PORTFOLIO] Deployed freed ${effective_cap:.2f} into {mkt['question'][:32]} "
+            f"({quote_sz:.0f}sh @ {spread_off:.2f}c)."
+        )
+    if added:
+        ctx.market = ctx.slots[0].market
+        ctx.engine = ctx.slots[0].engine
+        sync_feed_token_map(ctx)
 
 
 async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
     """Re-scan the rewards universe on the market-lifecycle cadence."""
+    if getattr(ctx, "portfolio", None) is not None and getattr(ctx, "slots", None):
+        await _drain_and_deploy_portfolio(ctx, now, feed_stale)
+        return
     # -- Rewards re-scan & opportunistic switch (every 60 s) -------------
     if ctx.switcher is not None and now - ctx.last_market_switch_scan >= MARKET_STATUS_INTERVAL:
         ctx.last_market_switch_scan = now
+        hostile_reason = _hostile_market_reason_for_engine(ctx.engine, ctx.market, now)
+        pre_event_reason = _active_catalyst_exit_reason(
+            ctx, str(ctx.market.get("condition_id") or ""), now
+        )
+        evict_why = hostile_reason or pre_event_reason
+        cooldown_evict = evict_why is not None
         if feed_stale or ctx.market_halt_done:
             log.debug(
                 "[MARKET SWITCH] Re-scan skipped while quoting is halted "
                 f"(feed_stale={feed_stale}, market_halt_done={ctx.market_halt_done})."
             )
         else:
+            if cooldown_evict and evict_why is not None:
+                ctx.switch_excluded_conditions.add(str(ctx.market.get("condition_id") or ""))
+                log.info(
+                    f"[MARKET SWITCH] {evict_why} active on "
+                    f"{ctx.market['condition_id'][:12]}; rotating to next market."
+                )
             try:
-                live_yield = float(ctx.engine.get_current_daily_yield())
+                live_yield = (
+                    0.0
+                    if cooldown_evict
+                    else float(ctx.engine.get_current_daily_yield())
+                )
             except Exception as exc:  # noqa: BLE001 - a measurement must not stop supervision
                 live_yield = None
                 log.warning(f"[MARKET SWITCH] Live yield measurement failed: {exc}")
+            evict_decision_reason = f"{evict_why or 'volatility_cooldown'}_eviction"
+            ctx._pending_catalyst_enqueue = []
             try:
                 decision: SwitchDecision | None = await asyncio.to_thread(
-                    _rescan_with_measured_friction, ctx, live_yield
+                    lambda: _rescan_with_measured_friction(
+                        ctx,
+                        live_yield,
+                        force_cooldown_evict=cooldown_evict,
+                        evict_reason=evict_decision_reason,
+                    )
                 )
             except Exception as exc:  # noqa: BLE001 - keep the current market and keep looping
                 decision = None
@@ -126,8 +930,14 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                     "[MARKET SWITCH] Rewards re-scan failed; keeping "
                     f"{ctx.market['condition_id'][:12]}: {exc}"
                 )
+            finally:
+                # Pace from scan completion so a 30s full-universe pass never runs back-to-back.
+                ctx.last_market_switch_scan = max(now, time.time())
+                pending = list(getattr(ctx, "_pending_catalyst_enqueue", []) or [])
+                ctx._pending_catalyst_enqueue = []
+                _enqueue_missing_catalysts(ctx, pending, now)
             if decision is not None:
-                log.info(
+                _sw_msg = (
                     f"[MARKET SWITCH] {'SWITCH' if decision.should_switch else 'HOLD'} "
                     f"'{decision.from_question[:40]}' -> '{decision.to_question[:40]}' "
                     f"({decision.from_condition_id or 'none'} -> "
@@ -137,6 +947,10 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                     f"(${decision.amortized_cost_per_day:.2f}/day amortized) | "
                     f"{decision.reason}"
                 )
+                if decision.should_switch:
+                    log.info(_sw_msg)
+                else:
+                    log.debug(_sw_msg)
                 candidate = decision.candidate
                 if (
                     decision.should_switch
@@ -169,7 +983,20 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                             f"[MARKET SWITCH] Candidate resolution failed; keeping "
                             f"the current market: {exc}"
                         )
-                    if new_details is not None and new_details["neg_risk"] and not ctx.dry_run:
+                    creds = getattr(ctx.clob_client, "credentials", None)
+                    relayer_negrisk_ok = bool(
+                        (
+                            getattr(getattr(ctx, "ctf_client", None), "uses_relayer", False)
+                            or getattr(creds, "relayer_api_key", "")
+                        )
+                        and getattr(creds, "signature_type", 0) != 0
+                    )
+                    if (
+                        new_details is not None
+                        and new_details["neg_risk"]
+                        and not ctx.dry_run
+                        and not relayer_negrisk_ok
+                    ):
                         log.warning(
                             "[MARKET SWITCH] Candidate "
                             f"{new_details['condition_id'][:12]} is neg-risk and the "
@@ -179,17 +1006,25 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                         new_details = None
                     measured_inputs: dict[str, float] | None = None
                     if new_details is not None and ctx.args.spread_offset is None:
-                        measured_inputs = measure_spread_inputs(
-                            condition_id=new_details["condition_id"],
-                            token_yes=new_details["token_yes"],
-                            token_no=new_details.get("token_no"),
-                            mid_price=new_details["mid_price"],
-                            max_spread_cents=new_details["max_spread"],
-                            tick_size_cents=new_details["tick_size_cents"],
-                            competing_score=new_details.get("competing_score_override"),
-                            capital_usd=ctx.trading_bankroll,
-                            http_session=ctx.l2_session,
-                        )
+                        try:
+                            measured_inputs = await asyncio.to_thread(
+                                measure_spread_inputs,
+                                condition_id=new_details["condition_id"],
+                                token_yes=new_details["token_yes"],
+                                token_no=new_details.get("token_no"),
+                                mid_price=new_details["mid_price"],
+                                max_spread_cents=new_details["max_spread"],
+                                tick_size_cents=new_details["tick_size_cents"],
+                                competing_score=new_details.get("competing_score_override"),
+                                capital_usd=ctx.trading_bankroll,
+                                http_session=ctx.l2_session,
+                            )
+                        except Exception as exc:  # noqa: BLE001 - keep current market if measurement errors
+                            log.warning(
+                                "[MARKET SWITCH] Candidate "
+                                f"{candidate.condition_id[:12]} spread measurement failed: {exc}"
+                            )
+                            measured_inputs = None
                         if measured_inputs is None:
                             ctx.switch_excluded_conditions.add(candidate.condition_id)
                             log.warning(
@@ -221,43 +1056,80 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                 new_spread_offset = float(ctx.args.spread_offset)
                             else:
                                 assert measured_inputs is not None  # guarded above
-                                new_spread_offset, new_spread_policy = ctx.deps.optimize_spread_offset(
-                                    max_spread_cents=new_details["max_spread"],
-                                    tick_size_cents=new_details["tick_size_cents"],
-                                    daily_reward_pool=new_details["daily_reward"],
-                                    quote_size=new_quote_size,
-                                    **measured_inputs,
-                                )
+                                tick_c = float(new_details["tick_size_cents"])
+                                try:
+                                    new_spread_offset, new_spread_policy = await asyncio.to_thread(
+                                        ctx.deps.optimize_spread_offset,
+                                        max_spread_cents=new_details["max_spread"],
+                                        tick_size_cents=tick_c,
+                                        daily_reward_pool=new_details["daily_reward"],
+                                        quote_size=new_quote_size,
+                                        min_k_ticks=resolve_min_k_ticks(
+                                            max_spread_cents=float(new_details["max_spread"]),
+                                            tick_size_cents=tick_c,
+                                            range_1h_cents=new_details.get("range_1h_cents"),
+                                            range_24h_cents=new_details.get("range_24h_cents"),
+                                        ),
+                                        **measured_inputs,
+                                    )
+                                except Exception as exc:  # noqa: BLE001 - refuse candidate safely
+                                    ctx.switch_excluded_conditions.add(candidate.condition_id)
+                                    log.warning(
+                                        "[MARKET SWITCH] Candidate "
+                                        f"{candidate.condition_id[:12]} spread optimization refused: {exc}; "
+                                        "keeping the current market."
+                                    )
+                                    return
                             # The candidate's venue minimum is a notional too:
                             # raise both legs to one notional-clearing count,
                             # and keep the current market if the pair cannot be
                             # funded at that count. Never quote unequal legs.
+                            new_mid = float(new_details["mid_price"])
+                            new_tick = float(new_details["tick_size"])
+                            new_order_min = float(new_details.get("order_min_usd") or 0.0)
                             pair_size, pair_cost = matched_pair_quote_size(
                                 configured_size=new_quote_size,
-                                mid_price=float(new_details["mid_price"]),
+                                mid_price=new_mid,
                                 spread_offset_cents=new_spread_offset,
-                                tick_size=float(new_details["tick_size"]),
-                                min_order_usd=float(
-                                    new_details.get("order_min_usd") or 0.0
-                                ),
+                                tick_size=new_tick,
+                                min_order_usd=new_order_min,
                             )
-                            if pair_cost > ctx.trading_bankroll + 1e-9:
-                                ctx.switch_excluded_conditions.add(
-                                    candidate.condition_id
-                                )
-                                log.warning(
-                                    "[MARKET SWITCH] Candidate "
-                                    f"{candidate.condition_id[:12]} needs ${pair_cost:.2f} "
-                                    f"for one matched pair ({pair_size:.0f} shares), above "
-                                    f"the ${ctx.trading_bankroll:.2f} sizing cap; keeping "
-                                    "the current market."
-                                )
+                            min_floor_size, _ = matched_pair_quote_size(
+                                configured_size=max(1.0, float(new_details.get("min_size") or 0.0)),
+                                mid_price=new_mid,
+                                spread_offset_cents=new_spread_offset,
+                                tick_size=new_tick,
+                                min_order_usd=new_order_min,
+                            )
+                            pair_size, pair_cost, effective_cap = fit_pair_to_budget(
+                                pair_size=pair_size,
+                                pair_cost=pair_cost,
+                                budget_usd=float(ctx.trading_bankroll),
+                                total_wallet_usd=float(ctx.total_wallet),
+                                min_floor_size=min_floor_size,
+                                allow_resize=ctx.args.quote_size is None,
+                            )
+                            if pair_cost > effective_cap + 1e-9 or not ctx.running:
+                                if pair_cost > effective_cap + 1e-9:
+                                    ctx.switch_excluded_conditions.add(
+                                        candidate.condition_id
+                                    )
+                                    log.warning(
+                                        "[MARKET SWITCH] Candidate "
+                                        f"{candidate.condition_id[:12]} needs ${pair_cost:.2f} "
+                                        f"for one matched pair ({pair_size:.0f} shares), above "
+                                        f"the ${ctx.trading_bankroll:.2f} sizing cap; keeping "
+                                        "the current market."
+                                    )
                                 return
                             new_quote_size = pair_size
                             old_cid = ctx.market["condition_id"]
                             old_question = ctx.market["question"]
                             old_yes = ctx.market["token_yes"]
                             old_no = ctx.market["token_no"]
+                            old_market_reward_usd = getattr(
+                                ctx.engine, "actual_market_reward_usd", None
+                            )
                             was_trading = bool(ctx.engine.trading_enabled)
                             ctx.engine.halt_trading("market switch", cancel=False)
                             try:
@@ -345,6 +1217,8 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                     ctx.market["auto_selected"] = True
                                     ctx.market["quote_size"] = new_quote_size
                                     ctx.market["spread_offset_cents"] = new_spread_offset
+                                    ctx.market["_rew_session_start_ts"] = time.time()
+                                    ctx.market["_rew_baseline_usd"] = None
                                     ctx.daily_rew = new_details["daily_reward"]
                                     ctx.max_spr = new_details["max_spread"]
                                     ctx.min_sz = new_details["min_size"]
@@ -360,6 +1234,40 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                     if ctx.recorder is not None:
                                         ctx.recorder.market = dict(ctx.market)
                                     ctx.switcher.refresh_active_market(candidate)
+                                    if hasattr(ctx.engine, "close_reward_market_session"):
+                                        await asyncio.to_thread(
+                                            ctx.engine.close_reward_market_session,
+                                            getattr(ctx, "_market_session_id", None),
+                                            ended_ts=now,
+                                            end_reason=str(decision.reason or "opportunity_switch"),
+                                            accrued_reward_usd=old_market_reward_usd,
+                                        )
+                                    if hasattr(ctx.engine, "record_reward_market_session_start"):
+                                        mode = (
+                                            "dry_run"
+                                            if (ctx.args.dry_run or not ctx.args.live)
+                                            else "live"
+                                        )
+                                        ctx._market_session_id = await asyncio.to_thread(
+                                            ctx.engine.record_reward_market_session_start,
+                                            condition_id=str(new_details["condition_id"]),
+                                            question=str(new_details["question"]),
+                                            selection_reason=str(decision.reason or "opportunity_switch"),
+                                            daily_reward=new_details.get("daily_reward"),
+                                            expected_payout_usd=decision.y_net_to,
+                                            quote_size=new_quote_size,
+                                            spread_offset_cents=new_spread_offset,
+                                            native_daily_rate=new_details.get("native_daily_rate"),
+                                            sponsored_daily_rate=new_details.get("sponsored_daily_rate"),
+                                            sponsored_share=new_details.get("sponsored_share"),
+                                            sponsors_count=new_details.get("sponsors_count"),
+                                            started_ts=now,
+                                            mode=mode,
+                                        )
+                                        try:
+                                            ctx.engine._active_reward_session_id = ctx._market_session_id
+                                        except AttributeError:
+                                            pass
                                     ctx.switcher.history.append(
                                         SwitchEvent(
                                             timestamp=time.time(),

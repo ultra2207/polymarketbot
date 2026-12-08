@@ -281,25 +281,30 @@ def write_banner(
     budget_pct: float,
     max_budget: float | None,
     condition_id: str,
+    relayer_configured: bool = False,
 ) -> None:
     mode = (
         f"{C_YELLOW}DRY-RUN — --live was not supplied. NO real orders will be placed.{C_RESET}"
         if dry_run
         else f"{C_RED}LIVE — --live confirmed. Orders are REAL money.{C_RESET}"
     )
+    if settlement_available and signature_type != 0:
+        settlement_desc = f"{C_GREEN}Polymarket Relayer (gasless pUSD) CTF merge/redeem ENABLED{C_RESET}"
+    elif settlement_available:
+        settlement_desc = f"{C_GREEN}EOA-only CTF merge/redeem ENABLED{C_RESET}"
+    elif dry_run and signature_type != 0 and relayer_configured:
+        settlement_desc = f"{C_CYAN}SIMULATED (dry-run; Polymarket Relayer gasless pUSD ready for --live){C_RESET}"
+    elif dry_run:
+        settlement_desc = f"{C_YELLOW}SIMULATED (dry-run; no live settlement path configured){C_RESET}"
+    else:
+        settlement_desc = f"{C_YELLOW}CTF merge/redeem REFUSED (no relayer or missing signing key){C_RESET}"
+
     lines = [
         f"{C_BOLD}{C_CYAN}================================================================================{C_RESET}",
         f"{C_BOLD}MODE:{C_RESET} {mode}",
         f"  Condition: {condition_id} | neg_risk: {neg_risk}",
         f"  CLOB order version: {order_version if order_version is not None else 'n/a'}",
-        "  Settlement path: "
-        + (
-            f"{C_GREEN}Polymarket Relayer (gasless pUSD) CTF merge/redeem ENABLED{C_RESET}"
-            if settlement_available and signature_type != 0
-            else f"{C_GREEN}EOA-only CTF merge/redeem ENABLED{C_RESET}"
-            if settlement_available
-            else f"{C_YELLOW}CTF merge/redeem REFUSED (no relayer, no key, or dry-run){C_RESET}"
-        ),
+        f"  Settlement path: {settlement_desc}",
         f"  CLOB wallet: ${total_wallet:,.2f} | sizing cap: ${trading_bankroll:,.2f} "
         f"({budget_pct * 100.0:.1f}% of wallet"
         + (f", max ${max_budget:,.2f}" if max_budget is not None else "")
@@ -308,14 +313,15 @@ def write_banner(
     if dry_run:
         lines.append(
             f"  {C_DIM}DRY-RUN: on-chain merges/redemptions are simulated; no CTF "
-            "transaction is broadcast.{C_RESET}"
+            f"transaction is broadcast.{C_RESET}"
         )
-    if neg_risk and not (settlement_available and signature_type != 0):
+    relayer_ready = (settlement_available or (dry_run and relayer_configured)) and signature_type != 0
+    if neg_risk and not relayer_ready:
         lines.append(
             f"  {C_YELLOW}NEG-RISK MARKET:{C_RESET} direct EOA mergePositions does not "
             "settle neg-risk positions; configure the Polymarket relayer or use dry-run."
         )
-    if signature_type != 0 and not settlement_available:
+    if signature_type != 0 and not settlement_available and not (dry_run and relayer_configured):
         lines.append(
             f"  {C_YELLOW}ON-CHAIN SETTLEMENT UNAVAILABLE:{C_RESET} "
             f"signature_type={signature_type} (Polymarket wallet) has no configured relayer. "

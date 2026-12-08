@@ -407,10 +407,11 @@ class LiveSessionRecorder:
             self._poll_engine()
         except Exception as e:  # noqa: BLE001 - best-effort final poll must not block stop
             log.debug(f"final engine poll failed: {e}")
-        try:
-            self._poll_venue()
-        except Exception as e:  # noqa: BLE001 - best-effort final poll must not block stop
-            log.debug(f"final venue poll failed: {e}")
+        if reason != "shutdown":
+            try:
+                self._poll_venue()
+            except Exception as e:  # noqa: BLE001 - best-effort final poll must not block stop
+                log.debug(f"final venue poll failed: {e}")
         self._drain_and_write()
         self._stopped_ns = _now_ns()
         try:
@@ -756,7 +757,7 @@ class LiveSessionRecorder:
                 with connect(
                     url,
                     open_timeout=10.0,
-                    close_timeout=2.0,
+                    close_timeout=1.0,
                     ping_interval=None,
                     max_size=2**22,
                 ) as ws:
@@ -777,7 +778,7 @@ class LiveSessionRecorder:
                     last_ping = time.monotonic()
                     while not self._stop.is_set():
                         try:
-                            raw = ws.recv(timeout=1.0)
+                            raw = ws.recv(timeout=0.5)
                         except TimeoutError:
                             raw = None
                         if raw:

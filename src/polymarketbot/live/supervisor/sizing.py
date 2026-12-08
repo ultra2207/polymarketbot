@@ -12,8 +12,15 @@ from polymarketbot import fees as fees_config
 from polymarketbot.live.runner_market import _coerce_float
 from polymarketbot.live.supervisor.markets import _compute_competing_score
 from polymarketbot.logs import get_logger
-from polymarketbot.strategy.reward.regime import measure_regimes
-from polymarketbot.strategy.sizing import load_fill_policy_table
+from polymarketbot.strategy.reward.regime import (
+    measure_live_trades_per_min_cached,
+    measure_regimes,
+)
+from polymarketbot.strategy.sizing import (
+    DEFAULT_MAX_BUDGET_PCT,
+    load_fill_policy_table,
+    resolve_sizing_cap,
+)
 
 if TYPE_CHECKING:  # the run record only appears in annotations
     from polymarketbot.live.supervisor.context import RunContext
@@ -107,21 +114,30 @@ def measure_spread_inputs(
             )
             return None
 
-        try:
-            measurement = measure_regimes({cid: float(max_spread_cents)})
-        except Exception as exc:  # noqa: BLE001 - a failed tape read is missing data
-            log.warning(
-                f"[SIZING] Tape regime measurement failed for {cid[:12]}: {exc}. "
-                "Refusing to derive a quote distance."
+        live_tpm = measure_live_trades_per_min_cached(cid)
+        if live_tpm is not None:
+            trades_per_min = float(live_tpm)
+            log.debug(
+                f"[SIZING] Measured live trades_per_min={trades_per_min:.4f}/min "
+                f"from Data API v2 for {cid[:12]}."
             )
-            return None
-        regime = measurement.regimes.get(cid)
-        if regime is None:
-            log.warning(
-                f"[SIZING] {measurement.reason_for(cid)} for {cid[:12]}; "
-                "refusing to derive a quote distance."
-            )
-            return None
+        else:
+            try:
+                measurement = measure_regimes({cid: float(max_spread_cents)})
+            except Exception as exc:  # noqa: BLE001 - a failed tape read is missing data
+                log.warning(
+                    f"[SIZING] Tape regime measurement failed for {cid[:12]}: {exc}. "
+                    "Refusing to derive a quote distance."
+                )
+                return None
+            regime = measurement.regimes.get(cid)
+            if regime is None:
+                log.warning(
+                    f"[SIZING] {measurement.reason_for(cid)} for {cid[:12]}; "
+                    "refusing to derive a quote distance."
+                )
+                return None
+            trades_per_min = float(regime.trades_per_min)
 
         fill_rows = load_fill_policy_table(
             tick_size_cents=float(tick_size_cents),
@@ -152,7 +168,7 @@ def measure_spread_inputs(
     return {
         "competing_score": float(competing),
         "mid_price": float(mid),
-        "trades_per_min": float(regime.trades_per_min),
+        "trades_per_min": float(trades_per_min),
         "capital_usd": float(capital),
         "maker_fee_usd_per_share": float(maker_fee),
         "fill_rows": fill_rows,
@@ -162,40 +178,162 @@ def measure_spread_inputs(
 def apply_sizing_cap(ctx: RunContext) -> int | None:
     """Turn the wallet and the budget flags into the one sizing limit."""
     # -- Sizing cap (never cash) --------------------------------------------
-    raw_budget_pct = _coerce_float(ctx.args.budget_pct)
-    if raw_budget_pct is None:
-        log.critical(f"--budget-pct must be a finite number, got {ctx.args.budget_pct!r}. Aborting.")
-        return 1
-    if raw_budget_pct > 1.0:
-        raw_budget_pct /= 100.0
-    ctx.budget_pct = max(0.01, min(1.0, raw_budget_pct))
-    ctx.max_budget = _coerce_float(ctx.args.max_budget) if ctx.args.max_budget is not None else None
-    if ctx.args.max_budget is not None and ctx.max_budget is None:
-        log.critical(f"--max-budget must be a finite number, got {ctx.args.max_budget!r}. Aborting.")
-        return 1
-    if ctx.max_budget is not None and ctx.max_budget <= 0.0:
-        log.critical(f"--max-budget must be positive, got {ctx.max_budget:.2f}. Aborting.")
+    try:
+        cap = resolve_sizing_cap(
+            ctx.total_wallet,
+            max_budget=ctx.args.max_budget,
+            budget_pct=ctx.args.budget_pct,
+            default_pct=DEFAULT_MAX_BUDGET_PCT,
+        )
+    except ValueError as exc:
+        log.critical(f"{exc} Aborting.")
         return 1
 
-    ctx.trading_bankroll = ctx.total_wallet * ctx.budget_pct
-    if ctx.max_budget is not None:
-        ctx.trading_bankroll = min(ctx.trading_bankroll, ctx.max_budget)
-    ctx.trading_bankroll = round(max(0.0, ctx.trading_bankroll), 2)
+    ctx.max_budget = cap.max_budget
+    ctx.budget_pct = cap.budget_pct
+    ctx.trading_bankroll = cap.trading_bankroll
     if ctx.trading_bankroll <= 0.0:
         log.critical(
             f"Sizing cap is ${ctx.trading_bankroll:.2f} from a ${ctx.total_wallet:.2f} wallet at "
             f"{ctx.budget_pct * 100.0:.1f}%. Nothing can be quoted; aborting."
         )
         return 1
-    log.info(
-        f"[SIZING CAP] ${ctx.trading_bankroll:.2f} = {ctx.budget_pct * 100.0:.1f}% of "
-        f"${ctx.total_wallet:.2f} wallet"
-        + (f", capped at --max-budget ${ctx.max_budget:.2f}" if ctx.max_budget is not None else "")
-        + ". This is a sizing limit, not cash."
-    )
+    if cap.used_default_pct:
+        log.info(
+            f"[SIZING CAP] Default --max-budget-percentage 85.0% applied "
+            f"(no --max-budget or --max-budget-percentage passed): "
+            f"${ctx.trading_bankroll:.2f} of ${ctx.total_wallet:.2f} wallet."
+        )
+    else:
+        log.info(
+            f"[SIZING CAP] ${ctx.trading_bankroll:.2f} = {ctx.budget_pct * 100.0:.1f}% of "
+            f"${ctx.total_wallet:.2f} wallet"
+            + (f", capped at --max-budget ${ctx.max_budget:.2f}" if ctx.max_budget is not None else "")
+            + ". This is a sizing limit, not cash."
+        )
     if ctx.dry_run:
         ctx.clob_client._mock_balance_usd = ctx.total_wallet
     return None
+
+
+def _smallest_pair_unit_cost(ctx: RunContext) -> float:
+    """Measured minimum USD cost of one matched pair increment across active state."""
+    unit_costs: list[float] = []
+    for slot in getattr(ctx, "slots", None) or []:
+        cap = float(getattr(slot, "allocated_capital_usd", 0.0) or 0.0)
+        qsz = float(getattr(slot, "quote_sz", 0.0) or 0.0)
+        if cap > 0.0 and qsz > 0.0:
+            unit_costs.append(cap / qsz)
+    if not unit_costs:
+        qsz = float(getattr(ctx, "quote_sz", 0.0) or 0.0)
+        cap = float(getattr(ctx, "trading_bankroll", 0.0) or 0.0)
+        if cap > 0.0 and qsz > 0.0:
+            unit_costs.append(cap / qsz)
+    return min(unit_costs) if unit_costs else 1.0
+
+
+def sync_dynamic_sizing_cap(
+    ctx: RunContext,
+    current_equity_usd: float,
+) -> tuple[bool, float, float]:
+    """Recompute dynamic ``budget_pct * equity`` sizing cap from live portfolio value.
+
+    Returns ``(material_change, old_bankroll, new_bankroll)``. A change is
+    material when either committed capital now exceeds ``new_bankroll``
+    (drawdown requiring immediate two-sided cut) or the dollar budget changed
+    by at least one matched-pair share increment of the cheapest active market.
+    """
+    equity = float(current_equity_usd)
+    if not math.isfinite(equity) or equity <= 0.0:
+        return False, float(ctx.trading_bankroll), float(ctx.trading_bankroll)
+
+    cap = resolve_sizing_cap(
+        equity,
+        max_budget=ctx.max_budget,
+        budget_pct=ctx.budget_pct,
+        default_pct=DEFAULT_MAX_BUDGET_PCT,
+    )
+    old_bankroll = float(ctx.trading_bankroll)
+    new_bankroll = float(cap.trading_bankroll)
+    ctx.total_wallet = equity
+
+    slots = [
+        s
+        for s in (getattr(ctx, "slots", None) or [])
+        if not getattr(s, "draining", False) and not getattr(s, "market_halt_done", False)
+    ]
+    committed_cap = sum(float(s.allocated_capital_usd) for s in slots)
+    drawdown_breach = bool(slots) and committed_cap > new_bankroll + 1e-6
+    step_cost = _smallest_pair_unit_cost(ctx)
+    delta_material = abs(new_bankroll - old_bankroll) >= step_cost
+    plan_budget = getattr(ctx, "rescan_plan_budget_usd", None)
+    stale_in_flight = (
+        plan_budget is not None and abs(new_bankroll - float(plan_budget)) >= step_cost
+    )
+    changed = bool(drawdown_breach or delta_material or stale_in_flight)
+
+    if changed:
+        ctx.trading_bankroll = new_bankroll
+        ctx.equity_epoch = int(getattr(ctx, "equity_epoch", 0)) + 1
+        ctx.budget_rebalance_needed = True
+        portfolio = getattr(ctx, "portfolio", None)
+        if portfolio is not None and hasattr(portfolio, "update_budget_ceiling"):
+            portfolio.update_budget_ceiling(
+                total_wallet_usd=equity,
+                budget_cap_usd=new_bankroll,
+            )
+    return changed, old_bankroll, new_bankroll
+
+
+SMALL_OVERAGE_TOLERANCE_USD = 0.50
+
+
+def fit_pair_to_budget(
+    *,
+    pair_size: float,
+    pair_cost: float,
+    budget_usd: float,
+    total_wallet_usd: float,
+    min_floor_size: float,
+    allow_resize: bool,
+) -> tuple[float, float, float]:
+    """Adjust symmetric whole-share pair size against ``budget_usd``.
+
+    Returns ``(pair_size, pair_cost, effective_budget_usd)``. When extra
+    wallet cash covers it, allows adding whole shares up to ``$0.49``
+    (strictly ``< $0.50``) above ``budget_usd``; when ``pair_cost`` exceeds
+    that by ``>= $0.50`` (or wallet cash cannot cover it) and
+    ``allow_resize`` is True, removes shares symmetrically down to what fits
+    inside ``budget_usd`` (respecting ``min_floor_size``).
+    """
+    if pair_size <= 0.0 or pair_cost <= 0.0 or budget_usd <= 0.0:
+        return pair_size, pair_cost, budget_usd
+    unit_cost = pair_cost / pair_size
+    if unit_cost <= 0.0:
+        return pair_size, pair_cost, budget_usd
+
+    effective_budget = float(budget_usd)
+    max_with_slack = min(
+        float(total_wallet_usd),
+        effective_budget + SMALL_OVERAGE_TOLERANCE_USD - 0.01,
+    )
+    if allow_resize:
+        target_cap = max(effective_budget, max_with_slack)
+        affordable = float(math.floor(target_cap / unit_cost + 1e-9))
+        if affordable > pair_size:
+            pair_size = affordable
+            pair_cost = pair_size * unit_cost
+
+    if pair_cost > effective_budget + 1e-9:
+        overage = pair_cost - effective_budget
+        if overage < SMALL_OVERAGE_TOLERANCE_USD and total_wallet_usd + 1e-9 >= pair_cost:
+            effective_budget = max(effective_budget, round(pair_cost, 2))
+        elif allow_resize:
+            stepped = float(math.floor(effective_budget / unit_cost + 1e-9))
+            if stepped >= max(1.0, float(min_floor_size)):
+                pair_size = stepped
+                pair_cost = pair_size * unit_cost
+    return pair_size, pair_cost, effective_budget
 
 
 def matched_pair_quote_size(
@@ -276,47 +414,112 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
         # An operator-stated distance is the required input, not a fallback.
         ctx.spread_off = float(ctx.args.spread_offset)
     else:
-        measured = measure_spread_inputs(
-            condition_id=ctx.market["condition_id"],
-            token_yes=ctx.market["token_yes"],
-            token_no=ctx.market.get("token_no"),
-            mid_price=ctx.market["mid_price"],
-            max_spread_cents=ctx.max_spr,
-            tick_size_cents=ctx.market["tick_size_cents"],
-            competing_score=ctx.comp_score,
-            capital_usd=ctx.trading_bankroll,
-            http_session=ctx.l2_session,
+        from polymarketbot.strategy.sizing import (
+            optimize_spread_offset,
+            resolve_min_k_ticks,
         )
-        if measured is None:
-            log.critical(
-                "[SIZING] The spread offset cannot be derived from measured market "
-                "inputs. Refusing to size; pass --spread-offset to state the distance "
-                "explicitly."
+
+        live_policy = ctx.market.get("live_spread_policy")
+        no_cli_overrides = (
+            ctx.args.daily_reward is None
+            and ctx.args.max_spread is None
+            and ctx.args.competing_score is None
+            and ctx.args.quote_size is None
+        )
+        if (
+            ctx.deps.optimize_spread_offset is optimize_spread_offset
+            and isinstance(live_policy, dict)
+            and no_cli_overrides
+            and live_policy.get("s_cents") is not None
+        ):
+            ctx.spread_off = float(live_policy["s_cents"])
+            ctx.spread_policy = dict(live_policy)
+            log.debug(
+                f"Live microstructure quote pricing: {ctx.spread_off:.2f}c from mid "
+                f"(offset k*={int(live_policy.get('k_ticks', 0))} ticks, max spread {float(ctx.max_spr):g}c) | "
+                f"Est. live net ${float(live_policy.get('live_net_daily', 0.0)):.2f}/day "
+                f"(${float(live_policy.get('reward_daily', 0.0)):.2f} rewards - "
+                f"${float(live_policy.get('fill_risk_daily', 0.0)):.2f} L2/flow risk)"
             )
-            return 1
-        ctx.spread_off, ctx.spread_policy = ctx.deps.optimize_spread_offset(
-            max_spread_cents=ctx.max_spr,
-            tick_size_cents=ctx.market["tick_size_cents"],
-            daily_reward_pool=ctx.daily_rew,
-            quote_size=ctx.quote_sz,
-            **measured,
-        )
+        else:
+            measured = measure_spread_inputs(
+                condition_id=ctx.market["condition_id"],
+                token_yes=ctx.market["token_yes"],
+                token_no=ctx.market.get("token_no"),
+                mid_price=ctx.market["mid_price"],
+                max_spread_cents=ctx.max_spr,
+                tick_size_cents=ctx.market["tick_size_cents"],
+                competing_score=ctx.comp_score,
+                capital_usd=ctx.trading_bankroll,
+                http_session=ctx.l2_session,
+            )
+            if measured is None:
+                log.critical(
+                    "[SIZING] The spread offset cannot be derived from measured market "
+                    "inputs. Refusing to size; pass --spread-offset to state the distance "
+                    "explicitly."
+                )
+                return 1
+            tick_c = float(ctx.market["tick_size_cents"])
+            min_k = resolve_min_k_ticks(
+                max_spread_cents=float(ctx.max_spr),
+                tick_size_cents=tick_c,
+                range_1h_cents=ctx.market.get("range_1h_cents"),
+                range_24h_cents=ctx.market.get("range_24h_cents"),
+            )
+            ctx.spread_off, ctx.spread_policy = ctx.deps.optimize_spread_offset(
+                max_spread_cents=ctx.max_spr,
+                tick_size_cents=tick_c,
+                daily_reward_pool=ctx.daily_rew,
+                quote_size=ctx.quote_sz,
+                min_k_ticks=min_k,
+                **measured,
+            )
     # The venue's order minimum is a dollar notional, so the configured share
     # count may not be placeable on the cheap leg. Raise both legs to the one
     # count that clears it, and refuse rather than quote two unequal sizes.
     order_min_usd = float(ctx.market.get("order_min_usd") or 0.0)
+    mid_f = float(ctx.market["mid_price"])
+    tick_f = float(ctx.market.get("tick_size") or 0.01)
     pair_size, pair_cost = matched_pair_quote_size(
         configured_size=ctx.quote_sz,
-        mid_price=float(ctx.market["mid_price"]),
+        mid_price=mid_f,
         spread_offset_cents=ctx.spread_off,
-        tick_size=float(ctx.market.get("tick_size") or 0.01),
+        tick_size=tick_f,
         min_order_usd=order_min_usd,
     )
-    if pair_size > ctx.quote_sz + 1e-9:
+    min_floor_size, _ = matched_pair_quote_size(
+        configured_size=max(1.0, float(ctx.min_sz or 0.0)),
+        mid_price=mid_f,
+        spread_offset_cents=ctx.spread_off,
+        tick_size=tick_f,
+        min_order_usd=order_min_usd,
+    )
+    prev_budget = float(ctx.trading_bankroll)
+    pair_size, pair_cost, effective_budget = fit_pair_to_budget(
+        pair_size=pair_size,
+        pair_cost=pair_cost,
+        budget_usd=prev_budget,
+        total_wallet_usd=float(ctx.total_wallet),
+        min_floor_size=min_floor_size,
+        allow_resize=ctx.args.quote_size is None,
+    )
+    if effective_budget > prev_budget + 1e-9:
+        log.info(
+            f"[SIZING] Matched pair costs ${pair_cost:.2f} (${pair_cost - prev_budget:.2f} "
+            f"above ${prev_budget:.2f} cap, within $0.50 tolerance); using extra available "
+            f"wallet cash (${float(ctx.total_wallet):.2f})."
+        )
+        ctx.trading_bankroll = effective_budget
+    elif pair_size < ctx.quote_sz - 1e-9:
+        log.info(
+            f"[SIZING] quote size trimmed {ctx.quote_sz:.2f} -> {pair_size:.0f} shares "
+            f"(${pair_cost:.2f}) to fit within ${prev_budget:.2f} sizing cap."
+        )
+    elif pair_size > ctx.quote_sz + 1e-9:
         log.info(
             f"[SIZING] quote size raised {ctx.quote_sz:.2f} -> {pair_size:.0f} shares: "
-            f"the venue's ${order_min_usd:.2f} order minimum is a notional, and the "
-            "cheap leg needs this many shares to clear it."
+            f"the venue's ${order_min_usd:.2f} order minimum / full-budget fit."
         )
     ctx.quote_sz = pair_size
     if pair_cost > ctx.trading_bankroll + 1e-9:

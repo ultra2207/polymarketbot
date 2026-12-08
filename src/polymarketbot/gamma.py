@@ -172,7 +172,8 @@ class GammaClient:
 
         neg_risk = bool(row.get("negRisk"))
         market_id = row.get("negRiskMarketID") or None
-        if neg_risk and not market_id:
+        is_v2_position_mgr = str(row.get("version") or "").lower() == "v2"
+        if neg_risk and not market_id and not is_v2_position_mgr:
             logger.warning(
                 f"Gamma market {condition_id} is negRisk but has no "
                 "negRiskMarketID; neg-risk settlement cannot be routed"

@@ -500,8 +500,9 @@ def test_live_with_unready_preflight_aborts_without_downgrade(monkeypatch, tmp_p
     assert engine.kwargs["fee_rate_bps"] == 0
     assert engine.kwargs["book_stale_seconds"] == pytest.approx(30.0)
     assert engine.kwargs["days_to_resolution"] >= 1.0 / 24.0
-    # The sizing cap, not the whole wallet, is the engine's cash seed.
-    assert engine.kwargs["initial_cash"] == pytest.approx(100.0)
+    # Default 85% cap ($85.00 of $100 wallet) steps up by 1 share at $0.98/pair
+    # to 87 shares ($85.26, +$0.26 <= $0.49 slack) since extra wallet cash covers it.
+    assert engine.kwargs["initial_cash"] == pytest.approx(85.26)
     assert engine.kwargs["total_wallet_balance"] == pytest.approx(100.0)
 
 
@@ -961,3 +962,179 @@ def test_dry_run_never_queries_gamma_and_says_so():
     resolved = runner.resolve_market_details(feed, FakeClobMetadata(), requested_cid="0xcrypto15m", gamma=gamma)
     assert gamma.calls == []
     assert resolved["raw_market"].get("feeSchedule") is None
+
+
+def test_live_reward_projection_to_utc_reset():
+    from datetime import UTC, datetime
+
+    from polymarketbot.live.supervisor.loop import _compute_live_reward_projection
+
+    # 19:50 UTC (= 01:20 IST, 4h10m left until 00:00 UTC / 05:30 IST reset)
+    now_ts = datetime(2026, 12, 7, 19, 50, 0, tzinfo=UTC).timestamp()
+    start_ts = now_ts - 1950.0  # 32.5 minutes elapsed
+    market: dict = {}
+
+    # Initial tick sets baseline ($0.00 -> no rate yet)
+    assert (
+        _compute_live_reward_projection(
+            rew_mkt=0.0,
+            rew_day=0.2120,
+            market=market,
+            start_time=start_ts,
+            now_ts=start_ts,
+        )
+        is None
+    )
+
+    proj = _compute_live_reward_projection(
+        rew_mkt=0.0407,
+        rew_day=0.2527,
+        market=market,
+        start_time=start_ts,
+        now_ts=now_ts,
+    )
+    assert proj is not None
+    pace_day, est_mkt, est_day = proj
+    assert pace_day == pytest.approx(0.0407 / 1950.0 * 86_400.0, rel=1e-4)
+    # 15,000s remaining until 00:00 UTC
+    expected_add = (0.0407 / 1950.0) * 15_000.0
+    assert est_mkt == pytest.approx(0.0407 + expected_add, rel=1e-4)
+    assert est_day == pytest.approx(0.2527 + expected_add, rel=1e-4)
+
+
+def test_budget_default_85_pct_logged_and_max_budget_deploys_full_cap():
+    import types
+
+    from loguru import logger
+
+    from polymarketbot.live.supervisor.context import Deps, RunContext
+    from polymarketbot.live.supervisor.sizing import (
+        apply_quote_sizing,
+        apply_sizing_cap,
+    )
+    from polymarketbot.strategy.sizing import derive_quote_size
+
+    def _deps(**overrides) -> Deps:
+        base = {
+            "credentials_cls": None,
+            "clob_cls": None,
+            "ctf_cls": None,
+            "feed_cls": None,
+            "engine_cls": None,
+            "resolve_market_details": lambda *a, **k: {},
+            "derive_quote_size": derive_quote_size,
+            "optimize_spread_offset": lambda **k: (0.0, {}),
+            "cancel_attempts": 1,
+            "cancel_backoff": 0.0,
+        }
+        base.update(overrides)
+        return Deps(**base)
+
+    messages: list[str] = []
+    sink = logger.add(lambda m: messages.append(str(m)), level="INFO")
+    try:
+        # 1. Neither flag passed -> 85% default applied and logged prominently
+        ctx_default = RunContext(
+            args=types.SimpleNamespace(budget_pct=None, max_budget=None),
+            deps=_deps(),
+            clob_client=types.SimpleNamespace(_mock_balance_usd=0.0),
+            dry_run=True,
+            total_wallet=100.0,
+        )
+        assert apply_sizing_cap(ctx_default) is None
+        assert ctx_default.budget_pct == pytest.approx(0.85)
+        assert ctx_default.trading_bankroll == pytest.approx(85.0)
+        assert any("Default --max-budget-percentage 85.0%" in msg for msg in messages)
+
+        # 2. Only --max-budget 40 passed -> uses $40.00 (not 85% of $43.51) and deploys up to $40
+        ctx_max = RunContext(
+            args=types.SimpleNamespace(
+                budget_pct=None,
+                max_budget=40.0,
+                daily_reward=None,
+                max_spread=None,
+                min_size=None,
+                competing_score=None,
+                quote_size=None,
+                spread_offset=3.0,
+            ),
+            deps=_deps(),
+            clob_client=types.SimpleNamespace(_mock_balance_usd=0.0),
+            dry_run=True,
+            total_wallet=43.51,
+            market={
+                "condition_id": "0xcond",
+                "token_yes": "1",
+                "token_no": "2",
+                "daily_reward": 20.0,
+                "max_spread": 6.5,
+                "min_size": 20.0,
+                "mid_price": 0.40,
+                "tick_size": 0.01,
+                "tick_size_cents": 1.0,
+                "order_min_usd": 1.0,
+            },
+        )
+        assert apply_sizing_cap(ctx_max) is None
+        assert ctx_max.budget_pct == pytest.approx(1.0)
+        assert ctx_max.trading_bankroll == pytest.approx(40.0)
+        assert apply_quote_sizing(ctx_max) is None
+        # At mid 0.40 and 3c offset: yes_bid=0.37, no_bid=0.57 -> $0.94/pair.
+        # 42 shares = $39.48, +1 share = 43 shares ($40.42, +$0.42 <= $0.49 over $40 cap)
+        # uses extra wallet cash ($43.51).
+        assert ctx_max.quote_sz == pytest.approx(43.0)
+        assert ctx_max.trading_bankroll == pytest.approx(40.42)
+
+        # 3. $37.00 matched pair (0c offset on 85% = $36.98 cap of $43.51 wallet):
+        #    overage $0.02 < $0.50 uses extra wallet cash cleanly instead of aborting.
+        ctx_slack = RunContext(
+            args=types.SimpleNamespace(
+                budget_pct=None,
+                max_budget=None,
+                daily_reward=None,
+                max_spread=None,
+                min_size=None,
+                competing_score=None,
+                quote_size=None,
+                spread_offset=0.0,
+            ),
+            deps=_deps(),
+            clob_client=types.SimpleNamespace(_mock_balance_usd=0.0),
+            dry_run=True,
+            total_wallet=43.51,
+            market={
+                "condition_id": "0xornn",
+                "token_yes": "1",
+                "token_no": "2",
+                "daily_reward": 77.0,
+                "max_spread": 4.0,
+                "min_size": 20.0,
+                "mid_price": 0.40,
+                "tick_size": 0.01,
+                "tick_size_cents": 1.0,
+                "order_min_usd": 1.0,
+            },
+        )
+        assert apply_sizing_cap(ctx_slack) is None
+        assert ctx_slack.trading_bankroll == pytest.approx(36.98)
+        assert apply_quote_sizing(ctx_slack) is None
+        assert ctx_slack.quote_sz == pytest.approx(37.0)
+        assert ctx_slack.trading_bankroll == pytest.approx(37.0)
+
+        # 4. Overage >= $0.50 (e.g., pair=38 @ $1.00 on $36.98 cap with min_size=20):
+        #    trims shares down symmetrically to 36 shares ($36.00 <= $36.98).
+        from polymarketbot.live.supervisor.sizing import fit_pair_to_budget
+
+        trimmed_sz, trimmed_cost, eff_cap = fit_pair_to_budget(
+            pair_size=38.0,
+            pair_cost=38.0,
+            budget_usd=36.98,
+            total_wallet_usd=43.51,
+            min_floor_size=20.0,
+            allow_resize=True,
+        )
+        assert trimmed_sz == pytest.approx(36.0)
+        assert trimmed_cost == pytest.approx(36.0)
+        assert eff_cap == pytest.approx(36.98)
+    finally:
+        logger.remove(sink)

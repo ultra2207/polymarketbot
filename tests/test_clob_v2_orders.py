@@ -23,6 +23,7 @@ from polymarketbot.risk.fast_signer import (
     ORDER_V2_TYPEHASH,
     V2_CTF_EXCHANGE,
     V2_NEG_RISK_CTF_EXCHANGE,
+    V3_CTF_EXCHANGE,
     FastEIP712SignerV2,
     OrderV2,
     _point_add,
@@ -429,3 +430,99 @@ def test_place_order_fetches_tick_and_neg_risk_when_omitted():
     # The POST body carries no EIP-712 domain, so the signer cache key is the
     # only observable of which exchange contract signed this neg-risk order.
     assert f"v2:{V2_NEG_RISK_CTF_EXCHANGE.lower()}" in client._signers
+
+
+def test_neg_risk_exchange_v3_fallback_retries_and_caches():
+    fake = FakeSession(
+        FakeResponse(
+            {"error": "invalid POLY_1271 signature: signature does not match order hash"},
+            status_code=400,
+        ),
+        FakeResponse({"success": True, "orderID": "0xv3neg"}),
+        FakeResponse({"success": True, "orderID": "0xv3neg2"}),
+    )
+    client = make_client(fake, order_version=2)
+    result = client.place_order("118689", "BUY", 0.40, 20.0, tick_size=0.01, neg_risk=True)
+
+    assert result.success is True
+    assert result.order_id == "0xv3neg"
+    assert "118689" in client._v3_tokens
+    assert f"v2:{V2_NEG_RISK_CTF_EXCHANGE.lower()}" in client._signers
+    assert f"v2:{V3_CTF_EXCHANGE.lower()}" in client._signers
+    assert client._signers[f"v2:{V3_CTF_EXCHANGE.lower()}"].domain_version == "3"
+    assert client._exchange_contract(2, True, "118689") == V3_CTF_EXCHANGE
+
+    second = client.place_order("118689", "BUY", 0.40, 20.0, tick_size=0.01, neg_risk=True)
+    assert second.success is True
+    assert second.order_id == "0xv3neg2"
+    assert len(fake.calls) == 3  # no wasted retry on the second order
+
+
+def test_poly_1271_neg_risk_v3_pre_marked_signs_directly_and_rolls_back_if_needed():
+    fake = FakeSession(
+        FakeResponse({"success": True, "orderID": "0xdirect"}),
+        FakeResponse(
+            {"error": "invalid POLY_1271 signature: signature does not match order hash"},
+            status_code=400,
+        ),
+        FakeResponse({"success": True, "orderID": "0xrolledback"}),
+    )
+    creds = ClobAuthCredentials(
+        api_key=API_KEY,
+        api_secret="dGVzdF9zZWNyZXQ=",
+        passphrase="pass",
+        private_key=SAMPLE_PRIVATE_KEY,
+        address=PROXY_ADDRESS,
+        signature_type=3,
+    )
+    client = LiveClobClient(credentials=creds, dry_run=False, order_version=2)
+    client._get_session = lambda: fake  # type: ignore[method-assign]
+    client.mark_v3_tokens(("999001",))
+
+    direct = client.place_order("999001", "BUY", 0.40, 20.0, tick_size=0.01, neg_risk=True)
+    assert direct.success is True
+    assert len(fake.calls) == 1
+    body = post_body(fake.calls[0])
+    v3_sig = body["order"]["signature"]
+    # ERC-7739 signature embeds appDomainSeparator at bytes [65:97] (hex chars [2+130 : 2+194]).
+    expected_v3_ds = compute_domain_separator(
+        name="Polymarket CTF Exchange",
+        version="3",
+        chain_id=137,
+        verifying_contract=V3_CTF_EXCHANGE,
+    ).hex()
+    assert v3_sig[2 + 130 : 2 + 194] == expected_v3_ds
+    assert isinstance(client._signers[f"v2:{V3_CTF_EXCHANGE.lower()}"], FastEIP712SignerV2)
+
+    # Pre-marked token that rejects on V3 rolls back cleanly to V2_NEG_RISK_CTF_EXCHANGE.
+    rolled = client.place_order("999001", "BUY", 0.40, 20.0, tick_size=0.01, neg_risk=True)
+    assert rolled.success is True
+    assert rolled.order_id == "0xrolledback"
+    assert "999001" not in client._v3_tokens
+    expected_v2_neg_ds = compute_domain_separator(
+        name="Polymarket CTF Exchange",
+        version="2",
+        chain_id=137,
+        verifying_contract=V2_NEG_RISK_CTF_EXCHANGE,
+    ).hex()
+    assert post_body(fake.calls[2])["order"]["signature"][2 + 130 : 2 + 194] == expected_v2_neg_ds
+
+
+def test_get_request_retries_after_connection_reset_while_post_does_not():
+    import requests
+
+    reset_err = requests.exceptions.ConnectionError(
+        ConnectionResetError(10054, "An existing connection was forcibly closed by the remote host")
+    )
+    fake_get = FakeSession(reset_err, FakeResponse({"data": [{"id": "ord_1"}], "next_cursor": "LTE="}))
+    client = make_client(fake_get, order_version=2)
+    orders = client.get_open_orders()
+    assert [o["id"] for o in orders] == ["ord_1"]
+    assert len(fake_get.calls) == 2
+
+    fake_post = FakeSession(reset_err, FakeResponse({"success": True, "orderID": "0xnever"}))
+    client_post = make_client(fake_post, order_version=2)
+    res = client_post.place_order("42", "BUY", 0.50, 10.0, tick_size=0.01, neg_risk=False)
+    assert res.success is False
+    assert res.status == "NETWORK_ERROR"
+    assert len(fake_post.calls) == 1

@@ -111,12 +111,6 @@ def parse_candidates(
         alpha = calculate_alpha(max_spr, float(offset))
         if alpha <= 0.0 or not 0.0 < mid < 1.0 or min_sz <= 0.0:
             continue
-        # The venue scores *shares* weighted by alpha; the optimizer's unit
-        # is USD. ``score_per_usd`` converts one into the other, including
-        # any payout fraction the caller has already measured (the reward
-        # pillar's one-sided penalty). A caller that states neither quotes
-        # at the mid on both sides, for which one USD is one share and the
-        # raw alpha is the score.
         score_per_usd = float(cand.get("score_per_usd", 1.0))
         if score_per_usd <= 0.0:
             continue
@@ -127,18 +121,9 @@ def parse_candidates(
         if p <= floor_target:
             continue
 
-        c_floor = calculate_min_floor_capital(p, d, eff_alpha, floor_target=floor_target)
-
-        # The binding minimum is the larger of the rewards share count and
-        # the venue's per-order notional, and BOTH legs carry it. The
-        # activation lot is the matched pair's capital, not one leg's.
         lot_price = float(cand.get("lot_price", mid))
         if not 0.0 < lot_price < 1.0:
             continue
-        # One share of the plan commits either the matched pair's cost
-        # (two-sided live) or the single leg's quote price (one-sided paper).
-        # Sources publish it explicitly; the fallbacks keep legacy callers on
-        # the definitional $1.00 pair bound rather than the leg mid.
         try:
             capital_per_share = float(
                 cand.get("capital_per_share")
@@ -150,28 +135,54 @@ def parse_candidates(
             continue
         if not 0.0 < capital_per_share <= 1.0:
             continue
-        lot_capital = activation_lot_capital(
-            {
-                **cand,
-                "min_size": min_sz,
-                "real_mid": mid,
-                "lot_price": lot_price,
-                "capital_per_share": capital_per_share,
-            }
-        )
-        if lot_capital is None:
-            continue
-        c_min = max(lot_capital, c_floor)
+
+        already_active = bool(cand.get("already_active"))
+        existing_cap = max(0.0, float(cand.get("existing_capital_usd") or 0.0)) if already_active else 0.0
+        if already_active and existing_cap > 0.0:
+            # Exact shifted marginal pool curve for incremental capital delta >= 0
+            # above existing_cap: R(c0 + delta) - R(c0) == P_eff * alpha * delta / (D_eff + alpha * delta).
+            denom_shift = d + eff_alpha * existing_cap
+            p_eff = p * (d / denom_shift) if denom_shift > 0.0 else 0.0
+            d_eff = denom_shift
+            c_floor = 0.0
+            c_min = 0.0
+        else:
+            p_eff = p
+            d_eff = d
+            c_floor = calculate_min_floor_capital(p, d, eff_alpha, floor_target=floor_target)
+            lot_capital = activation_lot_capital(
+                {
+                    **cand,
+                    "min_size": min_sz,
+                    "real_mid": mid,
+                    "lot_price": lot_price,
+                    "capital_per_share": capital_per_share,
+                }
+            )
+            if lot_capital is None:
+                continue
+            c_min = max(lot_capital, c_floor)
         if not math.isfinite(c_min) or c_min > usable_capital:
             continue
 
+        raw_max_cap = cand.get("max_capital_usd")
+        c_max = usable_capital
+        if raw_max_cap is not None:
+            c_max = min(usable_capital, max(0.0, float(raw_max_cap)))
+            if c_max + 1e-9 < c_min:
+                continue
+
+        entry_cost_usd = max(0.0, float(cand.get("amortized_entry_cost_usd") or 0.0)) if not already_active else 0.0
+
         parsed_candidates.append({
             "cand": cand,
-            "P": p,
-            "D": d,
+            "P": p_eff,
+            "D": d_eff,
             "alpha": eff_alpha,
             "c_min": c_min,
+            "c_max": c_max,
             "c_floor": c_floor,
+            "amortized_entry_cost_usd": entry_cost_usd,
             "min_size": min_sz,
             "mid": mid,
             "capital_per_share": capital_per_share,

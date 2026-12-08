@@ -85,7 +85,7 @@ class PriceVolatilityMonitor:
         max_p = max(p for _, p in queue)
         delta_cents = (max_p - min_p) * 100.0
 
-        if delta_cents > self.config.price_jump_threshold_cents:
+        if delta_cents > self.config.price_jump_threshold_cents + 1e-9:
             if now < self.cooldowns.get(asset_id, 0.0):
                 # Already cooling down; do not extend the window on every tick.
                 return False, delta_cents
@@ -97,7 +97,7 @@ class PriceVolatilityMonitor:
                 ),
             )
             self.cooldowns[asset_id] = now + cooldown
-            logger.warning(
+            logger.debug(
                 f"[PRICE JUMP BREAKER] Asset {asset_id} jumped {delta_cents:.2f}c within "
                 f"{self.config.price_jump_window_seconds}s (limit: {self.config.price_jump_threshold_cents}c). "
                 f"Entering {cooldown:.0f}s cooldown."

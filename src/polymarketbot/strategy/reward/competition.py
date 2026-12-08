@@ -18,6 +18,8 @@ from polymarketbot.strategy.books import mid
 from polymarketbot.strategy.reward.scoring import (
     PROTOCOL_EPOCH_SAMPLES,
     SINGLE_SIDED_PENALTY,
+    deduplicated_pair_competing_sides,
+    effective_pair_denominator,
 )
 from polymarketbot.strategy.venue.reads import Market
 
@@ -189,6 +191,17 @@ class CompetingDetail:
     total: float
     q_one_side: float
     q_two_side: float
+    mid_yes: float | None = None
+
+    @property
+    def effective_denominator(self) -> float:
+        """Exact Q_min upper bound across competing makers on this pair."""
+        return effective_pair_denominator(
+            self.q_one_side,
+            self.q_two_side,
+            self.mid_yes,
+            single_sided_c=SINGLE_SIDED_PENALTY,
+        )
 
     @property
     def venue_denominator_low(self) -> float:
@@ -213,50 +226,33 @@ def market_competing_detail(
     missing book or mid, or a measured total of zero (an unmeasured or empty
     book, which cannot be told apart from a stale snapshot).
     """
-    if not market.binary or market.reward_max_spread_cents <= 0.0:
+    if not market.binary or market.reward_max_spread_cents <= 0.0 or len(market.token_ids) != 2:
         return None
-    # Q_one is bids on YES plus asks on NO; Q_two the complement. Gamma lists
-    # outcomes as (Yes, No); when the label is missing the two sides cannot be
-    # attributed, but their sum (the denominator) is still measured.
     yes_first = bool(market.outcomes) and str(market.outcomes[0]).upper() in ("YES", "Y")
-    q_one = 0.0
-    q_two = 0.0
-    for index, token_id in enumerate(market.token_ids):
-        book = books.get(token_id)
-        if not isinstance(book, dict):
-            return None
-        token_mid = mid(book)
-        if token_mid is None:
-            return None
-        band = float(market.reward_max_spread_cents)
-        is_yes = (index == 0) == yes_first
-        for side in ("bids", "asks"):
-            levels = book.get(side)
-            if not isinstance(levels, (list, tuple)):
-                continue
-            score = 0.0
-            for level in levels:
-                try:
-                    price = float(level["price"])
-                    size = float(level["size"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if not (0.0 < price < 1.0) or size <= 0.0:
-                    continue
-                distance = abs(price - token_mid) * 100.0
-                if distance > band:
-                    continue
-                score += size * ((band - distance) / band) ** 2
-            # A YES bid and a NO ask are the same book side of the pair; so are
-            # a YES ask and a NO bid. This mirrors Q_one/Q_two in the docs.
-            if (side == "bids") == is_yes:
-                q_one += score
-            else:
-                q_two += score
+    yes_token, no_token = (
+        (market.token_ids[0], market.token_ids[1])
+        if yes_first
+        else (market.token_ids[1], market.token_ids[0])
+    )
+    yes_book = books.get(yes_token)
+    no_book = books.get(no_token)
+    if not isinstance(yes_book, dict) or not isinstance(no_book, dict):
+        return None
+    mid_yes = mid(yes_book)
+    mid_no = mid(no_book)
+    if mid_yes is None or mid_no is None:
+        return None
+    q_one, q_two = deduplicated_pair_competing_sides(
+        yes_book,
+        no_book,
+        max_spread_cents=float(market.reward_max_spread_cents),
+        mid_yes=float(mid_yes),
+        mid_no=float(mid_no),
+    )
     total = q_one + q_two
     if total <= 0.0:
         return None
-    return CompetingDetail(total=total, q_one_side=q_one, q_two_side=q_two)
+    return CompetingDetail(total=total, q_one_side=q_one, q_two_side=q_two, mid_yes=float(mid_yes))
 
 
 def market_competing_score(

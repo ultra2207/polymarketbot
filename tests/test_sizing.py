@@ -15,10 +15,14 @@ from polymarketbot.strategy.sizing import (
     SizingInputsUnmeasured,
     calculate_dynamic_cycles_budget,
     calibrate_cycles_budget,
+    conservative_spread_summary,
     derive_quote_size,
+    live_microstructure_summary,
     load_fill_policy_table,
     optimize_spread_offset,
+    resolve_min_k_ticks,
     spread_policy_table,
+    summarize_live_trades,
 )
 
 # Every input the spread optimizer prices with, as a measured caller would
@@ -152,12 +156,9 @@ class TestDynamicQuoteSizing:
         )
         assert size_legacy == 45.0
 
-        # Endogenous single-market reserve with dynamic gas buffer and legacy cycles_budget=2.5
+        # Without an explicit reserve, all $150 is deployable: 150 / 2.5 = 60.0
         size_dyn_legacy = derive_quote_size(initial_cash=150.0, mid_price=0.74, min_size=20.0, cycles_budget=2.5)
-        assert size_dyn_legacy == 57.0
-
-        # The default reserve is the operator's 5% floor, so the affordable
-        # size is larger than the old endogenous reserve implied.
+        assert size_dyn_legacy == 60.0
         assert size_dyn_legacy >= 45.0
 
     def test_derive_quote_size_bumps_to_pool_min_size(self):
@@ -186,12 +187,12 @@ class TestDynamicQuoteSizing:
         size_legacy = derive_quote_size(initial_cash=100.0, mid_price=0.75, min_size=200.0, reserve_pct=0.25)
         assert size_legacy == 100.0
 
-    def test_derive_quote_size_holds_only_the_five_percent_floor(self):
-        # $1,000, 5% reserve -> $950 deployable; the dynamic cycles budget is
-        # 5, so the derived size is 950 / 5 = 190 shares, not a reserve-sized
-        # fraction of the bankroll.
-        size = derive_quote_size(initial_cash=1000.0, mid_price=0.50)
-        assert size == 190.0
+    def test_derive_quote_size_deploys_full_budget_by_default(self):
+        # Without explicit reserve/cycles limits, derive_quote_size deploys
+        # the full supplied budget rather than withholding a reserve or
+        # dividing by a multi-cycle buffer.
+        assert derive_quote_size(initial_cash=1000.0, mid_price=0.50) == 1000.0
+        assert derive_quote_size(initial_cash=40.0, mid_price=0.40, min_size=20.0) == 40.0
 
     def test_derive_quote_size_zero_cash_fallback(self):
         size = derive_quote_size(initial_cash=0.0, mid_price=0.50)
@@ -421,6 +422,144 @@ class TestSpreadPolicyChoice:
         assert offset == pytest.approx(0.0)
         assert meta["adverse_daily"] == 0.0
         assert meta["net_utility"] == pytest.approx(meta["reward_daily"])
+
+    def test_never_picks_zero_reward_depth_over_rewarded_ticks(self):
+        # Even when deeper unrewarded rows have smaller loss than rewarded rows,
+        # the optimizer must never select a tick earning $0.00 rewards.
+        table = _table([_row(k, 0.01, 2.0, markout_fills=10) for k in range(4)])
+        offset, meta = optimize_spread_offset(
+            **_measured(
+                daily_reward_pool=5.0,
+                quote_size=20.0,
+                competing_score=50.0,
+                fill_rows=table,
+            )
+        )
+        assert meta["reward_daily"] > 0.0
+        assert offset < 2.0
+
+    def test_resolve_min_k_ticks_calm_vs_active(self):
+        assert resolve_min_k_ticks(max_spread_cents=4.5, tick_size_cents=1.0, range_1h_cents=0.0, range_24h_cents=14.0) == 0
+        assert resolve_min_k_ticks(max_spread_cents=4.5, tick_size_cents=1.0, range_1h_cents=1.5, range_24h_cents=14.0) == 1
+        assert resolve_min_k_ticks(max_spread_cents=4.5, tick_size_cents=1.0, range_1h_cents=0.0, range_24h_cents=25.0) == 1
+
+    def test_conservative_spread_summary_clamps_phantom_fill_profit(self):
+        # Negative adverse_markout_cents must not inflate conservative net EV above reward_daily.
+        neg_markout = _table([_row(k, 0.05, -2.0, markout_fills=10) for k in range(4)])
+        summary = conservative_spread_summary(
+            **_measured(
+                daily_reward_pool=5.0,
+                quote_size=20.0,
+                competing_score=50.0,
+                fill_rows=neg_markout,
+            )
+        )
+        assert summary is not None
+        assert summary["fill_risk_daily"] == 0.0
+        assert summary["conservative_net_daily"] == pytest.approx(summary["reward_daily"])
+
+    def test_conservative_spread_summary_flags_negative_net_churn_trap(self):
+        high_loss = _table([_row(k, 0.05, 5.0, markout_fills=10) for k in range(4)])
+        summary = conservative_spread_summary(
+            **_measured(
+                daily_reward_pool=5.0,
+                quote_size=20.0,
+                competing_score=50.0,
+                trades_per_min=0.05,
+                fill_rows=high_loss,
+            )
+        )
+        assert summary is not None
+        assert summary["fill_risk_daily"] > summary["reward_daily"]
+        assert summary["conservative_net_daily"] < 0.0
+
+    def test_summarize_live_trades_uses_full_24h_unless_buffer_saturated(self):
+        now = 1_800_000_000.0
+        sparse = [
+            {"timestamp": now - 3600.0, "price": 0.40, "size": 20.0, "outcome": "Yes", "side": "SELL"},
+            {"timestamp": now - 7200.0, "price": 0.41, "size": 20.0, "outcome": "Yes", "side": "BUY"},
+            {"timestamp": now - 10800.0, "price": 0.40, "size": 20.0, "outcome": "No", "side": "BUY"},
+        ]
+        stats = summarize_live_trades(sparse, now=now, fallback_size=20.0)
+        assert stats["trades_per_min"] == pytest.approx(3.0 / 1440.0)
+
+    def test_live_microstructure_summary_rejects_vacuum_book_and_accepts_cushioned(self):
+        now = 1_800_000_000.0
+        rows = [
+            {"timestamp": now - 1000.0 * (i + 1), "price": 0.30, "size": 25.0, "outcome": "Yes", "side": "SELL"}
+            for i in range(6)
+        ] + [
+            {"timestamp": now - 1500.0 * (i + 1), "price": 0.70, "size": 25.0, "outcome": "No", "side": "SELL"}
+            for i in range(6)
+        ]
+        stats = summarize_live_trades(rows, now=now, fallback_size=20.0)
+        # Ghost/vacuum book: 0.29 (5sh) -> 0.04 (50sh), 0.71 (5sh) -> 0.96 asks
+        ghost = live_microstructure_summary(
+            yes_bids=[(0.29, 5.0), (0.04, 50.0)],
+            yes_asks=[(0.30, 5.0), (0.60, 50.0)],
+            no_bids=[(0.70, 5.0), (0.40, 50.0)],
+            no_asks=[(0.71, 5.0), (0.96, 50.0)],
+            trade_stats=stats,
+            max_spread_cents=4.5,
+            tick_size_cents=1.0,
+            daily_reward_pool=20.0,
+            quote_size=20.0,
+            competing_score=25.0,
+        )
+        assert ghost is not None
+        assert ghost["cost_per_fill_usd"] > 3.0
+        assert ghost["live_net_daily"] < 0.0
+
+        # Cushioned multi-level book: 1c step liquidation ($0.20/fill)
+        cushioned = live_microstructure_summary(
+            yes_bids=[(0.29, 200.0), (0.28, 200.0)],
+            yes_asks=[(0.31, 200.0), (0.32, 200.0)],
+            no_bids=[(0.69, 200.0), (0.68, 200.0)],
+            no_asks=[(0.71, 200.0), (0.72, 200.0)],
+            trade_stats=stats,
+            max_spread_cents=4.5,
+            tick_size_cents=1.0,
+            daily_reward_pool=20.0,
+            quote_size=20.0,
+            competing_score=80.0,
+        )
+        assert cushioned is not None
+        assert cushioned["live_net_daily"] > 0.0
+
+    def test_live_microstructure_prices_vpin_and_1h_jump_overshoot(self):
+        now = 1_800_000_000.0
+        # 4 quiet prints then a sudden 5c one-sided dump in the last hour:
+        # median step stays 0.0, while mean/rms step, VPIN=1.0, and 1h burst rate catch the jump!
+        rows = [
+            {"timestamp": now - 5000.0 + i * 500.0, "price": 0.50, "size": 25.0, "outcome": "Yes", "side": "SELL"}
+            for i in range(4)
+        ] + [
+            {"timestamp": now - 600.0, "price": 0.45, "size": 50.0, "outcome": "Yes", "side": "SELL"},
+        ]
+        stats = summarize_live_trades(rows, now=now, fallback_size=20.0)
+        assert stats["med_trade_step"] == pytest.approx(0.0)
+        assert stats["mean_trade_step"] > 0.01
+        assert stats["rms_trade_step"] > stats["mean_trade_step"]
+        assert stats["vpin_imbalance"] == pytest.approx(1.0)
+        assert stats["jumps_1h_moving_day"] == pytest.approx(24.0)
+
+        jumpy = live_microstructure_summary(
+            yes_bids=[(0.44, 50.0), (0.43, 200.0)],
+            yes_asks=[(0.46, 50.0), (0.47, 200.0)],
+            no_bids=[(0.54, 50.0), (0.53, 200.0)],
+            no_asks=[(0.56, 50.0), (0.57, 200.0)],
+            trade_stats=stats,
+            max_spread_cents=4.5,
+            tick_size_cents=1.0,
+            daily_reward_pool=10.0,
+            quote_size=20.0,
+            competing_score=80.0,
+            range_1h_cents=5.0,
+        )
+        assert jumpy is not None
+        assert jumpy["jump_risk_daily"] > 0.0
+        assert jumpy["vpin_imbalance"] == pytest.approx(1.0)
+        assert jumpy["live_net_daily"] < 0.0
 
 
 class TestFillPolicyLoader:

@@ -57,6 +57,13 @@ ehthumbs.db
 *.log
 logs/
 
+# Browser & local LLM benchmark binaries/weights
+infra/browser_bench/.venv/
+infra/browser_bench/bin/
+infra/browser_bench/models/
+infra/browser_bench/docker/
+infra/browser_bench/results/
+
 # IDE and editors
 .idea/
 .vscode/
@@ -64,3 +71,6 @@ logs/
 *.sublime-workspace
 # incidental python scratch scripts; see AGENTS.md "Where code lives"
 tmp_python/
+
+# Local plugin runtime state
+.agents/.qwen-swarm/

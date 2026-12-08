@@ -121,6 +121,9 @@ class FillMixin:
             self.realized_pnl += realized
             self.fees_paid_usd += fee
             self.total_volume_traded_usd += size * price
+            coord = getattr(self, "_portfolio_coordinator", None)
+            if coord is not None:
+                coord.on_fill(self, side, size, price, fee, rebate)
 
             asset_id = self.asset_id_yes if tok == "YES" else self.asset_id_no
             self.risk_manager.record_fill(

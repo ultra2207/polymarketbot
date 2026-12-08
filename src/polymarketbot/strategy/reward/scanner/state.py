@@ -67,13 +67,26 @@ SCANNER_CACHE_TTL_SECONDS: float = 5.0
 # enough entries to cover the distinct scan shapes a process actually uses.
 _SCANNER_CACHE_MAX_ENTRIES: int = 64
 # One entry per audited token id, trimmed LRU so long uptimes cannot grow leak-like.
-_BOOK_CACHE_MAX_ENTRIES: int = 2048
+_BOOK_CACHE_MAX_ENTRIES: int = 16384
 # One entry per token: the venue publishes the tick per token, and it never
 # changes for a live market.
 _TICK_CACHE: OrderedDict[str, tuple[float, float | None]] = OrderedDict()
 # One entry per token: the live bid-ask spread in cents, on the same clock as
 # the L2 book so one scan reads one snapshot per token.
 _SPREAD_CACHE: OrderedDict[str, tuple[float, float | None]] = OrderedDict()
+# One entry per token: (bid shares inside max_spread_cents, distinct price levels).
+_BID_DEPTH_CACHE: OrderedDict[str, tuple[float, tuple[float, int]]] = OrderedDict()
+# One entry per token: compact (bids_desc, asks_asc) top levels for L2 liquidation pricing.
+_BOOK_LEVELS_CACHE: OrderedDict[
+    str, tuple[float, tuple[list[tuple[float, float]], list[tuple[float, float]]]]
+] = OrderedDict()
+# One entry per token: (bid_score, ask_score, qual_bid_shares, qual_ask_shares, mid).
+_SIDE_SCORE_CACHE: OrderedDict[
+    str, tuple[float, tuple[float, float, float, float, float]]
+] = OrderedDict()
+_TRADES_CACHE: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
+TRADES_CACHE_TTL_SECONDS: float = 120.0
+_TRADES_CACHE_MAX_ENTRIES: int = 4096
 _CACHE_LOCK = threading.Lock()
 _TELEMETRY_LOCK = threading.Lock()
 _SCANNER_SESSION_LOCAL = threading.local()
@@ -145,3 +158,8 @@ def reset_scanner_telemetry() -> None:
         _SCANNER_CACHE.clear()
         _BOOK_CACHE.clear()
         _TICK_CACHE.clear()
+        _SPREAD_CACHE.clear()
+        _BID_DEPTH_CACHE.clear()
+        _BOOK_LEVELS_CACHE.clear()
+        _SIDE_SCORE_CACHE.clear()
+        _TRADES_CACHE.clear()
