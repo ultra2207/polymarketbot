@@ -9,6 +9,7 @@ import os
 import threading
 import time
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -647,7 +648,11 @@ def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
     pair_cost = min(1.0, max(tick * 2.0, yes_bid + no_bid))
     order_min = _coerce_float(cand.get("order_min_usd"))
     if order_min is None and isinstance(raw, dict):
-        order_min = GammaClient.min_order_size(raw)
+        order_min = (
+            GammaClient.min_order_size(raw)
+            or _coerce_float(raw.get("minimum_order_size"))
+            or _coerce_float(raw.get("order_min_size"))
+        )
     enriched = dict(cand)
     cons_comp = _coerce_float(cand.get("conservative_competing_score") or cand.get("competing_score"))
     if cons_comp is not None:
@@ -801,7 +806,14 @@ def size_market_for_allocation(
         order_min_usd=order_min,
     )
     if raw_size <= 0.0:
-        return None
+        # ``derive_quote_size`` checks order_min_usd against $1.00 mid sum whereas
+        # KKT activation lots and matched-pair quotes rest on two-sided bids
+        # (yes_bid + no_bid < $1.00). Fall back to ``min_sz`` and let
+        # ``matched_pair_quote_size`` + ``fit_pair_to_budget`` be authoritative.
+        if min_sz > 0.0 and float(allocation_usd) + max(0.0, float(remaining_wallet_slack_usd)) > 0.0:
+            raw_size = float(min_sz)
+        else:
+            return None
 
     if ctx.args.spread_offset is None:
         assert measured_inputs is not None
@@ -945,9 +957,9 @@ def plan_live_portfolio(
                 return []
 
             progressed = False
+            new_plans: list[dict[str, Any]] = []
             for plan in plans:
                 cid = plan["condition_id"]
-                cand = plan["candidate"]
                 existing = accepted_by_cid.get(cid)
                 if existing is not None:
                     old_cap = float(existing["allocated_capital_usd"])
@@ -973,61 +985,104 @@ def plan_live_portfolio(
                             existing["market"].get("expected_payout_usd") or 0.0
                         ) + float(plan["expected_net_daily"])
                         progressed = True
-                    continue
+                else:
+                    new_plans.append(plan)
 
+            def _resolve_and_size_new(plan_item: dict[str, Any]) -> tuple[str, str, Any]:
+                cid_i = plan_item["condition_id"]
+                cand_i = plan_item["candidate"]
+                local_session = requests.Session()
                 try:
-                    market = resolve_candidate_market_details(
+                    market_i = resolve_candidate_market_details(
                         ctx.deps.resolve_market_details,
                         ctx.feed,
                         ctx.clob_client,
-                        cid,
-                        float(plan["allocated_capital_usd"]),
-                        cand,
+                        cid_i,
+                        float(plan_item["allocated_capital_usd"]),
+                        cand_i,
                     )
                 except (SystemExit, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
-                    log.warning(f"[PORTFOLIO KKT] Skipping {cid[:12]}: {exc}")
-                    ctx.switch_excluded_conditions.add(cid)
-                    unviable_cids.add(cid)
-                    progressed = True
-                    continue
-                if market["neg_risk"] and not ctx.dry_run and not bool(getattr(ctx.ctf_client, "uses_relayer", False)):
-                    ctx.switch_excluded_conditions.add(cid)
-                    unviable_cids.add(cid)
-                    progressed = True
-                    continue
-                apply_candidate_metadata_to_market(
-                    market,
-                    cand,
-                    expected_net_daily=float(plan["expected_net_daily"]),
-                )
-                sized = size_market_for_allocation(
-                    ctx,
-                    market=market,
-                    allocation_usd=float(plan["allocated_capital_usd"]),
-                    remaining_wallet_slack_usd=slack_remaining,
-                    http_session=session,
-                )
-                if sized is None:
-                    log.warning(
-                        f"[PORTFOLIO KKT] {cid[:12]} cannot fit matched pair inside "
-                        f"${plan['allocated_capital_usd']:.2f} allocation; dropping slice."
+                    local_session.close()
+                    return cid_i, "exclude_error", exc
+                try:
+                    if (
+                        market_i["neg_risk"]
+                        and not ctx.dry_run
+                        and not bool(getattr(ctx.ctf_client, "uses_relayer", False))
+                    ):
+                        return cid_i, "exclude_neg_risk", None
+                    apply_candidate_metadata_to_market(
+                        market_i,
+                        cand_i,
+                        expected_net_daily=float(plan_item["expected_net_daily"]),
                     )
-                    unviable_cids.add(cid)
+                    sized_i = size_market_for_allocation(
+                        ctx,
+                        market=market_i,
+                        allocation_usd=float(plan_item["allocated_capital_usd"]),
+                        remaining_wallet_slack_usd=0.0,
+                        http_session=local_session,
+                    )
+                    return cid_i, "ok" if sized_i is not None else "drop_size", (
+                        market_i,
+                        sized_i,
+                        plan_item,
+                    )
+                finally:
+                    local_session.close()
+
+            if new_plans:
+                if len(new_plans) == 1:
+                    batch_results = [_resolve_and_size_new(new_plans[0])]
+                else:
+                    with ThreadPoolExecutor(
+                        max_workers=min(12, len(new_plans)),
+                        thread_name_prefix="kkt-resolve",
+                    ) as pool:
+                        batch_results = list(pool.map(_resolve_and_size_new, new_plans))
+
+                for cid, status, payload in batch_results:
+                    if status == "exclude_error":
+                        log.warning(f"[PORTFOLIO KKT] Skipping {cid[:12]}: {payload}")
+                        ctx.switch_excluded_conditions.add(cid)
+                        unviable_cids.add(cid)
+                        progressed = True
+                        continue
+                    if status == "exclude_neg_risk":
+                        ctx.switch_excluded_conditions.add(cid)
+                        unviable_cids.add(cid)
+                        progressed = True
+                        continue
+                    market, sized, plan = payload
+                    if sized is None and slack_remaining > 0.0:
+                        sized = size_market_for_allocation(
+                            ctx,
+                            market=market,
+                            allocation_usd=float(plan["allocated_capital_usd"]),
+                            remaining_wallet_slack_usd=slack_remaining,
+                            http_session=session,
+                        )
+                    if sized is None:
+                        log.warning(
+                            f"[PORTFOLIO KKT] {cid[:12]} cannot fit matched pair inside "
+                            f"${plan['allocated_capital_usd']:.2f} allocation; dropping slice."
+                        )
+                        unviable_cids.add(cid)
+                        progressed = True
+                        continue
+                    quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
+                    slack_used = max(0.0, effective_cap - float(plan["allocated_capital_usd"]))
+                    slack_remaining = max(0.0, slack_remaining - slack_used)
+                    market["expected_payout_usd"] = plan["expected_net_daily"]
+                    accepted_by_cid[cid] = {
+                        "market": market,
+                        "allocated_capital_usd": float(effective_cap),
+                        "quote_sz": float(quote_sz),
+                        "spread_off": float(spread_off),
+                        "spread_policy": spread_policy,
+                        "comp_score": comp_score,
+                    }
                     progressed = True
-                    continue
-                quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
-                slack_used = max(0.0, effective_cap - float(plan["allocated_capital_usd"]))
-                slack_remaining = max(0.0, slack_remaining - slack_used)
-                market["expected_payout_usd"] = plan["expected_net_daily"]
-                accepted_by_cid[cid] = {
-                    "market": market,
-                    "allocated_capital_usd": float(effective_cap),
-                    "quote_sz": float(quote_sz),
-                    "spread_off": float(spread_off),
-                    "spread_policy": spread_policy,
-                    "comp_score": comp_score,
-                }
-                progressed = True
             if not progressed:
                 break
     finally:
