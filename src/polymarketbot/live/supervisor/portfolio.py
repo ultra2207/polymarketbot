@@ -8,6 +8,7 @@ import math
 import os
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -20,6 +21,7 @@ from polymarketbot.live.runner_market import (
     _coerce_float,
     resolve_candidate_market_details,
 )
+from polymarketbot.live.store import get_cached_catalyst_analyses_bulk
 from polymarketbot.live.supervisor import sizing as _sizing_mod
 from polymarketbot.live.supervisor.helpers import _close_engine_quietly
 from polymarketbot.live.supervisor.sizing import (
@@ -30,6 +32,7 @@ from polymarketbot.live.supervisor.sizing import (
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
+from polymarketbot.strategy.reward.catalyst_researcher import evaluate_pre_event_exit
 from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
 from polymarketbot.strategy.reward.switching import (
     calculate_switching_cost,
@@ -477,6 +480,144 @@ class PortfolioCoordinator:
                             pass
 
 
+def live_lp_scan_kwargs(
+    bankroll_usd: float,
+    *,
+    limit_output: int | None = None,
+) -> dict[str, Any]:
+    """Canonical rewards-universe scan parameters without deterministic catalyst filters."""
+    return {
+        "bankroll_usd": float(bankroll_usd),
+        "max_candidates": 3000,
+        "limit_output": limit_output,
+        "min_days_to_expiry": 0.0,
+        "exclude_catalysts": False,
+        "max_touch_spread_ratio": 2.0,
+        "max_range_1h_cents": None,
+        "max_dust_mid_shift_ratio": 1.0,
+        "use_live_microstructure": True,
+        "require_positive_net": True,
+    }
+
+
+def apply_candidate_metadata_to_market(
+    market: dict[str, Any],
+    cand: Mapping[str, Any] | None,
+    *,
+    expected_net_daily: float | None = None,
+) -> None:
+    """Copy scanner microstructure, fill-side EV, and explicit-event metadata onto ``market``."""
+    if not cand:
+        if expected_net_daily is not None:
+            market["expected_payout_usd"] = float(expected_net_daily)
+        return
+    market.setdefault(
+        "competing_score_override",
+        cand.get("conservative_competing_score") or cand.get("competing_score"),
+    )
+    for key in (
+        "range_1h_cents",
+        "range_24h_cents",
+        "native_daily_rate",
+        "sponsored_daily_rate",
+        "sponsored_share",
+        "sponsors_count",
+        "p_fill",
+        "stay_fraction",
+        "fill_yield_usd_per_usd_per_day",
+        "fill_horizon_s",
+        "fill_risk_daily",
+        "fees_daily",
+        "explicit_event_ts",
+        "explicit_event_utc",
+        "explicit_event_source",
+    ):
+        if cand.get(key) is not None or key in (
+            "range_1h_cents",
+            "range_24h_cents",
+            "native_daily_rate",
+            "sponsored_daily_rate",
+            "sponsored_share",
+            "sponsors_count",
+        ):
+            market[key] = cand.get(key)
+    if expected_net_daily is not None:
+        market["expected_payout_usd"] = float(expected_net_daily)
+    market["auto_selected"] = True
+
+
+def active_cooldown_cids(ctx: Any, now: float | None = None) -> set[str]:
+    """Return active timed cooldown condition IDs and purge expired entries."""
+    cooldowns = getattr(ctx, "condition_cooldowns", None)
+    if not isinstance(cooldowns, dict) or not cooldowns:
+        return set()
+    ts = time.time() if now is None else float(now)
+    expired = [cid for cid, entry in cooldowns.items() if ts >= float(entry.get("until_ts") or 0.0)]
+    for cid in expired:
+        entry = cooldowns.pop(cid)
+        started = float(entry.get("started_ts") or 0.0)
+        elapsed = max(0.0, ts - started) if started > 0.0 else 0.0
+        log.info(
+            f"[PORTFOLIO COOLDOWN] Expired for {cid[:12]} after {elapsed:.0f}s "
+            f"(reason={entry.get('reason')}); re-eligible for KKT."
+        )
+    return set(cooldowns.keys())
+
+
+def record_condition_cooldown(
+    ctx: Any,
+    *,
+    condition_id: str,
+    started_ts: float,
+    until_ts: float,
+    reason: str = "volatility_cooldown",
+) -> None:
+    """Record a timed cooldown window so KKT rotates capital away until ``until_ts``."""
+    cid = str(condition_id or "")
+    if not cid or until_ts <= started_ts:
+        return
+    cooldowns = getattr(ctx, "condition_cooldowns", None)
+    if not isinstance(cooldowns, dict):
+        cooldowns = {}
+        try:
+            ctx.condition_cooldowns = cooldowns
+        except AttributeError:
+            return
+    cooldowns[cid] = {
+        "started_ts": float(started_ts),
+        "until_ts": float(until_ts),
+        "reason": str(reason),
+    }
+    log.info(
+        f"[PORTFOLIO COOLDOWN] {cid[:12]} cooldown started={started_ts:.0f} "
+        f"until={until_ts:.0f} ({max(0.0, until_ts - started_ts):.0f}s) | reason={reason}"
+    )
+
+
+def extract_engine_cooldown_window(
+    engine: Any, market: Mapping[str, Any] | None, now: float
+) -> tuple[float, float]:
+    """Read ``(started_ts, until_ts)`` for a slot engine's active volatility cooldown."""
+    until_ts = float(getattr(engine, "_volatility_cooldown_until", 0.0) or 0.0)
+    started_ts = float(getattr(engine, "_volatility_cooldown_started_ts", 0.0) or 0.0)
+    rm = getattr(engine, "risk_manager", None)
+    vm = getattr(rm, "volatility_monitor", None) if rm is not None else None
+    if vm is not None and isinstance(market, Mapping):
+        for tok in (market.get("token_yes", ""), market.get("token_no", "")):
+            t_until = float(getattr(vm, "cooldowns", {}).get(tok, 0.0) or 0.0)
+            if t_until > until_ts:
+                until_ts = t_until
+                started_ts = float(getattr(vm, "cooldown_started", {}).get(tok, started_ts) or started_ts)
+    if until_ts <= now:
+        default_dur = float(
+            getattr(getattr(rm, "config", None), "cooldown_duration_seconds", 300.0) or 300.0
+        )
+        until_ts = now + default_dur
+    if started_ts <= 0.0 or started_ts > now:
+        started_ts = now
+    return started_ts, until_ts
+
+
 def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
     """Convert a scanner candidate into exact matched-pair KKT allocator inputs."""
     raw = cand.get("raw_market") or {}
@@ -713,26 +854,22 @@ def plan_live_portfolio(
     *,
     find_markets: Any = None,
 ) -> list[dict[str, Any]]:
-    """Discover candidates, solve KKT water-filling and size viable slots."""
+    """Discover candidates, solve global KKT water-filling and size viable slots.
+
+    Evaluates the full screened EV-positive universe (no candidate truncation,
+    no deterministic catalyst pre-filter) while honoring AI-verified pre-event
+    exit windows and active timed cooldowns, and iteratively re-solves KKT when
+    slices are rejected so capital is deployed optimally on tick 0.
+    """
     scanner = find_markets or find_optimal_lp_markets
     creds = getattr(ctx.clob_client, "credentials", None)
     relayer_ok = bool(
         getattr(creds, "signature_type", 0) != 0 and getattr(creds, "relayer_api_key", "")
     )
     skip_neg_risk = (not ctx.dry_run) and (not relayer_ok)
+    now = time.time()
 
-    scan_kwargs: dict[str, Any] = {
-        "bankroll_usd": ctx.trading_bankroll,
-        "max_candidates": 3000,
-        "limit_output": 30,
-        "min_days_to_expiry": 14.0,
-        "exclude_catalysts": True,
-        "max_touch_spread_ratio": 2.0,
-        "max_range_1h_cents": None,
-        "max_dust_mid_shift_ratio": 1.0,
-        "use_live_microstructure": True,
-        "require_positive_net": True,
-    }
+    scan_kwargs = live_lp_scan_kwargs(ctx.trading_bankroll, limit_output=None)
     try:
         sig = inspect.signature(scanner)
         if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
@@ -742,72 +879,147 @@ def plan_live_portfolio(
     candidates = scanner(**scan_kwargs) or []
     ctx._prefetched_scan_candidates = list(candidates)
 
-    plans = solve_portfolio_kkt(
-        candidates=candidates,
-        budget_usd=ctx.trading_bankroll,
-        skip_neg_risk=skip_neg_risk,
-        excluded_conditions=ctx.switch_excluded_conditions,
+    cat_db = (
+        getattr(ctx, "catalyst_db_path", None)
+        or getattr(getattr(ctx, "args", None), "db_path", None)
     )
-    if len(plans) <= 1:
-        return []
+    all_cids = [str(c.get("condition_id") or "") for c in candidates if c.get("condition_id")]
+    cat_map = (
+        get_cached_catalyst_analyses_bulk(str(cat_db), all_cids, now=now)
+        if (cat_db and all_cids)
+        else {}
+    )
+    startup_pool: list[dict[str, Any]] = []
+    for c in candidates:
+        cid = str(c.get("condition_id") or "")
+        if cid and evaluate_pre_event_exit(cat_map.get(cid), now_ts=now) is not None:
+            continue
+        startup_pool.append(c)
 
-    resolved_slots: list[dict[str, Any]] = []
+    cooldown_cids = active_cooldown_cids(ctx, now)
+    base_excluded = set(getattr(ctx, "switch_excluded_conditions", set())) | cooldown_cids
+    unviable_cids: set[str] = set()
+    accepted_by_cid: dict[str, dict[str, Any]] = {}
+    cand_by_cid = {
+        str(c.get("condition_id") or ""): c
+        for c in startup_pool
+        if c.get("condition_id")
+    }
     # Portfolio-wide `< $0.50` slack budget above ctx.trading_bankroll, never per market.
     wallet_headroom = max(0.0, float(ctx.total_wallet) - float(ctx.trading_bankroll))
     slack_remaining = min(wallet_headroom, SMALL_OVERAGE_TOLERANCE_USD - 0.01)
+    min_step = max(1.0, float(_sizing_mod._smallest_pair_unit_cost(ctx) or 1.0))
+
     session = requests.Session()
     try:
-        for plan in plans:
-            cid = plan["condition_id"]
-            cand = plan["candidate"]
-            try:
-                market = resolve_candidate_market_details(
-                    ctx.deps.resolve_market_details,
-                    ctx.feed,
-                    ctx.clob_client,
-                    cid,
-                    float(plan["allocated_capital_usd"]),
-                    cand,
-                )
-            except (SystemExit, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
-                log.warning(f"[PORTFOLIO KKT] Skipping {cid[:12]}: {exc}")
-                ctx.switch_excluded_conditions.add(cid)
-                continue
-            if market["neg_risk"] and not ctx.dry_run and not bool(getattr(ctx.ctf_client, "uses_relayer", False)):
-                ctx.switch_excluded_conditions.add(cid)
-                continue
-            if cand:
-                market.setdefault(
-                    "competing_score_override",
-                    cand.get("conservative_competing_score") or cand.get("competing_score"),
-                )
-                market["range_1h_cents"] = cand.get("range_1h_cents")
-                market["range_24h_cents"] = cand.get("range_24h_cents")
-                market["native_daily_rate"] = cand.get("native_daily_rate")
-                market["sponsored_daily_rate"] = cand.get("sponsored_daily_rate")
-                market["sponsored_share"] = cand.get("sponsored_share")
-                market["sponsors_count"] = cand.get("sponsors_count")
-                market["expected_payout_usd"] = plan["expected_net_daily"]
-                market["auto_selected"] = True
-            sized = size_market_for_allocation(
-                ctx,
-                market=market,
-                allocation_usd=float(plan["allocated_capital_usd"]),
-                remaining_wallet_slack_usd=slack_remaining,
-                http_session=session,
+        for _pass in range(6):
+            committed = sum(float(s["allocated_capital_usd"]) for s in accepted_by_cid.values())
+            remaining_budget = round(max(0.0, float(ctx.trading_bankroll) - committed), 2)
+            if remaining_budget + 1e-6 < min_step and accepted_by_cid:
+                break
+
+            solve_pool: list[dict[str, Any]] = []
+            for cid, slot_info in accepted_by_cid.items():
+                orig_cand = dict(cand_by_cid.get(cid) or {})
+                orig_cand["already_active"] = True
+                orig_cand["existing_capital_usd"] = float(slot_info["allocated_capital_usd"])
+                if slot_info.get("comp_score") is not None:
+                    orig_cand["competing_score"] = float(slot_info["comp_score"])
+                    orig_cand["conservative_competing_score"] = float(slot_info["comp_score"])
+                solve_pool.append(orig_cand)
+            for c in startup_pool:
+                cid = str(c.get("condition_id") or "")
+                if not cid or cid in accepted_by_cid or cid in unviable_cids:
+                    continue
+                solve_pool.append(c)
+
+            plans = solve_portfolio_kkt(
+                candidates=solve_pool,
+                budget_usd=remaining_budget,
+                skip_neg_risk=skip_neg_risk,
+                excluded_conditions=base_excluded | unviable_cids,
             )
-            if sized is None:
-                log.warning(
-                    f"[PORTFOLIO KKT] {cid[:12]} cannot fit matched pair inside "
-                    f"${plan['allocated_capital_usd']:.2f} allocation; dropping slice."
+            if not plans:
+                break
+            if not accepted_by_cid and len(plans) <= 1:
+                return []
+
+            progressed = False
+            for plan in plans:
+                cid = plan["condition_id"]
+                cand = plan["candidate"]
+                existing = accepted_by_cid.get(cid)
+                if existing is not None:
+                    old_cap = float(existing["allocated_capital_usd"])
+                    target_cap = round(old_cap + float(plan["allocated_capital_usd"]), 2)
+                    sized = size_market_for_allocation(
+                        ctx,
+                        market=existing["market"],
+                        allocation_usd=target_cap,
+                        remaining_wallet_slack_usd=slack_remaining,
+                        http_session=session,
+                    )
+                    if sized is None:
+                        continue
+                    quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
+                    if effective_cap > old_cap + 1e-6:
+                        slack_remaining = max(0.0, slack_remaining - max(0.0, effective_cap - target_cap))
+                        existing["allocated_capital_usd"] = float(effective_cap)
+                        existing["quote_sz"] = float(quote_sz)
+                        existing["spread_off"] = float(spread_off)
+                        existing["spread_policy"] = spread_policy
+                        existing["comp_score"] = comp_score
+                        existing["market"]["expected_payout_usd"] = float(
+                            existing["market"].get("expected_payout_usd") or 0.0
+                        ) + float(plan["expected_net_daily"])
+                        progressed = True
+                    continue
+
+                try:
+                    market = resolve_candidate_market_details(
+                        ctx.deps.resolve_market_details,
+                        ctx.feed,
+                        ctx.clob_client,
+                        cid,
+                        float(plan["allocated_capital_usd"]),
+                        cand,
+                    )
+                except (SystemExit, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
+                    log.warning(f"[PORTFOLIO KKT] Skipping {cid[:12]}: {exc}")
+                    ctx.switch_excluded_conditions.add(cid)
+                    unviable_cids.add(cid)
+                    progressed = True
+                    continue
+                if market["neg_risk"] and not ctx.dry_run and not bool(getattr(ctx.ctf_client, "uses_relayer", False)):
+                    ctx.switch_excluded_conditions.add(cid)
+                    unviable_cids.add(cid)
+                    progressed = True
+                    continue
+                apply_candidate_metadata_to_market(
+                    market,
+                    cand,
+                    expected_net_daily=float(plan["expected_net_daily"]),
                 )
-                continue
-            quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
-            slack_used = max(0.0, effective_cap - float(plan["allocated_capital_usd"]))
-            slack_remaining = max(0.0, slack_remaining - slack_used)
-            market["expected_payout_usd"] = plan["expected_net_daily"]
-            resolved_slots.append(
-                {
+                sized = size_market_for_allocation(
+                    ctx,
+                    market=market,
+                    allocation_usd=float(plan["allocated_capital_usd"]),
+                    remaining_wallet_slack_usd=slack_remaining,
+                    http_session=session,
+                )
+                if sized is None:
+                    log.warning(
+                        f"[PORTFOLIO KKT] {cid[:12]} cannot fit matched pair inside "
+                        f"${plan['allocated_capital_usd']:.2f} allocation; dropping slice."
+                    )
+                    unviable_cids.add(cid)
+                    progressed = True
+                    continue
+                quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
+                slack_used = max(0.0, effective_cap - float(plan["allocated_capital_usd"]))
+                slack_remaining = max(0.0, slack_remaining - slack_used)
+                market["expected_payout_usd"] = plan["expected_net_daily"]
+                accepted_by_cid[cid] = {
                     "market": market,
                     "allocated_capital_usd": float(effective_cap),
                     "quote_sz": float(quote_sz),
@@ -815,10 +1027,13 @@ def plan_live_portfolio(
                     "spread_policy": spread_policy,
                     "comp_score": comp_score,
                 }
-            )
+                progressed = True
+            if not progressed:
+                break
     finally:
         session.close()
 
+    resolved_slots = list(accepted_by_cid.values())
     if len(resolved_slots) <= 1:
         return []
 
@@ -1046,7 +1261,9 @@ def rebalance_active_portfolio(
         return []
     committed_cap = sum(float(s.allocated_capital_usd) for s in active_slots)
     active_by_cid = {s.condition_id: s for s in active_slots}
-    excluded = set(getattr(ctx, "switch_excluded_conditions", set()))
+    excluded = set(getattr(ctx, "switch_excluded_conditions", set())) | active_cooldown_cids(
+        ctx, now
+    )
 
     if committed_cap > target_budget + 1e-6 and active_slots:
         active_cands = [
@@ -1132,6 +1349,8 @@ def _slot_live_daily_yield(
             for k in ("p_fill", "stay_fraction", "fill_yield_usd_per_usd_per_day"):
                 if fresh.get(k) is not None:
                     cand[k] = fresh[k]
+                    if isinstance(slot.market, dict):
+                        slot.market[k] = fresh[k]
         plans = solve_portfolio_kkt(candidates=[cand], budget_usd=cap, skip_neg_risk=False)
         if plans:
             return float(plans[0]["expected_net_daily"])
@@ -1181,7 +1400,9 @@ def rotate_crowded_slots(
         return None
 
     active_cids = {s.condition_id for s in ctx.slots}
-    excluded = set(getattr(ctx, "switch_excluded_conditions", set()))
+    excluded = set(getattr(ctx, "switch_excluded_conditions", set())) | active_cooldown_cids(
+        ctx, now
+    )
     scan_by_cid = {str(c.get("condition_id") or ""): c for c in candidates if c.get("condition_id")}
     pool_new = [
         c

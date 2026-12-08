@@ -577,6 +577,11 @@ async def render_tick(ctx: RunContext, now: float) -> None:
             if line != getattr(ctx, "_last_status_line", None):
                 log.info(line)
                 ctx._last_status_line = line
+        if getattr(ctx, "portfolio", None) is not None and getattr(ctx, "slots", None):
+            try:
+                ctx.portfolio.flush_portfolio_ledger()
+            except Exception as exc:  # noqa: BLE001
+                log.debug(f"[PORTFOLIO] Periodic ledger flush failed: {exc}")
         ctx.last_render = now
 
 
@@ -729,13 +734,20 @@ async def run_loop(ctx: RunContext) -> int:
                     on_complete=_on_catalyst_done,
                 )
                 ctx.catalyst_coordinator = coord
-                initial_pairs = [
+                initial_pairs: list[tuple[str, str]] = [
                     (
                         str(s.market.get("condition_id") or ""),
                         str(s.market.get("question") or ""),
                     )
                     for s in (getattr(ctx, "slots", None) or [])
                 ]
+                seen_cat = {cid for cid, _ in initial_pairs if cid}
+                for cand in getattr(ctx, "_prefetched_scan_candidates", None) or []:
+                    cid = str(cand.get("condition_id") or "")
+                    q = str(cand.get("question") or "")
+                    if cid and q and cid not in seen_cat:
+                        seen_cat.add(cid)
+                        initial_pairs.append((cid, q))
                 if not initial_pairs and getattr(ctx, "market", None):
                     initial_pairs = [
                         (

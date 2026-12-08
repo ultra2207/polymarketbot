@@ -40,6 +40,7 @@ class PriceVolatilityMonitor:
         self.config = config
         self.history: dict[str, deque[tuple[float, float]]] = {}  # asset_id -> deque of (ts, mid)
         self.cooldowns: dict[str, float] = {}  # asset_id -> cooldown_expiry_ts
+        self.cooldown_started: dict[str, float] = {}  # asset_id -> cooldown_started_ts
         self.last_mid: dict[str, float] = {}  # asset_id -> last recorded mid (dedupe)
 
     def record_mid_price(
@@ -96,6 +97,7 @@ class PriceVolatilityMonitor:
                     float(self.config.max_price_jump_cooldown_seconds),
                 ),
             )
+            self.cooldown_started[asset_id] = now
             self.cooldowns[asset_id] = now + cooldown
             logger.debug(
                 f"[PRICE JUMP BREAKER] Asset {asset_id} jumped {delta_cents:.2f}c within "
@@ -130,6 +132,8 @@ class PriceVolatilityMonitor:
         """Manually clear cooldown for an asset."""
         if asset_id in self.cooldowns:
             del self.cooldowns[asset_id]
+        if asset_id in self.cooldown_started:
+            del self.cooldown_started[asset_id]
 
 
 class GasMergeManager:
@@ -352,6 +356,7 @@ class RiskManager:
             )
             if asset_id is not None:
                 if now >= self.volatility_monitor.cooldowns.get(asset_id, 0.0):
+                    self.volatility_monitor.cooldown_started[asset_id] = now
                     self.volatility_monitor.cooldowns[asset_id] = now + cooldown
                 self._market_state(asset_id, condition_id).status = RiskStatus.COOLDOWN
             st = self.portfolio_state

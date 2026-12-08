@@ -7,6 +7,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from functools import lru_cache
+import math
 from typing import Any
 
 import requests
@@ -119,11 +120,11 @@ def _fetch_sponsored_metadata(session: requests.Session) -> dict[str, dict[str, 
 
 def find_optimal_lp_markets(
     bankroll_usd: float,
-    min_days_to_expiry: float = 7.0,
+    min_days_to_expiry: float = 0.0,
     min_mid_price: float = 0.12,
     max_mid_price: float = 0.88,
     max_candidates: int = 3000,
-    limit_output: int = 15,
+    limit_output: int | None = 15,
     exclude_catalysts: bool = False,
     max_touch_spread_ratio: float | None = None,
     max_range_1h_cents: float | None = None,
@@ -721,11 +722,28 @@ def find_optimal_lp_markets(
 
             if summary is not None:
                 effective_daily = float(summary["conservative_net_daily"])
+                loss_day = max(0.0, float(summary.get("fill_risk_daily") or 0.0)) + max(
+                    0.0, float(summary.get("fees_daily") or 0.0)
+                )
+                cap_usd = max(float(cand.get("capital_required") or 0.0), 1e-9)
                 cand["conservative_net_daily"] = round(effective_daily, 2)
                 cand["fill_risk_daily"] = round(float(summary["fill_risk_daily"]), 2)
                 cand["opt_reward_daily"] = round(float(summary["reward_daily"]), 2)
                 cand["opt_k_ticks"] = int(summary["k_ticks"])
                 cand["live_spread_policy"] = dict(summary)
+                # Wire measured live microstructure fill losses and stay fraction
+                # directly into KKT/MILP/marginal scoring so EV = R(c)*stay - losses
+                # runs across 100% of screened markets even where the static horizon
+                # table has no matching (tick, band) cell.
+                cand["fill_yield_usd_per_usd_per_day"] = -loss_day / cap_usd
+                if cand.get("p_fill") is None or cand.get("stay_fraction") is None:
+                    pol = _fill_policy(tick_c, float(cand["max_spread"])) if tick_c > 0.0 else None
+                    horizon_s = float(getattr(pol, "horizon_s", None) or 60.0)
+                    fills_day = max(0.0, float(summary.get("fills_per_day") or 0.0))
+                    p_fill_live = 1.0 - math.exp(-fills_day * (horizon_s / 86_400.0))
+                    cand["p_fill"] = p_fill_live
+                    cand["stay_fraction"] = max(0.0, 1.0 - p_fill_live)
+                    cand["fill_horizon_s"] = horizon_s
             else:
                 effective_daily = float(cand.get("real_daily_payout") or 0.0)
 

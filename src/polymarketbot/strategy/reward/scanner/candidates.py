@@ -6,6 +6,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from polymarketbot.logs import get_logger
 from polymarketbot.market import MarketConfig, TokenConfig
@@ -156,6 +157,85 @@ _MONTH_NUM: dict[str, int] = {
 }
 
 
+_QUESTION_DATETIME_RE = re.compile(
+    r"\b("
+    r"January|February|March|April|May|June|July|August|September|October|November|December|"
+    r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec"
+    r")\s+(\d{1,2})(?:st|nd|rd|th)?(?:,\s*(\d{4}))?"
+    r"(?:,?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(AM|PM)"
+    r"(?:\s*[-–]\s*(\d{1,2})(?::(\d{2}))?\s*(AM|PM))?)?"
+    r"(?:\s*(ET|EST|EDT|CT|CST|CDT|PT|PST|PDT|UTC|GMT))?\b",
+    re.IGNORECASE,
+)
+
+_TZ_BY_ABBR: dict[str, str] = {
+    "ET": "America/New_York",
+    "EST": "America/New_York",
+    "EDT": "America/New_York",
+    "CT": "America/Chicago",
+    "CST": "America/Chicago",
+    "CDT": "America/Chicago",
+    "PT": "America/Los_Angeles",
+    "PST": "America/Los_Angeles",
+    "PDT": "America/Los_Angeles",
+    "UTC": "UTC",
+    "GMT": "UTC",
+}
+
+
+def extract_explicit_market_event(
+    question: str,
+    now_utc: datetime,
+    *,
+    end_date: datetime | None = None,
+) -> tuple[datetime | None, str | None]:
+    """Deterministically extract an obvious explicit date/time window when stated in ``question``.
+
+    Used strictly to seed an optimistic timestamp hint for the AI catalyst
+    researcher (e.g. ``December 8, 4:15PM-4:30PM ET`` on 15M crypto markets)
+    rather than blocking the market deterministically.
+    """
+    best_window: datetime | None = None
+    best_source: str | None = None
+    for m in _QUESTION_DATETIME_RE.finditer(question or ""):
+        month = _MONTH_NUM.get(m.group(1).lower())
+        day = int(m.group(2))
+        year = int(m.group(3)) if m.group(3) else now_utc.year
+        # Require either explicit clock time (group 4) or explicit deadline phrasing via _parse_question_deadline
+        if m.group(4) is None:
+            continue
+        hour_raw = int(m.group(7) or m.group(4))
+        min_raw = int(m.group(8) if m.group(7) and m.group(8) else (m.group(5) or 0))
+        ampm = str(m.group(9) or m.group(6) or "").upper()
+        if ampm == "PM" and hour_raw < 12:
+            hour_raw += 12
+        elif ampm == "AM" and hour_raw == 12:
+            hour_raw = 0
+        tz_abbr = str(m.group(10) or "UTC").upper()
+        tz = ZoneInfo(_TZ_BY_ABBR.get(tz_abbr, "UTC"))
+        try:
+            local_dt = datetime(year, month, day, hour_raw, min_raw, 0, tzinfo=tz)
+        except ValueError:
+            continue
+        if m.group(3) is None and (local_dt.astimezone(UTC) - now_utc).total_seconds() < -180 * 86400:
+            try:
+                local_dt = datetime(year + 1, month, day, hour_raw, min_raw, 0, tzinfo=tz)
+            except ValueError:
+                continue
+        utc_dt = local_dt.astimezone(UTC)
+        if best_window is None or utc_dt < best_window:
+            best_window = utc_dt
+            best_source = "question_time_window"
+    if best_window is not None:
+        return best_window, best_source
+    q_deadline = _parse_question_deadline(question, now_utc)
+    if q_deadline is not None:
+        return q_deadline, "question_date"
+    if end_date is not None:
+        return end_date, "market_end_date"
+    return None, None
+
+
 def _is_catalyst_cliff_question(question: str) -> bool:
     """Return True if the question tracks a single-moment speech or box-office catalyst."""
     return bool(_CATALYST_QUESTION_RE.search(question or ""))
@@ -257,13 +337,19 @@ def _screen_lp_candidate(
     # validate_market_for_live() is the stricter live-trading gate.
     end_date_raw = raw_market.get("end_date_iso") or raw_market.get("end_date")
     end_date = _parse_iso_datetime(end_date_raw)
+    explicit_dt, explicit_src = extract_explicit_market_event(
+        str(question), now_utc, end_date=end_date
+    )
     if end_date is not None:
-        q_deadline = _parse_question_deadline(str(question), now_utc)
-        effective_end = min(end_date, q_deadline) if q_deadline is not None else end_date
+        effective_end = (
+            min(end_date, explicit_dt)
+            if (explicit_dt is not None and explicit_src != "market_end_date")
+            else end_date
+        )
         days_left = (effective_end - now_utc).total_seconds() / 86400.0
         if days_left <= 0.0:
             return None, f"expired: already ended ({days_left:.1f} days)"
-        if days_left < min_days_to_expiry:
+        if min_days_to_expiry > 0.0 and days_left < min_days_to_expiry:
             return None, (
                 f"near_expiry: expires in {days_left:.1f} days "
                 f"(< {min_days_to_expiry:.1f})"
@@ -302,6 +388,9 @@ def _screen_lp_candidate(
         "min_size": min_size,
         "mid_yes": mid_yes,
         "days_left": days_left,
+        "explicit_event_ts": explicit_dt.timestamp() if explicit_dt is not None else None,
+        "explicit_event_utc": explicit_dt.strftime("%Y-%m-%dT%H:%M:%SZ") if explicit_dt is not None else None,
+        "explicit_event_source": explicit_src,
         "quote_size": quote_size,
         "pair_cost": pair_cost,
         "capital_per_share": pair_cost,

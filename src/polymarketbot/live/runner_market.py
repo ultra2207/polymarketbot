@@ -595,8 +595,8 @@ def resolve_market_details(
             )
             calm_opts: dict[str, Any] = {
                 "max_candidates": 3000,
-                "min_days_to_expiry": 14.0,
-                "exclude_catalysts": True,
+                "min_days_to_expiry": 0.0,
+                "exclude_catalysts": False,
                 "max_touch_spread_ratio": 2.0,
                 "max_range_1h_cents": None,
                 "max_dust_mid_shift_ratio": 1.0,

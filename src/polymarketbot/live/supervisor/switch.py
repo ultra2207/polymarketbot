@@ -24,6 +24,13 @@ from polymarketbot.live.store import (
     get_cached_catalyst_analyses_bulk,
     get_cached_catalyst_analysis,
 )
+from polymarketbot.live.supervisor.portfolio import (
+    active_cooldown_cids,
+    apply_candidate_metadata_to_market,
+    extract_engine_cooldown_window,
+    live_lp_scan_kwargs,
+    record_condition_cooldown,
+)
 from polymarketbot.live.supervisor.sizing import (
     fit_pair_to_budget,
     matched_pair_quote_size,
@@ -49,6 +56,7 @@ def init_switcher(ctx: RunContext) -> None:
     # Candidates the live engine refused (neg-risk, invalid, unsizable) are
     # filtered from later scans so the next-best market can be considered.
     ctx.switch_excluded_conditions = set()
+    ctx.condition_cooldowns = {}
     if getattr(ctx, "portfolio", None) is not None and len(getattr(ctx, "slots", []) or []) > 1:
         # Multi-market mode rebalances via KKT water-filling directly across slots.
         return
@@ -227,7 +235,10 @@ def refresh_marginal_opportunities(
     """Maintain ``ctx.marginal_opportunities`` sorted dynamically by next-dollar marginal yield."""
     ts = float(now if now is not None else time.time())
     invested_by_cid = _active_invested_by_cid(ctx)
-    excluded = getattr(ctx, "switch_excluded_conditions", set()) or set()
+    excluded = (
+        getattr(ctx, "switch_excluded_conditions", set())
+        | active_cooldown_cids(ctx, ts)
+    )
 
     scored: list[tuple[float, float, Any, dict[str, Any]]] = []
     for item in items:
@@ -324,6 +335,13 @@ def filter_candidates_optimistic_catalyst(
             if isinstance(item, dict):
                 item["catalyst_analysis"] = cached
         elif question:
+            if isinstance(item, dict) and item.get("explicit_event_utc") and not item.get("_explicit_seed_logged"):
+                item["_explicit_seed_logged"] = True
+                log.debug(
+                    f"[CATALYST] Optimistic entry for {cid[:12]} with deterministic date seed "
+                    f"{item.get('explicit_event_utc')} ({item.get('explicit_event_source')}); "
+                    "awaiting AI confirmation."
+                )
             missing.append((cid, question))
             targets.append((cid, question, prio))
         kept.append(item)
@@ -362,18 +380,7 @@ def _cooldown_eviction_decision(
     skip_neg_risk = _skip_neg_risk_for_ctx(ctx)
     scan_kwargs = _supported_scan_kwargs(
         find_optimal_lp_markets,
-        {
-            "bankroll_usd": ctx.trading_bankroll,
-            "max_candidates": 3000,
-            "limit_output": 15,
-            "min_days_to_expiry": 14.0,
-            "exclude_catalysts": True,
-            "max_touch_spread_ratio": 2.0,
-            "max_range_1h_cents": None,
-            "max_dust_mid_shift_ratio": 1.0,
-            "use_live_microstructure": True,
-            "require_positive_net": True,
-        },
+        live_lp_scan_kwargs(ctx.trading_bankroll, limit_output=15),
     )
     cands = find_optimal_lp_markets(**scan_kwargs)
     for c in cands:
@@ -446,18 +453,7 @@ def _rescan_with_measured_friction(
         try:
             lp_kwargs = _supported_scan_kwargs(
                 lp_fn,
-                {
-                    "bankroll_usd": switcher.allocated_capital_usd,
-                    "max_candidates": 3000,
-                    "limit_output": 15,
-                    "min_days_to_expiry": 14.0,
-                    "exclude_catalysts": True,
-                    "max_touch_spread_ratio": 2.0,
-                    "max_range_1h_cents": None,
-                    "max_dust_mid_shift_ratio": 1.0,
-                    "use_live_microstructure": True,
-                    "require_positive_net": True,
-                },
+                live_lp_scan_kwargs(switcher.allocated_capital_usd, limit_output=None),
             )
             full_cands = lp_fn(**lp_kwargs) or []
         except Exception as exc:  # noqa: BLE001 - keep fallback results if universe scan errors
@@ -505,7 +501,10 @@ def _rescan_with_measured_friction(
             elif live_yield is not None:
                 active.net_expected_yield = float(live_yield)
 
-    excluded = ctx.switch_excluded_conditions
+    excluded = (
+        set(getattr(ctx, "switch_excluded_conditions", set()))
+        | active_cooldown_cids(ctx, time.time())
+    )
     eval_excluded = set(excluded)
     if force_cooldown_evict and active is not None and active.condition_id:
         eval_excluded.add(active.condition_id)
@@ -535,14 +534,13 @@ def _rescan_with_measured_friction(
 def _hostile_market_reason_for_engine(
     engine: Any, market: dict[str, Any], now: float
 ) -> str | None:
-    """Detect cooldown or hostile post-open bot churn on a flat zero-reward market."""
+    """Detect cooldown or hostile post-open bot churn on a flat market."""
     if not market.get("auto_selected") or engine is None:
         return None
     cid = str(market.get("condition_id") or "")
     pos = engine.get_position(cid) if cid and hasattr(engine, "get_position") else None
     is_flat = bool(pos is None or (abs(pos.shares_yes) < 1e-6 and abs(pos.shares_no) < 1e-6))
-    accrued = float(getattr(engine, "actual_market_reward_usd", 0.0) or 0.0)
-    if not (is_flat and accrued <= 0.0):
+    if not is_flat:
         return None
 
     rm = getattr(engine, "risk_manager", None)
@@ -553,6 +551,15 @@ def _hostile_market_reason_for_engine(
         )
         if in_cooldown:
             return "volatility_cooldown"
+    is_vol_cd = getattr(engine, "is_volatility_cooldown_active", None)
+    if callable(is_vol_cd) and is_vol_cd():
+        return "volatility_cooldown"
+    if float(getattr(engine, "_volatility_cooldown_until", 0.0) or 0.0) > now:
+        return "volatility_cooldown"
+
+    accrued = float(getattr(engine, "actual_market_reward_usd", 0.0) or 0.0)
+    if accrued > 0.0:
+        return None
 
     entry_ts = float(getattr(engine, "_market_entry_ts", now) or now)
     window_s = float(MARKET_STATUS_INTERVAL)
@@ -666,7 +673,17 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
             slot.draining = True
             slot.drain_reason = drain_why
             slot.engine.halt_trading(drain_why.replace("_", " "), cancel=False)
-            ctx.switch_excluded_conditions.add(slot.condition_id)
+            if drain_why == "volatility_cooldown":
+                started_ts, until_ts = extract_engine_cooldown_window(slot.engine, slot.market, now)
+                record_condition_cooldown(
+                    ctx,
+                    condition_id=slot.condition_id,
+                    started_ts=started_ts,
+                    until_ts=until_ts,
+                    reason=drain_why,
+                )
+            else:
+                ctx.switch_excluded_conditions.add(slot.condition_id)
             log.info(
                 f"[PORTFOLIO] Draining {drain_why} slot {slot.condition_id[:12]}."
             )
@@ -707,18 +724,7 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
     try:
         free_kwargs = _supported_scan_kwargs(
             scanner,
-            {
-                "bankroll_usd": scan_budget,
-                "max_candidates": 3000,
-                "limit_output": 40,
-                "min_days_to_expiry": 14.0,
-                "exclude_catalysts": True,
-                "max_touch_spread_ratio": 2.0,
-                "max_range_1h_cents": None,
-                "max_dust_mid_shift_ratio": 1.0,
-                "use_live_microstructure": True,
-                "require_positive_net": True,
-            },
+            live_lp_scan_kwargs(scan_budget, limit_output=None),
         )
         candidates = await asyncio.to_thread(
             scanner,
@@ -752,11 +758,15 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
     )
     if free_cap < 1.0:
         return
+    cooldown_now = active_cooldown_cids(ctx, now)
     plans = await asyncio.to_thread(
         rebalance_active_portfolio,
         ctx,
         new_candidates=[
-            c for c in filtered_cands if str(c.get("condition_id") or "") not in (ctx.switch_excluded_conditions | active_cids)
+            c
+            for c in filtered_cands
+            if str(c.get("condition_id") or "")
+            not in (ctx.switch_excluded_conditions | cooldown_now | active_cids)
         ],
         skip_neg_risk=skip_neg_risk,
         now=now,
@@ -783,14 +793,11 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
             ctx.switch_excluded_conditions.add(cid)
             log.warning(f"[PORTFOLIO] Cannot resolve replacement {cid[:12]}: {exc}")
             continue
-        if cand:
-            mkt.setdefault("competing_score_override", cand.get("competing_score"))
-            mkt["range_1h_cents"] = cand.get("range_1h_cents")
-            mkt["range_24h_cents"] = cand.get("range_24h_cents")
-            mkt["native_daily_rate"] = cand.get("native_daily_rate")
-            mkt["sponsored_daily_rate"] = cand.get("sponsored_daily_rate")
-            mkt["sponsored_share"] = cand.get("sponsored_share")
-            mkt["sponsors_count"] = cand.get("sponsors_count")
+        apply_candidate_metadata_to_market(
+            mkt,
+            cand,
+            expected_net_daily=float(plan["expected_net_daily"]),
+        )
         sized = await asyncio.to_thread(
             size_market_for_allocation,
             ctx,
@@ -802,7 +809,6 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         if sized is None:
             continue
         quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
-        mkt["expected_payout_usd"] = plan["expected_net_daily"]
         eng = build_engine_for_market(
             ctx,
             market=mkt,
@@ -897,7 +903,20 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
             )
         else:
             if cooldown_evict and evict_why is not None:
-                ctx.switch_excluded_conditions.add(str(ctx.market.get("condition_id") or ""))
+                cid_now = str(ctx.market.get("condition_id") or "")
+                if evict_why == "volatility_cooldown":
+                    started_ts, until_ts = extract_engine_cooldown_window(
+                        ctx.engine, ctx.market, now
+                    )
+                    record_condition_cooldown(
+                        ctx,
+                        condition_id=cid_now,
+                        started_ts=started_ts,
+                        until_ts=until_ts,
+                        reason=evict_why,
+                    )
+                else:
+                    ctx.switch_excluded_conditions.add(cid_now)
                 log.info(
                     f"[MARKET SWITCH] {evict_why} active on "
                     f"{ctx.market['condition_id'][:12]}; rotating to next market."

@@ -645,6 +645,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         # Price jump rolling buffer
         self._rolling_price_ticks: deque[tuple[float, float]] = deque()
         self._volatility_cooldown_until: float = 0.0
+        self._volatility_cooldown_started_ts: float = 0.0
         self._trigger_instant_scan: bool = False
         self._last_cooldown_log_time: float = 0.0
         self._market_reprice_timestamps: deque[float] = deque(maxlen=128)
@@ -1058,6 +1059,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
                     jump_cents_observed=jump_cents,
                     breaker_threshold_cents=dyn_thresh,
                 )
+            self._volatility_cooldown_started_ts = now
             self._volatility_cooldown_until = now + cooldown_dur
             self._trigger_instant_scan = True
             self._last_cooldown_log_time = now
@@ -1066,6 +1068,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             # Register a *per-market* cooldown with the risk manager's volatility monitor.
             # Do NOT trip the global circuit breaker here: `is_halted` has no auto-resume,
             # so a single 2c print would permanently stop the engine.
+            self.risk_manager.volatility_monitor.cooldown_started[self.asset_id_yes] = now
             self.risk_manager.volatility_monitor.cooldowns[self.asset_id_yes] = (
                 self._volatility_cooldown_until
             )

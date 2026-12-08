@@ -1754,3 +1754,287 @@ def test_portfolio_coordinator_reanchors_slot_peak_equity_away_from_shared_walle
     finally:
         for slot in slots:
             slot.engine.close()
+
+
+def test_plan_live_portfolio_iteratively_reallocates_and_propagates_fill_side(monkeypatch):
+    """Tick-0 KKT removes limit_output/catalyst truncation, re-solves dropped slices, and preserves full fill EV."""
+    from polymarketbot.live.supervisor.portfolio import (
+        _active_slot_candidate,
+        plan_live_portfolio,
+    )
+
+    observed_scan_kwargs: dict[str, Any] = {}
+
+    def _raw_cand(cid: str, question: str, order_min: float, rate: float) -> dict[str, Any]:
+        return {
+            "condition_id": cid,
+            "question": question,
+            "daily_pool": rate,
+            "max_spread": 4.0,
+            "min_size": 10.0,
+            "mid_yes": 0.50,
+            "tick_size": 0.01,
+            "competing_score": 1000.0,
+            "conservative_competing_score": 1000.0,
+            "order_min_usd": order_min,
+            "days_left": 5.0,
+            "p_fill": 0.08,
+            "stay_fraction": 0.92,
+            "fill_yield_usd_per_usd_per_day": -0.002,
+            "fill_horizon_s": 60.0,
+            "range_1h_cents": 0.0,
+            "range_24h_cents": 0.5,
+            "raw_market": {"neg_risk": False},
+        }
+
+    cands = [
+        _raw_cand("0xdropped_lot", "Drops In Sizing", order_min=5.0, rate=45.0),
+        _raw_cand("0xviable_a", "Viable A", order_min=5.0, rate=40.0),
+        _raw_cand("0xviable_b", "Viable B", order_min=5.0, rate=38.0),
+    ]
+
+    def _scanner(**kwargs):
+        observed_scan_kwargs.update(kwargs)
+        return list(cands)
+
+    def _resolve(feed, clob, cid, *_args, **_kw):
+        return {
+            "condition_id": cid,
+            "question": f"Q-{cid}",
+            "token_yes": "101" if cid == "0xviable_a" else ("201" if cid == "0xviable_b" else "301"),
+            "token_no": "102" if cid == "0xviable_a" else ("202" if cid == "0xviable_b" else "302"),
+            "daily_reward": 40.0 if cid == "0xviable_a" else (38.0 if cid == "0xviable_b" else 45.0),
+            "max_spread": 4.0,
+            "min_size": 10.0,
+            "mid_price": 0.50,
+            "tick_size": 0.01,
+            "tick_size_cents": 1.0,
+            "neg_risk": False,
+            "fee_rate_bps": 0,
+            "order_min_usd": 500.0 if cid == "0xdropped_lot" else 5.0,
+            "end_date_iso": END_DATE,
+            "days_to_resolution": 5.0,
+            "competing_score_override": 1000.0,
+            "raw_market": {"neg_risk": False},
+        }
+
+    monkeypatch.setattr(
+        "polymarketbot.live.supervisor.sizing.measure_spread_inputs",
+        lambda **kwargs: {"competing_score": float(kwargs.get("competing_score") or 1000.0)},
+    )
+
+    ctx = SimpleNamespace(
+        feed=SimpleNamespace(),
+        clob_client=SimpleNamespace(dry_run=True, credentials=None),
+        ctf_client=None,
+        dry_run=True,
+        trading_bankroll=600.0,
+        total_wallet=600.0,
+        switch_excluded_conditions=set(),
+        condition_cooldowns={},
+        catalyst_db_path=None,
+        _prefetched_scan_candidates=[],
+        deps=SimpleNamespace(
+            resolve_market_details=_resolve,
+            derive_quote_size=runner.derive_quote_size,
+            optimize_spread_offset=lambda **kwargs: (1.0, {}),
+        ),
+        args=SimpleNamespace(
+            spread_offset=None,
+            quote_size=None,
+            min_size=None,
+            max_spread=None,
+            daily_reward=None,
+            min_tick_distance=1,
+            dry_run=True,
+            live=False,
+            db_path=None,
+        ),
+    )
+
+    slots = plan_live_portfolio(ctx, find_markets=_scanner)
+    assert observed_scan_kwargs.get("limit_output") is None
+    assert observed_scan_kwargs.get("exclude_catalysts") is False
+    assert observed_scan_kwargs.get("min_days_to_expiry") == 0.0
+
+    # Because 0xdropped_lot is rejected by order_min_usd=$500 > slice, pass 2 reallocates the full $600 cleanly.
+    assert {s["market"]["condition_id"] for s in slots} == {"0xviable_a", "0xviable_b"}
+    assert sum(s["allocated_capital_usd"] for s in slots) == pytest.approx(600.0, abs=3.0)
+
+    # Full fill-side EV propagates from scanner -> market -> active slot candidate.
+    slot_a = MarketSlot(
+        market=slots[0]["market"],
+        engine=SimpleNamespace(min_order_usd=5.0),
+        allocated_capital_usd=slots[0]["allocated_capital_usd"],
+        quote_sz=slots[0]["quote_sz"],
+        spread_off=slots[0]["spread_off"],
+        spread_policy=slots[0]["spread_policy"],
+        comp_score=slots[0]["comp_score"],
+    )
+    active_cand = _active_slot_candidate(slot_a)
+    assert active_cand is not None
+    assert active_cand["stay_fraction"] == pytest.approx(0.92)
+    assert active_cand["fill_yield_usd_per_usd_per_day"] == pytest.approx(-0.002)
+
+
+def test_volatility_cooldown_rotates_even_after_accrual_and_expires_by_timestamp(tmp_path):
+    """Flat slots in volatility cooldown rotate immediately even with accrued rewards and re-enter after expiry."""
+    from polymarketbot.live.supervisor.portfolio import (
+        active_cooldown_cids,
+        extract_engine_cooldown_window,
+        record_condition_cooldown,
+    )
+    from polymarketbot.live.supervisor.switch import _hostile_market_reason_for_engine
+
+    eng = _make_engine(
+        tmp_path,
+        condition_id="0xcd_accrued",
+        yes_tok="501",
+        no_tok="502",
+        initial_cash=100.0,
+        dry_run=True,
+    )
+    try:
+        t0 = 1_796_000_000.0
+        eng.actual_market_reward_usd = 0.25
+        eng._volatility_cooldown_started_ts = t0
+        eng._volatility_cooldown_until = t0 + 300.0
+        eng.risk_manager.volatility_monitor.cooldown_started["501"] = t0
+        eng.risk_manager.volatility_monitor.cooldowns["501"] = t0 + 300.0
+        mkt = {
+            "condition_id": "0xcd_accrued",
+            "token_yes": "501",
+            "token_no": "502",
+            "auto_selected": True,
+        }
+        assert _hostile_market_reason_for_engine(eng, mkt, t0 + 10.0) == "volatility_cooldown"
+
+        started, until = extract_engine_cooldown_window(eng, mkt, t0 + 10.0)
+        assert started == pytest.approx(t0)
+        assert until == pytest.approx(t0 + 300.0)
+
+        ctx = SimpleNamespace(condition_cooldowns={})
+        record_condition_cooldown(
+            ctx,
+            condition_id="0xcd_accrued",
+            started_ts=started,
+            until_ts=until,
+            reason="volatility_cooldown",
+        )
+        assert "0xcd_accrued" in active_cooldown_cids(ctx, t0 + 120.0)
+        assert "0xcd_accrued" not in active_cooldown_cids(ctx, t0 + 301.0)
+    finally:
+        eng.close()
+
+
+def test_explicit_15m_and_catalyst_markets_enter_optimistically_until_ai_confirms(tmp_path):
+    """Scanner skips deterministic catalyst/near-expiry blocks, seeds explicit timestamps, and enters optimistically."""
+    from polymarketbot.live.store import save_catalyst_analysis_to_db
+    from polymarketbot.live.supervisor.switch import filter_candidates_optimistic_catalyst
+    from polymarketbot.strategy.reward.scanner.candidates import _screen_lp_candidate
+
+    now_utc = datetime(2026, 12, 8, 21, 0, 0, tzinfo=UTC)  # 4:00 PM ET
+    raw_15m = {
+        "condition_id": "0xbtc15m",
+        "question": "Bitcoin Up or Down - December 8, 4:15PM-4:30PM ET",
+        "tokens": [
+            {"outcome": "YES", "token_id": "7001", "price": 0.50},
+            {"outcome": "NO", "token_id": "7002", "price": 0.50},
+        ],
+        "rewards_min_size": 10.0,
+        "rewards_max_spread": 4.0,
+        "rewards_daily_rate": 40.0,
+        "end_date_iso": "2026-12-09T00:00:00Z",
+        "accepting_orders": True,
+        "closed": False,
+        "archived": False,
+        "tick_size": 0.01,
+    }
+    raw_speech = dict(raw_15m)
+    raw_speech["condition_id"] = "0xspeech"
+    raw_speech["question"] = "Will Fed Chair press conference say hawkish before Dec 20?"
+    raw_speech["end_date_iso"] = "2026-12-12T00:00:00Z"
+
+    cand_15m, err1 = _screen_lp_candidate(
+        raw_15m,
+        now_utc=now_utc,
+        min_days_to_expiry=0.0,
+        min_mid_price=0.12,
+        max_mid_price=0.88,
+        bankroll_usd=300.0,
+        exclude_catalysts=False,
+    )
+    assert err1 == "" and cand_15m is not None
+    assert cand_15m["explicit_event_source"] == "question_time_window"
+    # 4:30 PM EST = 21:30 UTC
+    assert cand_15m["explicit_event_utc"] == "2026-12-08T21:30:00Z"
+
+    cand_speech, err2 = _screen_lp_candidate(
+        raw_speech,
+        now_utc=now_utc,
+        min_days_to_expiry=0.0,
+        min_mid_price=0.12,
+        max_mid_price=0.88,
+        bankroll_usd=300.0,
+        exclude_catalysts=False,
+    )
+    assert err2 == "" and cand_speech is not None
+
+    db_path = tmp_path / "cat.db"
+    eng = _make_engine(
+        tmp_path,
+        condition_id="0xbase",
+        yes_tok="11",
+        no_tok="12",
+        initial_cash=100.0,
+        dry_run=True,
+    )
+    eng.close()
+    # Rename path to actual DB created by _make_engine
+    db_path = tmp_path / "live_multi.db"
+    now_ts = now_utc.timestamp()
+
+    # Uncached 15M enters optimistically and gets queued for AI confirmation.
+    cand_15m["competing_score"] = 500.0
+    cand_15m["spread_offset_cents"] = 1.0
+    cand_speech["competing_score"] = 500.0
+    cand_speech["spread_offset_cents"] = 1.0
+    ctx = SimpleNamespace(
+        catalyst_db_path=str(db_path),
+        engine=SimpleNamespace(db_path=str(db_path)),
+        args=SimpleNamespace(db_path=str(db_path)),
+        slots=[],
+        switcher=None,
+        switch_excluded_conditions=set(),
+        condition_cooldowns={},
+        marginal_opportunities=[],
+        last_marginal_list_ts=0.0,
+        _pending_catalyst_targets=[],
+    )
+    kept, missing = filter_candidates_optimistic_catalyst(ctx, [cand_15m, cand_speech], now=now_ts)
+    assert {c["condition_id"] for c in kept} == {"0xbtc15m", "0xspeech"}
+    assert {cid for cid, _q in missing} == {"0xbtc15m", "0xspeech"}
+
+    # Once AI confirms 0xbtc15m with a 45m exit lead time at 21:30Z (now=21:00Z), it is excluded cleanly.
+    save_catalyst_analysis_to_db(
+        db_path,
+        "0xbtc15m",
+        question=cand_15m["question"],
+        regime="scheduled_event",
+        next_event_utc="2026-12-08T21:30:00Z",
+        summary={
+            "regime": "scheduled_event",
+            "event_status": "confirmed",
+            "next_event_utc": "2026-12-08T21:30:00Z",
+            "next_event_quote": "December 8, 4:15PM-4:30PM ET",
+            "next_event_url": "https://polymarket.com/event/btc-15m",
+            "intermediate_swing_risks": [],
+            "recommended_pre_event_exit_minutes": 45,
+            "confidence": 0.99,
+            "evidence_sources": ["https://polymarket.com/event/btc-15m"],
+        },
+        analyzed_ts=now_ts,
+        valid_until_ts=now_ts + 3600.0,
+    )
+    kept2, _ = filter_candidates_optimistic_catalyst(ctx, [cand_15m, cand_speech], now=now_ts)
+    assert [c["condition_id"] for c in kept2] == ["0xspeech"]

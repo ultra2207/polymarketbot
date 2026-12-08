@@ -481,11 +481,22 @@ class CatalystQueueCoordinator:
                 tool_trace.append({"tool": "fetch_page", "args": {"url": url_str}})
                 tool_outputs.append(page_obs)
                 fetched_blocks.append(f"Page ({url_str}): {page_obs}")
-        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        from polymarketbot.strategy.reward.scanner.candidates import extract_explicit_market_event
+
+        exp_dt, exp_src = extract_explicit_market_event(question, now_dt)
+        exp_line = (
+            f"Deterministically parsed question date/time hint ({exp_src}): {exp_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
+            if exp_dt is not None
+            else ""
+        )
         user_content = (
             f"Current date/time UTC: {now_iso}\n"
             f"Condition ID: {condition_id}\n"
-            f"Research this Polymarket market and output JSON:\nQuestion: {question}\n\n"
+            f"{exp_line}"
+            f"Research this Polymarket market and confirm/adjust event timing, intermediate swing risks, and exit lead time in JSON:\n"
+            f"Question: {question}\n\n"
             f"Pre-fetched search evidence:\nSearch 1 ({q1}): {obs1}\nSearch 2 ({q2}): {obs2}"
         )
         if fetched_blocks:

@@ -87,6 +87,7 @@ class RunContext:
     start_time: float = 0.0
     switcher: Any = None
     switch_excluded_conditions: set = field(default_factory=set)
+    condition_cooldowns: dict[str, dict[str, Any]] = field(default_factory=dict)
     last_orders_sync: float = 0.0
     last_balance_sync: float = 0.0
     last_reward_refresh: float = 0.0
