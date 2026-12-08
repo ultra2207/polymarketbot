@@ -119,6 +119,12 @@ def test_paper_engine_full_live_stack_fifo_fill_rebate_and_ctf_merge(tmp_path, m
         assert clob.get_balance()["available"] == pytest.approx(500.0 - 9.60)
         assert eng.get_cash() == pytest.approx(500.0 - 9.60)
 
+        # Advance book past 3.5s eligibility and confirm simulated UTC-day reward accrual works
+        state.on_book("10001", bids=[(0.48, 20.0)], asks=[(0.52, 100.0)], ts=now + 10.0)
+        rew = clob.get_daily_rewards()
+        assert rew["daily_combined_usd"] > 0.0
+        assert rew["source"] == "simulated"
+
         # Print smaller than queue ahead (15 < 20) must NOT fill our resting orders
         assert state.on_trade("10001", 0.48, 15.0, "SELL", ts=now + 1.0) == []
         # Print clearing queue ahead (15 + 15 = 30 -> 10 overflow) fills YES 10 shares, NO fills similarly

@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import ROUND_DOWN, Decimal
 from typing import Any
 
@@ -145,8 +145,8 @@ def _merge_own_into_levels(
     return sorted(by_price.items(), key=lambda x: x[0], reverse=descending)
 
 
-def _utc_day(ts: float) -> str:
-    return datetime.fromtimestamp(float(ts), UTC).strftime("%Y-%m-%d")
+def _utc_day(ts: float) -> date:
+    return datetime.fromtimestamp(float(ts), UTC).date()
 
 
 @dataclass
@@ -324,13 +324,15 @@ class PaperVenueState:
                 competing=estimate,
                 books_include_our_order=False,
             )
-            if share is None or not share.qualifies or share.accrued_usd_per_day <= 0.0:
+            if share is None or not share.qualifies or share.usd_per_day <= 0.0:
                 continue
-            acc = self.day_accruals.setdefault(cid, RewardDayAccrual())
+            acc = self.day_accruals.setdefault(cid, RewardDayAccrual(cid))
             earliest_start = min(o.placed_ts + REWARD_ELIGIBILITY_SECONDS for o in by_tok.values())
             t0 = max(now - dt, earliest_start)
             if now > t0:
-                acc.accrue_interval(t0, now, share.accrued_usd_per_day)
+                if acc.last_ts is None or acc.last_ts < t0:
+                    acc.record(t0, 0.0)
+                acc.record(now, share.usd_per_day)
 
         completed_days = sorted(
             {
@@ -422,7 +424,7 @@ class PaperVenueState:
             breakdown: list[dict[str, Any]] = []
             pending_today = 0.0
             for cid, acc in self.day_accruals.items():
-                usd = acc.day_total(today)
+                usd = acc.pending_utc_day(today)
                 if usd > 0.0:
                     pending_today += usd
                     breakdown.append({"condition_id": cid, "earned_usd": round(usd, 6)})
