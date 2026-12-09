@@ -12,9 +12,13 @@ from __future__ import annotations
 
 import math
 
+import pytest
+
 from polymarketbot.fees import schedule_for_market
 from polymarketbot.live.base import BaseMarketMakingEngine, PositionView
+from polymarketbot.live.quoting import clear_live_pair_lots, publish_live_pair_lot
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
+from polymarketbot.strategy.reward.allocator_candidates import candidate_pair_lot
 from polymarketbot.strategy.sizing import minimum_pair_shares
 
 
@@ -82,6 +86,13 @@ def _candidate(
     }
 
 
+@pytest.fixture(autouse=True)
+def _fresh_live_lots():
+    clear_live_pair_lots()
+    yield
+    clear_live_pair_lots()
+
+
 def _solve(candidates: list[dict], bankroll: float):
     return LiquidityRewardsAllocator(reserve_pct=0.0).optimize_allocation_milp(
         candidates,
@@ -111,6 +122,101 @@ def test_a_fundable_lot_is_not_truncated_by_the_allocator() -> None:
     result = _solve([_candidate(leg_yes=0.47, leg_no=0.47, min_size=20.0)], bankroll=19.80)
     assert len(result.allocations) == 1
     assert result.allocations[0].quote_size == math.floor(19.80 / 0.94 + 1e-9)
+
+
+def test_a_cent_leg_pair_is_not_selected_with_a_thirteen_dollar_slice() -> None:
+    # G10k #2: 0x02ff56d5 live cheap leg 0.01, pair 0.670. The integer floor is
+    # ceil(5 / 0.01) = 500 shares ($335), far above the $13.41 slice.
+    cand = _candidate(leg_yes=0.01, leg_no=0.66, min_size=20.0)
+    shares, notional, _estimated = candidate_pair_lot(cand)
+    assert shares == 500
+    assert notional == pytest.approx(500 * 0.67)
+    assert _solve([cand], bankroll=13.41).allocations == []
+
+
+def test_a_cent_leg_pair_is_not_selected_with_a_twenty_five_dollar_slice() -> None:
+    # 0x02390985: same 0.01 leg at a 0.430 pair, $25.54 slice.
+    cand = _candidate(leg_yes=0.01, leg_no=0.42, min_size=20.0)
+    assert candidate_pair_lot(cand)[0] == 500
+    assert _solve([cand], bankroll=25.54).allocations == []
+
+
+def test_mid_only_candidate_whose_live_leg_moves_to_a_cent_is_dropped_and_redistributed() -> None:
+    # The next solve sees the active slot's mid pinned at 0.99: the tick-clamped
+    # live lot is 500 shares ($497.50), its $13.41 allocation cannot cover it,
+    # and the solve must drop it and fund the healthy candidate instead.
+    active = {
+        "condition_id": "0xstuck",
+        "question": "stuck",
+        "daily_pool": 500.0,
+        "competing_score": 100.0,
+        "max_spread": 4.0,
+        "min_size": 20.0,
+        "real_mid": 0.99,
+        "spread_offset_cents": 0.0,
+        "tick_size": 0.01,
+        "lot_price": 0.01,
+        "capital_per_share": 0.995,
+        "order_min_usd": 5.0,
+        "already_active": True,
+        "existing_capital_usd": 13.41,
+    }
+    healthy = _candidate(leg_yes=0.47, leg_no=0.47, min_size=20.0)
+    healthy["condition_id"] = "0xhealthy"
+    result = _solve([active, healthy], bankroll=100.0)
+    ids = {allocation.condition_id for allocation in result.allocations}
+    assert "0xstuck" not in ids
+    assert "0xhealthy" in ids
+
+
+def test_live_cent_leg_slots_are_dropped_with_the_engine_observed_floor() -> None:
+    # G10k #3: the engine observed these integer floors on the live book while
+    # the candidate mids looked quotable. The next solve must price the slot
+    # from the observation and refuse it at the existing allocation.
+    cases = [
+        # cid, leg_yes, leg_no, floor, min_size, existing cap, budget
+        ("0x02cb0433", 0.25, 0.39, 20, 20.0, 7.01, 5.0),
+        ("0x013529f8", 0.01, 0.72, 500, 20.0, 55.08, 100.0),
+        ("0x020e66dd", 0.02, 0.67, 250, 20.0, 19.65, 100.0),
+        ("0x79047bbe", 0.742, 0.001, 5000, 200.0, 729.68, 100.0),
+    ]
+    for cid, leg_yes, leg_no, floor, min_size, cap, budget in cases:
+        publish_live_pair_lot(
+            cid, leg_yes=leg_yes, leg_no=leg_no, floor_shares=floor
+        )
+        cand = _candidate(leg_yes=0.49, leg_no=0.49, min_size=min_size)
+        cand.update(
+            condition_id=cid,
+            already_active=True,
+            existing_capital_usd=cap,
+        )
+        shares, notional, _estimated = candidate_pair_lot(cand)
+        # max(candidate lot, engine-observed floor x live pair price): the
+        # benign candidate legs never shrink an observed live floor.
+        benign_shares = math.ceil(min_size - 1e-9)
+        assert shares == max(benign_shares, floor)
+        assert notional == pytest.approx(
+            max(benign_shares * 0.98, floor * (leg_yes + leg_no))
+        )
+        assert _solve([cand], bankroll=budget).allocations == []
+
+
+def test_active_slot_dropped_on_live_floor_redistributes_to_healthy() -> None:
+    publish_live_pair_lot(
+        "0x79047bbe", leg_yes=0.742, leg_no=0.001, floor_shares=5000
+    )
+    stuck = _candidate(leg_yes=0.49, leg_no=0.49, min_size=200.0)
+    stuck.update(
+        condition_id="0x79047bbe",
+        already_active=True,
+        existing_capital_usd=729.68,
+    )
+    healthy = _candidate(leg_yes=0.47, leg_no=0.47, min_size=20.0)
+    healthy["condition_id"] = "0xhealthy"
+    result = _solve([stuck, healthy], bankroll=100.0)
+    ids = {allocation.condition_id for allocation in result.allocations}
+    assert "0x79047bbe" not in ids
+    assert "0xhealthy" in ids
 
 
 # ---------------------------------------------------------------------------
@@ -227,6 +333,24 @@ def test_affordable_fraction_quotes_the_floor_twenty_not_nineteen(monkeypatch, t
         engine.close()
 
 
+def test_unfunded_log_fires_once_across_cash_drift(monkeypatch, tmp_path) -> None:
+    from loguru import logger as loguru_logger
+
+    engine = _engine(tmp_path, cash=7.00)
+    monkeypatch.setattr(engine, "_micro_leg_decision", lambda *a, **k: (False, 0.0, 1.0))
+    messages: list[str] = []
+    sink = loguru_logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        for ts, cash in ((1000.0, 7.00), (1001.0, 7.01), (1002.0, 12.87)):
+            engine.cash = cash
+            engine._execute_neutral_maker_quoting(0.50, 0.49, 0.51, ts)
+        assert engine.placed == []
+        assert sum("below the integer floor" in m for m in messages) == 1
+    finally:
+        loguru_logger.remove(sink)
+        engine.close()
+
+
 def test_seven_dollar_slot_is_unfunded_and_never_retried(monkeypatch, tmp_path) -> None:
     engine = _engine(tmp_path, cash=7.0)
     monkeypatch.setattr(engine, "_micro_leg_decision", lambda *a, **k: (False, 0.0, 1.0))
@@ -236,9 +360,13 @@ def test_seven_dollar_slot_is_unfunded_and_never_retried(monkeypatch, tmp_path) 
         assert engine.active_quotes == {}
         assert engine._min_size_suppressed is True
         assert engine._quote_floor_unfunded is True
-        # A second tick with the same cash attempts no order again (no churn).
+        # A second tick with the same cash neither places nor re-cancels/logs.
+        cancels: list[str] = []
+        original_cancel = engine._cancel_quote
+        engine._cancel_quote = lambda qid: (cancels.append(qid), original_cancel(qid))[1]
         engine._execute_neutral_maker_quoting(0.50, 0.49, 0.51, 1001.0)
         assert engine.placed == []
+        assert cancels == []
     finally:
         engine.close()
 

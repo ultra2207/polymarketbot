@@ -187,9 +187,15 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
         ]
         undocumented = [cid for cid in residual_cids if cid[:12] not in documented]
         if undocumented:
+            basis = 0.0
+            for cid in undocumented:
+                row = latest[cid]
+                basis += abs(float(row["shares_yes"] or 0.0) * float(row["avg_cost_yes"] or 0.0))
+                basis += abs(float(row["shares_no"] or 0.0) * float(row["avg_cost_no"] or 0.0))
+            ids = ", ".join(cid[:12] for cid in undocumented[:5])
             rep.issue(
-                f"unpaired inventory ${unpaired:.2f} > $2.00 left at shutdown without a "
-                f"documented spread refusal ({len(undocumented)} market(s))"
+                f"{len(undocumented)} market(s) left unpaired at shutdown with no documented "
+                f"refusal (cost basis ${basis:.2f}, total mark ${unpaired:.2f}): {ids}"
             )
         else:
             rep.fact(
@@ -221,6 +227,7 @@ def audit_log(path: Path, start: str, end: str, rep: Report, *, require_min_size
         return
     severity: Counter[str] = Counter()
     shapes: Counter[str] = Counter()
+    min_size_markets: Counter[str] = Counter()
     modules: Counter[str] = Counter()
     lines = 0
     with path.open(encoding="utf-8", errors="replace") as fh:
@@ -235,6 +242,10 @@ def audit_log(path: Path, start: str, end: str, rep: Report, *, require_min_size
             level, module = lm.group(1), lm.group(2).strip()
             severity[level] += 1
             modules[module] += 1
+            if "[REWARDS MIN SIZE]" in line:
+                hit = re.search(r"for (0x[0-9a-fA-F]+);", line)
+                if hit:
+                    min_size_markets[hit.group(1)[:12]] += 1
             if level in ("ERROR", "CRITICAL", "WARNING"):
                 msg = line.split("|")[-1].strip()
                 shape = re.sub(r"\d+(?:\.\d+)?", "#", msg)[:140]
@@ -254,9 +265,17 @@ def audit_log(path: Path, start: str, end: str, rep: Report, *, require_min_size
         or "below rewards_min_size" in k
         or "below min_order_usd" in k
     )
-    rep.fact(f"min-size suppressions/refusals={min_size}")
-    if require_min_size and min_size:
-        rep.issue(f"{min_size} × quote suppressed/refused below the minimum pair size")
+    rep.fact(
+        f"min-size suppressions/refusals={min_size} "
+        f"({len(min_size_markets)} market(s); max {max(min_size_markets.values(), default=0)}/market)"
+    )
+    if require_min_size:
+        churn = {cid: n for cid, n in min_size_markets.items() if n > 1}
+        for cid, n in sorted(churn.items(), key=lambda kv: -kv[1]):
+            rep.issue(
+                f"min-size suppression repeated {n}× for {cid}: the unfunded slot is not "
+                "rotated after the first detection"
+            )
     cash_refusals = sum(v for k, v in shapes.items() if "exceeds free cash" in k)
     if cash_refusals:
         rep.issue(f"{cash_refusals} × de-skew refused for cash")

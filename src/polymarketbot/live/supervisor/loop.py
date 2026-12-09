@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import sys
 import time
 from contextlib import nullcontext, suppress
@@ -52,6 +53,13 @@ BALANCE_SYNC_INTERVAL = 15.0
 LOOP_SLEEP_SECONDS = 0.2
 # Shutdown cancellation must be proven; otherwise the operator gets exit code 3.
 EXIT_ORDERS_UNCONFIRMED = 3
+# Per-signer Standard cancellation bucket: 80 cancel tokens/s (CLOB rate-limits
+# docs, order endpoints). At the persisted measured CLOB p50 (183.71 ms) that is
+# 80 * 0.18371 = 14.7 concurrent cancels, so 16 is the widest fan-out that stays
+# inside the venue's own rate budget. It is also the supervisor's established
+# venue fan-out cap (sync_orders, rewards refresh, market lifecycle, feed wiring).
+SHUTDOWN_CONCURRENCY = 16
+CANCEL_TOKENS_PER_SECOND = 80.0
 
 
 def init_state(ctx: RunContext) -> None:
@@ -762,6 +770,315 @@ async def _supervise_kkt_cache(ctx: RunContext, now: float) -> None:
         ctx.kkt_cache_task = asyncio.create_task(switch.refresh_kkt_cache_once(ctx, now))
 
 
+def _shutdown_concurrency(rtt_s: float | None) -> int:
+    """In-flight venue calls allowed: the per-signer cancel bucket at this RTT."""
+    if rtt_s is None or float(rtt_s) <= 0.0:
+        return SHUTDOWN_CONCURRENCY
+    by_venue_rate = int(CANCEL_TOKENS_PER_SECOND * float(rtt_s))
+    return max(1, min(SHUTDOWN_CONCURRENCY, by_venue_rate))
+
+
+def _shutdown_measured_rtt_s(engines: list[Any]) -> float | None:
+    """This run's measured CLOB round trip, else the persisted measured p50."""
+    for eng in engines:
+        reader = getattr(eng, "_measured_clob_rtt_s", None)
+        if callable(reader):
+            try:
+                value = reader()
+            except Exception:  # noqa: BLE001 - an unreadable engine is not a measurement
+                value = None
+            if isinstance(value, (int, float)) and float(value) > 0.0:
+                return float(value)
+    try:
+        from polymarketbot.live.engine.deskew import persisted_clob_rtt_s
+
+        return persisted_clob_rtt_s()
+    except Exception:  # noqa: BLE001 - fall back to a REST-timeout-only bound
+        return None
+
+
+def _residual_inventory_text(engines: list[Any]) -> str:
+    """Per-engine residual inventory for a refused or deadline-bound flatten."""
+    parts: list[str] = []
+    for engine in engines:
+        try:
+            yes = float(getattr(engine, "shares_yes", 0.0) or 0.0)
+            no = float(getattr(engine, "shares_no", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            yes = no = 0.0
+        parts.append(
+            f"{str(getattr(engine, 'condition_id', '?'))[:12]} "
+            f"YES {yes:.2f} NO {no:.2f}"
+        )
+    return "; ".join(parts) if parts else "none"
+
+
+def _shutdown_flatten_bounds(
+    target_count: int,
+    concurrency: int,
+    rtt_s: float | None,
+    clob_client: Any,
+) -> tuple[float, float] | None:
+    """``(deadline_s, landing_grace_s)`` for the whole flatten phase.
+
+    The per-engine chain is the flatten's own bound, not one flight: each of
+    ``FLATTEN_MAX_ATTEMPTS`` attempts can pay a merge, a refresh and an exit
+    flight, then a REST read and the landing (venue record reconcile) waits.
+    ``waves = ceil(targets / concurrency)``.
+
+    ``None`` means a term is unmeasured (RTT or the live client's request
+    timeout), so the deadline cannot be derived; the caller refuses the pathway
+    instead of assuming zero.
+    """
+    from polymarketbot.live.engine.lifecycle import FLATTEN_MAX_ATTEMPTS
+
+    if rtt_s is None or float(rtt_s) <= 0.0:
+        return None
+    rtt = float(rtt_s)
+    simulated = getattr(clob_client, "is_simulated", False) is True
+    if simulated:
+        # The paper venue has no network wait; its place and cancel calls each
+        # sleep the measured flight instead.
+        rest_timeout = 0.0
+        landing_timeout = 2.0 * rtt
+    else:
+        try:
+            timeout_s = float(getattr(clob_client, "timeout", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            timeout_s = 0.0
+        if timeout_s <= 0.0:
+            return None
+        rest_timeout = timeout_s
+        landing_timeout = timeout_s
+    waves = math.ceil(int(target_count) / max(1, int(concurrency)))
+    flights_per_engine = float(FLATTEN_MAX_ATTEMPTS) * 3.0 * rtt
+    deadline_s = float(waves) * (
+        flights_per_engine + rest_timeout + landing_timeout
+    )
+    # A task that was already inside an attempt when the deadline fired may
+    # still finish its refresh/read and abort before submission, and a task
+    # that submitted just before the deadline may still land and reconcile.
+    landing_grace_s = 2.0 * rtt + 2.0 * rest_timeout + landing_timeout
+    return deadline_s, landing_grace_s
+
+
+def _shutdown_phase_begin(name: str) -> None:
+    log.info(f"[SHUTDOWN] phase={name} begin")
+
+
+def _shutdown_phase_end(name: str, started: float) -> None:
+    log.info(
+        f"[SHUTDOWN] phase={name} end elapsed_s={time.monotonic() - float(started):.3f}"
+    )
+
+
+async def _run_shutdown_calls(
+    calls: list[Any], concurrency: int
+) -> list[Any]:
+    """Run blocking engine calls in bounded parallel; exceptions are values."""
+    sem = asyncio.Semaphore(max(1, int(concurrency)))
+
+    async def _one(fn: Any) -> Any:
+        async with sem:
+            try:
+                return await asyncio.to_thread(fn)
+            except Exception as exc:  # noqa: BLE001 - the caller records it
+                return exc
+
+    return await asyncio.gather(*[_one(fn) for fn in calls])
+
+
+async def shutdown_trading_and_flatten(
+    ctx: RunContext,
+    shutdown_engines: list[Any],
+) -> None:
+    """Halt, stop the feed, prove cancellation, and flatten — bounded and logged.
+
+    Every phase writes ``[SHUTDOWN] phase=<name> begin|end elapsed_s=`` so a
+    shutdown can be diagnosed from the log alone. Per-engine venue calls run
+    with a rate-limit-sized semaphore, and the flatten phase is cancelled at a
+    deadline derived from the measured CLOB flight plus the REST read timeout;
+    a deadline leaves the residual in place instead of waiting forever.
+    """
+    rtt_s = _shutdown_measured_rtt_s(shutdown_engines)
+    concurrency = _shutdown_concurrency(rtt_s)
+    log.info(
+        f"[SHUTDOWN] engines={len(shutdown_engines)} concurrency={concurrency} "
+        f"measured_clob_rtt_s={'unmeasured' if rtt_s is None else f'{rtt_s:.3f}'}"
+    )
+
+    phase_started = time.monotonic()
+    _shutdown_phase_begin("halt")
+    try:
+        halt_targets = []
+        for eng in shutdown_engines:
+            halt_fn = getattr(eng, "halt_trading", None)
+            if callable(halt_fn):
+                halt_targets.append((eng, halt_fn))
+        if halt_targets:
+            results = await _run_shutdown_calls(
+                [lambda fn=fn: fn("shutdown", False) for _eng, fn in halt_targets],
+                concurrency,
+            )
+            for (eng, _fn), result in zip(halt_targets, results):
+                if isinstance(result, Exception):
+                    log.warning(f"Shutdown halt_trading failed: {result}")
+    finally:
+        _shutdown_phase_end("halt", phase_started)
+
+    phase_started = time.monotonic()
+    _shutdown_phase_begin("feed_stop")
+    try:
+        await ctx.feed.stop()
+    except Exception as exc:  # noqa: BLE001 - shutdown must continue
+        log.error(f"Feed stop failed: {exc}")
+    finally:
+        _shutdown_phase_end("feed_stop", phase_started)
+
+    phase_started = time.monotonic()
+    _shutdown_phase_begin("cancel")
+    confirmed = False
+    last_cancel_error: str | None = None
+    cancel_attempts = max(1, int(getattr(ctx.deps, "cancel_attempts", 1)))
+    cancel_backoff = float(getattr(ctx.deps, "cancel_backoff", 0.0) or 0.0)
+    try:
+        for attempt in range(1, cancel_attempts + 1):
+            results = await _run_shutdown_calls(
+                [lambda eng=eng: eng.cancel_all_quotes() for eng in shutdown_engines],
+                concurrency,
+            )
+            all_ok = True
+            for eng, result in zip(shutdown_engines, results):
+                if isinstance(result, Exception):
+                    all_ok = False
+                    last_cancel_error = str(result)
+                    log.error(
+                        f"[SHUTDOWN] Cancel attempt {attempt}/{cancel_attempts} failed "
+                        f"for {str(getattr(eng, 'condition_id', '?'))[:12]}: {result}"
+                    )
+                elif result is not True:
+                    all_ok = False
+            if all_ok:
+                confirmed = True
+                break
+            if last_cancel_error is None:
+                log.warning(
+                    f"[SHUTDOWN] Quote cancellation not confirmed by the venue "
+                    f"(attempt {attempt}/{cancel_attempts})."
+                )
+            if attempt < cancel_attempts and cancel_backoff > 0.0:
+                await asyncio.sleep(cancel_backoff)
+    finally:
+        _shutdown_phase_end("cancel", phase_started)
+
+    if confirmed:
+        log.info("All resting quotes cancelled; the venue reports no open orders.")
+        for eng in shutdown_engines:
+            with suppress(AttributeError):
+                eng._shutdown_cancel_confirmed = True
+    else:
+        market_param = None if len(shutdown_engines) > 1 else ctx.market["condition_id"]
+        survivors = await _thread_optional(
+            "Open-order read at shutdown",
+            ctx.clob_client.get_open_orders,
+            market=market_param,
+        )
+        log.critical(
+            f"[SHUTDOWN] QUOTE CANCELLATION UNCONFIRMED after {cancel_attempts} "
+            "attempts"
+            + (f" (last error: {last_cancel_error})" if last_cancel_error else "")
+            + f". Orders may still be live: {_format_open_order_ids(survivors)}. "
+            f"Exiting with code {EXIT_ORDERS_UNCONFIRMED}; verify and cancel manually."
+        )
+        ctx.exit_code = EXIT_ORDERS_UNCONFIRMED
+
+    phase_started = time.monotonic()
+    _shutdown_phase_begin("flatten")
+    try:
+        flatten_targets: list[tuple[Any, Any]] = []
+        for eng in shutdown_engines:
+            flatten_fn = getattr(eng, "flatten_inventory", None)
+            if not callable(flatten_fn):
+                continue
+            try:
+                held = abs(float(getattr(eng, "shares_yes", 0.0))) + abs(
+                    float(getattr(eng, "shares_no", 0.0))
+                )
+            except Exception:  # noqa: BLE001 - an unreadable count is not evidence of flat
+                held = 1.0
+            if held > 1e-9:
+                flatten_targets.append((eng, flatten_fn))
+
+        bounds = _shutdown_flatten_bounds(
+            len(flatten_targets), concurrency, rtt_s, ctx.clob_client
+        )
+        if bounds is None:
+            log.warning(
+                "[SHUTDOWN] phase=flatten refused: measured CLOB RTT or the "
+                "client request timeout is unavailable; residual inventory: "
+                f"{_residual_inventory_text([e for e, _ in flatten_targets])}"
+            )
+        else:
+            deadline_s, landing_grace_s = bounds
+            log.info(
+                f"[SHUTDOWN] phase=flatten targets={len(flatten_targets)} "
+                f"deadline_s={deadline_s:.3f} landing_grace_s={landing_grace_s:.3f}"
+            )
+        if bounds is not None and flatten_targets:
+            deadline_s, landing_grace_s = bounds
+            deadline_ts = time.monotonic() + deadline_s
+            sem = asyncio.Semaphore(max(1, int(concurrency)))
+
+            async def _flatten_one(eng: Any, fn: Any) -> None:
+                async with sem:
+                    try:
+                        report = await asyncio.to_thread(
+                            lambda: fn(deadline_ts=deadline_ts)
+                        )
+                    except Exception as exc:  # noqa: BLE001 - shutdown must continue
+                        log.error(f"[SHUTDOWN] Inventory flatten failed: {exc}")
+                        return
+                    log.info(
+                        "[SHUTDOWN] Inventory flatten: merged "
+                        f"{float(report.get('merged_sets') or 0.0):.2f} sets | "
+                        f"residual YES {float(report.get('residual_yes') or 0.0):.2f} "
+                        f"NO {float(report.get('residual_no') or 0.0):.2f} | "
+                        f"cost ${float(report.get('realized_cost_usd') or 0.0):.4f}"
+                    )
+
+            tasks = {
+                asyncio.create_task(_flatten_one(eng, fn)): eng
+                for eng, fn in flatten_targets
+            }
+            _done, pending = await asyncio.wait(tasks, timeout=deadline_s)
+            if pending:
+                # The deadline stops *new* work; a started chain is allowed to
+                # land and reconcile. Do not cancel it here.
+                started = [tasks[task] for task in pending]
+                log.warning(
+                    f"[SHUTDOWN] phase=flatten deadline_s={deadline_s:.3f} reached; "
+                    f"{len(pending)} unfinished engine(s) allowed to land within "
+                    f"landing_grace_s={landing_grace_s:.3f}: "
+                    f"{_residual_inventory_text(started)}"
+                )
+                _done, pending = await asyncio.wait(pending, timeout=landing_grace_s)
+            if pending:
+                # Last resort for a chain that outlived its own measured bound:
+                # log the residual instead of waiting forever.
+                residual = [tasks[task] for task in pending]
+                for task in pending:
+                    task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await asyncio.gather(*pending, return_exceptions=True)
+                log.warning(
+                    f"[SHUTDOWN] phase=flatten landing grace exhausted; "
+                    f"cancelled {len(pending)} engine(s); residual inventory: "
+                    f"{_residual_inventory_text(residual)}"
+                )
+    finally:
+        _shutdown_phase_end("flatten", phase_started)
+
+
 async def run_loop(ctx: RunContext) -> int:
     """Start the feed and supervise the run until it stops, then shut down for good."""
     if not getattr(ctx.args, "verbose_ui", False):
@@ -999,94 +1316,11 @@ async def run_loop(ctx: RunContext) -> int:
             ctx.catalyst_coordinator = None
         # Halt quoting and stop the WebSocket feed BEFORE cancelling resting
         # orders so no in-flight book callback can place new orders after cancel.
+        # Each phase below is logged begin/end and the venue-call phases run with
+        # the rate-limit-sized semaphore; see ``shutdown_trading_and_flatten``.
         shutdown_slots = list(getattr(ctx, "slots", None) or [])
         shutdown_engines = [s.engine for s in shutdown_slots] if shutdown_slots else [ctx.engine]
-        for eng in shutdown_engines:
-            halt_fn = getattr(eng, "halt_trading", None)
-            if callable(halt_fn):
-                try:
-                    await asyncio.to_thread(halt_fn, "shutdown", False)
-                except Exception as exc:  # noqa: BLE001 - shutdown must continue
-                    log.warning(f"Shutdown halt_trading failed: {exc}")
-        try:
-            await ctx.feed.stop()
-        except Exception as exc:  # noqa: BLE001 - shutdown must continue
-            log.error(f"Feed stop failed: {exc}")
-
-        # Cancellation must be proven across every active engine before exit.
-        confirmed = False
-        last_cancel_error: str | None = None
-        for attempt in range(1, ctx.deps.cancel_attempts + 1):
-            all_ok = True
-            for eng in shutdown_engines:
-                try:
-                    if not await asyncio.to_thread(eng.cancel_all_quotes):
-                        all_ok = False
-                except Exception as exc:  # noqa: BLE001 - record the attempt and keep retrying
-                    all_ok = False
-                    last_cancel_error = str(exc)
-                    log.error(
-                        f"[SHUTDOWN] Cancel attempt {attempt}/{ctx.deps.cancel_attempts} failed: {exc}"
-                    )
-            if all_ok:
-                confirmed = True
-                break
-            if last_cancel_error is None:
-                log.warning(
-                    f"[SHUTDOWN] Quote cancellation not confirmed by the venue "
-                    f"(attempt {attempt}/{ctx.deps.cancel_attempts})."
-                )
-            if attempt < ctx.deps.cancel_attempts and ctx.deps.cancel_backoff > 0.0:
-                await asyncio.sleep(ctx.deps.cancel_backoff)
-
-        if confirmed:
-            log.info("All resting quotes cancelled; the venue reports no open orders.")
-            for eng in shutdown_engines:
-                with suppress(AttributeError):
-                    eng._shutdown_cancel_confirmed = True
-        else:
-            market_param = None if len(shutdown_engines) > 1 else ctx.market["condition_id"]
-            survivors = await _thread_optional(
-                "Open-order read at shutdown",
-                ctx.clob_client.get_open_orders,
-                market=market_param,
-            )
-            log.critical(
-                f"[SHUTDOWN] QUOTE CANCELLATION UNCONFIRMED after {ctx.deps.cancel_attempts} "
-                "attempts"
-                + (f" (last error: {last_cancel_error})" if last_cancel_error else "")
-                + f". Orders may still be live: {_format_open_order_ids(survivors)}. "
-                f"Exiting with code {EXIT_ORDERS_UNCONFIRMED}; verify and cancel manually."
-            )
-            ctx.exit_code = EXIT_ORDERS_UNCONFIRMED
-
-        # Only after every quote is down: merge complete sets and market-exit
-        # one-sided shares against the live book. The step is bounded by the
-        # measured flight of each exit, and a refusal leaves the residual in
-        # place rather than inventing a price or a fill.
-        for eng in shutdown_engines:
-            flatten_fn = getattr(eng, "flatten_inventory", None)
-            if not callable(flatten_fn):
-                continue
-            try:
-                try:
-                    held = abs(float(getattr(eng, "shares_yes", 0.0))) + abs(
-                        float(getattr(eng, "shares_no", 0.0))
-                    )
-                except Exception:  # noqa: BLE001 - an unreadable count is not evidence of flat
-                    held = 1.0
-                if held <= 1e-9:
-                    continue
-                flatten_report = await asyncio.to_thread(flatten_fn)
-                log.info(
-                    "[SHUTDOWN] Inventory flatten: merged "
-                    f"{float(flatten_report.get('merged_sets') or 0.0):.2f} sets | "
-                    f"residual YES {float(flatten_report.get('residual_yes') or 0.0):.2f} "
-                    f"NO {float(flatten_report.get('residual_no') or 0.0):.2f} | "
-                    f"cost ${float(flatten_report.get('realized_cost_usd') or 0.0):.4f}"
-                )
-            except Exception as exc:  # noqa: BLE001 - shutdown must continue without flattening
-                log.error(f"[SHUTDOWN] Inventory flatten failed: {exc}")
+        await shutdown_trading_and_flatten(ctx, shutdown_engines)
 
         portfolio = getattr(ctx, "portfolio", None)
         if portfolio is not None and shutdown_slots:

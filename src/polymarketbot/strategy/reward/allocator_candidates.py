@@ -38,13 +38,22 @@ def candidate_pair_lot(cand: dict[str, Any]) -> tuple[int, float, bool] | None:
 
     Leg prices are the candidate's own measured legs when it carries them
     (the strategy candidate builder does); otherwise they are derived from the
-    measured mid and quote distance, which is the same construction the live
-    KKT enrichment prices with. The second return value is that provenance:
-    ``False`` = per-leg measured prices, ``True`` = mid/offset-derived, so the
-    caller logs which basis its drops were computed on.
+    measured mid and quote distance **clamped to the market's published tick**,
+    which is where the quoting layer clamps a resting bid. That clamp matters:
+    a mid pinned at one cent would otherwise produce a negative leg price and
+    no floor at all, while the live quote actually rests at one tick ($0.01)
+    and needs ``ceil(order_min_usd / 0.01)`` shares - the G10k 500-share case.
+    The second return value is the provenance: ``False`` = per-leg measured
+    prices, ``True`` = mid/offset-derived (tick-clamped), so the caller logs
+    which basis its drops were computed on.
 
-    Returns ``None`` when the leg prices or the reward minimum are not
-    measurable: a missing lot is missing data, never a zero-share floor.
+    For an **active** candidate the engine's last quoting tick wins when it is
+    larger: :func:`polymarketbot.live.quoting.get_live_pair_lot` carries the
+    pair prices and floor the engine actually rested at, so a slot whose live
+    leg is pinned at the tick cannot be re-admitted on a benign stored mid.
+
+    Returns ``None`` when the leg prices, the tick or the reward minimum are
+    not measurable: a missing lot is missing data, never a zero-share floor.
     """
     # Imported lazily: ``strategy.sizing`` imports the reward package, so a
     # module-level import here would close a cycle through ``reward.__init__``.
@@ -74,11 +83,19 @@ def candidate_pair_lot(cand: dict[str, Any]) -> tuple[int, float, bool] | None:
         try:
             mid = float(cand.get("real_mid", cand.get("mid_yes", 0.0)))
             offset = float(cand.get("spread_offset_cents") or 0.0) / 100.0
+            tick = float(cand.get("tick_size") or cand.get("tick") or 0.0)
         except (TypeError, ValueError):
             return None
-        if not 0.0 < mid < 1.0 or offset < 0.0:
+        if not 0.0 < mid < 1.0 or offset < 0.0 or tick <= 0.0:
             return None
-        prices = [mid - offset, 1.0 - mid - offset]
+        # The engine clamps a resting bid into [tick, 1 - tick]; price the lot
+        # at the same bounds so a mid pinned at the floor produces the true
+        # one-cent leg (and its 500-share exchange floor), not a negative price.
+        low, high = tick, 1.0 - tick
+        prices = [
+            max(low, min(high, mid - offset)),
+            max(low, min(high, 1.0 - mid - offset)),
+        ]
         estimated = True
     if not all(0.0 < price < 1.0 for price in prices):
         return None
@@ -90,7 +107,24 @@ def candidate_pair_lot(cand: dict[str, Any]) -> tuple[int, float, bool] | None:
     )
     if shares <= 0:
         return None
-    return shares, shares * (prices[0] + prices[1]), estimated
+    notional = shares * (prices[0] + prices[1])
+    if cand.get("already_active"):
+        live = _live_pair_lot(str(cand.get("condition_id") or ""))
+        if live is not None:
+            live_yes, live_no, live_floor = live
+            live_notional = live_floor * (live_yes + live_no)
+            if live_notional > notional:
+                return int(live_floor), live_notional, False
+    return shares, notional, estimated
+
+
+def _live_pair_lot(condition_id: str) -> tuple[float, float, int] | None:
+    """Engine-observed pair lot for an attached slot (lazy to avoid a cycle)."""
+    if not condition_id:
+        return None
+    from polymarketbot.live.quoting import get_live_pair_lot
+
+    return get_live_pair_lot(condition_id)
 
 
 def candidate_min_pair_notional(cand: dict[str, Any]) -> tuple[float, bool]:
@@ -172,6 +206,7 @@ def parse_candidates(
     reward_floor_blocked: list[
         tuple[str, int, float, bool, float]
     ] = []
+    reallocate_slots: list[tuple[str, int, float, float]] = []
     for cand in candidates:
         # The pool and the competing score are measurements: a missing one
         # is missing data, not zero. Reading a missing competing score as
@@ -231,8 +266,21 @@ def parse_candidates(
 
         already_active = bool(cand.get("already_active"))
         existing_cap = max(0.0, float(cand.get("existing_capital_usd") or 0.0)) if already_active else 0.0
+        # A slice below the concrete integer pair lot cannot be quoted: the
+        # venue refuses a size below the rewards minimum or below the per-leg
+        # exchange notional, so the constraint belongs in the optimizer rather
+        # than in a post-hoc rejection. The lot is priced from the candidate's
+        # own measured leg prices (or the measured mid and quote distance
+        # clamped to the tick), including the per-leg ``order_min_usd``, so a
+        # funded slice can never reach the engine under-lot.
+        lot = candidate_pair_lot({**cand, "min_size": min_sz})
+        lot_shares = 0
         reward_floor = 0.0
         estimated = False
+        if lot is not None:
+            lot_shares, reward_floor, estimated = lot
+            if estimated:
+                floor_estimated += 1
         if already_active and existing_cap > 0.0:
             # Exact shifted marginal pool curve for incremental capital delta >= 0
             # above existing_cap: R(c0 + delta) - R(c0) == P_eff * alpha * delta / (D_eff + alpha * delta).
@@ -240,7 +288,12 @@ def parse_candidates(
             p_eff = p * (d / denom_shift) if denom_shift > 0.0 else 0.0
             d_eff = denom_shift
             c_floor = 0.0
-            c_min = 0.0
+            # The slot must already cover the live integer pair lot. When the
+            # book moved the floor above its allocation, a token increment
+            # cannot make it quotable: require the whole gap, so the solve
+            # either funds it or drops the market and its capital returns to
+            # the pool for the remaining candidates.
+            c_min = max(0.0, reward_floor - existing_cap)
         else:
             p_eff = p
             d_eff = d
@@ -256,30 +309,20 @@ def parse_candidates(
             )
             if lot_capital is None:
                 continue
-            # A slice below the concrete integer pair lot cannot be quoted:
-            # the venue refuses a size below the rewards minimum or below the
-            # per-leg exchange notional, so the constraint belongs in the
-            # optimizer rather than in a post-hoc rejection. The lot is priced
-            # from the candidate's own leg prices (or the measured mid and
-            # quote distance), including the per-leg ``order_min_usd``, so a
-            # funded slice can never reach the engine under-lot.
-            lot = candidate_pair_lot({**cand, "min_size": min_sz})
-            lot_shares = 0
-            if lot is not None:
-                lot_shares, reward_floor, estimated = lot
-                if estimated:
-                    floor_estimated += 1
             c_min = max(lot_capital, c_floor, reward_floor)
         if not math.isfinite(c_min) or c_min > usable_capital:
-            if reward_floor > usable_capital:
+            if reward_floor > usable_capital + existing_cap:
                 cid = str(cand.get("condition_id") or "")
-                try:
-                    order_min = float(cand.get("order_min_usd") or 0.0)
-                except (TypeError, ValueError):
-                    order_min = 0.0
-                reward_floor_blocked.append(
-                    (cid, lot_shares, reward_floor, estimated, order_min)
-                )
+                if already_active and existing_cap > 0.0:
+                    reallocate_slots.append((cid, lot_shares, reward_floor, existing_cap))
+                else:
+                    try:
+                        order_min = float(cand.get("order_min_usd") or 0.0)
+                    except (TypeError, ValueError):
+                        order_min = 0.0
+                    reward_floor_blocked.append(
+                        (cid, lot_shares, reward_floor, estimated, order_min)
+                    )
             continue
 
         raw_max_cap = cand.get("max_capital_usd")
@@ -354,9 +397,27 @@ def parse_candidates(
         # property of the whole candidate set, and repeating it drowns the
         # signal it exists to give.
         log.info(
-            f"allocator: {floor_estimated} candidate(s) had no live best-ask pair; "
-            "the rewards floor uses the definitional $1.00 mid-based combined pair "
-            "cost (a binary pair redeems for exactly $1.00)"
+            f"allocator: {floor_estimated} candidate(s) carry no per-leg measured "
+            "prices; the rewards floor is priced from the measured mid and quote "
+            "distance clamped to the venue tick, so a leg pinned at the touch is "
+            "priced at the tick and its exchange notional floor is included"
+        )
+    if reallocate_slots:
+        ids = ",".join(cid or "?" for cid, *_ in reallocate_slots[:16])
+        if len(reallocate_slots) > 16:
+            ids += f",+{len(reallocate_slots) - 16}"
+        lots = sorted({round(item[2], 2) for item in reallocate_slots})
+        caps = sorted({round(item[3], 2) for item in reallocate_slots})
+        shares = sorted({item[1] for item in reallocate_slots})
+        log.info(
+            f"allocator: marked {len(reallocate_slots)} active slot(s) for reallocation: "
+            f"live integer pair lot ${lots[0]:.2f}"
+            + (f"-${lots[-1]:.2f}" if len(lots) > 1 else "")
+            + f" ({shares[0]}" + (f"-{shares[-1]}" if len(shares) > 1 else "") + " shares/leg)"
+            + f" exceeds allocated ${caps[0]:.2f}"
+            + (f"-${caps[-1]:.2f}" if len(caps) > 1 else "")
+            + f" by more than ${usable_capital:.2f} available; dropped from this solve, "
+            f"capital returns to the pool; ids={ids}"
         )
     if reward_floor_blocked:
         ids = ",".join(cid or "?" for cid, *_ in reward_floor_blocked[:16])

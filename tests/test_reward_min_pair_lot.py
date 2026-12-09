@@ -39,6 +39,7 @@ def _candidate(
         "max_spread": 4.0,
         "min_size": MIN_SIZE,
         "real_mid": 0.50,
+        "tick_size": 0.01,
         "spread_offset_cents": 1.0,
         "lot_price": 0.50,
         "capital_per_share": capital_per_share,

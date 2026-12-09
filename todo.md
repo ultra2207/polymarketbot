@@ -100,6 +100,37 @@ markets only, or batched inference. Do not replace the model.
   shares). **Wave 4**: [EquityAccounting] single equity source; [ShutdownInventory] fresh REST book
   at shutdown; [SizingKKT] integer per-leg minimum + allocator hard min-pair constraint.
 
+- **G10k #2 - 2026-12-09 08:21:16-08:36:20 IST - FAILED (killed by the 900 s cap at shutdown).**
+  204->156 markets, 3 maker fills, rebates $0.0853, last equity 10000.49, utilisation 85.3 %.
+  Accounting clean (identity $0.0047, unexplained $0.0076). Fails: (a) 2 CRITICAL `[CASH
+  RECONCILIATION]` ±$7.6000 on reservation timing (no fill; antisymmetric 20 s apart); (b) 19
+  min-size events — allocator selected markets whose live cheap leg is 0.01 → 500-share/$250 floor
+  against a $13-25 slice; (c) $28.20 unpaired, shutdown truncated before flatten (halt 33 s serial,
+  77 s left; 204 engines). **Wave 5**: [EquityAccounting] treat any venue action interval as
+  settlement timing; [SizingKKT] candidate lot from live BBO + drop/redistribute; [ShutdownInventory]
+  phase logging + bounded concurrency + derived deadline. Next run deadline 1500 s.
+
+- **Wave 5 fixes (2026-12-09 08:45, committed):** cash reconciliation counts fills + BUY
+  reservation placements/releases/calibration as venue actions (no false CRITICAL on ±$7.60
+  reservation timing); candidate pair lot clamps mid-derived legs to the tick (a $0.01 leg now
+  produces the true 500-share/$250 floor) and active under-lot slots are dropped and rotated with
+  their capital redistributed; unfunded ticks are latched (no re-cancel/re-log churn); shutdown is
+  extracted into four phase-timed steps, halt/cancel/flatten run under a measured concurrency
+  (80 cancel tokens/s × measured RTT, cap 16) with a derived flatten deadline, and the unconfirmed
+  cancel path still exits 3.
+
+- **G10k #3 - 2026-12-09 08:45:24-08:59:14 IST - FAILED (2 issues).** 171->143 markets, 5 fills
+  (4 maker, 1 taker), fees $0.0476, rebates $0.7579, end equity 9925.16 (-$74.8, one 1124-share
+  position marked down; account loss 0.75 %). Accounting clean (identity $0.0041, unexplained
+  $0.0077), utilisation 84.8 %, zero CRITICAL/ERROR, shutdown phases measured (halt 1.25 s, feed
+  5.10 s, cancel 3.88 s, flatten 0.41 s). Fails: (a) $23.20-basis (80-share) residual at
+  `0x013529f8fc` with no documented refusal — flatten emitted an order below min_order_usd and
+  filled nothing; flatten deadline 0.396 s also cancelled an exit mid-flight (0x02cb sold after the
+  deadline); (b) 10 min-size events: active slots with live 0.01/0.001 legs (floors 250/500/5000)
+  re-selected, and the latch re-arms on cash cents (0x02cb 3×). **Wave 6**: [ShutdownInventory]
+  per-engine deadline chain, no cancel after submit, min-order exit sizing; [SizingKKT] active
+  candidate lot from the live BBO + observed-floor feedback + floor-keyed latch.
+
 ### Deferred / found later
 
 - Residual: portfolio-level pair-completion funding in `portfolio.py` (phase 2, after A).

@@ -23,7 +23,7 @@ def _zero_fee():
     return schedule_for_market({"conditionId": CID, "feesEnabled": False})
 
 
-def _build(tmp_path, *, cash: float = 3000.0):
+def _build(tmp_path, *, cash: float = 3000.0, min_order_usd: float | None = None):
     tmp_path.mkdir(parents=True, exist_ok=True)
     state = PaperVenueState(initial_cash=cash, uses_relayer=True, _injected_rtt_ms=1.0)
     state.register_market(
@@ -43,6 +43,7 @@ def _build(tmp_path, *, cash: float = 3000.0):
         quote_size=10.0,
         spread_offset_cents=1.0,
         auto_merge_threshold=1.0,
+        min_order_usd=min_order_usd,
         fee_schedule=_zero_fee(),
         db_path=str(tmp_path / "shutdown_flatten.db"),
         ledger_path=str(tmp_path / "shutdown_flatten.ledger.json"),
@@ -265,5 +266,128 @@ def test_flatten_merges_complete_sets(tmp_path) -> None:
         assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0)
         assert state.erc1155_balances[NO_TOKEN] == pytest.approx(0.0)
         assert engine.cash == pytest.approx(cash_before + 100.0)
+    finally:
+        engine.close()
+
+
+def test_flatten_refuses_exit_below_min_order_notional(tmp_path) -> None:
+    state, _clob, engine = _build(tmp_path, min_order_usd=5.0)
+    try:
+        _seed_inventory(engine, state, yes=80.0, no=0.0, yes_cost=0.20)
+        # Only 2 displayed shares: $0.40 at the plan price is below the venue's
+        # $5 minimum, so the plan must refuse before any order is submitted.
+        _seed_book(engine, state, bid=0.20, ask=0.22, bid_size=2.0)
+
+        report = engine.flatten_inventory()
+
+        assert report["filled_yes"] == pytest.approx(0.0)
+        assert report["residual_yes"] == pytest.approx(80.0)
+        assert engine.shares_yes == pytest.approx(80.0)
+        assert state.orders == {}
+        assert any(
+            "notional is below min_order_usd $5.00" in reason
+            for reason in report["reasons"]
+        )
+        assert not any("filled nothing" in reason for reason in report["reasons"])
+    finally:
+        engine.close()
+
+
+def test_flatten_refuses_wide_spread_residual(tmp_path) -> None:
+    state, _clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=1024.0, no=0.0, yes_cost=0.50)
+        # 20.0c bid / 29.4c ask = 9.4c spread.
+        _seed_book(engine, state, bid=0.20, ask=0.294, bid_size=2000.0)
+
+        report = engine.flatten_inventory()
+
+        assert report["filled_yes"] == pytest.approx(0.0)
+        assert report["residual_yes"] == pytest.approx(1024.0)
+        assert engine.shares_yes == pytest.approx(1024.0)
+        assert any(
+            "spread $0.094 > $0.050" in reason for reason in report["reasons"]
+        )
+    finally:
+        engine.close()
+
+
+def test_flatten_deadline_already_passed_starts_no_exit(tmp_path) -> None:
+    state, _clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
+        _seed_book(engine, state, bid=0.26, ask=0.28)
+
+        report = engine.flatten_inventory(deadline_ts=time.monotonic())
+
+        assert report["filled_yes"] == pytest.approx(0.0)
+        assert engine.shares_yes == pytest.approx(190.0)
+        assert state.orders == {}
+        assert any(
+            "exit not started: flatten deadline reached" in reason
+            for reason in report["reasons"]
+        )
+    finally:
+        engine.close()
+
+
+def test_flatten_deadline_during_read_plan_refuses_before_submit(tmp_path) -> None:
+    state, clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
+        _seed_book(engine, state, bid=0.26, ask=0.28)
+        engine._book_ts["YES"] = time.time() - 60.0
+
+        def _slow_rest_book(token_id: str) -> dict:
+            time.sleep(0.03)
+            if str(token_id) == YES_TOKEN:
+                return {
+                    "bids": [{"price": "0.26", "size": "500"}],
+                    "asks": [{"price": "0.28", "size": "500"}],
+                }
+            return {
+                "bids": [{"price": "0.72", "size": "500"}],
+                "asks": [{"price": "0.74", "size": "500"}],
+            }
+
+        clob.get_order_book = _slow_rest_book
+        deadline_ts = time.monotonic() + 0.02
+
+        report = engine.flatten_inventory(deadline_ts=deadline_ts)
+
+        assert report["filled_yes"] == pytest.approx(0.0)
+        assert engine.shares_yes == pytest.approx(190.0)
+        assert state.orders == {}
+        assert any(
+            "exit not submitted: flatten deadline reached during read/plan" in reason
+            for reason in report["reasons"]
+        )
+    finally:
+        engine.close()
+
+
+def test_flatten_exit_submitted_before_deadline_still_lands(tmp_path) -> None:
+    state, clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
+        _seed_book(engine, state, bid=0.26, ask=0.28)
+
+        original_place = clob.place_order
+
+        def _slow_landing(*args, **kwargs):
+            result = original_place(*args, **kwargs)
+            # The venue record lands after the phase deadline; the submitted
+            # exit must still be reconciled and counted.
+            time.sleep(0.08)
+            return result
+
+        clob.place_order = _slow_landing
+
+        report = engine.flatten_inventory(deadline_ts=time.monotonic() + 0.05)
+
+        assert report["filled_yes"] == pytest.approx(190.0)
+        assert engine.shares_yes == pytest.approx(0.0)
+        assert report["flat"] is True
+        assert not any("filled nothing" in reason for reason in report["reasons"])
     finally:
         engine.close()

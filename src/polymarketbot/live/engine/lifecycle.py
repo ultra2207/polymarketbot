@@ -160,7 +160,12 @@ class LifecycleMixin:
         logger.info("Trading resumed")
         return True
 
-    def flatten_inventory(self, *, attempts: int = FLATTEN_MAX_ATTEMPTS) -> dict[str, Any]:
+    def flatten_inventory(
+        self,
+        *,
+        attempts: int = FLATTEN_MAX_ATTEMPTS,
+        deadline_ts: float | None = None,
+    ) -> dict[str, Any]:
         """Remove directional inventory at shutdown and report what remains.
 
         Runs after every resting quote is cancelled. Complete sets are merged
@@ -170,6 +175,11 @@ class LifecycleMixin:
         exit pays the same measured CLOB flight as every other taker action and
         prices nothing itself. A stale or empty book refuses the exit and the
         residual is reported; a fill is only ever what the venue record reports.
+
+        ``deadline_ts`` is a ``time.monotonic()`` bound for *starting* work and
+        for the read/plan phase. Once an exit order is submitted the chain is
+        allowed to land and reconcile; a deadline that passes mid-chain is
+        reported as a refusal before submission, never as a fabricated fill.
 
         Returns one per-market report with merged sets, filled shares, realized
         shutdown cost (spread + fees + merge gas), and the residual.
@@ -194,18 +204,24 @@ class LifecycleMixin:
         with self._lock:
             complete_sets = min(float(self.shares_yes), float(self.shares_no))
         if complete_sets > 1e-12:
-            merge_result = None
-            try:
-                merge_result = self.trigger_ctf_merge()
-            except Exception as exc:  # noqa: BLE001 - flattening must continue past a merge failure
-                report["reasons"].append(f"complete-set merge failed: {exc}")
-            if merge_result is not None and merge_result.success:
-                report["merged_sets"] = float(merge_result.complete_sets_merged)
-                report["merge_gas_usd"] = float(merge_result.gas_fee_usd)
-            else:
+            if self._flatten_deadline_reached(deadline_ts):
                 report["reasons"].append(
-                    f"{complete_sets:.2f} complete sets left at par (merge not confirmed)"
+                    f"merge not started: flatten deadline reached; "
+                    f"{complete_sets:.2f} complete sets left at par"
                 )
+            else:
+                merge_result = None
+                try:
+                    merge_result = self.trigger_ctf_merge()
+                except Exception as exc:  # noqa: BLE001 - flattening must continue past a merge failure
+                    report["reasons"].append(f"complete-set merge failed: {exc}")
+                if merge_result is not None and merge_result.success:
+                    report["merged_sets"] = float(merge_result.complete_sets_merged)
+                    report["merge_gas_usd"] = float(merge_result.gas_fee_usd)
+                else:
+                    report["reasons"].append(
+                        f"{complete_sets:.2f} complete sets left at par (merge not confirmed)"
+                    )
 
         for token_side in ("YES", "NO"):
             with self._lock:
@@ -213,7 +229,7 @@ class LifecycleMixin:
                 opposite = float(self.shares_no if token_side == "YES" else self.shares_yes)
             if owned - opposite <= 1e-12:
                 continue
-            self._flatten_one_sided(token_side, attempts, report)
+            self._flatten_one_sided(token_side, attempts, report, deadline_ts)
 
         with self._lock:
             report["residual_yes"] = float(self.shares_yes)
@@ -247,11 +263,17 @@ class LifecycleMixin:
             logger.warning(f"[SHUTDOWN] Flatten {self.condition_id[:12]}: {reason}")
         return report
 
+    @staticmethod
+    def _flatten_deadline_reached(deadline_ts: float | None) -> bool:
+        """True when the supervisor's monotonic flatten deadline has passed."""
+        return deadline_ts is not None and time.monotonic() >= float(deadline_ts)
+
     def _flatten_one_sided(
         self,
         token_side: str,
         attempts: int,
         report: dict[str, Any],
+        deadline_ts: float | None = None,
     ) -> None:
         """Market-exit one side's directional excess within the bounded budget."""
         tok = str(token_side).upper()
@@ -262,6 +284,12 @@ class LifecycleMixin:
                 opposite = float(self.shares_no if tok == "YES" else self.shares_yes)
             remaining = max(0.0, owned - opposite)
             if remaining <= 1e-9:
+                return
+            if self._flatten_deadline_reached(deadline_ts):
+                report["reasons"].append(
+                    f"{tok} exit not started: flatten deadline reached; "
+                    f"{remaining:.2f} shares left"
+                )
                 return
             # A WS-fed snapshot older than the reprice bound is not evidence
             # that the market is gone: refresh both tokens over REST before
@@ -293,6 +321,12 @@ class LifecycleMixin:
                 report["reasons"].append(f"{reason}; {remaining:.2f} shares left")
                 return
             limit_price, size, mid = plan
+            if self._flatten_deadline_reached(deadline_ts):
+                report["reasons"].append(
+                    f"{tok} exit not submitted: flatten deadline reached during "
+                    f"read/plan; {remaining:.2f} shares left"
+                )
+                return
             report["exit_attempts"] = int(report["exit_attempts"]) + 1
             filled, avg_price, fee = self._execute_flatten_exit(
                 tok, size, limit_price, report
@@ -444,9 +478,26 @@ class LifecycleMixin:
                 f"{tok} exit refused: no displayed bid depth at/above "
                 f"${floor_price:.3f}"
             )
+        # The venue floors order size to 2 dp; check the notional on the size
+        # that will actually be emitted, not the raw displayed depth.
+        size = math.floor(size * 100.0) / 100.0
+        if size <= 1e-9:
+            return None, (
+                f"{tok} exit refused: displayed depth is below one venue lot "
+                "(0.01 shares)"
+            )
         tick = float(getattr(self, "tick_size", 0.01) or 0.01)
         limit_price = round(math.floor(limit_price / tick + 1e-9) * tick, 6)
         limit_price = min(max(limit_price, tick), 1.0 - tick)
+        min_order_usd = getattr(self, "min_order_usd", None)
+        if min_order_usd is not None and float(min_order_usd) > 0.0:
+            notional = float(size) * float(limit_price)
+            if notional + 1e-9 < float(min_order_usd):
+                return None, (
+                    f"{tok} exit refused: displayed depth {size:.2f} @ "
+                    f"${limit_price:.3f} = ${notional:.4f} notional is below "
+                    f"min_order_usd ${float(min_order_usd):.2f}"
+                )
         return (float(limit_price), float(size), float(mid)), None
 
     def _execute_flatten_exit(

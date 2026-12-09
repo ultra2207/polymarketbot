@@ -8,6 +8,7 @@ unchanged by living in a separate module.
 from __future__ import annotations
 
 import math
+import threading
 import time
 
 from polymarketbot.logs import get_logger
@@ -25,6 +26,46 @@ from polymarketbot.strategy.reward.scoring import (
 from polymarketbot.strategy.sizing import minimum_pair_shares
 
 logger = get_logger("trading.base")
+
+# Live pair lots observed by attached engines, keyed by condition id. The
+# allocator's next pass prices an active slot from this observation instead of
+# the candidate's stored mid, so a leg resting at the venue tick keeps its
+# integer lot (and exchange notional floor) even when the mid looks benign.
+_LIVE_PAIR_LOT_LOCK = threading.RLock()
+_LIVE_PAIR_LOTS: dict[str, tuple[float, float, int]] = {}
+
+
+def publish_live_pair_lot(
+    condition_id: str,
+    *,
+    leg_yes: float,
+    leg_no: float,
+    floor_shares: int,
+) -> None:
+    """Record the pair lot the quoting layer just priced from the live book."""
+    cid = str(condition_id or "")
+    yes = float(leg_yes)
+    no = float(leg_no)
+    floor = int(floor_shares)
+    if not cid or floor <= 0 or not (0.0 < yes < 1.0 and 0.0 < no < 1.0):
+        return
+    with _LIVE_PAIR_LOT_LOCK:
+        _LIVE_PAIR_LOTS[cid] = (yes, no, floor)
+
+
+def get_live_pair_lot(condition_id: str) -> tuple[float, float, int] | None:
+    """``(leg_yes_price, leg_no_price, floor_shares)`` last seen, or ``None``."""
+    cid = str(condition_id or "")
+    if not cid:
+        return None
+    with _LIVE_PAIR_LOT_LOCK:
+        return _LIVE_PAIR_LOTS.get(cid)
+
+
+def clear_live_pair_lots() -> None:
+    """Drop all observations (tests, and a fresh session)."""
+    with _LIVE_PAIR_LOT_LOCK:
+        _LIVE_PAIR_LOTS.clear()
 
 
 def _reservation_price(
@@ -554,6 +595,20 @@ class QuotingMixin:
                 active_price_sum += target_bid_no
 
             min_order_usd = float(getattr(self, "min_order_usd", 0.0) or 0.0)
+            # Publish the live pair lot before deciding anything: the next KKT
+            # pass must see the same prices this tick will rest at, including
+            # a leg clamped to the venue tick.
+            if target_bid_yes > 0.0 and target_bid_no > 0.0:
+                publish_live_pair_lot(
+                    str(getattr(self, "condition_id", "") or ""),
+                    leg_yes=target_bid_yes,
+                    leg_no=target_bid_no,
+                    floor_shares=minimum_pair_shares(
+                        rewards_min_size=float(self.rewards_min_size),
+                        min_order_usd=min_order_usd,
+                        leg_prices=[target_bid_yes, target_bid_no],
+                    ),
+                )
             floor_shares = minimum_pair_shares(
                 rewards_min_size=float(self.rewards_min_size),
                 min_order_usd=min_order_usd,
@@ -574,6 +629,18 @@ class QuotingMixin:
             if unfunded:
                 self._min_size_suppressed = True
                 self._quote_floor_unfunded = True
+                # Keyed on the live lot alone: a cent of cash drift does not
+                # re-arm the latch, so the same market is cancelled and logged
+                # once until its floor or combined price actually changes.
+                floor_key = (
+                    int(floor_shares),
+                    round(float(active_price_sum), 6),
+                )
+                if getattr(self, "_quote_floor_unfunded_key", None) == floor_key:
+                    # This exact unfunded state was already cancelled and
+                    # logged: do not repeat the cancel/log churn every tick.
+                    return
+                self._quote_floor_unfunded_key = floor_key
                 suppress_ts = getattr(self, "_market_suppress_timestamps", None)
                 if suppress_ts is not None:
                     suppress_ts.append(float(ts))
@@ -594,6 +661,7 @@ class QuotingMixin:
                 return
             self._min_size_suppressed = False
             self._quote_floor_unfunded = False
+            self._quote_floor_unfunded_key = None
             # Never floor below the lot: an affordable count at or above the
             # floor quotes the configured size clamped to [floor, affordable].
             eff_size = float(min(max(configured, floor_shares), affordable_int))
