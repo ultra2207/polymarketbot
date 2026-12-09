@@ -15,16 +15,19 @@ from typing import Any
 import pytest
 
 from polymarketbot.live.store import (
+    DEFAULT_CATALYST_CACHE_DB,
     catalyst_cache_stats,
     default_catalyst_cache_path,
     get_cached_catalyst_analyses_bulk,
     reset_run_journal,
+    resolve_catalyst_db_path,
     save_catalyst_analysis_to_db,
     seed_catalyst_cache,
 )
 from polymarketbot.strategy.reward.catalyst_researcher import (
     _MEASURED_MARKET_ANALYSIS_SECONDS,
     CatalystQueueCoordinator,
+    build_bonsai_server_command,
     catalyst_prompt_version,
 )
 
@@ -447,11 +450,12 @@ def test_backlog_is_capped_at_measured_capacity_with_finite_eta(tmp_path) -> Non
     asyncio.run(_run())
 
 
-def test_fresh_run_reuses_the_separate_research_cache(tmp_path) -> None:
-    """``--fresh`` resets the trading journal only; the research cache is reused at 100% hits."""
+def test_fresh_run_reuses_the_shared_research_cache(tmp_path, monkeypatch) -> None:
+    """``--fresh`` resets the trading journal only; the shared research cache is reused."""
+    monkeypatch.setenv("POLYMARKET_CATALYST_DB", str(tmp_path / "catalyst_analyses.db"))
     journal = tmp_path / "paper_engine.db"
-    cache = default_catalyst_cache_path(journal)
-    assert cache is not None and cache != str(journal)
+    cache = resolve_catalyst_db_path()
+    assert cache == str(tmp_path / "catalyst_analyses.db")
 
     model = "bonsai-2.5-27b"
     now = time.time()
@@ -466,9 +470,9 @@ def test_fresh_run_reuses_the_separate_research_cache(tmp_path) -> None:
             analyzed_ts=now - 5.0,
             valid_until_ts=now + 3600.0,
         )
-    # One-time migration of rows that predate the cache split, then a no-op.
-    assert seed_catalyst_cache(cache, from_db=journal) == 3
-    assert seed_catalyst_cache(cache, from_db=journal) == 0
+    # One-time migration of rows that predate the shared cache, then a no-op.
+    assert seed_catalyst_cache(cache, from_db=journal, legacy_dir=tmp_path) == 3
+    assert seed_catalyst_cache(cache, from_db=journal, legacy_dir=tmp_path) == 0
 
     n = 20
     first_seen: list[str] = []
@@ -526,8 +530,6 @@ def test_fresh_run_reuses_the_separate_research_cache(tmp_path) -> None:
 
 def test_server_spawn_uses_one_unified_kv_pool(tmp_path) -> None:
     """The spawn argv passes the 130k budget as one unified pool, never a per-slot slice."""
-    from polymarketbot.strategy.reward.catalyst_researcher import build_bonsai_server_command
-
     cmd = build_bonsai_server_command(
         server_bin="llama-server.exe",
         model_path="bonsai.gguf",
@@ -544,3 +546,104 @@ def test_server_spawn_uses_one_unified_kv_pool(tmp_path) -> None:
     assert cmd[cmd.index("--parallel") + 1] == "4"
     # One slot may consume the whole pool, so no fixed per-slot context is passed.
     assert not any(str(arg).startswith("--ctx-size") for arg in cmd)
+
+
+def test_one_shared_cache_path_for_every_journal(tmp_path, monkeypatch) -> None:
+    """Paper and live journals resolve to the same shared cache; the env and ctx override win."""
+    from types import SimpleNamespace
+
+    from polymarketbot.live.supervisor.switch import _resolve_catalyst_db_path
+
+    monkeypatch.delenv("POLYMARKET_CATALYST_DB", raising=False)
+    paper_ctx = SimpleNamespace(
+        catalyst_db_path=None, args=SimpleNamespace(db_path=str(tmp_path / "paper_engine.db"))
+    )
+    live_ctx = SimpleNamespace(
+        catalyst_db_path=None,
+        args=SimpleNamespace(db_path=str(tmp_path / "real_money_trading.db")),
+    )
+    assert default_catalyst_cache_path() == DEFAULT_CATALYST_CACHE_DB
+    assert resolve_catalyst_db_path() == DEFAULT_CATALYST_CACHE_DB
+    assert _resolve_catalyst_db_path(paper_ctx) == DEFAULT_CATALYST_CACHE_DB
+    assert _resolve_catalyst_db_path(paper_ctx) == _resolve_catalyst_db_path(live_ctx)
+
+    # POLYMARKET_CATALYST_DB moves the shared cache and applies whenever no explicit path is given.
+    shared_env = tmp_path / "shared_override.db"
+    monkeypatch.setenv("POLYMARKET_CATALYST_DB", str(shared_env))
+    assert default_catalyst_cache_path() == str(shared_env)
+    assert _resolve_catalyst_db_path(live_ctx) == str(shared_env)
+
+    # An explicit catalyst_db_path still wins over the env.
+    explicit_ctx = SimpleNamespace(
+        catalyst_db_path=str(tmp_path / "explicit.db"),
+        args=SimpleNamespace(db_path=str(tmp_path / "paper_engine.db")),
+    )
+    assert resolve_catalyst_db_path(str(tmp_path / "explicit.db")) == str(tmp_path / "explicit.db")
+    assert _resolve_catalyst_db_path(explicit_ctx) == str(tmp_path / "explicit.db")
+
+
+def test_shared_cache_merges_legacy_files_once(tmp_path) -> None:
+    """Legacy per-journal caches are merged into the shared cache once and left in place."""
+    shared = tmp_path / "catalyst_analyses.db"
+    legacy_a = tmp_path / "paper_engine.catalyst.db"
+    legacy_b = tmp_path / "real_money_trading.catalyst.db"
+    model = "bonsai-2.5-27b"
+    prompt = catalyst_prompt_version()
+    now = time.time()
+    for path, cid in ((legacy_a, "0xpaper"), (legacy_b, "0xlive")):
+        save_catalyst_analysis_to_db(
+            path,
+            cid,
+            question=f"{cid}?",
+            regime="slow_burn",
+            model_name=model,
+            prompt_version=prompt,
+            analyzed_ts=now - 5.0,
+            valid_until_ts=now + 3600.0,
+        )
+
+    assert seed_catalyst_cache(shared, legacy_dir=tmp_path) == 2
+    assert catalyst_cache_stats(shared)["rows"] == 2
+    # Legacy files are evidence, not garbage: they are never deleted.
+    assert legacy_a.exists() and legacy_b.exists()
+    # Rerunning merges nothing.
+    assert seed_catalyst_cache(shared, legacy_dir=tmp_path) == 0
+    assert catalyst_cache_stats(shared)["rows"] == 2
+
+    # Sharing keeps the (model, prompt_version, market) key: a prompt change still invalidates.
+    same = get_cached_catalyst_analyses_bulk(
+        shared, ["0xpaper", "0xlive"], now=now, model_name=model, prompt_version=prompt
+    )
+    assert set(same) == {"0xpaper", "0xlive"}
+    assert (
+        get_cached_catalyst_analyses_bulk(
+            shared, ["0xpaper"], now=now, model_name=model, prompt_version="deadbeef"
+        )
+        == {}
+    )
+
+
+def test_existing_shared_cache_is_not_rewritten_by_migration(tmp_path) -> None:
+    """A populated shared cache is authoritative: legacy rows are not merged into it."""
+    shared = tmp_path / "catalyst_analyses.db"
+    legacy = tmp_path / "paper_engine.catalyst.db"
+    model = "bonsai-2.5-27b"
+    prompt = catalyst_prompt_version()
+    now = time.time()
+    for path, cid in ((shared, "0xkeep"), (legacy, "0xlegacy")):
+        save_catalyst_analysis_to_db(
+            path,
+            cid,
+            question=f"{cid}?",
+            regime="slow_burn",
+            model_name=model,
+            prompt_version=prompt,
+            analyzed_ts=now - 5.0,
+            valid_until_ts=now + 3600.0,
+        )
+
+    assert seed_catalyst_cache(shared, legacy_dir=tmp_path) == 0
+    rows = get_cached_catalyst_analyses_bulk(
+        shared, ["0xkeep", "0xlegacy"], now=now, model_name=model, prompt_version=prompt
+    )
+    assert set(rows) == {"0xkeep"}

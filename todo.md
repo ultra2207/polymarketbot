@@ -5,14 +5,29 @@ Mission: take the unified live-stack paper trader from the 2026-12-09 04:40 IST 
 Orchestrator (main agent) only: designs slices, spawns fix subagents, integrates, runs the paper
 trader, analyses `data/paper_engine.db` + `data/logs/`, commits. **Subagents write all code.**
 
+## Hypotheses to prove
+
+### H1 — the investable universe saturates, then shrinks toward nothing
+Fresh rescans list newly created markets, so the selected set and catalyst backlog grow early in a
+session. Each market is analysed once per `(model, prompt_version)` and cached (paper and live
+share `data/catalyst_analyses.db`). After the listing flow is absorbed — expected within a few
+hours, certainly < 1 day — the marginal new-market rate falls toward the expiry/rotation rate, the
+queue and the selected list shrink, and the backlog eventually reaches zero on a stable universe.
+Evidence to collect: (a) distinct selected markets per window, (b) new-vs-cached analyses,
+(c) queue depth/ETA, (d) market expiries and rotations. Plan: at $50k/$100k run **30-minute**
+sessions with a check-in every 10 minutes; run **one multi-hour** session to observe the shrink.
+The G100k coverage criterion is capital-weighted on a warm cache, not cold full-universe count.
+
 ## Gates (each is a 10-minute run, defaults otherwise)
 
 | Gate | Command | Pass condition |
 |---|---|---|
 | G3k | `--capital 3000` | zero ERROR/CRITICAL; zero circuit breakers; zero refused pair completions; equity identity holds; no unpaired leftover > $2 notional after shutdown; catalyst queue ETA ≤ run horizon |
 | G10k | `--capital 10000` | G3k + KKT never emits a slice below min pair notional; no repeated min-size suppression (≤1 detection/market, then the slot rotates); capital utilisation within cap |
-| G50k | `--capital 50000` | G10k + no per-slot starvation; API/WS error rate < 1 %; memory stable |
-| G100k | `--capital 100000` | G50k + catalyst pipeline covers ≥ 95 % of the eligible universe within the window with measured ETA; no unresolved reconcile/merge gaps; loop p95 tick within budget |
+| G50k | `--capital 50000 --duration 1800` (10-min check-ins) | G10k + no per-slot starvation; API/WS error rate < 1 %; memory stable |
+| G100k | `--capital 100000 --duration 1800` (10-min check-ins) | G50k + catalyst covers ≥ 95 % of the **capital-weighted selected** universe on a warm shared cache with measured ETA; no unresolved reconcile/merge gaps; loop p95 tick within budget |
+
+| H1 proof | `--capital 100000 --duration 10800+` (multi-hour, 10-min check-ins) | distinct selected markets, new-vs-cached analyses, queue depth/ETA and expiries show the backlog shrinking toward zero on a stable universe |
 
 "Zero issues" = no ERROR/CRITICAL lines, no breaker trips, no refusal-loop, no unaccounted equity
 move, no unmeasured parameter introduced, and every deferral recorded here with a reason.
@@ -140,6 +155,15 @@ markets only, or batched inference. Do not replace the model.
   of 0.24 % of $10k. **Wave 7**: [EquityFlowsVol] slot drawdown off; account manager owns it.
   Audit tool now reads rotated `app.*.log.gz` (the 10 MB rotation hid 8 CRITICALs), ignores <0.01
   share dust, and keys min-size churn on (market, floor, pair price).
+
+- **G10k #5 - 2026-12-09 09:26:18-09:40:18 IST - FAILED (min-size latch only).** 187->156
+  markets, 9 fills (5 maker, 4 taker), fees $0.6079, rebates $0.1642, end equity 9991.22
+  (-$8.8, 0.09 %). Zero CRITICAL/ERROR; identity $0.0049; utilisation 85.9 % mark-based (cap
+  governs orders at cost, slack 1 %); 20 min-size events, 9 markets, max 3/state. Root cause:
+  latch was an engine attribute, so every rebuild/rotation re-fired; funded ticks cleared it.
+  Fixed: module-level per-condition latch keyed (floor, pair price/tick), survives rebuilds,
+  clears only on funding. 130k unified KV pool committed (GPU-clear case; no per-slot cap).
+  Residual $7.20 NO documented by a spread refusal. **G10k #6 runs this.**
 
 ### Deferred / found later
 

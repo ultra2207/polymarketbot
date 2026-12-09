@@ -130,17 +130,9 @@ def _supported_scan_kwargs(fn: Any, raw_kwargs: dict[str, Any]) -> dict[str, Any
     return {k: v for k, v in raw_kwargs.items() if k in sig.parameters}
 
 
-def _resolve_catalyst_db_path(ctx: RunContext) -> str | None:
-    """Resolve the SQLite path storing catalyst analyses, if configured."""
-    explicit = getattr(ctx, "catalyst_db_path", None)
-    if explicit:
-        return str(explicit)
-    args = getattr(ctx, "args", None)
-    journal_db = getattr(getattr(ctx, "engine", None), "db_path", None) or getattr(
-        args, "db_path", None
-    )
-    resolved = resolve_catalyst_db_path(None, journal_db)
-    return str(resolved) if resolved else None
+def _resolve_catalyst_db_path(ctx: RunContext) -> str:
+    """Resolve the shared SQLite path storing catalyst analyses."""
+    return resolve_catalyst_db_path(getattr(ctx, "catalyst_db_path", None))
 
 
 def _active_catalyst_exit_reason(ctx: RunContext, cid: str, now: float) -> str | None:

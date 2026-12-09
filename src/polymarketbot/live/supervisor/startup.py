@@ -55,22 +55,19 @@ async def prepare_venue(ctx: RunContext) -> int | None:
         seed_catalyst_cache,
     )
 
-    cat_db = resolve_catalyst_db_path(getattr(ctx, "catalyst_db_path", None), journal_db)
-    if cat_db:
-        ctx.catalyst_db_path = cat_db
-        seeded = seed_catalyst_cache(cat_db, from_db=journal_db)
-        if seeded:
-            log.info(
-                f"[CATALYST] Migrated {seeded} cached analysis row(s) from {journal_db} "
-                f"into the dedicated research cache {cat_db}."
-            )
-        cache_stats = catalyst_cache_stats(cat_db)
-        if cache_stats.get("rows"):
-            log.info(
-                f"[CATALYST] Cross-run cache: {cache_stats['valid']}/{cache_stats['rows']} valid "
-                f"(models={cache_stats['by_model']}, "
-                f"prompt_versions={cache_stats['by_prompt_version']})."
-            )
+    cat_db = resolve_catalyst_db_path(getattr(ctx, "catalyst_db_path", None))
+    ctx.catalyst_db_path = cat_db
+    # One shared analysis cache for paper and live runs; legacy per-journal files (and a
+    # journal that still holds analyses) are merged in once, then never rewritten.
+    seed_catalyst_cache(cat_db, from_db=journal_db)
+    cache_stats = catalyst_cache_stats(cat_db)
+    if cache_stats.get("rows"):
+        log.info(
+            f"[CATALYST] Shared cache {cat_db}: "
+            f"{cache_stats['valid']}/{cache_stats['rows']} valid "
+            f"(models={cache_stats['by_model']}, "
+            f"prompt_versions={cache_stats['by_prompt_version']})."
+        )
     if getattr(ctx.args, "paper", False):
         from polymarketbot.live.paper_venue import (
             PaperClobClient,

@@ -1166,10 +1166,7 @@ async def run_loop(ctx: RunContext) -> int:
         if getattr(ctx, "catalyst_coordinator", None) is None and not getattr(
             ctx.args, "no_catalyst", False
         ):
-            cat_db = resolve_catalyst_db_path(
-                getattr(ctx, "catalyst_db_path", None),
-                getattr(ctx.engine, "db_path", None) or getattr(ctx.args, "db_path", None),
-            )
+            cat_db = resolve_catalyst_db_path(getattr(ctx, "catalyst_db_path", None))
             if cat_db:
                 if getattr(ctx.args, "start_bonsai_server", False) or getattr(
                     ctx.args, "paper", False

@@ -8,18 +8,22 @@ keeps working. Mixed into ``BaseMarketMakingEngine``.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from polymarketbot.logs import get_logger
 from polymarketbot.storage import BUSY_TIMEOUT_MS
 from polymarketbot.strategy.onchain.pending import (
     PENDING_SETTLEMENTS_DDL,
     PENDING_SETTLEMENTS_INDEX,
     PENDING_SETTLEMENTS_UNIQUE,
 )
+
+log = get_logger(__name__)
 
 
 def _merge_interval_seconds(intervals: list[tuple[float, float]]) -> float:
@@ -868,96 +872,127 @@ def _ensure_catalyst_table(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
-def default_catalyst_cache_path(db_path: str | Path | None) -> str | None:
-    """Dedicated research-cache DB beside the trading journal.
-
-    ``--fresh`` resets trading state (journal tables, ledger).  Research is not
-    trading state: keeping the catalyst cache in its own file means a fresh run —
-    or an operator deleting ``paper_engine.db`` — cannot discard analyses that
-    cost ~75 s of model time each.
-    """
-    raw = str(db_path or "").strip()
-    if not raw or raw == ":memory:":
-        return None
-    path = Path(raw)
-    return str(path.with_name(f"{path.stem}.catalyst{path.suffix or '.db'}"))
+#: One analysis cache for every run mode: a market the paper trader has researched is
+#: already warm for the live trader and vice versa.  The journal is trading state, so it
+#: is deliberately not part of the cache's identity.
+DEFAULT_CATALYST_CACHE_DB = "data/catalyst_analyses.db"
+#: Operator override for the shared cache location.
+_CATALYST_DB_ENV = "POLYMARKET_CATALYST_DB"
 
 
-def resolve_catalyst_db_path(
-    explicit: str | Path | None,
-    journal_db: str | Path | None,
-) -> str | None:
-    """Resolve the catalyst cache path: explicit override, else the dedicated sibling."""
+def default_catalyst_cache_path() -> str:
+    """Shared catalyst-cache path: ``POLYMARKET_CATALYST_DB`` or ``data/catalyst_analyses.db``."""
+    env_path = str(os.environ.get(_CATALYST_DB_ENV) or "").strip()
+    return env_path or DEFAULT_CATALYST_CACHE_DB
+
+
+def resolve_catalyst_db_path(explicit: str | Path | None = None) -> str:
+    """Resolve the catalyst cache path: explicit argument, then env, then the shared default."""
     raw = str(explicit or "").strip()
-    if raw:
-        return raw
-    return default_catalyst_cache_path(journal_db)
+    return raw or default_catalyst_cache_path()
+
+
+def _merge_catalyst_table(conn: sqlite3.Connection, source: Path) -> int:
+    """ATTACH ``source`` and ``INSERT OR IGNORE`` its analyses; return the rows added."""
+    conn.execute("ATTACH DATABASE ? AS legacy", (str(source),))
+    try:
+        legacy_tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM legacy.sqlite_master WHERE type='table';"
+            ).fetchall()
+        }
+        added = 0
+        if "market_catalyst_analyses" in legacy_tables:
+            columns = [
+                str(row[1])
+                for row in conn.execute(
+                    "PRAGMA main.table_info(market_catalyst_analyses)"
+                ).fetchall()
+            ]
+            legacy_columns = {
+                str(row[1])
+                for row in conn.execute(
+                    "PRAGMA legacy.table_info(market_catalyst_analyses)"
+                ).fetchall()
+            }
+            shared = [c for c in columns if c in legacy_columns]
+            if shared:
+                listed = ",".join(shared)
+                before = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM main.market_catalyst_analyses"
+                    ).fetchone()[0]
+                )
+                conn.execute(
+                    f"INSERT OR IGNORE INTO main.market_catalyst_analyses ({listed}) "
+                    f"SELECT {listed} FROM legacy.market_catalyst_analyses"
+                )
+                after = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM main.market_catalyst_analyses"
+                    ).fetchone()[0]
+                )
+                added = after - before
+        # DETACH refuses while the copy transaction is still open.
+        conn.commit()
+        return added
+    finally:
+        conn.execute("DETACH DATABASE legacy")
 
 
 def seed_catalyst_cache(
     cache_path: str | Path,
     *,
     from_db: str | Path | None = None,
+    legacy_dir: str | Path | None = None,
 ) -> int:
-    """Create the research cache and copy legacy rows into it once.
+    """Merge legacy analysis rows into the shared cache, once.
 
-    Rows used to live in the trading journal; the first run after the split
-    migrates them so the work already paid for is not re-run.  Copying only
-    happens while the cache is empty, so it is one-time and idempotent.
+    Runs only while the shared table is empty, so an existing shared cache is never
+    rewritten.  Sources are ``from_db`` (a journal that still held analyses) and every
+    ``*.catalyst.db`` in ``legacy_dir`` (default: the default cache's directory — the
+    per-journal files the previous scheme wrote).  Legacy files are left in place.
+    Returns the number of rows inserted, so a rerun reports 0.
     """
     target = Path(str(cache_path))
     target.parent.mkdir(parents=True, exist_ok=True)
-    source = Path(str(from_db)) if from_db else None
+    scan_dir = (
+        Path(str(legacy_dir))
+        if legacy_dir is not None
+        else Path(DEFAULT_CATALYST_CACHE_DB).parent
+    )
+    candidates: list[Path] = []
+    if from_db:
+        candidates.append(Path(str(from_db)))
+    if scan_dir.is_dir():
+        candidates.extend(sorted(scan_dir.glob("*.catalyst.db")))
     conn = sqlite3.connect(str(target), check_same_thread=False)
     try:
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
         _ensure_catalyst_table(conn)
-        copied = 0
-        if (
-            source is not None
-            and source.exists()
-            and source.resolve() != target.resolve()
-            and conn.execute("SELECT COUNT(*) FROM market_catalyst_analyses").fetchone()[0] == 0
-        ):
-            conn.execute("ATTACH DATABASE ? AS legacy", (str(source),))
+        if conn.execute("SELECT COUNT(*) FROM market_catalyst_analyses").fetchone()[0] > 0:
+            return 0
+        merged: dict[str, int] = {}
+        seen: set[str] = set()
+        for source in candidates:
             try:
-                legacy_tables = {
-                    str(row[0])
-                    for row in conn.execute(
-                        "SELECT name FROM legacy.sqlite_master WHERE type='table';"
-                    ).fetchall()
-                }
-                if "market_catalyst_analyses" in legacy_tables:
-                    columns = [
-                        str(row[1])
-                        for row in conn.execute(
-                            "PRAGMA main.table_info(market_catalyst_analyses)"
-                        ).fetchall()
-                    ]
-                    legacy_columns = {
-                        str(row[1])
-                        for row in conn.execute(
-                            "PRAGMA legacy.table_info(market_catalyst_analyses)"
-                        ).fetchall()
-                    }
-                    shared = [c for c in columns if c in legacy_columns]
-                    if shared:
-                        listed = ",".join(shared)
-                        conn.execute(
-                            f"INSERT OR IGNORE INTO main.market_catalyst_analyses ({listed}) "
-                            f"SELECT {listed} FROM legacy.market_catalyst_analyses"
-                        )
-                        copied = int(
-                            conn.execute(
-                                "SELECT COUNT(*) FROM main.market_catalyst_analyses"
-                            ).fetchone()[0]
-                        )
-                    # DETACH refuses while the copy transaction is still open.
-                    conn.commit()
-            finally:
-                conn.execute("DETACH DATABASE legacy")
-        conn.commit()
-        return copied
+                resolved = str(source.resolve())
+            except OSError:
+                continue
+            if not source.exists() or resolved == str(target.resolve()) or resolved in seen:
+                continue
+            seen.add(resolved)
+            added = _merge_catalyst_table(conn, source)
+            if added > 0:
+                merged[str(source)] = added
+        total = sum(merged.values())
+        if total > 0:
+            log.info(
+                f"[CATALYST] Merged {total} cached analysis row(s) into the shared cache "
+                f"{target} from {merged}."
+            )
+        return total
     finally:
         conn.close()
 
