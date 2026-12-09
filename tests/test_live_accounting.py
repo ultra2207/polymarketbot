@@ -1088,6 +1088,82 @@ def test_many_slots_with_marks_at_different_timestamps_never_cry_ledger_leak():
     assert not [m for m in records if "EQUITY" in m or "CASH RECONCILIATION" in m]
 
 
+def _two_hundred_slot_portfolio():
+    coord = PortfolioCoordinator(
+        budget_cap_usd=10000.0,
+        total_wallet_usd=10000.0,
+        venue_free_cash=10000.0,
+        dry_run=False,
+    )
+    engines = []
+    for i in range(200):
+        eng = _fake_slot_engine(
+            f"0x{i:040x}", mark=0.40 + (i % 7) * 0.01, shares=1.0, realized=0.0
+        )
+        engines.append(eng)
+        coord.attach_slot(
+            MarketSlot(
+                market={"condition_id": eng.condition_id, "question": f"M{i}"},
+                engine=eng,
+                allocated_capital_usd=10.0,
+                quote_sz=10.0,
+                spread_off=1.0,
+            )
+        )
+    return coord, engines
+
+
+def test_reservation_timing_between_venue_reads_is_not_a_leak():
+    """A quote placed and cancelled between two reads is not a cash leak.
+
+    The G10k run showed an antisymmetric ±$7.60 pair across two 15 s reads with
+    no fills between them: a BUY reservation's free/locked split settled one
+    read late. The interval contains venue actions, so both legs are timing.
+    """
+    from loguru import logger as _loguru
+
+    coord, engines = _two_hundred_slot_portfolio()
+    clob = _paper_balance_clob(10000.0)
+    base = 10000.0 + sum(e.realized_pnl for e in engines)
+
+    records: list[tuple[str, str]] = []
+
+    def _record(message) -> None:
+        records.append((message.record["level"].name, message))
+
+    level_sink = _loguru.add(_record, level="INFO")
+    try:
+        clob.available = base
+        coord.sync_venue_balance(clob)
+        first = coord.get_portfolio_telemetry()  # anchor + reconciliation snapshot
+
+        # Quote lands: the venue's free cash drops by the reserve before the
+        # local locked figure is visible at the next read.
+        reserve = 7.60
+        coord.on_buy_reserved(engines[0], reserve)
+        clob.available = base - reserve
+        coord.sync_venue_balance(clob)
+
+        # Quote cancelled: free cash returns while the ledger cash is unchanged.
+        coord.on_buy_released(engines[0], reserve)
+        clob.available = base
+        coord.sync_venue_balance(clob)
+        telemetry = coord.get_portfolio_telemetry()
+    finally:
+        _loguru.remove(level_sink)
+
+    criticals = [m for level, m in records if level == "CRITICAL"]
+    assert criticals == []
+    reconciliation = [
+        str(m) for level, m in records if "CASH RECONCILIATION" in str(m)
+    ]
+    assert any("-7.6000" in m for m in reconciliation)
+    assert any("+7.6000" in m for m in reconciliation)
+    # Equity is the ledger identity throughout; the reservation swing never
+    # moves it and no reservation value is published.
+    assert telemetry["equity"] == pytest.approx(first["equity"])
+
+
 def test_simulated_venue_cash_leak_is_critical_and_never_moves_equity(tmp_path):
     from loguru import logger as _loguru
 

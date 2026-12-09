@@ -133,14 +133,16 @@ class PortfolioCoordinator:
     #: ``(ledger_pnl − baseline_pnl)`` captured with ``initial_equity_usd`` so
     #: equity is continuous through the baseline reset in ``finalize_equity_baseline``.
     _baseline_pnl_usd: float = field(default=0.0, init=False, repr=False)
-    _fill_events: int = field(default=0, init=False, repr=False)
+    #: Every venue action whose cash leg can land between two balance reads:
+    #: fills and BUY reservation placements/releases (cancel, amend, landing).
+    _venue_actions: int = field(default=0, init=False, repr=False)
     #: Venue collateral and cumulative trading cash at the last reconciliation, so
     #: a capital flow is a change in the wallet the ledger cannot explain.
     _last_venue_collateral: float | None = field(default=None, init=False, repr=False)
     _last_trading_cash: float | None = field(default=None, init=False, repr=False)
     #: Events already reconciled at that read, so a residual can be classified as
     #: settlement timing / reward income instead of an unexplained cash move.
-    _last_reconciled_fill_events: int = field(default=0, init=False, repr=False)
+    _last_reconciled_venue_actions: int = field(default=0, init=False, repr=False)
     _last_reconciled_rewards_usd: float | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -415,6 +417,9 @@ class PortfolioCoordinator:
         if notional <= 0.0:
             return
         with self._lock:
+            # A venue action landed: the free/locked split can settle one read
+            # later, so the cash reconciliation must not read this as a leak.
+            self._venue_actions += 1
             if self.dry_run or self.locked_already_in_balance is True:
                 return
             self.venue_free_cash = max(0.0, float(self.venue_free_cash) - float(notional))
@@ -423,6 +428,7 @@ class PortfolioCoordinator:
         if notional <= 0.0:
             return
         with self._lock:
+            self._venue_actions += 1
             if self.dry_run or self.locked_already_in_balance is True:
                 return
             self.venue_free_cash = float(self.venue_free_cash) + float(notional)
@@ -433,6 +439,7 @@ class PortfolioCoordinator:
         with self._lock:
             if locked_in_balance is None:
                 return
+            self._venue_actions += 1
             self.locked_already_in_balance = bool(locked_in_balance)
             if locked_in_balance and expected_reserve > 0.0:
                 self.venue_free_cash = float(self.venue_free_cash) + float(expected_reserve)
@@ -449,7 +456,7 @@ class PortfolioCoordinator:
         rebate: float,
     ) -> None:
         with self._lock:
-            self._fill_events += 1
+            self._venue_actions += 1
             side_up = str(side).upper()
             notional = float(size) * float(price)
             delta = float(rebate) - float(fee)
@@ -523,12 +530,16 @@ class PortfolioCoordinator:
 
         - Reward income (the reward accrual grew by the residual) is capital:
           booked into ``external_flows_usd`` on a real venue so equity follows it.
-        - A residual in a window that also had fills/merges is settlement
-          timing: informational, and it is *not* booked as capital.
-        - A residual with no fill, merge or reward to explain it is a genuine
-          divergence. On the simulated venue (paper) there are no deposits or
-          withdrawals, so it is logged CRITICAL; on a real venue the wallet can
-          genuinely receive a transfer, so it is booked as capital and logged.
+        - A residual in a window that also had a venue action (a fill, a BUY
+          reservation placement, a cancel/amend/release or a landing) is
+          settlement timing: informational, and it is *not* booked as capital.
+          The free/locked split can settle one read later than the trade, so
+          only an action-free interval can be judged.
+        - A residual with no venue action, merge or reward to explain it is a
+          genuine divergence. On the simulated venue (paper) there are no
+          deposits or withdrawals, so it is logged CRITICAL; on a real venue the
+          wallet can genuinely receive a transfer, so it is booked as capital
+          and logged.
         """
         if self._last_venue_collateral is None or self._last_trading_cash is None:
             return
@@ -547,7 +558,7 @@ class PortfolioCoordinator:
             if self._last_reconciled_rewards_usd is None
             else rewards_now - self._last_reconciled_rewards_usd
         )
-        traded = self._fill_events > self._last_reconciled_fill_events
+        acted = self._venue_actions > self._last_reconciled_venue_actions
 
         if abs(residual) > _CASH_RECONCILIATION_TOLERANCE_USD:
             reward_income = abs(residual - rewards_delta) <= _CASH_RECONCILIATION_TOLERANCE_USD
@@ -565,13 +576,14 @@ class PortfolioCoordinator:
                         f"[CASH RECONCILIATION] ${residual:+.4f} of reward income "
                         "booked as external capital (equity follows, PnL does not)."
                     )
-            elif traded:
-                # The two reads bracket a fill/merge window; its cash leg can land
-                # in the next read. Not a leak and not capital.
+            elif acted:
+                # The two reads bracket a venue action; its cash leg can land in
+                # the next read. Not a leak and not capital.
                 log.info(
                     f"[CASH RECONCILIATION] ${residual:+.4f} residual spans "
-                    f"{self._fill_events - self._last_reconciled_fill_events} "
-                    "fill(s)/merge(s): settlement timing, ledger unchanged."
+                    f"{self._venue_actions - self._last_reconciled_venue_actions} "
+                    "venue action(s) (fills/reservations/cancels): settlement "
+                    "timing, ledger unchanged."
                 )
             elif simulated and rewards_moved and residual > 0.0:
                 # The venue credits a day's reward at the UTC rollover; the
@@ -584,9 +596,9 @@ class PortfolioCoordinator:
             elif simulated:
                 log.critical(
                     "[CASH RECONCILIATION] Simulated venue collateral moved "
-                    f"${residual:+.4f} with no fill, merge or reward: ledger cash "
-                    f"${trading_cash:.4f} vs venue ${collateral:.4f}. The ledger "
-                    "remains the published equity."
+                    f"${residual:+.4f} with no venue action, merge or reward: "
+                    f"ledger cash ${trading_cash:.4f} vs venue ${collateral:.4f}. "
+                    "The ledger remains the published equity."
                 )
             else:
                 # A real account can receive a transfer between reads; the wallet
@@ -600,7 +612,7 @@ class PortfolioCoordinator:
 
         self._last_venue_collateral = collateral
         self._last_trading_cash = trading_cash
-        self._last_reconciled_fill_events = self._fill_events
+        self._last_reconciled_venue_actions = self._venue_actions
         self._last_reconciled_rewards_usd = rewards_now
 
     def sync_venue_rewards(self, clob_client: Any) -> None:
@@ -730,7 +742,7 @@ class PortfolioCoordinator:
                 self.external_flows_usd = 0.0
                 self._last_venue_collateral = free_cash + total_locked
                 self._last_trading_cash = self._portfolio_trading_cash()
-                self._last_reconciled_fill_events = self._fill_events
+                self._last_reconciled_venue_actions = self._venue_actions
                 self._last_reconciled_rewards_usd = self._rewards_credited_total()
             equity = (
                 self.initial_equity_usd
