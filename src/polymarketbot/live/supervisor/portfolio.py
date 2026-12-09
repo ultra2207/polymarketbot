@@ -172,6 +172,12 @@ class PortfolioCoordinator:
     #: settlement timing / reward income instead of an unexplained cash move.
     _last_reconciled_venue_actions: int = field(default=0, init=False, repr=False)
     _last_reconciled_rewards_usd: float | None = field(default=None, init=False, repr=False)
+    #: Columns of the last published ``portfolio_snapshots`` row, so a reader of
+    #: an unchanged ledger does not re-publish it (see
+    #: :meth:`_publish_ledger_snapshot`).
+    _last_published_columns: tuple[float, ...] | None = field(
+        default=None, init=False, repr=False
+    )
 
     def __post_init__(self) -> None:
         if self.effective_portfolio_cap <= 0.0:
@@ -877,7 +883,7 @@ class PortfolioCoordinator:
             # counters is what made the 2026-12-09 11:16 snapshot read
             # fees_paid $4.9555 against $6.7872 paid, and realized_pnl 7.7368
             # against an equity that also carried the detached slot's -1.3738.
-            return {
+            telemetry = {
                 **primary_t,
                 "equity": round(equity, 2),
                 "cash": round(free_cash, 2),
@@ -928,6 +934,70 @@ class PortfolioCoordinator:
                 "markets": slot_rows,
                 "active_markets_count": len(slots),
             }
+            # The row this reader sees is the row the ledger publishes. The
+            # shutdown summary reads this method *after* the last periodic
+            # flush, so leaving the persistence to ``flush_portfolio_ledger``
+            # alone let the summary publish an equity (50022.66) one mark newer
+            # than the last snapshot (49996.06) for the same run: the 1330 YES
+            # mark moved from its book mid to its cost basis when the book went
+            # stale between the two reads. Publishing here keeps the snapshot
+            # and the shutdown summary one ledger.
+            self._publish_ledger_snapshot(telemetry)
+            return telemetry
+
+    def _publish_ledger_snapshot(self, telemetry: Mapping[str, Any]) -> None:
+        """Persist one ``portfolio_snapshots`` row for exactly ``telemetry``.
+
+        Caller holds ``self._lock``. An unchanged ledger state is not
+        re-published: the dashboard, the balance sync and the periodic flush all
+        read the same method, and writing on every read would multiply rows
+        without adding information. A failed insert is informational — a
+        snapshot must never break trading or the shutdown summary.
+        """
+        slots = list(self.slots)
+        if not slots:
+            return
+        conn = getattr(slots[0].engine, "_conn", None)
+        if conn is None:
+            return
+        columns = (
+            float(telemetry.get("cash") or 0.0),
+            float(telemetry.get("market_value") or 0.0),
+            float(telemetry.get("equity") or 0.0),
+            float(telemetry.get("unrealized_pnl") or 0.0),
+            float(telemetry.get("realized_pnl") or 0.0),
+            float(telemetry.get("total_pnl") or 0.0),
+            # Reward income credited this run: modelled epoch payouts plus the
+            # maker rebates actually booked. Rebates are already inside
+            # realized_pnl, so this column reports income and never feeds
+            # total_pnl; leaving them out made every snapshot read
+            # total_rewards=0.0 while $0.3656 of rebates had been credited
+            # (run 2026-12-09 09:44-09:58).
+            float(telemetry.get("modelled_rewards") or 0.0)
+            + float(telemetry.get("rebates_credited_usd") or 0.0),
+            # Total paid: taker fees only.
+            float(telemetry.get("fees_paid") or 0.0),
+            float(int(telemetry.get("total_merges") or 0)),
+            float(int(telemetry.get("total_splits") or 0)),
+            float(telemetry.get("total_volume_usd") or 0.0),
+        )
+        if self._last_published_columns == columns:
+            return
+        try:
+            conn.execute(
+                """
+                INSERT INTO portfolio_snapshots (
+                    timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
+                    total_pnl, total_rewards, fees_paid, total_merges, total_splits, total_volume
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (time.time(), *columns),
+            )
+            conn.commit()
+        except Exception as exc:  # noqa: BLE001
+            log.debug(f"[PORTFOLIO] Snapshot insert skipped: {exc}")
+            return
+        self._last_published_columns = columns
 
     def flush_portfolio_ledger(self) -> None:
         """Write one unified portfolio snapshot row and JSON ledger across slots."""
@@ -936,44 +1006,11 @@ class PortfolioCoordinator:
             if not slots:
                 return
             primary = slots[0].engine
-            conn = getattr(primary, "_conn", None)
             t = self.get_portfolio_telemetry()
-            if conn is not None:
-                try:
-                    conn.execute(
-                        """
-                        INSERT INTO portfolio_snapshots (
-                            timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
-                            total_pnl, total_rewards, fees_paid, total_merges, total_splits, total_volume
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            time.time(),
-                            float(t.get("cash") or 0.0),
-                            float(t.get("market_value") or 0.0),
-                            float(t.get("equity") or 0.0),
-                            float(t.get("unrealized_pnl") or 0.0),
-                            float(t.get("realized_pnl") or 0.0),
-                            float(t.get("total_pnl") or 0.0),
-                            # Reward income credited this run: modelled epoch
-                            # payouts plus the maker rebates actually booked.
-                            # Rebates are already inside realized_pnl, so this
-                            # column reports income and never feeds total_pnl;
-                            # leaving them out made every snapshot read
-                            # total_rewards=0.0 while $0.3656 of rebates had
-                            # been credited (run 2026-12-09 09:44-09:58).
-                            float(t.get("modelled_rewards") or 0.0)
-                            + float(t.get("rebates_credited_usd") or 0.0),
-                            # Total paid: taker fees only.
-                            float(t.get("fees_paid") or 0.0),
-                            int(t.get("total_merges") or 0),
-                            int(t.get("total_splits") or 0),
-                            float(t.get("total_volume_usd") or 0.0),
-                        ),
-                    )
-                    conn.commit()
-                except Exception as exc:  # noqa: BLE001
-                    log.debug(f"[PORTFOLIO] Snapshot insert skipped: {exc}")
+            # The row for this ledger state was already published by the
+            # telemetry pass that produced ``t``; this is a no-op unless the
+            # state changed since the last reader.
+            self._publish_ledger_snapshot(t)
             ledger_path = getattr(primary, "ledger_path", None)
             if ledger_path is not None:
                 payload = {

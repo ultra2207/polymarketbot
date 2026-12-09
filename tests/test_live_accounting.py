@@ -1893,3 +1893,198 @@ def test_portfolio_snapshot_reports_rebates_as_reward_income(tmp_path):
     finally:
         engine._portfolio_coordinator = None
         engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Binary marks: par, not an impossible "price"
+# ---------------------------------------------------------------------------
+
+
+def test_binary_tokens_mark_within_par_at_every_price(tmp_path):
+    """A YES/NO share is a claim on par, so its mark is a probability.
+
+    The 2026-12-09 audit reported an unpaired 94-share NO position marked at
+    $624.68 on a $39.48 basis. A binary token can never be worth more than par
+    per share, so the mark must track the price in [0, 1] and never exceed it.
+    """
+    engine, _clob, _ctf = make_engine(tmp_path, cash=100.0)
+    go_live(engine)
+    try:
+        engine.shares_no = 94.0
+        engine.avg_cost_no = 0.42
+        now = time.time()
+        for price in (0.0, 0.01, 0.25, 0.42, 0.50, 0.99, 1.0):
+            engine._best_bids["NO"] = price
+            engine._best_asks["NO"] = price
+            engine._book_ts["NO"] = now
+            engine._best_bids.pop("YES", None)
+            engine._best_asks.pop("YES", None)
+            mark_yes, mark_no = engine._mark_prices()
+            assert mark_no == pytest.approx(price)
+            assert mark_yes == pytest.approx(1.0 - price)
+            value = engine._inventory_value()
+            assert value == pytest.approx(94.0 * price)
+            assert 0.0 <= value <= 94.0
+            # A single share can never be marked above par.
+            assert value / 94.0 <= 1.0
+
+        # The same bound holds for the YES side.
+        engine.shares_no = 0.0
+        engine.shares_yes = 7.0
+        engine.avg_cost_yes = 0.42
+        for price in (0.0, 0.42, 0.87, 1.0):
+            engine._best_bids["YES"] = price
+            engine._best_asks["YES"] = price
+            engine._book_ts["YES"] = now
+            value = engine._inventory_value()
+            assert value == pytest.approx(7.0 * price)
+            assert 0.0 <= value <= 7.0
+    finally:
+        engine.close()
+
+
+def test_impossible_cost_basis_is_rejected_at_the_mark_source(tmp_path):
+    """A cost basis that is not a probability is not a mark.
+
+    94 NO shares bought at $0.42 have a $39.48 basis. A corrupt basis (a
+    per-cent figure, a bad reconciliation row) must not become a $624.68 mark:
+    the source carries the position at par, which is the ceiling a binary share
+    can ever reach, and logs the corrupt basis.
+    """
+    engine, _clob, _ctf = make_engine(tmp_path, cash=100.0)
+    go_live(engine)
+    try:
+        engine.shares_no = 94.0
+        engine.avg_cost_no = 6.6455  # not a binary price
+        # No book at all: the fallback is the only mark available.
+        mark_yes, mark_no = engine._mark_prices()
+        assert mark_no == pytest.approx(1.0)
+        assert mark_yes == pytest.approx(0.0)
+        value = engine._inventory_value()
+        assert value == pytest.approx(94.0)
+        assert value <= engine.shares_no
+        assert value < 624.68
+
+        # A valid basis is still the mark: no book, cost $0.42, value $39.48.
+        engine.avg_cost_no = 0.42
+        assert engine._inventory_value() == pytest.approx(39.48)
+    finally:
+        engine.close()
+
+
+def test_resolved_binary_token_marks_at_par(tmp_path):
+    """Resolution prints 1.00/0.00, so par must be an allowed mark."""
+    engine, _clob, _ctf = make_engine(tmp_path, cash=100.0)
+    go_live(engine)
+    try:
+        engine.shares_no = 94.0
+        engine.avg_cost_no = 0.42
+        now = time.time()
+        # Winning NO token quotes par; a tradeable inside-spread price it is
+        # not, but it is exactly what the position redeems for.
+        engine._best_bids["NO"] = 1.0
+        engine._best_asks["NO"] = 1.0
+        engine._book_ts["NO"] = now
+        assert engine._inventory_value() == pytest.approx(94.0)
+
+        # A closed market's last book is final even when it stops updating.
+        engine._book_ts["NO"] = now - 3600.0
+        engine.market_closed = True
+        assert engine._inventory_value() == pytest.approx(94.0)
+
+        # The losing side of the same resolution is worth zero.
+        engine.shares_no = 0.0
+        engine.shares_yes = 94.0
+        engine.avg_cost_yes = 0.58
+        engine._best_bids["YES"] = 0.0
+        engine._best_asks["YES"] = 0.0
+        engine._book_ts["YES"] = now - 3600.0
+        assert engine._inventory_value() == pytest.approx(0.0)
+    finally:
+        engine.close()
+
+
+def test_snapshot_equity_matches_the_shutdown_summary_ledger(tmp_path):
+    """The last snapshot row and the shutdown summary are one ledger.
+
+    Run 2026-12-09 13:39-13:56: the last SQLite snapshot read $49996.06 while
+    the shutdown summary printed $50022.66. Same cash, same rewards, same
+    fees — the 1330-share YES mark moved from its book mid to its cost basis
+    when the book went stale between the two reads. The snapshot must include
+    the value the summary reports, not one read earlier.
+    """
+    engine, _clob, _ctf = make_engine(tmp_path, cash=100.0)
+    go_live(engine)
+    try:
+        engine.cash = 100.0
+        engine._locked_already_in_balance = False
+        engine.trading_enabled = True
+        coord = _coordinator_for(tmp_path, engine)
+        prime_yes_book(engine)
+        coord.get_portfolio_telemetry()  # one-time anchor, before any fill
+
+        # Cash leaves by the taker fee and returns as a maker rebate; the
+        # positions land at 8 YES shares on a 0.49 basis.
+        engine._apply_fill("YES", "BUY", 4.0, 0.49, fee_usd=0.12, is_taker=True)
+        engine._apply_fill("YES", "BUY", 4.0, 0.49, maker_rebate_usd=0.03)
+        # A fresh book marks the position away from its basis.
+        engine._best_bids["YES"] = 0.44
+        engine._best_asks["YES"] = 0.46
+        engine._book_ts["YES"] = time.time()
+
+        coord.flush_portfolio_ledger()
+        row = engine._conn.execute(
+            "SELECT equity, market_value, unrealized_pnl "
+            "FROM portfolio_snapshots ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert float(row[0]) == pytest.approx(round(engine.get_equity(), 2))
+
+        # Shutdown happens once the book has gone stale: the mark falls back to
+        # the cost basis, so the summary's equity differs from that row unless
+        # the summary publishes the ledger it prints.
+        engine._book_ts["YES"] = time.time() - 3600.0
+        summary = coord.get_portfolio_telemetry()
+        last = engine._conn.execute(
+            "SELECT equity, cash, market_value, unrealized_pnl, realized_pnl, "
+            "fees_paid, total_rewards "
+            "FROM portfolio_snapshots ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+
+        assert float(last[0]) == pytest.approx(summary["equity"])
+        assert float(last[1]) == pytest.approx(summary["cash"])
+        assert float(last[2]) == pytest.approx(summary["market_value"])
+        assert float(last[2]) == pytest.approx(8.0 * 0.49)
+        assert float(last[3]) == pytest.approx(summary["unrealized_pnl"])
+        assert float(last[4]) == pytest.approx(summary["realized_pnl"])
+        # Cash + positions + fees + rewards are all in the one published row.
+        assert float(last[5]) == pytest.approx(0.12, abs=1e-6)
+        assert float(last[6]) == pytest.approx(0.03, abs=1e-6)
+        assert summary["equity"] - summary["initial_equity"] == pytest.approx(
+            summary["realized_pnl"] + summary["unrealized_pnl"], abs=0.01
+        )
+    finally:
+        engine.close()
+
+
+def test_unchanged_ledger_is_not_republished(tmp_path):
+    """Reading telemetry is not a write when the ledger did not move."""
+    engine, _clob, _ctf = make_engine(tmp_path, cash=100.0)
+    go_live(engine)
+    try:
+        engine.cash = 100.0
+        engine.trading_enabled = True
+        coord = _coordinator_for(tmp_path, engine)
+        prime_yes_book(engine)
+
+        coord.get_portfolio_telemetry()
+        first = engine._conn.execute(
+            "SELECT count(*) FROM portfolio_snapshots"
+        ).fetchone()[0]
+        assert first == 1
+        coord.get_portfolio_telemetry()
+        coord.flush_portfolio_ledger()
+        assert engine._conn.execute(
+            "SELECT count(*) FROM portfolio_snapshots"
+        ).fetchone()[0] == first
+    finally:
+        engine.close()

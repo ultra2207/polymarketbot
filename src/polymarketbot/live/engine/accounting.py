@@ -10,6 +10,11 @@ from polymarketbot.logs import get_logger
 
 logger = get_logger("real_money_engine")
 
+#: Par value one binary outcome share redeems for at resolution. A YES/NO
+#: token's price is the probability of paying it, so every usable mark lies in
+#: ``[0, BINARY_PAR_PRICE]``; anything outside that range is not a price.
+BINARY_PAR_PRICE = 1.0
+
 
 class AccountingMixin:
     """Cash, inventory and equity hooks."""
@@ -136,28 +141,104 @@ class AccountingMixin:
         return mid if 0.0 < mid < 1.0 else None
 
     def _mark_prices(self) -> tuple[float, float]:
-        """Mark YES/NO for equity using fresh mids, else average cost.
+        """Mark YES/NO for equity, as probabilities in [0, 1].
 
-        Never falls back to a fabricated 0.50. Crossed or complementary books
-        (|mid_yes + mid_no - 1| > 0.02) are normalised so equity cannot be
-        inflated by quoting both sides of an inconsistent snapshot.
+        A fresh own-book mid wins; a missing side is the complement of the
+        other. Otherwise the token is carried at its own average cost — never a
+        fabricated 0.50, and never a frozen mid the venue stopped quoting.
+
+        Every mark is a *binary price*: a value outside ``[0, 1]`` is rejected
+        at this source instead of being published. A crossed or complementary
+        book (|mark_yes + mark_no - 1| > 0.02) is normalised so equity cannot
+        be inflated by quoting both sides of an inconsistent snapshot, and a
+        cost basis that is not a probability (a per-cent basis, a corrupted
+        reconciliation row) can no longer value 94 NO shares at $624.68 on a
+        $39.48 basis: it is carried at par, the highest value a binary share
+        can ever be worth.
         """
-        mid_yes = self._fresh_mid("YES")
-        mid_no = self._fresh_mid("NO")
-        if mid_yes is not None and mid_no is not None:
-            if abs(mid_yes + mid_no - 1.0) > 0.02:
-                mid_no = 1.0 - mid_yes
-        elif mid_yes is not None:
-            mid_no = 1.0 - mid_yes
-        elif mid_no is not None:
-            mid_yes = 1.0 - mid_no
-        if mid_yes is None:
-            mid_yes = self.avg_cost_yes
-        if mid_no is None:
-            mid_no = self.avg_cost_no
-        return mid_yes, mid_no
+        mark_yes = self._book_mark("YES")
+        mark_no = self._book_mark("NO")
+        if mark_yes is not None and mark_no is not None:
+            if abs(mark_yes + mark_no - BINARY_PAR_PRICE) > 0.02:
+                mark_no = BINARY_PAR_PRICE - mark_yes
+        elif mark_yes is not None:
+            mark_no = BINARY_PAR_PRICE - mark_yes
+        elif mark_no is not None:
+            mark_yes = BINARY_PAR_PRICE - mark_no
+        if mark_yes is None:
+            mark_yes = self._basis_mark("YES", self.avg_cost_yes)
+        if mark_no is None:
+            mark_no = self._basis_mark("NO", self.avg_cost_no)
+        return mark_yes, mark_no
+
+    @staticmethod
+    def _binary_price(value: Any) -> float | None:
+        """``value`` as a binary token price, or ``None`` when it is not one.
+
+        A YES/NO share is a claim on par, so its price is a probability. NaN and
+        an out-of-range number (``42.0`` cents, a negative quote, an infinity)
+        are not prices and must never become a mark.
+        """
+        try:
+            price = float(value)
+        except (TypeError, ValueError):
+            return None
+        if 0.0 <= price <= BINARY_PAR_PRICE:
+            return price
+        return None
+
+    def _book_mark(self, token_side: str) -> float | None:
+        """Last own-book mid for a token as a binary price, or ``None``.
+
+        Same book as :meth:`_fresh_mid` but with *inclusive* bounds: a resolved
+        outcome token quotes 1.00 (par) or 0.00, and those are the correct
+        resolution marks even though they cannot be quoted inside the spread.
+        A closed market's book is final, so its last price stays the mark when
+        ``market_closed`` is set and no further update will ever arrive.
+        """
+        tok = str(token_side).upper()
+        closed = bool(getattr(self, "market_closed", False))
+        if not closed and not self.has_fresh_book(tok):
+            return None
+        bid = self._binary_price(self._best_bids.get(tok))
+        ask = self._binary_price(self._best_asks.get(tok))
+        if bid is None or ask is None or bid > ask:
+            return None
+        return (bid + ask) / 2.0
+
+    def _basis_mark(self, token_side: str, avg_cost: Any) -> float:
+        """Mark carried at cost when no book prices the token, bounded by par.
+
+        A valid average cost is the measured acquisition price and the only
+        honest mark without a book. A cost that is *not* a binary price is a
+        booking error, not a measurement: it is replaced by par (the ceiling a
+        binary share can be worth, e.g. after resolution) and logged once per
+        side so the corrupt basis is visible instead of silently inflating the
+        position's value.
+        """
+        price = self._binary_price(avg_cost)
+        if price is not None:
+            return price
+        tok = str(token_side).upper()
+        warned = getattr(self, "_invalid_basis_mark_sides", None)
+        if warned is None:
+            warned = set()
+            self._invalid_basis_mark_sides = warned
+        if tok not in warned:
+            warned.add(tok)
+            logger.warning(  # noqa: PLE1205 - loguru str.format
+                "{} cost basis {!r} is not a binary price in [0, {}]; marking "
+                "at par ${:.2f}/share instead of publishing an impossible mark",
+                tok, avg_cost, BINARY_PAR_PRICE, BINARY_PAR_PRICE,
+            )
+        return BINARY_PAR_PRICE
 
     def _inventory_value(self) -> float:
+        """Market value of the inventory at binary marks.
+
+        ``_mark_prices`` returns probabilities, so each share contributes at
+        most par: a 94-share NO position can never claim more than $94.
+        """
         mark_yes, mark_no = self._mark_prices()
         return self.shares_yes * mark_yes + self.shares_no * mark_no
 
