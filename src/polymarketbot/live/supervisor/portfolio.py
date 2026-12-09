@@ -272,10 +272,13 @@ class PortfolioCoordinator:
             if rm_state is not None:
                 cfg = getattr(rm, "config", None)
                 if cfg is not None:
-                    # Daily loss is the account's breaker. A slot's slice-sized
-                    # intraday mark must not halt its market; drawdown, the kill
-                    # switch and the per-market cost caps remain slot guards.
+                    # Daily loss and drawdown are account-wide breakers. A
+                    # slot's slice-sized mark must not halt its market; the kill
+                    # switch, price-jump cooldown and per-market cost caps remain
+                    # the slot guards, and the account manager evaluates both on
+                    # the wallet in ``evaluate_account_risk``.
                     cfg.daily_loss_breaker_enabled = False
+                    cfg.max_drawdown_breaker_enabled = False
                 rm_state.bankroll_usd = float(slot.allocated_capital_usd)
                 rm_state.day_start_equity_usd = slot_equity
                 rm_state.peak_equity_usd = slot_equity

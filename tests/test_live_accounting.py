@@ -751,6 +751,86 @@ def test_daily_loss_is_account_level_not_slot_level(tmp_path):
     )
 
 
+def test_drawdown_is_account_level_not_slot_level(tmp_path):
+    """An account mark must not be consumed against a slot's slice.
+
+    G10k #4 tripped ``MAX_DRAWDOWN_LIMIT`` eight times on a $145.20 slot
+    ($14.52 = 10%) for a $24 account loss on $10,000 (0.24%).
+    """
+    engine, _clob, _ = make_engine(tmp_path, cash=145.0)
+    go_live(engine)
+    engine.cash = 145.0
+    engine._locked_already_in_balance = False
+    engine.trading_enabled = True
+    coord = PortfolioCoordinator(
+        budget_cap_usd=10000.0,
+        total_wallet_usd=10000.0,
+        venue_free_cash=10000.0,
+        dry_run=False,
+    )
+    coord.attach_slot(
+        MarketSlot(
+            market={"condition_id": "0xCOND", "question": "Slot drawdown"},
+            engine=engine,
+            allocated_capital_usd=145.2,
+            quote_sz=20.0,
+            spread_off=2.0,
+        )
+    )
+
+    slot_rm = engine.risk_manager
+    assert slot_rm.config.daily_loss_breaker_enabled is False
+    assert slot_rm.config.max_drawdown_breaker_enabled is False
+    assert slot_rm.config.max_drawdown_usd == pytest.approx(14.5)
+    assert coord.risk_manager.config.max_drawdown_usd == pytest.approx(1000.0)
+
+    # The account is down $24; the slot sees the same mark against its $145.20
+    # slice (16.6%), above both its daily-loss and drawdown limits.
+    slot_rm.update_portfolio_pnl(
+        current_equity=145.2 - 24.0,
+        realized_pnl=0.0,
+        unrealized_pnl=-24.0,
+        timestamp=TA_TS,
+    )
+    assert slot_rm.portfolio_state.cumulative_drawdown_usd == pytest.approx(24.0)
+    assert slot_rm.portfolio_state.cumulative_drawdown_pct > 0.10
+    assert slot_rm.portfolio_state.is_halted is False
+    assert not any(
+        e.reason
+        in (CircuitBreakerReason.MAX_DRAWDOWN_LIMIT, CircuitBreakerReason.DAILY_LOSS_LIMIT)
+        for e in slot_rm.portfolio_state.circuit_breaker_events
+    )
+
+    # A $24 account mark on $10,000 does not halt the account either.
+    coord.evaluate_account_risk(
+        current_equity=10000.0 - 24.0,
+        realized_pnl=0.0,
+        unrealized_pnl=-24.0,
+        timestamp=TA_TS,
+    )
+    assert coord.risk_manager.portfolio_state.is_halted is False
+
+    # A genuine 10% account drawdown ($1,001 from the $10,000 peak) HALTs. The
+    # day started at the lower close (a multi-day drawdown), so the daily-loss
+    # breaker is not the one under test here.
+    account_rm = coord.risk_manager
+    account_rm.portfolio_state.day_start_equity_usd = 10000.0 - 1001.0
+    status = coord.evaluate_account_risk(
+        current_equity=10000.0 - 1001.0,
+        realized_pnl=0.0,
+        unrealized_pnl=-1001.0,
+        timestamp=TA_TS,
+    )
+    assert status.value == "HALTED"
+    assert account_rm.portfolio_state.is_halted is True
+    assert any(
+        e.reason == CircuitBreakerReason.MAX_DRAWDOWN_LIMIT
+        for e in account_rm.portfolio_state.circuit_breaker_events
+    )
+    # The account halt reaches every slot so no market keeps quoting through it.
+    assert slot_rm.portfolio_state.is_halted is True
+
+
 def test_portfolio_equity_is_continuous_through_reserve_fill_cancel_replace(tmp_path):
     engine, _clob, _ = make_engine(tmp_path)
     go_live(engine)

@@ -156,6 +156,11 @@ class RiskConfig:
     daily_loss_breaker_enabled: bool = True
     max_drawdown_usd: float | None = None  # Dynamically derived from max_drawdown_pct
     max_drawdown_pct: float = 0.10  # 10% max drawdown limit
+    #: Account-wide drawdown is the guard, so a slot manager under a
+    #: ``PortfolioCoordinator`` has this disabled exactly like the daily-loss
+    #: breaker: a slot only carries its per-market caps, kill switch and
+    #: price-jump cooldown. Standalone engines keep it on.
+    max_drawdown_breaker_enabled: bool = True
 
     # 3. Price Jump & Volatility Circuit Breaker
     price_jump_threshold_cents: float = 2.0  # Cancel quotes if mid moves > 2.0c

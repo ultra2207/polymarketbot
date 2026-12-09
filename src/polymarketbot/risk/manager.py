@@ -804,9 +804,15 @@ class RiskManager:
         st.cumulative_drawdown_usd = drawdown
         st.cumulative_drawdown_pct = drawdown_pct
 
+        # Account-wide drawdown is the guard; a slot manager under a
+        # PortfolioCoordinator has this disabled so an account mark cannot be
+        # consumed against its slice. Metrics are still recorded for telemetry.
         if (
-            drawdown >= self.config.max_drawdown_usd
-            or drawdown_pct >= self.config.max_drawdown_pct
+            bool(getattr(self.config, "max_drawdown_breaker_enabled", True))
+            and (
+                drawdown >= self.config.max_drawdown_usd
+                or drawdown_pct >= self.config.max_drawdown_pct
+            )
         ):
             msg = (
                 f"Cumulative drawdown ${drawdown:.2f} ({drawdown_pct * 100.0:.1f}%) reached limit "

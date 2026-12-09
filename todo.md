@@ -131,6 +131,16 @@ markets only, or batched inference. Do not replace the model.
   per-engine deadline chain, no cancel after submit, min-order exit sizing; [SizingKKT] active
   candidate lot from the live BBO + observed-floor feedback + floor-keyed latch.
 
+- **G10k #4 - 2026-12-09 09:08:34-09:22:35 IST - FAILED (1 issue).** 188->166 markets, 7 fills
+  (4 maker, 3 taker), fees $0.1342, rebates $0.1028, end equity 9976.07 (-$23.9, 0.24 %). Accounting
+  clean (identity $0.0048, unexplained $0.0070), utilisation 84.7 %, no min-size churn (4 events,
+  3 markets, max 1 per state), 146-NO residual documented by a 22.8c spread refusal, shutdown
+  measured (halt 1.74 s, feed 5.22 s, cancel 4.59 s, flatten 0.91 s). Fails: 8 CRITICAL
+  `MAX_DRAWDOWN_LIMIT` — the slot sees the account's -$24 against a $145.20 slice (16.6 %) instead
+  of 0.24 % of $10k. **Wave 7**: [EquityFlowsVol] slot drawdown off; account manager owns it.
+  Audit tool now reads rotated `app.*.log.gz` (the 10 MB rotation hid 8 CRITICALs), ignores <0.01
+  share dust, and keys min-size churn on (market, floor, pair price).
+
 ### Deferred / found later
 
 - Residual: portfolio-level pair-completion funding in `portfolio.py` (phase 2, after A).
