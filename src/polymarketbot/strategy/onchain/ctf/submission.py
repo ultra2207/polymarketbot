@@ -31,7 +31,6 @@ class CtfSubmissionMixin:
         condition_id: str = "",
         kind: str = "merge",
         amount: float = 0.0,
-        pol_usd_price: float | None = None,
     ) -> SettlementOutcome:
         """Sign, persist, broadcast and confirm one CTF transaction.
 
@@ -42,8 +41,6 @@ class CtfSubmissionMixin:
         up, never to a freshly signed transaction. The row is resolved only by a
         receipt; anything else is reported as `pending`.
 
-        Gas cost is derived from the receipt (gasUsed * effectiveGasPrice),
-        never from the pre-flight estimate.
         """
         refusal = self._settlement_refusal_reason()
         if refusal is not None or self._private_key_bytes is None:
@@ -54,7 +51,7 @@ class CtfSubmissionMixin:
 
         try:
             nonce = self.chain_client.get_transaction_count(self.signer_address, "pending")
-            priority_wei, max_fee_wei = self._eip1559_fee_params_wei()
+            priority_wei, max_fee_wei = self._eip1559_wire_fees()
 
             estimated_gas = int(
                 self.chain_client.estimate_gas(
@@ -148,7 +145,7 @@ class CtfSubmissionMixin:
             receipt = self._receipt_once(tx_hash)
             if receipt is not None:
                 # It landed despite the error, or a previous attempt mined it.
-                return self._finalize_settlement(tx_hash, receipt, pol_usd_price, max_fee_wei)
+                return self._finalize_settlement(tx_hash, receipt)
             if error_kind in (NONCE_TOO_LOW, REPLACEMENT_UNDERPRICED):
                 # Another transaction owns this nonce, so these bytes cannot be
                 # mined as-is. Re-sending them changes nothing; a new nonce
@@ -187,5 +184,30 @@ class CtfSubmissionMixin:
                         f"{self.receipt_timeout_s:.0f}s; stored and left pending"
                     ),
                 )
-        return self._finalize_settlement(tx_hash, receipt, pol_usd_price, max_fee_wei)
+        return self._finalize_settlement(tx_hash, receipt)
 
+
+    def _eip1559_wire_fees(self) -> tuple[int, int]:
+        """(maxPriorityFeePerGas, maxFeePerGas) wire fields for a type-2 payload.
+
+        These are transaction fields, not costs: nothing here is priced in USD,
+        subtracted from EV or reported. A direct-EOA transaction still needs a
+        fee cap the node will accept, so the cap follows the block's own base
+        fee. The Polymarket relayer path never signs a raw transaction.
+        """
+        try:
+            block = self.chain_client._rpc("eth_getBlockByNumber", ["latest", False])
+        except Exception as exc:  # noqa: BLE001 - a signer without a block must refuse
+            raise RuntimeError(
+                f"cannot sign a settlement: latest block unreadable ({exc})"
+            ) from exc
+        if not isinstance(block, dict) or not block.get("baseFeePerGas"):
+            raise RuntimeError(
+                "cannot sign a settlement: latest block publishes no baseFeePerGas"
+            )
+        base_fee_wei = int(str(block["baseFeePerGas"]), 16)
+        if base_fee_wei <= 0:
+            raise RuntimeError(
+                "cannot sign a settlement: latest block publishes no usable baseFeePerGas"
+            )
+        return 0, base_fee_wei * 2

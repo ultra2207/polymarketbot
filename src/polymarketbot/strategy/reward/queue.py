@@ -1,18 +1,14 @@
-"""Rigorous Microstructure Valuation of FIFO Queue Priority, CTF Gas, and Switching Frictions.
+"""Rigorous Microstructure Valuation of FIFO Queue Priority and Switching Frictions.
 
 Synthesizes:
 1. Maglaras-Yao (2015), Moallemi-Saglam (2013), and Cont-Kukanov-Stoikov (2014):
    Closed-form valuation of resting FIFO queue priority:
    V_queue(Q_ahead) = Size * [HalfSpread - E[AdverseSelection | fill]] * P(fill | Q_ahead) - OppCost(Q_ahead)
-2. Polygon PoS CTF Gas Mechanics:
-   - mergePositions: ~78,000 gas units ($0.002 - $0.015 USD at 80 Gwei)
-   - splitPosition: ~76,000 - 114,000 gas units
-   - CLOB Cancel (DELETE /order, DELETE /cancel-all): 0 gas (100% off-chain EIP-712 / HMAC-SHA256)
-3. Synthetic Complete-Set Liquidation Parity Router:
+2. Synthetic Complete-Set Liquidation Parity Router:
    Closed-form minimum friction to flatten residual inventory q:
-   min( q * (P_mid - P_bid), q * (P_ask_opp - (1.00 - P_mid)) + Gas_merge )
-   Synthetic dominates whenever P_bid + P_ask_opp + Gas_merge/q < 1.00.
-4. Total Endogenous Switching Hurdle:
+   min( q * (P_mid - P_bid), q * (P_ask_opp - (1.00 - P_mid)) )
+   Synthetic dominates whenever P_bid + P_ask_opp < 1.00.
+3. Total Endogenous Switching Hurdle:
    Replaces arbitrary static percentages with exact continuous economic break-even:
    Delta_Yield_net(B - A) * Tau_holding >= Cost_switch(A -> B)
 """
@@ -182,53 +178,6 @@ class QueueParameterFit:
             annual_capital_hurdle_rate=float(values["annual_capital_hurdle_rate"]),
         )
         return model, {"sources": sources, "values": values, "samples": self.samples}
-
-
-# ============================================================================
-# 1. POLYGON POS GAS & SMART CONTRACT PROFILE
-# ============================================================================
-
-@dataclass(frozen=True)
-class CTFGasProfile:
-    """Polygon PoS (Chain ID 137) Gas Units for Conditional Tokens Framework."""
-
-    gas_merge_direct_min: int = 68_000       # Warm storage, binary [1, 2]
-    gas_merge_direct_typical: int = 78_000   # Median observed execution
-    gas_merge_direct_max: int = 95_000       # Storage clearing edge
-    gas_merge_proxy_adapter: int = 142_000   # Via Safe / NegRisk adapter
-
-    gas_split_warm: int = 76_000             # Non-zero balance update
-    gas_split_typical: int = 88_000          # Average binary condition split
-    gas_split_cold: int = 114_000            # Zero-to-nonzero storage writes
-    gas_split_proxy: int = 155_000           # Via proxy / multicall
-
-    gas_redeem_typical: int = 45_000         # redeemPositions, one outcome slot
-
-
-@dataclass(frozen=True)
-class PolygonPoSEnvironment:
-    """EIP-1559 fee-market state on Polygon PoS, always measured.
-
-    The fields have no defaults on purpose. This class previously shipped
-    ``base_fee_gwei=35.0``, ``priority_fee_gwei=45.0`` and ``pol_usd_rate=0.35``
-    and every caller that omitted them priced gas off those numbers. Measured
-    on 2026-11-09 the all-in price was 217.54 Gwei (not 80) and POL traded
-    0.08686 (not 0.35) - two wrong factors that multiplied into a third wrong
-    cost. Use :meth:`measured`, or pass values you measured yourself.
-    """
-
-    base_fee_gwei: float
-    priority_fee_gwei: float
-    pol_usd_rate: float
-
-    @property
-    def total_gas_price_gwei(self) -> float:
-        return self.base_fee_gwei + self.priority_fee_gwei
-
-    def gas_units_to_usd(self, gas_units: int) -> float:
-        """Convert gas units to exact USD cost."""
-        pol_cost = gas_units * (self.total_gas_price_gwei * 1e-9)
-        return pol_cost * self.pol_usd_rate
 
 
 # ============================================================================
@@ -670,7 +619,6 @@ class CapitalMigrationEngine:
 
     def __init__(
         self,
-        ctf_profile: CTFGasProfile | None = None,
         *,
         queue_model: QueuePriorityValuationModel,
         safety_hurdle_pct: float = 0.0,
@@ -685,7 +633,6 @@ class CapitalMigrationEngine:
                 "with QueueParameterFit.build_model and refuse when it returns None"
             )
 
-        self.ctf_profile = ctf_profile or CTFGasProfile()
         self.queue_model = queue_model
         self.safety_hurdle_pct = safety_hurdle_pct
 
@@ -769,9 +716,7 @@ class CapitalMigrationEngine:
 
         ``taker_fee_rate`` is the market's measured
         :attr:`polymarketbot.fees.FeeSchedule.rate`; without it the taker exit
-        is unmeasured and the call refuses. Raises :class:`GasUnmeasured` when
-        no measured fee market is available: an unpriced merge must not be
-        treated as free.
+        is unmeasured and the call refuses.
 
         ``transit_latency_seconds`` is one measured one-way CLOB round trip and
         has no default: the previous 4.5 s placeholder was 8-14x the measured

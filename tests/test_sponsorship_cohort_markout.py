@@ -118,7 +118,6 @@ def test_query_sponsorship_cohort_markouts_splits_native_and_sponsored(tmp_path)
         daily_reward_rate=100.0,
         rewards_max_spread_cents=4.0,
         rewards_min_size=5.0,
-        gas_fee_merge=0.01,
         auto_merge_threshold=10.0,
         db_path=db_path,
         ledger_path=tmp_path / "cohort_markout.json",

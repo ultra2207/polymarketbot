@@ -64,6 +64,27 @@ def _ensure_fees_paid_column(cur: sqlite3.Cursor) -> None:
             raise
 
 
+def _drop_legacy_measurement_columns(cur: sqlite3.Cursor, table: str) -> None:
+    """Drop columns of the removed on-chain measurement model once.
+
+    Old databases still carry those columns. Writes no longer name them, so a
+    NOT NULL column without a default would reject every insert; dropping them
+    keeps the schema honest. SQLite refuses to drop an indexed or missing
+    column, and a sibling process may win the race.
+    """
+    cur.execute(f"PRAGMA table_info({table});")
+    columns = [str(row[1]) for row in cur.fetchall()]
+    for column in columns:
+        if "gas" not in column.lower():
+            continue
+        try:
+            cur.execute(f"ALTER TABLE {table} DROP COLUMN {column};")
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if "no such column" not in message and "duplicate column" not in message:
+                raise
+
+
 class StoreMixin:
     """Schema creation and row inserts for the engine's SQLite database."""
 
@@ -87,7 +108,6 @@ class StoreMixin:
                 realized_pnl REAL NOT NULL,
                 total_pnl REAL NOT NULL,
                 total_rewards REAL NOT NULL,
-                total_gas_fees REAL NOT NULL,
                 fees_paid REAL NOT NULL DEFAULT 0,
                 total_merges INTEGER NOT NULL,
                 total_splits INTEGER NOT NULL,
@@ -97,8 +117,9 @@ class StoreMixin:
 
         # Older databases predate the fee column: ``realized_pnl`` now carries
         # fees net, so the snapshots must also expose what was actually paid
-        # (taker fees + merge gas) instead of reporting zero.
+        # instead of reporting zero.
         _ensure_fees_paid_column(cur)
+        _drop_legacy_measurement_columns(cur, "portfolio_snapshots")
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS positions (
@@ -198,7 +219,6 @@ class StoreMixin:
                 condition_id TEXT NOT NULL,
                 complete_sets REAL NOT NULL,
                 usdc_gross REAL NOT NULL,
-                gas_fee REAL NOT NULL,
                 net_cash REAL NOT NULL,
                 realized_gain REAL NOT NULL,
                 cash_after REAL NOT NULL
@@ -285,13 +305,15 @@ class StoreMixin:
                 pathway TEXT NOT NULL,
                 crossed_cents REAL,
                 taker_fee_usd REAL,
-                gas_usd REAL,
                 reward_score_lost REAL,
                 inventory_before REAL,
                 inventory_after REAL,
                 note TEXT
             );
         """)
+
+        _drop_legacy_measurement_columns(cur, "ctf_merges")
+        _drop_legacy_measurement_columns(cur, "rebalances")
 
         cur.execute(
             """
@@ -425,7 +447,6 @@ class StoreMixin:
         ts: float | None = None,
         crossed_cents: float = 0.0,
         taker_fee_usd: float = 0.0,
-        gas_usd: float = 0.0,
         reward_score_lost: float = 0.0,
         inventory_before: float | None = None,
         inventory_after: float | None = None,
@@ -437,9 +458,9 @@ class StoreMixin:
         cur.execute(
             """
             INSERT INTO rebalances (
-                ts, condition_id, pathway, crossed_cents, taker_fee_usd, gas_usd,
+                ts, condition_id, pathway, crossed_cents, taker_fee_usd,
                 reward_score_lost, inventory_before, inventory_after, note
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 float(ts if ts is not None else time.time()),
@@ -447,7 +468,6 @@ class StoreMixin:
                 str(pathway),
                 float(crossed_cents),
                 float(taker_fee_usd),
-                float(gas_usd),
                 float(reward_score_lost),
                 None if inventory_before is None else float(inventory_before),
                 None if inventory_after is None else float(inventory_after),

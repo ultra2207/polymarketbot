@@ -304,11 +304,9 @@ class OpportunityScanner:
             daily_reward_payout=yield_metrics["daily_reward_payout"],
             expected_spread_capture=yield_metrics["expected_spread_capture"],
             expected_adverse_selection=yield_metrics["expected_adverse_selection"],
-            expected_gas_fees=yield_metrics["expected_gas_fees"],
             net_expected_yield=yield_metrics["net_expected_yield"],
             net_yield_per_dollar=yield_metrics["net_yield_per_dollar"],
             passed_payout_floor=yield_metrics["passed_payout_floor"],
-            gas_measured=yield_metrics["gas_measured"],
             allocated_capital_usd=float(allocated_capital_usd),
             quote_horizon_s=float(quote_horizon_s),
             tick_size=float(tick_size),
@@ -382,12 +380,11 @@ class OpportunityScanner:
                 regime=regime,
             )
             # Only consider active pools with a positive daily rate and a
-            # measurable net yield: a market whose gas could not be priced has
-            # no rank, and ranking it last would still let a switch adopt it.
-            if opp is not None and opp.rate_per_day > 0.0 and opp.gas_measured:
+            # measured net yield.
+            if opp is not None and opp.rate_per_day > 0.0:
                 scored.append(opp)
             else:
-                refusals["unmeasured: pool rate or gas unmeasured"] += 1
+                refusals["unmeasured: pool rate or net yield"] += 1
 
         refusal_summary = (
             "; ".join(f"{count}x {reason}" for reason, count in refusals.most_common())

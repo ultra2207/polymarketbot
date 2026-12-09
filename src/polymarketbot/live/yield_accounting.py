@@ -249,10 +249,10 @@ class YieldMixin:
                 has_matched_complete_sets=(pos.complete_sets > 0),
                 transit_latency_seconds=float(flight_s),
             )
-        except Exception as exc:  # noqa: BLE001 - unmeasured fee/gas is a refusal
+        except Exception as exc:  # noqa: BLE001 - an unmeasured fee is a refusal
             # Fail closed, exactly as the no-book branch does: an unpriced merge
             # makes the switching friction unknown, so report an infinite cost
-            # instead of substituting a gas number.
+            # instead of substituting a number.
             logger.warning(
                 f"Switching cost unknown for {self.condition_id}: {exc}"
             )

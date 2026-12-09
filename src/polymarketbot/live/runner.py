@@ -5,7 +5,7 @@ market feed to ``RealMoneyTradingEngine`` and supervise the loop. It does not
 compound capital or derive APR from a single sample. An auto-selected rewards
 market is re-scanned on the market-lifecycle cadence and migrated only when the
 measured yield improvement clears ``rewards.switching``'s own switching cost
-(gas + merge gas + crossing friction); a pinned ``--condition-id`` never moves.
+(crossing friction); a pinned ``--condition-id`` never moves.
 
 Safety model:
 1. Real orders are placed only when ``--live`` is supplied. Without it the run
@@ -15,7 +15,7 @@ Safety model:
 3. After startup reconciliation and preflight, a live run aborts with exit
    code 1 when preflight is not ready. The runner never downgrades to dry-run.
 4. The CLOB collateral balance is the wallet. ``--budget-pct``/``--max-budget``
-   only produce a sizing cap, never cash. On-chain USDC/POL reads are gas
+   only produce a sizing cap, never cash. On-chain USDC/POL reads are
    diagnostics only.
 5. Token ids are never fabricated. A market that cannot be resolved aborts.
 6. Quoting halts when the feed goes stale or the market stops accepting orders;

@@ -256,7 +256,6 @@ class Ledger:
         condition_id: str,
         token_id: str,
         pair_shares: float,
-        gas: float = 0.0,
         tag: str = "ctf_merge",
     ) -> float:
         """Merge complete sets: each pair burns one share of each leg and pays $1.
@@ -292,9 +291,9 @@ class Ledger:
             if cost is None or removed is None:
                 return 0.0
             cost += removed
-            proceeds = pair_shares * 1.0 - float(gas)
+            proceeds = pair_shares * 1.0
             book.cash += proceeds
-            self._row(strategy, "merge", condition_id, token_id, pair_shares, 1.0, gas,
+            self._row(strategy, "merge", condition_id, token_id, pair_shares, 1.0, 0.0,
                       proceeds, tag)
             return proceeds - cost
 
@@ -305,16 +304,15 @@ class Ledger:
         condition_id: str,
         token_id: str,
         shares: float,
-        gas: float = 0.0,
     ) -> float:
         with self._lock:
             book = self._books[strategy]
             cost = self._remove_shares(book, token_id, shares)
             if cost is None:
                 return 0.0
-            proceeds = shares * 1.0 - float(gas)
+            proceeds = shares * 1.0
             book.cash += proceeds
-            self._row(strategy, "redeem", condition_id, token_id, shares, 1.0, gas,
+            self._row(strategy, "redeem", condition_id, token_id, shares, 1.0, 0.0,
                       proceeds, "redeem")
             return proceeds - cost
 

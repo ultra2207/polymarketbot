@@ -107,13 +107,9 @@ def test_deposit_wallet_merge_uses_relayer_and_zero_gas():
         chain_client=object(),
     )
     assert ctf.uses_relayer
-    assert ctf.estimate_merge_cost_usd() == 0.0
-
     result = ctf.merge_positions(CONDITION, 10.0)
     assert result.success
     assert result.complete_sets_merged == 10.0
-    assert result.gas_fee_usd == 0.0
-    assert result.gas_units_used == 0
     assert result.tx_hash == "0x" + "ab" * 32
     # The relayer call is the CTF adapter with pUSD, not the legacy CTF contract.
     assert ctf.collateral_address.lower() == "0xc011a7e12a19f7b1f670d46f03b03f3342e82dfb"

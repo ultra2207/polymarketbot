@@ -16,7 +16,6 @@ from polymarketbot.strategy.onchain.pending import (
     SUCCESS as SETTLEMENT_SUCCESS,
 )
 
-from . import gas as _gas
 from .results import SettlementOutcome
 from .rlp import _hex_to_int
 
@@ -84,44 +83,18 @@ class CtfReceiptMixin:
         except Exception as exc:  # noqa: BLE001 - accounting must not depend on the log
             logger.error(f"Could not resolve settlement row {tx_hash} as {status}: {exc}")
 
-    def _finalize_settlement(
-        self,
-        tx_hash: str,
-        receipt: dict,
-        pol_usd_price: float | None,
-        max_fee_wei: int,
-    ) -> SettlementOutcome:
+    def _finalize_settlement(self, tx_hash: str, receipt: dict) -> SettlementOutcome:
         """Turn a mined receipt into a terminal outcome and resolve the row."""
         status = receipt.get("status")
-        gas_used = _hex_to_int(receipt.get("gasUsed"))
-        effective_price = _hex_to_int(receipt.get("effectiveGasPrice")) or max_fee_wei
-        pol_price = (
-            float(pol_usd_price)
-            if pol_usd_price is not None
-            else _gas.get_dynamic_pol_usd_price()
-        )
-        # Gas is spent whether the call succeeded or reverted; report the receipt's
-        # actual cost either way so accounting never invents a number. Without a
-        # measured POL/USD the dollar figure is unknown: report None, not zero and
-        # not a price we made up.
-        if pol_price is None:
-            logger.error(
-                "receipt read but POL/USD is unmeasured; gas_fee_usd left unknown"
-            )
-            gas_fee_usd: float | None = None
-        else:
-            gas_fee_usd = round(gas_used * effective_price / 1e18 * float(pol_price), 6)
-
         if status is None:
             self._resolve_settlement(tx_hash, SETTLEMENT_FAILED, receipt)
             return SettlementOutcome(
-                "failed", tx_hash, gas_fee_usd, gas_used, "receipt has no status field"
+                "failed", tx_hash, error="receipt has no status field"
             )
         if _hex_to_int(status) != 1:
             self._resolve_settlement(tx_hash, SETTLEMENT_REVERTED, receipt)
             return SettlementOutcome(
-                "failed", tx_hash, gas_fee_usd, gas_used, f"transaction reverted (status={status})"
+                "failed", tx_hash, error=f"transaction reverted (status={status})"
             )
         self._resolve_settlement(tx_hash, SETTLEMENT_SUCCESS, receipt)
-        return SettlementOutcome("success", tx_hash, gas_fee_usd, gas_used, None)
-
+        return SettlementOutcome("success", tx_hash, None)

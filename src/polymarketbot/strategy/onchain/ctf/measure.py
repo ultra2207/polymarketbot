@@ -14,7 +14,7 @@ logger = get_logger("ctf_client")
 # Polygon PoS block-header tape (one row per head). Consecutive block-number
 # deltas are the measured inter-block time; an absent tape yields ``None`` so
 # callers queue the on-chain action and report the gap instead of assuming 0 s.
-DEFAULT_POLYGON_GAS_TAPE = Path(__file__).resolve().parents[5] / "data" / "tape" / "polygon_gas"
+DEFAULT_POLYGON_BLOCK_TAPE = Path(__file__).resolve().parents[5] / "data" / "tape" / "polygon_gas"
 _BLOCK_INTERVAL_CACHE: dict[str, tuple[float, float | None]] = {}
 
 
@@ -24,9 +24,9 @@ def _measure_block_interval_from_rpc(sample_blocks: int = 6) -> float | None:
 
     from polymarketbot.net import configure_http_pool
 
-    from .gas import _rpc_urls
+    from polymarketbot.strategy.onchain.core import rpc_urls
 
-    urls = _rpc_urls(None)
+    urls = tuple(rpc_urls())
     session = configure_http_pool(requests.Session(), pool_size=16)
     try:
         for url in urls:
@@ -99,7 +99,7 @@ def load_measured_block_interval_s(
     headers directly over Polygon JSON-RPC. Returns ``None`` when neither
     measurement resolves; callers must not substitute a default.
     """
-    key = str(tape_dir or DEFAULT_POLYGON_GAS_TAPE)
+    key = str(tape_dir or DEFAULT_POLYGON_BLOCK_TAPE)
     now = time.time()
     cached = _BLOCK_INTERVAL_CACHE.get(key)
     if cached is not None and now - cached[0] < refresh_s:

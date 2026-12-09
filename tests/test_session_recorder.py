@@ -205,8 +205,6 @@ def test_chain_snapshot_and_receipt_and_latency(tmp_path) -> None:
 
     tx = _rows(root / "chain_tx")[0]
     assert tx["status"] == 1
-    assert tx["gas_used"] == 21000
-    assert tx["effective_gas_price"] == 1_000_000_000
 
     scoring = _rows(root / "order_scoring")[0]
     assert scoring["order_id"] == "o-1" and scoring["scoring"] is True

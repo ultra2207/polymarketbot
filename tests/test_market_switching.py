@@ -67,7 +67,6 @@ def _engine(scanner: StubScanner) -> OpportunisticSwitchingEngine:
             # persisted CLOB round trip, and the caller's holding horizon.
             round_trip_latency_seconds=0.3,
             amortization_horizon_hours=HOLDING_HORIZON_HOURS,
-            merge_gas_usd=0.0,
             crossing_spread_friction_pct=0.0025,
         ),
         bankroll_usd=1000.0,
@@ -177,7 +176,6 @@ def test_payback_horizon_rejects_a_switch_that_only_breaks_even() -> None:
         scanner=scanner,
         config=SwitchingConfig(
             round_trip_latency_seconds=0.3,
-            merge_gas_usd=0.0,
             crossing_spread_friction_pct=0.0025,
         ),
         bankroll_usd=1000.0,

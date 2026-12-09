@@ -11,7 +11,6 @@ import pytest
 
 from polymarketbot.strategy.reward.queue import (
     CapitalMigrationEngine,
-    CTFGasProfile,
     LiquidationRoute,
     QueuePriorityValuationModel,
     solve_inventory_liquidation_friction,

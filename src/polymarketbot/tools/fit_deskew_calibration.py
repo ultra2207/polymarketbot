@@ -55,17 +55,15 @@ Fitted fields
   the fit expresses the threshold as a share of it.
 * ``q_hard_absorption_quotes`` - ``q_hard`` in units of the measured quote
   size (median print size); ``q_hard_floor_quotes`` - ``q_hard / q_soft``.
-* ``reserve_usable_fraction`` - ``1 - gas_per_merge / (q_hard * mid)``, the
-  share of the crossing cost the measured gas does not consume.
+* ``reserve_usable_fraction`` - the share of the cash reserve available to
+  cross a complete set (1.0: merging costs nothing).
 * ``holding_*`` - from the measured round-trip holding time: the median in
   units of mean inter-print time (turnover cycles), the 10th/90th percentiles
   as the min/max clamp, and the 90th percentile of holding / remaining life as
   the expiry fraction.
-* ``merge_*`` - the batch below which one merge's gas exceeds the measured
-  crossing saving is ``gas / (spread/2)``; the fitted batch is that break-even
-  raised to the measured median fill and the venue minimum order size.
-  ``merge_gas_fraction`` is gas per share at the fitted batch as a fraction of
-  the spread, ``merge_quote_multiples`` the batch in quote-size units.
+* ``merge_*`` - the merge batch is the measured quote size raised to the
+  venue minimum order size; ``merge_quote_multiples`` is the batch in
+  quote-size units. Merging costs nothing beyond the collateral it unlocks.
 * ``ofi_toxicity_threshold`` / ``drift_toxicity_cents`` - the ``1 - alpha``
   quantile of the Cont-Kukanov-Stoikov rolling 10-event OFI and of the Stoikov
   micro-price drift, measured on the reconstructed L1 sizes. If
@@ -735,44 +733,6 @@ def solve_gamma(
     return friction / (q_hard_shares * sigma_sq)
 
 
-def solve_merge_batch(
-    *, gas_cost_usd: float, half_spread: float, quote_size: float
-) -> float:
-    """Smallest batch whose per-share gas does not exceed the crossing saving.
-
-    ``gas / batch <= spread/2`` is the break-even; the fitted batch is that
-    break-even raised to the measured quote size and the venue minimum order.
-    """
-    if gas_cost_usd <= 0.0 or half_spread <= 0.0:
-        raise ValueError("merge batch needs a positive measured gas cost and spread")
-    return max(gas_cost_usd / half_spread, quote_size, VENUE_MIN_ORDER_SHARES)
-
-
-def _merge_gas_cost() -> tuple[float, dict[str, Any]]:
-    """Measured one-merge dollar cost from the on-chain gas and POL prices."""
-    from polymarketbot.strategy.onchain.ctf.gas import estimate_merge_cost_usd
-
-    gas_path = Path("data/derived/onchain_gas.json")
-    pol_path = Path("data/derived/onchain_pol.json")
-    try:
-        gwei = float(json.loads(gas_path.read_text(encoding="utf-8"))["gwei"])
-    except (OSError, ValueError, KeyError, TypeError):
-        gwei = None
-    try:
-        pol_usd = float(json.loads(pol_path.read_text(encoding="utf-8"))["usd"])
-    except (OSError, ValueError, KeyError, TypeError):
-        pol_usd = None
-    cost = estimate_merge_cost_usd(gas_price_gwei=gwei, pol_usd_price=pol_usd)
-    if cost is None:
-        raise SystemExit("merge gas is unmeasured; refusing to price the merge batch")
-    return float(cost), {
-        "gas_file": str(gas_path),
-        "pol_file": str(pol_path),
-        "gwei": gwei,
-        "pol_usd": pol_usd,
-    }
-
-
 def _validate(payload: dict[str, Any]) -> None:
     """Reject a fit whose own definition is not satisfied by its sample."""
     for name in (
@@ -786,7 +746,6 @@ def _validate(payload: dict[str, Any]) -> None:
         "holding_expiry_fraction",
         "holding_min_seconds",
         "holding_max_seconds",
-        "merge_gas_fraction",
         "merge_quote_multiples",
         "merge_bankroll_fraction",
         "merge_min_shares",
@@ -971,7 +930,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit("measured print rate is zero; holding time is not measurable")
 
     capture = float(thresholds["capture_per_share"])
-    gas_cost_usd, gas_meta = _merge_gas_cost()
     half_spread = capture
     friction = half_spread
     q_soft = float(thresholds["q_soft_shares"])
@@ -983,10 +941,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     bankroll_ref = float(sum(2.0 * mid * quote_size for mid in mid_medians.values()))
     bankroll_ref = max(bankroll_ref, quote_size * max(len(mid_medians), 1))
 
-    break_even_batch = gas_cost_usd / max(half_spread, 1e-9)
-    merge_batch = solve_merge_batch(
-        gas_cost_usd=gas_cost_usd, half_spread=half_spread, quote_size=quote_size
-    )
+    # Complete-set merges cost nothing, so the batch is the quote itself.
+    merge_batch = max(quote_size, VENUE_MIN_ORDER_SHARES)
 
     expiry_ratios = _expiry_ratios(round_trips, condition_of, end_epochs)
     expiry = (
@@ -1054,8 +1010,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "holding_min_seconds": "10th percentile of matched round-trip holding",
             "holding_max_seconds": "90th percentile of matched round-trip holding",
             "holding_expiry_fraction": "90th percentile of round-trip holding / remaining life at entry",
-            "merge_min_shares": "max(gas/(spread/2), measured median fill size, venue minimum order size)",
-            "merge_gas_fraction": "one merge's gas per share at the fitted batch, in units of the spread",
+            "merge_min_shares": "measured quote size raised to the venue minimum order size",
             "merge_quote_multiples": "fitted merge batch / measured quote size",
             "merge_bankroll_fraction": "fitted merge batch notional / measured universe capital",
             "ofi_toxicity_threshold": "1-alpha quantile of |rolling 10-event CKS OFI| on traded markets",
@@ -1070,15 +1025,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             "q_hard_risk_fraction": "q_hard notional / measured universe capital",
             "q_hard_absorption_quotes": "q_hard / measured quote size",
             "q_hard_floor_quotes": "q_hard / q_soft",
-            "reserve_usable_fraction": "1 - gas per merge / (q_hard * mid)",
+            "reserve_usable_fraction": "share of the cash reserve available to cross (1.0)",
             "holding_turnover_cycles": "measured round-trip holding and print rate",
             "holding_expiry_fraction": "measured round-trip holding and remaining life",
             "holding_min_seconds": "measured round-trip holding P10",
             "holding_max_seconds": "measured round-trip holding P90",
-            "merge_gas_fraction": "measured gas / (fitted batch * measured spread)",
             "merge_quote_multiples": "fitted batch / measured quote size",
             "merge_bankroll_fraction": "batch notional / measured universe capital",
-            "merge_min_shares": "measured gas/spread break-even raised to the measured fill and venue minimum",
+            "merge_min_shares": "measured quote size raised to the venue minimum",
             "ofi_toxicity_threshold": "measured event tail" if not risk_reused else "reused from risk_calibration.json",
             "drift_toxicity_cents": "measured event tail" if not risk_reused else "reused from risk_calibration.json",
         },
@@ -1090,10 +1044,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "capture_per_share": round(capture, 6),
             "holding_horizon_seconds": round(horizon_ns / 1e9, 3),
             "trades_per_min": round(trades_per_min, 6),
-            "gas_cost_usd_per_merge": round(gas_cost_usd, 8),
-            "gas_source": gas_meta,
             "bankroll_reference_usd": round(bankroll_ref, 2),
-            "merge_break_even_batch_shares": round(break_even_batch, 4),
             "inventory_buckets": thresholds["buckets"],
             "skew_grid": skew.get("per_level"),
             "toxicity": toxicity,
@@ -1109,23 +1060,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         "q_hard_risk_fraction": float(min(1.0, max(1e-9, q_hard * p_ref / bankroll_ref))),
         "q_hard_absorption_quotes": float(max(1e-9, q_hard / quote_size)),
         "q_hard_floor_quotes": float(max(1e-9, q_hard / max(q_soft, 1e-9))),
-        "reserve_usable_fraction": float(
-            min(1.0, max(1e-9, 1.0 - gas_cost_usd / max(q_hard * p_ref, 1e-9)))
-        ),
+        "reserve_usable_fraction": 1.0,
         "holding_turnover_cycles": float(
             max(1e-9, horizon_ns / 1e9 / (60.0 / max(trades_per_min, 1e-9)))
         ),
         "holding_expiry_fraction": float(expiry),
         "holding_min_seconds": float(max(0.1, np.quantile(holdings, 0.10) / 1e9)),
         "holding_max_seconds": float(max(1.0, np.quantile(holdings, 0.90) / 1e9)),
-        "merge_gas_fraction": float(
-            max(1e-9, gas_cost_usd / max(merge_batch * half_spread * 2.0, 1e-9))
-        ),
         "merge_quote_multiples": float(max(1e-9, merge_batch / quote_size)),
         "merge_bankroll_fraction": float(min(1.0, max(1e-9, merge_batch * p_ref / bankroll_ref))),
-        "merge_min_shares": float(
-            max(break_even_batch, quote_size, VENUE_MIN_ORDER_SHARES)
-        ),
+        "merge_min_shares": float(max(quote_size, VENUE_MIN_ORDER_SHARES)),
         "ofi_toxicity_threshold": float(toxicity["ofi_toxicity_threshold"]),
         "drift_toxicity_cents": float(toxicity["drift_toxicity_cents"]),
         # Raw sufficient statistics for every quantile / argmax above.  The
@@ -1148,10 +1092,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "skew": {
                 "placements": int(skew["placements"]),
                 "grid": skew["grid_totals"],
-            },
-            "merge_gas": {
-                "gas_usd": float(gas_cost_usd),
-                "denominator": float(merge_batch * half_spread * 2.0),
             },
             "holding_quantiles": [0.10, 0.90],
             "expiry_quantile": 0.90,

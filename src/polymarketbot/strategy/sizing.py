@@ -3,7 +3,7 @@
 1. Dynamic Quote Sizing:
    - Derives safe maker quote size directly from initial cash bankroll.
    - Preserves a liquid reserve buffer for synthetic de-skew crossing and CTF
-     gas fees (the measured endogenous reserve).
+     the measured endogenous reserve).
    - Respects Polymarket rewards minimum size threshold (min_size) so quotes
      qualify for reward pools.
 2. Optimal Spread, in whole ticks:
@@ -704,7 +704,6 @@ def _walk_opp_hedge_cost(
     quote_px: float,
     qty: float,
     taker_fee_rate: float = 0.0,
-    gas_merge_usd: float = 0.0,
 ) -> float:
     """Cost per share to buy opposite-leg asks and merge complete $1.00 sets."""
     rem = float(qty)
@@ -718,7 +717,7 @@ def _walk_opp_hedge_cost(
             break
     if rem > 1e-9:
         cost += rem * max(0.0, quote_px)
-    return (cost + max(0.0, float(gas_merge_usd))) / max(float(qty), 1e-9)
+    return cost / max(float(qty), 1e-9)
 
 
 def summarize_live_trades(
@@ -829,7 +828,6 @@ def live_microstructure_summary(
     competing_score: float,
     maker_fee_usd_per_share: float = 0.0,
     taker_fee_rate: float = 0.0,
-    gas_merge_usd: float = 0.0,
     range_1h_cents: float | None = None,
     range_24h_cents: float | None = None,
     sponsored_share: float = 0.0,
@@ -934,11 +932,11 @@ def live_microstructure_summary(
 
         exit_y = min(
             _walk_bid_exit_cost(yes_bids, qy, qty, taker_fee_rate),
-            _walk_opp_hedge_cost(no_asks, qy, qty, taker_fee_rate, gas_merge_usd),
+            _walk_opp_hedge_cost(no_asks, qy, qty, taker_fee_rate),
         )
         exit_n = min(
             _walk_bid_exit_cost(no_bids, qn, qty, taker_fee_rate),
-            _walk_opp_hedge_cost(yes_asks, qn, qty, taker_fee_rate, gas_merge_usd),
+            _walk_opp_hedge_cost(yes_asks, qn, qty, taker_fee_rate),
         )
         # Expected adverse selection per fill scales with VPIN flow toxicity
         # (balanced two-way noise -> 0.5x step; 100% one-sided sweep -> 1.0x step)

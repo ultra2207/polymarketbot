@@ -464,7 +464,6 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         rewards_max_spread_cents: float | None = None,
         rewards_min_size: float | None = None,
         auto_merge_threshold: float | None = None,
-        gas_fee_merge: float | None = None,
         institutional_mode: bool = True,
         gamma: float | None = None,
         competing_score_override: float | None = None,
@@ -536,7 +535,6 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         self.cooldown_duration_seconds = (
             float(cooldown_duration_seconds) if cooldown_duration_seconds is not None else None
         )
-
 
         if auto_merge_threshold is not None:
             self.auto_merge_threshold = float(auto_merge_threshold)
@@ -732,7 +730,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
 
         Every argument is a measurement: the calibration artifact, the live
         two-sided YES book (mid and spread), this market's fee curve at that
-        mid, the on-chain merge gas, the published reward minimum size, the
+        mid, the published reward minimum size, the
         remaining life from the market payload, and the tape print rate from
         the same :mod:`polymarketbot.strategy.reward.regime` measurement the
         sizing supervisor consumes. Any missing input returns ``None`` so
@@ -813,7 +811,6 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             mid_price=mid,
             time_to_resolution_days=days,
             spread_cents=spread_cents,
-            gas_cost_usd=float(self.gas_fee_merge),
             trades_per_min=trades_per_min,
             rewards_min_size=float(self.rewards_min_size),
             time_to_expiry_seconds=days * 86_400.0,

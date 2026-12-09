@@ -643,7 +643,6 @@ def _full_telemetry() -> dict:
         "trading_bankroll": 100.0,
         "pol_balance": 0.5,
         "fees_paid": 0.01,
-        "total_gas_fees": 0.02,
         "shares_yes": 1.0,
         "shares_no": 0.5,
         "complete_sets": 0.0,

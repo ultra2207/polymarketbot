@@ -13,7 +13,6 @@ from polymarketbot.risk.fast_signer import private_key_to_address
 from polymarketbot.strategy.onchain.core import ChainClient
 from polymarketbot.strategy.onchain.pending import PendingSettlementStore
 from polymarketbot.strategy.relayer import RelayerClient
-from polymarketbot.strategy.reward.queue import CTFGasProfile, PolygonPoSEnvironment
 
 from .balances import CtfBalanceMixin
 from .calldata import CtfCalldataMixin
@@ -25,7 +24,6 @@ from .constants import (
     RECEIPT_REBROADCAST_WAIT_S,
     RECEIPT_TIMEOUT_S,
 )
-from .fees import CtfFeeMixin
 from .merge import CtfMergeMixin
 from .receipts import CtfReceiptMixin
 from .redeem import CtfRedeemMixin
@@ -37,7 +35,6 @@ logger = get_logger("ctf_client")
 
 class PolygonCtfClient(
     CtfCalldataMixin,
-    CtfFeeMixin,
     CtfBalanceMixin,
     CtfReceiptMixin,
     CtfSubmissionMixin,
@@ -142,12 +139,6 @@ class PolygonCtfClient(
                     "POLYMARKET_RELAYER_API_KEY and POLYMARKET_RELAYER_API_KEY_ADDRESS; "
                     "merge/redeem will be refused."
                 )
-
-        self.gas_profile = CTFGasProfile()
-        # No fee-market environment is built here: it would carry invented
-        # defaults. Resolve one from measurement at the point of use with
-        # ``PolygonPoSEnvironment.measured(...)``.
-        self.pos_env: PolygonPoSEnvironment | None = None
 
         # Every live settlement is written here before it is broadcast. The
         # engine replaces this with a store bound to the engine database so the

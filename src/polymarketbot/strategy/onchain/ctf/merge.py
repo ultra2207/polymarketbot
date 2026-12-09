@@ -20,14 +20,12 @@ class CtfMergeMixin:
         condition_id: str,
         amount_shares: float,
         index_sets: list[int] | None = None,
-        pol_usd_price: float | None = None,
         token_ids: tuple[str, ...] | None = None,
     ) -> MergeExecutionResult:
         """Execute or simulate on-chain CTF complete-set merge.
 
         Converts complete sets (YES + NO) into USDC cash collateral. Live
-        success is only reported once the transaction receipt has status 1;
-        the returned gas cost is the receipt's, not an estimate.
+        success is only reported once the transaction receipt has status 1.
         """
         if amount_shares <= 0.0:
             return MergeExecutionResult(
@@ -36,8 +34,6 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=0.0,
                 usdc_unlocked=0.0,
-                gas_fee_usd=0.0,
-                gas_units_used=0,
                 error="Zero amount shares to merge",
             )
 
@@ -56,8 +52,6 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=0.0,
                 usdc_unlocked=0.0,
-                gas_fee_usd=0.0,
-                gas_units_used=0,
                 error=f"invalid merge calldata: {exc}",
                 is_dry_run=bool(self.dry_run),
             )
@@ -71,19 +65,15 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=0.0,
                 usdc_unlocked=0.0,
-                gas_fee_usd=0.0,
-                gas_units_used=0,
                 error=live_key_error,
                 is_dry_run=False,
             )
 
         if self.dry_run:
-            gas_fee_usd, gas_price_gwei, gas_units = self.estimate_gas_fee(pol_usd_price=pol_usd_price)
             mock_hash = f"0xmock_tx_{uuid.uuid4().hex}"
             logger.info(
                 f"[DRY-RUN CTF] Simulated mergePositions({amount_shares:.2f} sets) on condition {condition_id[:14]}... | "
-                f"Unlocked: ${amount_shares:.2f} USDC | Est Gas: ${gas_fee_usd:.4f} ({gas_units} units @ {gas_price_gwei} Gwei) | "
-                f"TxHash: {mock_hash[:16]}..."
+                f"Unlocked: ${amount_shares:.2f} USDC | TxHash: {mock_hash[:16]}..."
             )
             return MergeExecutionResult(
                 success=True,
@@ -91,8 +81,6 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=amount_shares,
                 usdc_unlocked=amount_shares,
-                gas_fee_usd=gas_fee_usd,
-                gas_units_used=gas_units,
                 is_dry_run=True,
                 status="dry_run",
             )
@@ -106,8 +94,6 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=0.0,
                 usdc_unlocked=0.0,
-                gas_fee_usd=0.0,
-                gas_units_used=0,
                 error=refusal,
                 is_dry_run=False,
             )
@@ -131,8 +117,6 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=0.0,
                 usdc_unlocked=0.0,
-                gas_fee_usd=0.0,
-                gas_units_used=0,
                 error=balance_error,
                 is_dry_run=False,
             )
@@ -145,7 +129,6 @@ class CtfMergeMixin:
             condition_id=condition_id,
             kind="merge",
             amount=amount_shares,
-            pol_usd_price=pol_usd_price,
         )
         if outcome.status == "pending":
             logger.warning(
@@ -157,8 +140,6 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=0.0,
                 usdc_unlocked=0.0,
-                gas_fee_usd=outcome.gas_fee_usd,
-                gas_units_used=outcome.gas_units_used,
                 error=outcome.error or "CTF mergePositions is pending confirmation",
                 is_dry_run=False,
                 status="pending",
@@ -170,8 +151,6 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=0.0,
                 usdc_unlocked=0.0,
-                gas_fee_usd=outcome.gas_fee_usd,
-                gas_units_used=outcome.gas_units_used,
                 error=outcome.error or "CTF mergePositions failed",
                 is_dry_run=False,
                 status="failed",
@@ -179,7 +158,7 @@ class CtfMergeMixin:
 
         logger.info(
             f"CTF mergePositions confirmed: {amount_shares:.2f} sets, "
-            f"tx={outcome.tx_hash}, gas={outcome.gas_units_used} units (${outcome.gas_fee_usd:.4f})"
+            f"tx={outcome.tx_hash}"
         )
         return MergeExecutionResult(
             success=True,
@@ -187,8 +166,6 @@ class CtfMergeMixin:
             condition_id=condition_id,
             complete_sets_merged=amount_shares,
             usdc_unlocked=amount_shares,
-            gas_fee_usd=outcome.gas_fee_usd,
-            gas_units_used=outcome.gas_units_used,
             is_dry_run=False,
             status="success",
         )
@@ -217,8 +194,6 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=0.0,
                 usdc_unlocked=0.0,
-                gas_fee_usd=0.0,
-                gas_units_used=0,
                 error=f"relayer submit failed: {exc}",
                 is_dry_run=False,
                 status="failed",
@@ -247,8 +222,6 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=0.0,
                 usdc_unlocked=0.0,
-                gas_fee_usd=0.0,
-                gas_units_used=0,
                 error=f"relayer transaction could not be persisted: {exc}",
                 is_dry_run=False,
                 status="failed",
@@ -274,8 +247,6 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=amount_shares,
                 usdc_unlocked=amount_shares,
-                gas_fee_usd=0.0,
-                gas_units_used=0,
                 is_dry_run=False,
                 status="success",
             )
@@ -304,8 +275,6 @@ class CtfMergeMixin:
             condition_id=condition_id,
             complete_sets_merged=0.0,
             usdc_unlocked=0.0,
-            gas_fee_usd=0.0,
-            gas_units_used=0,
             error=final.error or f"relayer state {final.state or 'unknown'}",
             is_dry_run=False,
             status="failed" if terminal else "pending",
@@ -318,7 +287,6 @@ class CtfMergeMixin:
         to_address: str,
         condition_id: str,
         amount_shares: float,
-        pol_usd_price: float | None = None,
         kind: str = "merge",
     ) -> MergeExecutionResult:
         """Broadcast a merge/convert call to a non-CTF target.
@@ -341,8 +309,6 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=0.0,
                 usdc_unlocked=0.0,
-                gas_fee_usd=0.0,
-                gas_units_used=0,
                 error=f"invalid settlement target: {to_address!r}",
                 status="failed",
             )
@@ -353,8 +319,6 @@ class CtfMergeMixin:
                 condition_id=condition_id,
                 complete_sets_merged=0.0,
                 usdc_unlocked=0.0,
-                gas_fee_usd=0.0,
-                gas_units_used=0,
                 is_dry_run=True,
                 error="non-CTF settlement has no dry-run simulation",
                 status="failed",
@@ -374,7 +338,6 @@ class CtfMergeMixin:
             condition_id=condition_id,
             kind=kind,
             amount=amount,
-            pol_usd_price=pol_usd_price,
         )
         success = outcome.status == "success"
         return MergeExecutionResult(
@@ -383,8 +346,6 @@ class CtfMergeMixin:
             condition_id=condition_id,
             complete_sets_merged=amount if success else 0.0,
             usdc_unlocked=amount if success else 0.0,
-            gas_fee_usd=outcome.gas_fee_usd,
-            gas_units_used=outcome.gas_units_used,
             is_dry_run=False,
             error=outcome.error,
             status=outcome.status,

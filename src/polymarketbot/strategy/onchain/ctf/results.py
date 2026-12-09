@@ -14,8 +14,6 @@ class MergeExecutionResult:
     condition_id: str
     complete_sets_merged: float
     usdc_unlocked: float
-    gas_fee_usd: float
-    gas_units_used: int
     is_dry_run: bool = False
     error: str | None = None
     # "success" | "pending" | "failed". `pending` is not a failure: the signed
@@ -32,8 +30,6 @@ class RedeemExecutionResult:
     tx_hash: str
     condition_id: str
     index_sets: list[int]
-    gas_fee_usd: float
-    gas_units_used: int
     is_dry_run: bool = False
     error: str | None = None
     status: str = "failed"
@@ -45,13 +41,8 @@ class SettlementOutcome:
 
     status: str
     tx_hash: str = ""
-    # None means the receipt was read but POL/USD was unmeasured: the gas
-    # cost is unknown, not zero.
-    gas_fee_usd: float | None = 0.0
-    gas_units_used: int = 0
     error: str | None = None
 
     @property
     def success(self) -> bool:
         return self.status == "success"
-

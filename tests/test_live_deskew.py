@@ -414,7 +414,6 @@ def _production_optimizer(**overrides) -> DynamicDeSkewOptimizer:
         "mid_price": 0.49,
         "time_to_resolution_days": 7.0,
         "spread_cents": 1.0,
-        "gas_cost_usd": 0.0016,
         "trades_per_min": 0.5,
         "rewards_min_size": 5.0,
     }

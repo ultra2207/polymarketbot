@@ -80,7 +80,7 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
     )
 
     # Ledger identity must hold for every snapshot: equity =
-    # capital + realized + unrealized. Fees and gas are already netted into
+    # capital + realized + unrealized. Fees are already netted into
     # ``realized_pnl`` by the fill and merge paths, so no separate fee term
     # belongs in the identity.
     identity = 0.0

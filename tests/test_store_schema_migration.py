@@ -19,7 +19,7 @@ CREATE TABLE portfolio_snapshots (
     realized_pnl REAL NOT NULL,
     total_pnl REAL NOT NULL,
     total_rewards REAL NOT NULL,
-    total_gas_fees REAL NOT NULL,
+    legacy_carry REAL NOT NULL,
     total_merges INTEGER NOT NULL,
     total_splits INTEGER NOT NULL,
     total_volume REAL NOT NULL

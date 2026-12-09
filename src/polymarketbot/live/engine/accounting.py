@@ -177,7 +177,7 @@ class AccountingMixin:
     def _ledger_cash(self) -> float:
         """Position-ledger cash: anchor + realized − inventory basis.
 
-        ``realized_pnl`` is already net of fees and gas, so this is what the
+        ``realized_pnl`` is already net of fees, so this is what the
         collateral balance must be if every fill was booked and no capital
         entered or left the account.
         """
@@ -259,7 +259,7 @@ class AccountingMixin:
 
         ``equity = capital_baseline + external_flows + realized + unrealized``.
 
-        ``realized_pnl`` is net of taker fees and merge gas (fees are costs of
+        ``realized_pnl`` is net of taker fees (fees are costs of
         the trades whose gains it already books), so equity − capital equals
         ``realized_pnl + unrealized_pnl`` exactly. Summing
         ``get_cash() + get_locked_cash()`` instead mixed the venue's

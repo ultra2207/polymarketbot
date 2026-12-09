@@ -8,7 +8,7 @@ Enforces:
    a cooldown derived from the same measurement.
 4. Unified microstructure gate: delegates each quote to ``UnifiedRiskEngine``
    (flow, L3 queue position, adverse-fill streak) when one is attached.
-5. Gas & Complete-Set Merge Manager (scaled to 25-50 shares, gas fee <= 5% of captured spread).
+5. Complete-Set Merge Manager (scaled to 25-50 shares).
 6. Emergency Unquote / Kill-Switch & Heartbeat Monitor.
 """
 
@@ -251,34 +251,24 @@ class PriceVolatilityMonitor:
             del self.cooldown_started[asset_id]
 
 
-class GasMergeManager:
-    """Manages gas spend and complete-set CTF merging calibrated for small capital ($300)."""
+class MergeManager:
+    """Complete-set CTF merging calibrated for small capital ($300)."""
 
     def __init__(self, config: RiskConfig) -> None:
         self.config = config
-        self.daily_gas_spent: float = 0.0
-        self.total_gas_spent: float = 0.0
         self.total_merges_count: int = 0
 
     def can_merge(
         self,
         shares: float,
         captured_spread_usd: float | None,
-        gas_fee_usd: float | None,
     ) -> tuple[bool, str]:
-        """Check whether complete-set merge meets small-capital thresholds and gas budget.
+        """Check whether a complete-set merge meets the small-capital thresholds.
 
-        Rules:
-        1. Must meet the configured merge threshold.
-        2. The measured merge gas cannot exceed ``max_gas_spread_pct`` of the
-           measured captured spread.
-        3. Cumulative daily gas spend cannot exceed the configured daily cap.
-
-        ``captured_spread_usd`` and ``gas_fee_usd`` are both measured at the
-        merge site and both are required. The old signature defaulted the
-        captured spread to ``shares x 1.0c`` and the gas to a $0.015 constant,
-        so a caller that measured neither still got a permitted merge priced on
-        two invented numbers.
+        ``captured_spread_usd`` is measured at the merge site and is required:
+        the old signature defaulted it to ``shares x 1.0c``, so a caller that
+        measured nothing still got a permitted merge priced on an invented
+        number.
         """
         if shares < self.config.min_merge_threshold_shares:
             return (
@@ -289,15 +279,12 @@ class GasMergeManager:
         if captured_spread_usd is None:
             return (
                 False,
-                (
-                    "Captured spread is unmeasured; refusing to price the merge "
-                    "gas hurdle against an assumed 1c per share"
-                ),
+                "Captured spread is unmeasured; refusing to gate the merge on an assumed 1c per share",
             )
         spread_usd = float(captured_spread_usd)
 
         if spread_usd <= 0.0:
-            return False, "Captured spread is non-positive; merge would incur pure gas drag"
+            return False, "Captured spread is non-positive; the merge would realise no value"
 
         if spread_usd < self.config.min_merge_notional_usd:
             return (
@@ -306,52 +293,15 @@ class GasMergeManager:
                 f"${self.config.min_merge_notional_usd:.2f}"),
             )
 
-        if gas_fee_usd is None:
-            return (
-                False,
-                (
-                    "Merge gas is unmeasured; refusing to gate the merge on an "
-                    "assumed $0.015 fee"
-                ),
-            )
-        gas_usd = float(gas_fee_usd)
+        return True, "Merge permitted under small capital thresholds"
 
-        gas_ratio = gas_usd / spread_usd
-        if gas_ratio > self.config.max_gas_spread_pct + 1e-6:
-            return (
-                False,
-                (f"Gas fee ${gas_usd:.4f} is {gas_ratio * 100.0:.1f}% of captured spread "
-                f"${spread_usd:.3f}, exceeding {self.config.max_gas_spread_pct * 100.0:.1f}% cap"),
-            )
-
-        if self.daily_gas_spent + gas_usd > self.config.daily_gas_cap_usd:
-            return (
-                False,
-                (f"Daily gas spend cap ${self.config.daily_gas_cap_usd:.2f} reached "
-                f"(${self.daily_gas_spent:.3f} spent)"),
-            )
-
-        return True, "Merge permitted under small capital gas budget"
-
-    def record_merge(self, shares: float, gas_fee_usd: float) -> None:
-        """Record merge execution and update gas counters from the measured fee.
-
-        ``gas_fee_usd`` is required: the ledger's daily gas spend is a real cost,
-        and the old $0.015 default booked a price nobody measured for every
-        merge that did not report one.
-        """
-        fee = float(gas_fee_usd)
-        self.daily_gas_spent += fee
-        self.total_gas_spent += fee
+    def record_merge(self, shares: float) -> None:
+        """Record one executed merge."""
         self.total_merges_count += 1
         logger.info(
-            f"[MERGE RECORDED] Merged {shares:.1f} complete sets | Gas: -${fee:.4f} | "
-            f"Daily Gas: ${self.daily_gas_spent:.4f} / ${self.config.daily_gas_cap_usd:.2f}"
+            f"[MERGE RECORDED] Merged {shares:.1f} complete sets | "
+            f"Total merges: {self.total_merges_count}"
         )
-
-    def reset_daily(self) -> None:
-        """Reset daily gas counter at day boundary."""
-        self.daily_gas_spent = 0.0
 
 
 class RiskManager:
@@ -377,7 +327,7 @@ class RiskManager:
 
         # Specialized sub-managers
         self.volatility_monitor = PriceVolatilityMonitor(self.config)
-        self.gas_merge_manager = GasMergeManager(self.config)
+        self.merge_manager = MergeManager(self.config)
 
         # The single microstructure authority, wired by the engine that owns it.
         # Standalone constructions (tests, tooling) leave it unset and the
@@ -796,7 +746,7 @@ class RiskManager:
         """Roll the daily accounting window at the first call after a UTC date change.
 
         Sets ``day_start_equity_usd`` to the latest marked equity, clears the
-        daily PnL/loss counters and the daily gas spend. Permanent breakers
+        daily PnL/loss counters. Permanent breakers
         (daily-loss halt, drawdown halt, kill switch) are NOT cleared here;
         an operator still has to call :meth:`resume`.
 
@@ -816,12 +766,10 @@ class RiskManager:
         st.daily_loss_usd = 0.0
         st.daily_realized_pnl = 0.0
         st.daily_unrealized_pnl = 0.0
-        st.daily_gas_spent_usd = 0.0
-        self.gas_merge_manager.reset_daily()
         self._day_key = day
         logger.info(
             f"[DAILY ROLLOVER] UTC day {day.isoformat()}: day_start_equity reset to "
-            f"${st.day_start_equity_usd:.2f}, daily PnL and gas counters cleared."
+            f"${st.day_start_equity_usd:.2f}, daily PnL counters cleared."
         )
         return True
 
@@ -922,19 +870,14 @@ class RiskManager:
         self,
         shares: float,
         captured_spread_usd: float | None,
-        gas_fee_usd: float | None,
     ) -> tuple[bool, str]:
-        """Delegate complete-set merge eligibility to GasMergeManager."""
-        return self.gas_merge_manager.can_merge(
-            shares, captured_spread_usd, gas_fee_usd
-        )
+        """Delegate complete-set merge eligibility to MergeManager."""
+        return self.merge_manager.can_merge(shares, captured_spread_usd)
 
-    def record_merge(self, shares: float, gas_fee_usd: float) -> None:
-        """Delegate merge execution to GasMergeManager and update portfolio state."""
-        self.gas_merge_manager.record_merge(shares, gas_fee_usd)
-        self.portfolio_state.daily_gas_spent_usd = self.gas_merge_manager.daily_gas_spent
-        self.portfolio_state.total_gas_spent_usd = self.gas_merge_manager.total_gas_spent
-        self.portfolio_state.total_merges_count = self.gas_merge_manager.total_merges_count
+    def record_merge(self, shares: float) -> None:
+        """Delegate merge execution to MergeManager and update portfolio state."""
+        self.merge_manager.record_merge(shares)
+        self.portfolio_state.total_merges_count = self.merge_manager.total_merges_count
 
     def evaluate_synthetic_hedge(
         self,
@@ -1012,6 +955,5 @@ class RiskManager:
             "price_jump_min_samples": self.config.price_jump_min_samples,
             "cooldown_duration_seconds": self.config.cooldown_duration_seconds,
             "min_merge_threshold_shares": self.config.min_merge_threshold_shares,
-            "max_gas_spread_pct": self.config.max_gas_spread_pct,
         }
         return summary

@@ -233,20 +233,9 @@ def test_reserve_ceiling_is_total_exposure_not_a_bankroll_fraction() -> None:
     reserve = calculate_endogenous_reserve(
         allocations=allocations,
         bankroll_usd=100_000.0,
-        base_gas_buffer_usd=0.0,
         jump_shock_factor=1.0,
     )
     assert reserve <= 150.0 + 1e-6
-    # The gas floor still holds when it is the larger term: the reserve never
-    # drops below the buffer that guarantees the merge calls can be paid for.
-    floor = calculate_endogenous_reserve(
-        allocations=[{"allocated_capital": 1.0, "mid_price": 0.5}],
-        bankroll_usd=100_000.0,
-        base_gas_buffer_usd=25.0,
-        jump_shock_factor=0.0,
-    )
-    assert floor >= 25.0
-    assert floor <= 150.0
     # And the cap scales with the exposure it is derived from.
     doubled = [
         {"allocated_capital": 200.0, "mid_price": 0.5} for _ in range(3)
@@ -254,7 +243,6 @@ def test_reserve_ceiling_is_total_exposure_not_a_bankroll_fraction() -> None:
     assert calculate_endogenous_reserve(
         allocations=doubled,
         bankroll_usd=100_000.0,
-        base_gas_buffer_usd=0.0,
         jump_shock_factor=1.0,
     ) > reserve
 
@@ -302,8 +290,6 @@ def test_expected_yield_uses_measured_distance_and_mid() -> None:
         max_spread_cents=3.0,
         min_size=20.0,
         competing_score=1000.0,
-        gas_fee_per_merge=0.01,
-        merge_threshold=30.0,
         **MEASURED_INPUTS,
     )
     unmeasured = calculate_expected_yield(**base)
@@ -326,8 +312,6 @@ def test_one_sided_quote_is_scored_at_a_third() -> None:
         max_spread_cents=3.0,
         min_size=20.0,
         competing_score=1000.0,
-        gas_fee_per_merge=0.01,
-        merge_threshold=30.0,
         spread_cents=1.0,
         mid_price=0.40,
         **MEASURED_INPUTS,
@@ -343,29 +327,6 @@ def test_one_sided_quote_is_scored_at_a_third() -> None:
     # Outside the [0.10, 0.90] band a one-sided quote is paid nothing at all.
     outside = calculate_expected_yield(**{**common, "mid_price": 0.95}, quote_sides=1)
     assert outside["maker_score"] == 0.0
-
-
-def test_unmeasured_gas_refuses_the_yield_estimate(monkeypatch) -> None:
-    """A rate-limited RPC must not price merges at a fabricated $0.015."""
-    import polymarketbot.strategy.onchain.ctf as ctf_mod
-    from polymarketbot.strategy.reward.scanner import calculate_expected_yield
-
-    def boom():
-        raise RuntimeError("eth_blockNumber rate limited")
-
-    monkeypatch.setattr(ctf_mod, "estimate_merge_cost_usd", boom)
-    metrics = calculate_expected_yield(
-        daily_rate=500.0,
-        max_spread_cents=3.0,
-        min_size=20.0,
-        spread_cents=1.0,
-        mid_price=0.40,
-        competing_score=1000.0,
-        **MEASURED_INPUTS,
-    )
-    assert metrics["gas_measured"] is False
-    assert metrics["net_expected_yield"] == float("-inf")
-    assert metrics["passed_payout_floor"] is False
 
 
 # ---------------------------------------------------------------------------

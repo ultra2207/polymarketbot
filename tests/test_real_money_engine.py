@@ -31,10 +31,6 @@ from polymarketbot.strategy.onchain.ctf import (
     MergeExecutionResult,
     PolygonCtfClient,
     RedeemExecutionResult,
-    calculate_optimal_merge_threshold,
-    estimate_merge_cost_usd,
-    get_dynamic_gas_price_gwei,
-    get_dynamic_pol_usd_price,
 )
 from polymarketbot.strategy.reward.deskew import (
     DeSkewCalibration,
@@ -93,7 +89,6 @@ _DESKEW_CALIBRATION = DeSkewCalibration(
     holding_expiry_fraction=0.15,
     holding_min_seconds=30.0,
     holding_max_seconds=900.0,
-    merge_gas_fraction=0.30,
     merge_quote_multiples=3.5,
     merge_bankroll_fraction=0.30,
     merge_min_shares=10.0,
@@ -113,7 +108,6 @@ def _deskew_optimizer(*, bankroll: float) -> DynamicDeSkewOptimizer:
         mid_price=0.50,
         time_to_resolution_days=7.0,
         spread_cents=2.0,
-        gas_cost_usd=0.000287,
         trades_per_min=0.5,
         rewards_min_size=20.0,
     )
@@ -338,8 +332,7 @@ def test_polygon_ctf_calldata_encoding():
 def test_polygon_ctf_dry_run_merge():
     """Verify safe dry-run execution of complete set merge."""
     ctf = PolygonCtfClient(dry_run=True)
-    with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0), \
-         patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092):
+    if True:
         res = ctf.merge_positions(
             condition_id="0x" + "ab" * 32,
             amount_shares=20.0,
@@ -350,278 +343,7 @@ def test_polygon_ctf_dry_run_merge():
         assert res.is_dry_run is True
         assert res.complete_sets_merged == 20.0
         assert res.usdc_unlocked == 20.0
-        assert res.gas_fee_usd > 0.0
         assert res.tx_hash.startswith("0xmock_tx_")
-
-
-def test_dynamic_gas_price_gwei_live_and_fallbacks(tmp_path, monkeypatch):
-    """Gas is measured, replayed with an age, or refused. There is no default."""
-    from polymarketbot.strategy.onchain.ctf import gas as _gas_mod
-
-    # Keep the recorded-measurement file out of the real derived directory.
-    state = tmp_path / "onchain_gas.json"
-    monkeypatch.setattr(_gas_mod, "GAS_STATE_PATH", state)
-
-    # 1. EIP-1559 base fee (30 Gwei = 0x6fc23ac00) + priority fee (10 Gwei = 0x2540be400)
-    mock_chain = MagicMock()
-    mock_chain._rpc.side_effect = lambda method, params: (
-        {"baseFeePerGas": "0x6fc23ac00"} if method == "eth_getBlockByNumber"
-        else "0x2540be400" if method == "eth_maxPriorityFeePerGas"
-        else None
-    )
-    with patch("requests.get", side_effect=Exception("no oracle in this case")):
-        gas_gwei = get_dynamic_gas_price_gwei(chain_client=mock_chain)
-    assert gas_gwei == 40.0
-
-    # 2. Legacy eth_gasPrice when the block has no EIP-1559 base fee (45 Gwei)
-    mock_chain_legacy = MagicMock()
-    mock_chain_legacy._rpc.side_effect = lambda method, params: (
-        None if method == "eth_getBlockByNumber"
-        else "0xa7a358200" if method == "eth_gasPrice"
-        else None
-    )
-    with patch("requests.get", side_effect=Exception("no oracle in this case")):
-        gas_legacy = get_dynamic_gas_price_gwei(chain_client=mock_chain_legacy)
-    assert gas_legacy == 45.0
-
-    # 3. No RPC at all: the oracle's cap recommendation is used, and labelled.
-    mock_failing_chain = MagicMock()
-    mock_failing_chain._rpc.side_effect = RuntimeError("RPC unreachable")
-
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {"fast": {"maxFee": 52.4, "maxPriorityFee": 25.0}}
-
-    with patch("requests.get", return_value=mock_resp):
-        reading = _gas_mod.measure_gas(chain_client=mock_failing_chain)
-    assert reading is not None and reading.gwei == 52.4
-    assert reading.source == "oracle_cap_no_rpc"
-
-    # 4. Nothing measurable: the measurement recorded in case 1-3 is replayed
-    #    WITH its age, because a recorded measurement is still evidence.
-    with patch("requests.get", side_effect=Exception("Oracle down")):
-        replayed = _gas_mod.measure_gas(chain_client=mock_failing_chain)
-    assert replayed is not None and replayed.gwei == 52.4
-    assert replayed.is_stale and replayed.source.startswith("recorded(")
-
-    # 5. Nothing measurable and nothing recorded, or the record is too old:
-    #    refusal (None), never a constant. This is the case that used to return
-    #    an invented 40 Gwei.
-    state.unlink()
-    with patch("requests.get", side_effect=Exception("Oracle down")):
-        assert _gas_mod.measure_gas(chain_client=mock_failing_chain) is None
-
-    state.write_text(
-        '{"gwei": 40.0, "source": "test", "ts": 1.0}', encoding="utf-8"
-    )
-    with patch("requests.get", side_effect=Exception("Oracle down")):
-        assert (
-            _gas_mod.measure_gas(chain_client=mock_failing_chain, max_stale_seconds=1.0)
-            is None
-        )
-
-
-def test_dynamic_pol_usd_price_medians_listed_venues(tmp_path, monkeypatch):
-    """POL/USD is the median across listed venues, and every venue is consulted."""
-    from polymarketbot.strategy.onchain.ctf import gas as _gas_mod
-
-    monkeypatch.setattr(_gas_mod, "POL_STATE_PATH", tmp_path / "onchain_pol.json")
-    with _gas_mod._POL_LOCK:
-        _gas_mod._POL_CACHE["reading"] = None
-        _gas_mod._POL_CACHE["ts"] = 0.0
-
-    quoted = {
-        "binance": "0.09540000",
-        "coinbase": "0.095200",
-        "okx": "0.095600",
-        "kraken": "0.095300",
-    }
-
-    def mock_get(url, headers=None, timeout=None):
-        resp = MagicMock()
-        resp.status_code = 200
-        if "binance" in url:
-            resp.json.return_value = {"symbol": "POLUSDT", "price": quoted["binance"]}
-        elif "coinbase" in url:
-            resp.json.return_value = {"data": {"amount": quoted["coinbase"]}}
-        elif "okx" in url:
-            resp.json.return_value = {"code": "0", "data": [{"last": quoted["okx"]}]}
-        elif "kraken" in url:
-            resp.json.return_value = {"error": [], "result": {"POLUSD": {"c": [quoted["kraken"], "1"]}}}
-        else:
-            raise ValueError(f"Unexpected url {url}")
-        return resp
-
-    with patch("requests.get", side_effect=mock_get) as mock_get_all:
-        px = get_dynamic_pol_usd_price(cache_ttl_seconds=300.0)
-
-    assert mock_get_all.call_count == 4
-    assert px == pytest.approx(0.09535)  # median of 0.0952, 0.0953, 0.0954, 0.0956
-    for call in mock_get_all.call_args_list:
-        assert call.kwargs.get("timeout") == 3.0
-        assert call.kwargs.get("headers", {}).get("User-Agent") == "polymarketbot/1.0"
-
-
-def test_dynamic_pol_usd_price_cache_ttl():
-    """Verify cache hits within cache_ttl_seconds avoid outbound HTTP requests."""
-    from polymarketbot.strategy.onchain.ctf import PolReading
-    from polymarketbot.strategy.onchain.ctf import gas as _gas_mod
-
-    cached = PolReading(
-        usd=0.105, source="test", samples={}, spread_pct=0.0, measured_at=time.time()
-    )
-    with _gas_mod._POL_LOCK:
-        _gas_mod._POL_CACHE["reading"] = cached
-        _gas_mod._POL_CACHE["ts"] = time.time()
-
-    with patch("requests.get") as mock_get:
-        px = get_dynamic_pol_usd_price(cache_ttl_seconds=300.0)
-        assert px == 0.105
-        assert mock_get.call_count == 0
-
-
-def test_dynamic_pol_usd_price_ignores_matic(tmp_path, monkeypatch):
-    """MATICUSDT is a different market: it is never substituted for POL."""
-    from polymarketbot.strategy.onchain.ctf import gas as _gas_mod
-
-    monkeypatch.setattr(_gas_mod, "POL_STATE_PATH", tmp_path / "onchain_pol.json")
-    with _gas_mod._POL_LOCK:
-        _gas_mod._POL_CACHE["reading"] = None
-        _gas_mod._POL_CACHE["ts"] = 0.0
-
-    def mock_get(url, headers=None, timeout=None):
-        assert "MATIC" not in url, f"MATIC must not be consulted, got {url}"
-        if "binance" in url:
-            resp = MagicMock()
-            resp.status_code = 404
-            resp.json.return_value = {"code": -1121, "msg": "Invalid symbol."}
-            return resp
-        if "coinbase" in url:
-            resp = MagicMock()
-            resp.status_code = 200
-            resp.json.return_value = {"data": {"amount": "0.091500"}}
-            return resp
-        raise ValueError(f"Unexpected url {url}")
-
-    with patch("requests.get", side_effect=mock_get):
-        px = get_dynamic_pol_usd_price(cache_ttl_seconds=300.0)
-    assert px == 0.0915
-
-
-def test_dynamic_pol_usd_price_refuses_when_unmeasurable(tmp_path, monkeypatch):
-    """No venue answers and nothing recorded: None, never a guessed price."""
-    from polymarketbot.strategy.onchain.ctf import gas as _gas_mod
-
-    monkeypatch.setattr(_gas_mod, "POL_STATE_PATH", tmp_path / "onchain_pol.json")
-    with _gas_mod._POL_LOCK:
-        _gas_mod._POL_CACHE["reading"] = None
-        _gas_mod._POL_CACHE["ts"] = 0.0
-
-    with patch("requests.get", side_effect=ConnectionError("every venue unreachable")):
-        assert get_dynamic_pol_usd_price(cache_ttl_seconds=300.0) is None
-
-
-def test_dynamic_pol_usd_price_replays_a_recorded_measurement(tmp_path, monkeypatch):
-    """A recorded measurement is replayed with its age, then refused past the limit."""
-    from polymarketbot.strategy.onchain.ctf import gas as _gas_mod
-
-    state = tmp_path / "onchain_pol.json"
-    monkeypatch.setattr(_gas_mod, "POL_STATE_PATH", state)
-
-    resp = MagicMock()
-    resp.status_code = 200
-    resp.json.return_value = {"data": {"amount": "0.087100"}}
-    with _gas_mod._POL_LOCK:
-        _gas_mod._POL_CACHE["reading"] = None
-        _gas_mod._POL_CACHE["ts"] = 0.0
-    with patch("requests.get", return_value=resp):
-        assert get_dynamic_pol_usd_price(cache_ttl_seconds=0.0) == 0.0871
-
-    with _gas_mod._POL_LOCK:
-        _gas_mod._POL_CACHE["reading"] = None
-        _gas_mod._POL_CACHE["ts"] = 0.0
-    with patch("requests.get", side_effect=ConnectionError("venue down")):
-        replayed = _gas_mod.measure_pol_usd(cache_ttl_seconds=0.0)
-    assert replayed is not None and replayed.usd == 0.0871
-    assert replayed.is_stale and replayed.source.startswith("recorded(")
-
-    # Past the staleness limit the record stops being evidence.
-    with _gas_mod._POL_LOCK:
-        _gas_mod._POL_CACHE["reading"] = None
-        _gas_mod._POL_CACHE["ts"] = 0.0
-    with patch("requests.get", side_effect=ConnectionError("venue down")):
-        assert _gas_mod.measure_pol_usd(cache_ttl_seconds=0.0, max_stale_seconds=0.0) is None
-
-
-def test_estimate_merge_cost_usd_calculation():
-    """Verify dynamic dollar gas cost: Gas Units * Gas Price (POL) * POL/USD."""
-    # 78,000 units * 40 Gwei * 1e-9 * 0.45 = 0.001404 USD
-    cost = estimate_merge_cost_usd(pol_usd_price=0.45, gas_units=78_000, gas_price_gwei=40.0)
-    assert cost == 0.001404
-
-    # 78,000 units * 100 Gwei * 1e-9 * 0.50 = 0.0039 USD
-    cost_high = estimate_merge_cost_usd(pol_usd_price=0.50, gas_units=78_000, gas_price_gwei=100.0)
-    assert cost_high == 0.0039
-
-    # Via PolygonCtfClient
-    ctf = PolygonCtfClient(dry_run=True)
-    with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0):
-        ctf_cost = ctf.estimate_merge_cost_usd(pol_usd_price=0.45)
-        assert ctf_cost == 0.001404
-        assert isinstance(ctf_cost, float)
-
-
-def test_calculate_optimal_merge_threshold():
-    """Verify optimal merge threshold calculation ensures liberated capital clears friction hurdle."""
-    # Baseline static equivalence: at $0.015 gas and 15 bps hurdle, returns exactly 10.0 complete sets
-    threshold_baseline = calculate_optimal_merge_threshold(gas_cost_usd=0.015, fee_basis_points=0.0)
-    assert threshold_baseline == 10.0
-
-    # Low gas: $0.001404 gas -> 0.001404 / 0.0015 = 0.936 -> floored at 1.0 complete set
-    threshold_low = calculate_optimal_merge_threshold(gas_cost_usd=0.001404, fee_basis_points=0.0)
-    assert threshold_low == 1.0
-
-    # High gas: $0.030 gas -> 0.030 / 0.0015 = 20.0 complete sets
-    threshold_high = calculate_optimal_merge_threshold(gas_cost_usd=0.030, fee_basis_points=0.0)
-    assert threshold_high == 20.0
-
-    # Fee basis points friction: at 10 bps additional fee -> hurdle = 0.0025 -> 0.015 / 0.0025 = 6.0 sets
-    threshold_fee = calculate_optimal_merge_threshold(gas_cost_usd=0.015, fee_basis_points=10.0)
-    assert threshold_fee == 6.0
-
-    # Via PolygonCtfClient
-    ctf = PolygonCtfClient(dry_run=True)
-    with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0):
-        ctf_thresh = ctf.calculate_optimal_merge_threshold(pol_usd_price=0.45)
-        assert ctf_thresh >= 1.0
-
-
-def test_real_money_engine_dynamic_merge_threshold_initialization():
-    """Verify RealMoneyTradingEngine initializes dynamic threshold without static assumptions."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        db_path = Path(tmpdir) / "test_dyn_trading.db"
-        ledger_path = Path(tmpdir) / "test_dyn_ledger.json"
-
-        clob = LiveClobClient(dry_run=True)
-        ctf = PolygonCtfClient(dry_run=True)
-
-        with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0), \
-             patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092):
-            engine = _live_engine(
-                condition_id="0xDYNAMIC_TEST_CID",
-                clob_client=clob,
-                ctf_client=ctf,
-                initial_cash=100.0,
-                db_path=db_path,
-                ledger_path=ledger_path,
-                dry_run=True,
-            )
-
-            try:
-                assert engine.auto_merge_threshold == 1.0
-
-            finally:
-                engine.close()
 
 
 # ---------------------------------------------------------------------------
@@ -641,8 +363,7 @@ def test_preflight_check_unconfigured_account():
         )
         ctf = PolygonCtfClient(dry_run=True)
 
-        with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0), \
-             patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092):
+        if True:
             engine = _live_engine(
                 condition_id="0xDEMO_CID",
                 clob_client=clob,
@@ -717,8 +438,7 @@ class TestRealMoneyTradingEngine:
             clob = LiveClobClient(dry_run=True)
             ctf = PolygonCtfClient(dry_run=True)
 
-            with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0), \
-                 patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092):
+            if True:
                 eng = _live_engine(
                     condition_id="0xREAL_TEST_COND",
                     asset_id_yes="1000000000000000000000000000000000000000000000000000000000000001",
@@ -771,7 +491,7 @@ class TestRealMoneyTradingEngine:
         assert res.complete_sets_merged == 15.0
         assert engine.shares_yes == 0.0
         assert engine.shares_no == 0.0
-        assert engine.cash > initial_cash  # unlocked USDC minus gas
+        assert engine.cash > initial_cash  # unlocked USDC, no cost booked
         assert engine.total_merges == 1
 
     def test_circuit_breaker_volatility_jump_unquotes(self, engine):
@@ -1115,15 +835,12 @@ def test_polygon_ctf_redeem_positions_calldata_and_simulation():
     assert int(clean_calldata[384:448], 16) == 2
 
     # Dry-run execution
-    with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0), \
-         patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092):
+    if True:
         res = ctf.redeem_positions(condition_id=cond_id, index_sets=[1, 2])
         assert isinstance(res, RedeemExecutionResult)
         assert res.success is True
         assert res.is_dry_run is True
         assert res.tx_hash.startswith("0xmock_redeem_tx_")
-        assert res.gas_units_used == 45_000
-        assert res.gas_fee_usd > 0.0
 
 
 def test_clob_credentials_formatting_validation():
@@ -1176,9 +893,7 @@ def test_preflight_allowance_enforcement():
         )
         ctf = PolygonCtfClient(dry_run=True)
 
-        with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0), \
-             patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092), \
-             patch.object(clob, "get_allowances", return_value={"approved": False}), \
+        with patch.object(clob, "get_allowances", return_value={"approved": False}), \
              patch.object(clob, "get_balance", return_value={"available": 100.0}), \
              patch.object(clob, "get_total_rewards", return_value={}), \
              patch.object(clob, "get_daily_rewards", return_value={}), \
@@ -1211,8 +926,7 @@ def test_initial_cash_calibration_no_premature_halt():
         clob = LiveClobClient(dry_run=True)
         ctf = PolygonCtfClient(dry_run=True)
 
-        with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0), \
-             patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092):
+        if True:
             engine = _live_engine(
                 condition_id="0xTEST_CID",
                 clob_client=clob,
@@ -1242,8 +956,7 @@ def test_real_money_max_drawdown_circuit_breaker():
         clob = LiveClobClient(dry_run=True)
         ctf = PolygonCtfClient(dry_run=True)
 
-        with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0), \
-             patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092):
+        if True:
             engine = _live_engine(
                 condition_id="0xTEST_CID",
                 asset_id_yes=TOKEN_ID_YES,
@@ -1337,8 +1050,7 @@ def test_order_book_levels_dataclass_ingestion():
         clob = LiveClobClient(dry_run=True)
         ctf = PolygonCtfClient(dry_run=True)
 
-        with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0), \
-             patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092):
+        if True:
             engine = _live_engine(
                 condition_id="0xTEST_CID",
                 asset_id_yes=TOKEN_ID_YES,
@@ -1398,8 +1110,7 @@ def test_live_vs_dry_run_trade_update_fill_behavior():
         # --- 1. Dry Run Mode ---
         clob_dry = LiveClobClient(dry_run=True)
         ctf_dry = PolygonCtfClient(dry_run=True)
-        with patch.object(ctf_dry, "get_dynamic_gas_price_gwei", return_value=40.0), \
-             patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092):
+        if True:
             engine_dry = _live_engine(
                 condition_id="0xTEST_DRY",
                 asset_id_yes=TOKEN_ID_YES,
@@ -1463,9 +1174,7 @@ def test_live_vs_dry_run_trade_update_fill_behavior():
         ctf_live = PolygonCtfClient(private_key=SAMPLE_PRIVATE_KEY, dry_run=False)
         order_sink: list = []
 
-        with patch.object(ctf_live, "get_dynamic_gas_price_gwei", return_value=40.0), \
-             patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092), \
-             live_venue(clob_live, ctf_live, available=100.0, order_sink=order_sink), \
+        with live_venue(clob_live, ctf_live, available=100.0, order_sink=order_sink), \
              patch.object(clob_live, "place_order") as mock_place:
 
             from polymarketbot.strategy.venue.clob import OrderPlacementResult
@@ -1545,8 +1254,7 @@ def test_sync_live_orders_and_fills_partial_and_full():
         clob = LiveClobClient(dry_run=True)
         ctf = PolygonCtfClient(dry_run=True)
 
-        with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0), \
-             patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092):
+        if True:
             engine = _live_engine(
                 condition_id="0xTEST_SYNC",
                 asset_id_yes=TOKEN_ID_YES,
@@ -1678,9 +1386,7 @@ def test_safe_ctf_merge_complete_set_verification():
         clob = LiveClobClient(dry_run=True)
         ctf = PolygonCtfClient(dry_run=True)
 
-        with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=40.0), \
-             patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.092), \
-             patch.object(ctf, "merge_positions") as mock_merge:
+        with patch.object(ctf, "merge_positions") as mock_merge:
 
             mock_merge.return_value = MergeExecutionResult(
                 success=True,
@@ -1688,8 +1394,6 @@ def test_safe_ctf_merge_complete_set_verification():
                 condition_id="0xTEST_MERGE",
                 complete_sets_merged=10.0,
                 usdc_unlocked=10.0,
-                gas_fee_usd=0.015,
-                gas_units_used=78000,
                 is_dry_run=True,
             )
 
@@ -1742,8 +1446,6 @@ def test_safe_ctf_merge_complete_set_verification():
                     condition_id="0xTEST_MERGE",
                     complete_sets_merged=12.0,
                     usdc_unlocked=12.0,
-                    gas_fee_usd=0.015,
-                    gas_units_used=78000,
                     is_dry_run=True,
                 )
                 engine.shares_yes = 12.0
@@ -1783,8 +1485,6 @@ def test_safe_ctf_merge_complete_set_verification():
             condition_id="0xTEST_MERGE_LIVE",
             complete_sets_merged=10.0,
             usdc_unlocked=10.0,
-            gas_fee_usd=0.01,
-            gas_units_used=78000,
             is_dry_run=False,
         )
 
@@ -1804,7 +1504,6 @@ def test_safe_ctf_merge_complete_set_verification():
                 ctf_client=ctf_live,
                 initial_cash=50.0,
                 auto_merge_threshold=10.0,
-                gas_fee_merge=0.001,
                 merge_cooldown_seconds=0.0,
                 db_path=Path(tmpdir) / "merge_live.db",
                 ledger_path=Path(tmpdir) / "merge_live.json",
@@ -1865,9 +1564,7 @@ def test_sync_live_balances_and_alias():
                 bals = engine.sync_live_balances()
                 assert bals["cash"] == 250.0
                 assert bals["locked"] == 0.0
-                assert bals["pol"] == 1.85
                 assert engine.cash == 250.0
-                assert engine.pol_balance == 1.85
                 assert engine.total_wallet_balance == 250.0
 
                 # Resting BUY notional is the only locked collateral.
@@ -1903,7 +1600,6 @@ def test_sync_live_balances_and_alias():
                 assert failed["cash"] == 250.0
                 assert failed["locked"] == 10.0
                 assert engine.cash == 250.0
-                assert engine.pol_balance == 1.85
                 assert engine.get_locked_cash() == 10.0
                 assert engine.get_cash() == 240.0
                 assert engine.get_equity() == 250.0

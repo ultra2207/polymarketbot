@@ -134,18 +134,10 @@ def _ctf(chain: FakeChain, store: PendingSettlementStore | None = None) -> Polyg
         chain_client=chain,
         settlement_store=store,
     )
-    ctf.get_dynamic_gas_price_gwei = lambda: 40.0  # no gas oracle traffic
     ctf.receipt_timeout_s = 0.05
     ctf.receipt_poll_interval_s = 0.001
     ctf.receipt_rebroadcast_wait_s = 0.05
     return ctf
-
-
-@pytest.fixture(autouse=True)
-def _no_pol_price_network(monkeypatch):
-    monkeypatch.setattr(
-        "polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", lambda: 0.1
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -538,12 +530,6 @@ class FakeCtf:
         self.chain_client = FakeChain()
         self.merge_calls: list[dict] = []
 
-    def estimate_merge_cost_usd(self) -> float:
-        return 0.01
-
-    def calculate_optimal_merge_threshold(self, gas_cost_usd: float = 0.01) -> float:
-        return 1.0
-
     def get_position_balance(self, token_id: str, address: str) -> float:
         return 40.0
 
@@ -555,8 +541,6 @@ class FakeCtf:
             condition_id=condition_id,
             complete_sets_merged=0.0,
             usdc_unlocked=0.0,
-            gas_fee_usd=0.0,
-            gas_units_used=0,
             error="transaction 0xpending not mined",
             status="pending",
         )
@@ -574,7 +558,6 @@ def _engine(tmp_path):
         db_path=tmp_path / "engine.db",
         ledger_path=tmp_path / "ledger.json",
         dry_run=True,
-        gas_fee_merge=0.01,
         auto_merge_threshold=1.0,
         # The fixture market declares fees disabled; its schedule is derived
         # from that payload (a measured zero), never assumed.
@@ -660,7 +643,7 @@ def test_execute_settlement_forwards_target_and_maps_receipt(monkeypatch):
     def fake_broadcast(calldata, **kwargs):
         captured["calldata"] = calldata
         captured.update(kwargs)
-        return SettlementOutcome("success", "0xabc", 0.01, 60_000)
+        return SettlementOutcome("success", "0xabc")
 
     monkeypatch.setattr(client, "_broadcast_settlement", fake_broadcast)
     res = client.execute_settlement(

@@ -398,8 +398,6 @@ class LiquidityRewardsAllocator:
         self,
         allocations: list[dict[str, Any]],
         bankroll_usd: float,
-        base_gas_buffer_usd: float | None = None,
-        ctf_client: Any | None = None,
         *,
         calibration: ReserveCalibration | None = None,
     ) -> float:
@@ -407,7 +405,5 @@ class LiquidityRewardsAllocator:
         return calculate_endogenous_reserve(
             allocations=allocations,
             bankroll_usd=bankroll_usd,
-            base_gas_buffer_usd=base_gas_buffer_usd,
-            ctf_client=ctf_client,
             calibration=calibration,
         )

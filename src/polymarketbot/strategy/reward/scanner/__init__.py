@@ -4,7 +4,7 @@ Implements:
 1. Dynamic REST querying across all available head reward pools.
 2. Net Expected Marginal Yield for the capital **the caller allocates**:
        Y_net = Reward Payout(capital, v, s, D_comp)
-               + E[Spread Capture] - E[Adverse Selection] - Gas Fees
+               + E[Spread Capture] - E[Adverse Selection]
 3. Strict enforcement of the $1.00 daily payout floor (Y_gross < $1.00 => $0.00).
 4. Real-time ranking of markets by net yield per dollar.
 

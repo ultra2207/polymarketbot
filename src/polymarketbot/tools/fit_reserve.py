@@ -22,12 +22,6 @@ consecutive buckets is the market's horizon shock
   artifact records it).
 * ``diversification_weight`` - ``1 -`` the average pairwise Pearson correlation
   of the horizon shocks across the measured markets.
-* ``base_gas_actions`` - expected merges over one holding horizon across the
-  measured book: ``sum_m fills_m * (H / 3600) / fills_per_batch`` with
-  ``fills_per_batch = max(1, merge_min_shares / quote_size)``.
-* ``per_market_gas_actions`` - the same quantity's per-market median.
-* ``gas_floor_usd`` - the measured dollar cost of one merge at the on-chain gas
-  price (``data/derived/onchain_gas.json`` and the POL/USD feed).
 
 Usage
 -----
@@ -219,27 +213,6 @@ def mean_pairwise_correlation(
     }
 
 
-def _merge_gas_cost() -> tuple[float, dict[str, Any]]:
-    from polymarketbot.strategy.onchain.ctf.gas import estimate_merge_cost_usd
-
-    path = Path("data/derived/onchain_gas.json")
-    try:
-        gas = json.loads(path.read_text(encoding="utf-8"))
-        gwei = float(gas["gwei"])
-    except (OSError, ValueError, KeyError, TypeError):
-        gwei = None
-    pol_path = Path("data/derived/onchain_pol.json")
-    try:
-        pol_usd = float(json.loads(pol_path.read_text(encoding="utf-8"))["usd"])
-    except (OSError, ValueError, KeyError, TypeError):
-        pol_usd = None
-    cost = estimate_merge_cost_usd(gas_price_gwei=gwei, pol_usd_price=pol_usd)
-    if cost is None:
-        raise SystemExit("merge gas is unmeasured; refusing to write the reserve fit")
-    return float(cost), {"gas_file": str(path), "pol_file": str(pol_path),
-                         "gwei": gwei, "pol_usd": pol_usd}
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dates", required=True)
@@ -335,21 +308,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     merge_min_shares = float(deskew.merge_min_shares)
     fills_per_batch = max(1.0, math.ceil(merge_min_shares / quote_size))
     horizon_hours = horizon_seconds / 3600.0
-    actions = {
-        asset_id: (
-            count / max(1, hours_per_asset[asset_id]) * horizon_hours / fills_per_batch
-        )
-        for asset_id, count in fills_per_asset.items()
-        if count > 0
-    }
-    if not actions:
-        raise SystemExit("no crossing prints; expected merge actions are not measurable")
-    base_actions = float(sum(actions.values()))
-    per_market_actions = float(np.median(list(actions.values())))
-    if per_market_actions <= 0.0:
-        raise SystemExit("measured per-market merge actions are zero")
-
-    gas_cost, gas_meta = _merge_gas_cost()
     window_start = datetime.fromtimestamp(buckets_seen[0] * bucket_ns / 1e9, tz=UTC)
     window_end = datetime.fromtimestamp(
         (buckets_seen[-1] + 1) * bucket_ns / 1e9, tz=UTC
@@ -383,16 +341,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             "shock": "mid(t+H)/mid(t) - 1 between consecutive buckets",
             "jump_shock_factor": "(1-alpha) quantile of |shock|",
             "diversification_weight": "1 - mean pairwise Pearson correlation of shocks",
-            "base_gas_actions": "sum_m expected merges over one horizon",
-            "per_market_gas_actions": "median_m expected merges over one horizon",
-            "gas_floor_usd": "measured dollar cost of one merge",
         },
         "source": {
             "jump_shock_factor": "pooled measured horizon shocks",
             "diversification_weight": "measured pairwise shock correlation",
-            "base_gas_actions": "measured crossing prints / measured fills per merge batch",
-            "per_market_gas_actions": "measured crossing prints / measured fills per merge batch",
-            "gas_floor_usd": gas_meta,
         },
         "diagnostics": {
             "horizon_seconds": horizon_seconds,
@@ -402,15 +354,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "jump_abs_median": float(np.median(np.abs(shocks))),
             "jump_abs_quantile": jump,
             "correlation": correlation,
-            "base_actions": base_actions,
-            "per_market_actions": per_market_actions,
-            "gas_cost_usd_per_merge": gas_cost,
         },
         "jump_shock_factor": jump,
         "diversification_weight": float(diversification),
-        "base_gas_actions": base_actions,
-        "per_market_gas_actions": per_market_actions,
-        "gas_floor_usd": gas_cost,
         # Raw sufficient statistics for the pooled quantile and the two
         # market-set sums: the |shock| histogram adds over partitions, and the
         # per-market crossing/hours counts are the additive form of the
@@ -419,26 +365,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             "schema": SCHEMA,
             "jump_abs": linear_histogram(np.abs(shocks), **JUMP_HISTOGRAM),
             "jump_probability": float(args.jump_probability),
-            "merge_actions": {
-                "horizon_seconds": float(horizon_seconds),
-                "fills_per_batch": float(fills_per_batch),
-                "hours_total": float(sum(hours_per_asset[asset] for asset in actions)),
-                "markets": {
-                    str(asset_id): {
-                        "fills": int(fills_per_asset[asset_id]),
-                        "hours": int(hours_per_asset[asset_id]),
-                    }
-                    for asset_id in actions
-                },
-            },
         },
     }
     for name in (
         "jump_shock_factor",
         "diversification_weight",
-        "base_gas_actions",
-        "per_market_gas_actions",
-        "gas_floor_usd",
     ):
         value = float(payload[name])
         if not math.isfinite(value) or value <= 0.0:
@@ -455,7 +386,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     calculate_endogenous_reserve(
         [{"capital": 100.0, "mid": 0.5}],
         1000.0,
-        base_gas_buffer_usd=0.0,
         calibration=written,
     )
     log.info(f"wrote {out} (jump={jump:.5f}, diversification={diversification:.4f})")

@@ -137,10 +137,6 @@ class OnchainMixin:
             )
         return {"checked": len(rows), "resolved": resolved, "pending": len(rows) - resolved}
 
-    def update_dynamic_gas_and_threshold(self) -> tuple[float, float]:
-
-        """
-
     def _resolve_settlement_route(self) -> tuple[SettlementRoute, dict | None]:
         """Classify the market's settlement ledger once, from Gamma metadata.
 
@@ -206,7 +202,6 @@ class OnchainMixin:
                 if not outcome.apply:
                     return res
 
-
                 sets_to_merge = preflight.sets_to_merge
                 now = preflight.now
                 self._last_merge_ts = now
@@ -244,9 +239,9 @@ class OnchainMixin:
                 cur.execute(
                     """
                     INSERT INTO ctf_merges (
-                        timestamp, condition_id, complete_sets, usdc_gross, gas_fee,
+                        timestamp, condition_id, complete_sets, usdc_gross,
                         net_cash, realized_gain, cash_after
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         now,

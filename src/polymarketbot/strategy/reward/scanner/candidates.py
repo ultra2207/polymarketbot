@@ -55,13 +55,9 @@ class MarketOpportunity:
     daily_reward_payout: float | None = None  # None = unmeasured, never a stand-in
     expected_spread_capture: float = 0.0
     expected_adverse_selection: float = 0.0
-    expected_gas_fees: float = 0.0
     net_expected_yield: float = 0.0  # Y_net
     net_yield_per_dollar: float = 0.0  # Y_net / allocated_capital
     passed_payout_floor: bool = False
-    # False when the merge gas cost could not be queried: the market has no
-    # measurable net yield and must not be adopted on an invented number.
-    gas_measured: bool = True
 
     # Capital the **caller** allocated to this market (allocator.py sizes it),
     # the quote lifetime the fill table was read at, and the market's published
@@ -104,7 +100,6 @@ class MarketOpportunity:
             ),
             "expected_spread_capture": round(self.expected_spread_capture, 2),
             "expected_adverse_selection": round(self.expected_adverse_selection, 2),
-            "expected_gas_fees": round(self.expected_gas_fees, 4),
             "net_expected_yield": round(self.net_expected_yield, 2),
             "net_yield_per_dollar": round(self.net_yield_per_dollar, 4),
             "passed_payout_floor": self.passed_payout_floor,

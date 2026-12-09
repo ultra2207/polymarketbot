@@ -5,7 +5,7 @@ Based on 2026 Quantitative Market Making Research (Jane Street, Citadel, Optiver
 2. Dynamic Guéant-Tapia-Manziadi inventory urgency boundary q_crit for bounded [0, 1] prediction markets.
 3. Microstructure toxicity sentinel integration (CKS Order Flow Imbalance + Stoikov Micro-Price Drift).
 4. Sub-penny synthetic complete-set parity router:
-   Compares (1.00 - P_ask(opposite) - Gas/Q) vs P_bid(residual) to guarantee lowest-cost de-skewing.
+   Compares (1.00 - P_ask(opposite)) vs P_bid(residual) to guarantee lowest-cost de-skewing.
 """
 
 from __future__ import annotations
@@ -64,7 +64,7 @@ The coefficients below are the parameters of an inventory-risk model, not
 protocol constants: the venue publishes none of them, and every value an
 earlier revision carried was a hand-set placeholder.
 :mod:`polymarketbot.tools.fit_deskew_calibration` fits them from the recorded
-CLOB tape (inventory path, fill hazard, markout, gas) and writes this file with
+CLOB tape (inventory path, fill hazard, markout) and writes this file with
 the window, sample size, definition and source of every field. An absent
 artifact means the fit was never produced, and
 :class:`DynamicDeSkewOptimizer` refuses to act.
@@ -121,7 +121,7 @@ class DeSkewCalibration:
       the tape says never to skew the quote, so the passive fade rests at the
       touch instead of failing validation.
     * the bankroll/absorption fractions that bound ``q_soft``/``q_hard`` and the
-      merge batch size, and the holding-time and gas fractions.
+      merge batch size, and the holding-time fractions.
     * ``ofi_toxicity_threshold`` / ``drift_toxicity_cents`` - the tape-fitted
       toxicity triggers, the same measurement
       :class:`polymarketbot.risk.unified.UnifiedRiskEngine` consumes.
@@ -138,7 +138,6 @@ class DeSkewCalibration:
     holding_expiry_fraction: float
     holding_min_seconds: float
     holding_max_seconds: float
-    merge_gas_fraction: float
     merge_quote_multiples: float
     merge_bankroll_fraction: float
     merge_min_shares: float
@@ -170,7 +169,7 @@ class DeSkewCalibration:
             )
         for name in ("q_soft_bankroll_fraction", "q_hard_risk_fraction",
                      "reserve_usable_fraction", "holding_expiry_fraction",
-                     "merge_gas_fraction", "merge_bankroll_fraction"):
+                     "merge_bankroll_fraction"):
             value = float(getattr(self, name))
             if not 0.0 < value <= 1.0:
                 raise ValueError(f"de-skew calibration {name} must be in (0, 1]")
@@ -373,21 +372,18 @@ class DynamicThresholdCalculator:
         mid_price: float,
         time_to_resolution_days: float,
         spread_cents: float,
-        gas_cost_usd: float,
         q_soft: float,
     ) -> float:
         """Scale the Tier 2 emergency-taker threshold ``q_hard`` from the fit."""
         # 1. Multi-fill absorption capacity
         q_absorb = calibration.q_hard_absorption_quotes * quote_size
 
-        # 2. Synthetic-cross solvency ceiling: cash to buy the complement + gas.
+        # 2. Synthetic-cross solvency ceiling: cash to buy the complement.
         spread_dollars = spread_cents / 100.0
         taker_fee = taker_fee_bps / 10_000.0
         # Price domain clamps only (an estimated price must stay inside (0, 1)).
         p_ask_opp = max(0.05, min(0.95, (1.0 - mid_price) + (spread_dollars / 2.0)))
-        usable_reserve = max(
-            0.0, cash_reserve * calibration.reserve_usable_fraction - gas_cost_usd
-        )
+        usable_reserve = max(0.0, cash_reserve * calibration.reserve_usable_fraction)
         q_solvency = (
             usable_reserve / (p_ask_opp * (1.0 + taker_fee)) if p_ask_opp > 0 else q_absorb
         )
@@ -448,16 +444,12 @@ class DynamicThresholdCalculator:
     @staticmethod
     def compute_auto_merge_threshold(
         *,
-        gas_cost_usd: float,
         spread_cents: float,
         quote_size: float,
         bankroll: float,
         calibration: DeSkewCalibration,
     ) -> float:
         """Scale the CTF complete-set auto-merge batch size from the fit."""
-        spread_dollars = max(0.001, spread_cents / 100.0)
-        # Gas amortisation hurdle: Gas / (fitted max gas share x spread)
-        m_gas = gas_cost_usd / (calibration.merge_gas_fraction * spread_dollars)
         m_quote = calibration.merge_quote_multiples * quote_size
         m_min = calibration.merge_min_shares
 
@@ -465,7 +457,7 @@ class DynamicThresholdCalculator:
             m_min, calibration.merge_bankroll_fraction * bankroll
         )
 
-        m_cand = max(m_gas, m_quote, m_min)
+        m_cand = max(m_quote, m_min)
         m_final = min(m_cand, m_bankroll_cap) if m_bankroll_cap >= m_min else m_min
         return round(max(m_min, m_final), 1)
 
@@ -482,7 +474,6 @@ class DynamicThresholdCalculator:
         time_to_resolution_days: float,
         time_to_expiry_seconds: float | None = None,
         spread_cents: float,
-        gas_cost_usd: float,
         trades_per_min: float,
         rewards_min_size: float,
         category: str = "default",
@@ -511,7 +502,6 @@ class DynamicThresholdCalculator:
             mid_price=mid_price,
             time_to_resolution_days=time_to_resolution_days,
             spread_cents=spread_cents,
-            gas_cost_usd=gas_cost_usd,
             q_soft=q_soft,
         )
         tau_holding = cls.compute_holding_time(
@@ -520,7 +510,6 @@ class DynamicThresholdCalculator:
             calibration=calibration,
         )
         m_merge = cls.compute_auto_merge_threshold(
-            gas_cost_usd=gas_cost_usd,
             spread_cents=spread_cents,
             quote_size=quote_size,
             bankroll=bankroll,
@@ -555,7 +544,6 @@ class DynamicDeSkewOptimizer:
         mid_price: float,                      # Measured YES mid the thresholds are priced at
         time_to_resolution_days: float,        # Measured remaining life
         spread_cents: float,                   # Measured two-sided YES spread
-        gas_cost_usd: float,                   # Measured on-chain merge cost
         trades_per_min: float,                 # Measured tape print rate
         rewards_min_size: float,               # Market's published reward minimum size
         time_to_expiry_seconds: float | None = None,  # Measured; defaults to days-to-resolution
@@ -567,7 +555,6 @@ class DynamicDeSkewOptimizer:
 
         self.taker_fee_bps = taker_fee_bps
         self.taker_fee = taker_fee_bps / 10_000.0
-        self.gas_cost_usd = gas_cost_usd
         self.quote_size = quote_size
         self.bankroll = bankroll
         self.cash_reserve = cash_reserve
@@ -587,7 +574,6 @@ class DynamicDeSkewOptimizer:
             time_to_resolution_days=time_to_resolution_days,
             time_to_expiry_seconds=time_to_expiry_seconds,
             spread_cents=spread_cents,
-            gas_cost_usd=gas_cost_usd,
             trades_per_min=trades_per_min,
             rewards_min_size=rewards_min_size,
         )
@@ -741,7 +727,6 @@ class DynamicDeSkewOptimizer:
             mid_price=mid_yes,
             time_to_resolution_days=self._resolution_days(time_to_resolution_days),
             spread_cents=spread_yes_cents,
-            gas_cost_usd=self.gas_cost_usd,
             q_soft=eff_q_soft,
         )
         # The holding horizon is fitted at construction (or supplied per market);
@@ -947,10 +932,9 @@ class DynamicDeSkewOptimizer:
             synthetic_token, synthetic_price = "YES", best_ask_yes
             side_label = "NO"
 
-        gas_per_share = self.gas_cost_usd / max(1.0, abs_q)
         direct_cents = direct_price * (1.0 - self.taker_fee) * 100.0
         synthetic_cents = (
-            1.00 - (synthetic_price * (1.0 + self.taker_fee)) - gas_per_share
+            1.00 - (synthetic_price * (1.0 + self.taker_fee))
         ) * 100.0
         hold_cents = mid_side * 100.0 - hold_cost_cents
         best_exit_cents = max(direct_cents, synthetic_cents)

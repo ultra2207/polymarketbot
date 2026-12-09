@@ -1,26 +1,19 @@
 """Endogenous cash reserve for unmerged inventory, from a measured fit.
 
-The reserve is the sum of (a) the measured Polygon merge-gas cost for the
-current position count, (b) a tail term for one instantaneous sweep of the
-largest exposure, and (c) a diversification term that scales with the exposure
-vector's L2 norm. Every coefficient of those three terms is a measurement, not
-a constant:
+The reserve is the sum of (a) a tail term for one instantaneous sweep of the
+largest exposure and (b) a diversification term that scales with the exposure
+vector's L2 norm. Every coefficient is a measurement, not a constant:
 
 * ``jump_shock_factor`` - the measured upper quantile of the mid-price jump
   over the holding horizon (``tools/fit_reserve.py``, ``1 - alpha`` with the
   same ``alpha`` the de-skew fit states).
 * ``diversification_weight`` - ``1 -`` the measured average pairwise
   correlation of held-market horizon shocks.
-* ``base_gas_actions`` / ``per_market_gas_actions`` - the measured expected
-  number of merges over one holding horizon, at portfolio and per-market
-  level.
-* ``gas_floor_usd`` - the measured dollar cost of one merge at the on-chain gas
-  price.
 
 :func:`calculate_endogenous_reserve` has no numeric default: it resolves the
 calibration from ``data/derived/reserve_calibration.json`` and raises when that
 fit is absent, because reserving a guessed amount would either strand cash or
-fail a merge call.
+fail a fill.
 """
 
 from __future__ import annotations
@@ -42,34 +35,20 @@ RESERVE_CALIBRATION_ARTIFACT = "data/derived/reserve_calibration.json"
 class ReserveCalibration:
     """Fitted coefficients of the endogenous reserve. Every field is required.
 
-    ``tools/fit_reserve.py`` computes them from the recorded CLOB tape and the
-    measured on-chain gas price; the artifact records the window, sample size,
-    definition and source of each.
+    ``tools/fit_reserve.py`` computes them from the recorded CLOB tape; the
+    artifact records the window, sample size, definition and source of each.
     """
 
     jump_shock_factor: float
     diversification_weight: float
-    base_gas_actions: float
-    per_market_gas_actions: float
-    gas_floor_usd: float
 
     def __post_init__(self) -> None:
-        for name in (
-            "jump_shock_factor",
-            "diversification_weight",
-            "base_gas_actions",
-            "per_market_gas_actions",
-            "gas_floor_usd",
-        ):
+        for name in ("jump_shock_factor", "diversification_weight"):
             value = float(getattr(self, name))
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"reserve calibration {name} must be finite and non-negative")
         if self.diversification_weight <= 0.0:
             raise ValueError("reserve diversification weight must be positive")
-        if self.base_gas_actions <= 0.0 or self.per_market_gas_actions <= 0.0:
-            raise ValueError("reserve gas action counts must be positive")
-        if self.gas_floor_usd <= 0.0:
-            raise ValueError("reserve gas floor must be the measured positive merge cost")
 
 
 _CALIBRATION_FIELDS: tuple[str, ...] = tuple(
@@ -111,10 +90,8 @@ def load_reserve_calibration(
 def calculate_endogenous_reserve(
     allocations: list[dict[str, Any]],
     bankroll_usd: float,
-    base_gas_buffer_usd: float | None = None,
     jump_shock_factor: float | None = None,
     diversification_weight: float | None = None,
-    ctf_client: Any | None = None,
     *,
     calibration: ReserveCalibration | None = None,
 ) -> float:
@@ -143,41 +120,10 @@ def calculate_endogenous_reserve(
     if bankroll_usd <= 0.0:
         return 0.0
 
-    gas_cost_merge: float | None = None
-    if base_gas_buffer_usd is not None:
-        dynamic_gas_buffer = float(base_gas_buffer_usd)
-    else:
-        try:
-            if ctf_client is not None and hasattr(ctf_client, "estimate_merge_cost_usd"):
-                gas_cost_merge = ctf_client.estimate_merge_cost_usd()
-            else:
-                from polymarketbot.strategy.onchain.ctf import estimate_merge_cost_usd
-
-                gas_cost_merge = estimate_merge_cost_usd()
-        except (ImportError, RuntimeError, OSError, ValueError):
-            # An unmeasured gas cost is not zero and not a guess: fall back to
-            # the fitted floor, which *is* a measured merge cost.
-            log.warning(
-                "endogenous reserve: live merge gas unmeasured; using the fitted gas floor"
-            )
-        if gas_cost_merge is None:
-            gas_cost_merge = calib.gas_floor_usd
-        dynamic_gas_buffer = max(
-            calib.gas_floor_usd, gas_cost_merge * calib.base_gas_actions
-        )
-
-    per_market_buffer = max(
-        calib.gas_floor_usd,
-        (calib.gas_floor_usd if gas_cost_merge is None else gas_cost_merge)
-        * calib.per_market_gas_actions,
-    )
-
     if not allocations:
-        return round(dynamic_gas_buffer, 2)
+        return 0.0
 
     h_values = []
-    total_gas_buffer = dynamic_gas_buffer
-
     for a in allocations:
         # A missing capital or mid is unknown, never a default exposure.
         cap = a.get("capital", a.get("allocated_capital"))
@@ -188,34 +134,26 @@ def calculate_endogenous_reserve(
         mid = float(mid)
         if not 0.0 < mid < 1.0 or cap <= 0.0:
             continue
-        h_i = cap * max(mid, 1.0 - mid)
-        h_values.append(h_i)
-        total_gas_buffer += per_market_buffer
+        h_values.append(cap * max(mid, 1.0 - mid))
 
     if not h_values:
-        return round(total_gas_buffer, 2)
+        return 0.0
 
     # Unified portfolio exposure:
     # 1. stochastic replenishment demand scales as sqrt(sum(h_i^2)), reduced by
     #    the measured diversification weight (1 - average shock correlation);
     # 2. jump shock: one instantaneous unhedged fill on the largest exposure,
-    #    sized by the measured horizon-jump quantile;
-    # 3. Polygon CTF merge gas: the measured merge cost times the measured
-    #    expected action counts.
+    #    sized by the measured horizon-jump quantile.
     diversified_stochastic_demand = (
         math.sqrt(sum(h**2 for h in h_values)) * diversification
     )
     tail_single_sweep = max(h_values) * jump
-    optimal_reserve = diversified_stochastic_demand + tail_single_sweep + total_gas_buffer
+    optimal_reserve = diversified_stochastic_demand + tail_single_sweep
 
-    # Physical bounds:
-    # Floor: the measured gas buffer, so merge calls can always be paid for.
     # Ceiling: every resting position filling at once needs at most sum(h_i);
     # reserving beyond that is pure cash drag.
     max_simultaneous_demand = sum(h_values)
-    bounded_reserve = max(
-        total_gas_buffer, min(max_simultaneous_demand, optimal_reserve)
-    )
+    bounded_reserve = min(max_simultaneous_demand, optimal_reserve)
     if optimal_reserve > max_simultaneous_demand:
         log.info(
             f"endogenous reserve capped by total exposure: "

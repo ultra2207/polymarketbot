@@ -288,8 +288,6 @@ def _yield_kwargs(**overrides):
         "mid_price": 0.40,
         "competing_score": 1000.0,
         "regime": _regime(),
-        "gas_fee_per_merge": 0.01,
-        "merge_threshold": 30.0,
     }
     base.update(overrides)
     return base

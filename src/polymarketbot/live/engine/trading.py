@@ -69,7 +69,6 @@ class RealMoneyTradingEngine(
         rewards_max_spread_cents: float | None = None,
         rewards_min_size: float | None = None,
         auto_merge_threshold: float | None = None,
-        gas_fee_merge: float | None = None,
         institutional_mode: bool = True,
         gamma: float | None = None,
         competing_score_override: float | None = None,
@@ -186,7 +185,6 @@ class RealMoneyTradingEngine(
             auto_merge_threshold=(
                 None if effective_merge_threshold is None else float(effective_merge_threshold)
             ),
-            gas_fee_merge=float(effective_gas_fee),
             institutional_mode=institutional_mode,
             gamma=gamma,
             competing_score_override=competing_score_override,
@@ -249,8 +247,8 @@ class RealMoneyTradingEngine(
         # Capital that entered/left the venue without a fill. Booked only by an
         # explicit settled-balance sync, never by a free/locked collateral read.
         self.external_flows_usd: float = 0.0
-        # Gas balance is measured by ``sync_live_balances``; ``None`` means no
-        # figure has been read yet (never a fabricated 0.50 POL placeholder).
+        # Native POL balance diagnostic; ``None`` means no figure has been read
+        # yet (never a fabricated placeholder). It never sizes or prices.
         self.pol_balance: float | None = None
         self.shares_yes: float = 0.0
         self.shares_no: float = 0.0

@@ -690,8 +690,6 @@ class LiveSessionRecorder:
                         "tx_hash": tx_hash,
                         "block": _hex_int(receipt.get("blockNumber")),
                         "status": _hex_int(receipt.get("status")),
-                        "gas_used": _hex_int(receipt.get("gasUsed")),
-                        "effective_gas_price": _hex_int(receipt.get("effectiveGasPrice")),
                         "raw_json": json.dumps(receipt, default=str),
                     },
                     critical=False,

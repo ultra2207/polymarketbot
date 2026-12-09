@@ -32,11 +32,9 @@ def _yield_refusal(reason: str) -> dict[str, Any]:
         "daily_reward_payout": None,
         "expected_spread_capture": 0.0,
         "expected_adverse_selection": 0.0,
-        "expected_gas_fees": 0.0,
         "net_expected_yield": 0.0,
         "net_yield_per_dollar": 0.0,
         "passed_payout_floor": False,
-        "gas_measured": True,
         "unmeasured_reason": reason,
         "p_fill": None,
         "priced_horizon_s": None,
@@ -133,15 +131,13 @@ def calculate_expected_yield(
     mid_price: float | None = None,
     competing_score: float | None = None,
     regime: MarketRegime | None = None,
-    merge_threshold: float | None = None,
-    gas_fee_per_merge: float | None = None,
     quote_sides: int = 2,
     queue_ratio: float | None = None,
     level_size_shares: float | None = None,
 ) -> dict[str, Any]:
     """Net expected marginal yield on the capital **the caller** allocates.
 
-    Y_net = reward payout + E[spread capture] - E[adverse selection] - gas
+    Y_net = reward payout + E[spread capture] - E[adverse selection]
 
     with the venue's strict $1.00 daily payout floor (``Y_gross < $1.00 ->
     $0.00``).
@@ -383,56 +379,9 @@ def calculate_expected_yield(
         )
     )
 
-    # 5. Expected Gas Fees (dynamic merge cost and optimal threshold)
-    #
-    # ``0.015`` used to double as a sentinel value and as the fallback when the
-    # live gas query failed, so a rate-limited RPC silently priced every merge
-    # at $0.015 - the exact failure this window logged (`eth_blockNumber rate
-    # limited, cooldown 921s`). The sentinel is gone: ``None`` is the only "not
-    # supplied" value, and an estimator that cannot be queried leaves gas
-    # unmeasured rather than invented. A trade whose gas cost is unknown has no
-    # net yield, so it is refused (``net_expected_yield`` is -inf, floor not
-    # passed) instead of ranked on a fabricated number.
-    gas_measured = True
-    if gas_fee_per_merge is None:
-        try:
-            from polymarketbot.strategy.onchain.ctf import estimate_merge_cost_usd
-            eff_gas_fee = float(estimate_merge_cost_usd())
-        except Exception as exc:  # noqa: BLE001 - an unmeasured gas price is a refusal
-            logger.warning(f"gas not measurable, refusing yield estimate: {exc}")
-            eff_gas_fee = None
-            gas_measured = False
-    else:
-        eff_gas_fee = float(gas_fee_per_merge)
-
-    if eff_gas_fee is None:
-        eff_merge_threshold = None
-    elif merge_threshold is None:
-        try:
-            from polymarketbot.strategy.onchain.ctf import (
-                calculate_optimal_merge_threshold,
-            )
-            eff_merge_threshold = float(calculate_optimal_merge_threshold(gas_cost_usd=eff_gas_fee))
-        except Exception:  # noqa: BLE001 - no threshold without a measured gas cost
-            eff_merge_threshold = None
-            gas_measured = False
-    else:
-        eff_merge_threshold = float(merge_threshold)
-
-    filled_shares_daily = fills_per_day * shares_per_fill
-    if gas_measured and eff_merge_threshold is not None:
-        expected_merges = filled_shares_daily / max(1.0, eff_merge_threshold)
-        gas_fees = expected_merges * eff_gas_fee
-    else:
-        gas_fees = float("nan")
-
     # Net Yield
-    if gas_measured:
-        net_yield = daily_reward_payout + spread_capture - adverse_selection - gas_fees
-        net_yield_per_dollar = net_yield / allocated_capital
-    else:
-        net_yield = float("-inf")
-        net_yield_per_dollar = float("-inf")
+    net_yield = daily_reward_payout + spread_capture - adverse_selection
+    net_yield_per_dollar = net_yield / allocated_capital
 
     return {
         "maker_score": maker_score,
@@ -440,11 +389,9 @@ def calculate_expected_yield(
         "daily_reward_payout": daily_reward_payout,
         "expected_spread_capture": spread_capture,
         "expected_adverse_selection": adverse_selection,
-        "expected_gas_fees": gas_fees,
         "net_expected_yield": net_yield,
         "net_yield_per_dollar": net_yield_per_dollar,
-        "passed_payout_floor": passed_floor and gas_measured,
-        "gas_measured": gas_measured,
+        "passed_payout_floor": passed_floor,
         "unmeasured_reason": None,
         "p_fill": p_fill,
         "priced_horizon_s": priced_horizon_s,

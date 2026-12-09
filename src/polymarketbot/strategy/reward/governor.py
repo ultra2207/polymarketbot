@@ -133,8 +133,8 @@ class ContinuousOptimizationGovernor:
        one.
 
     It applies **no** switching-cost hurdle of its own. That hurdle needs the
-    measured cost of the migration (merge gas, crossing friction, the taker fee
-    at the destination price) and lives in
+    measured cost of the migration (crossing friction and the taker fee at the
+    destination price) and lives in
     :func:`polymarketbot.strategy.reward.switching.evaluate_switching_hurdle`,
     which the auto-selector path calls.
 

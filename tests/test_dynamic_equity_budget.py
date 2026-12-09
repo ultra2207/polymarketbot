@@ -37,7 +37,6 @@ def _make_engine(tmp_path, cid: str, yes_tok: str, no_tok: str, cash: float) -> 
         daily_reward_rate=100.0,
         rewards_max_spread_cents=4.0,
         rewards_min_size=5.0,
-        gas_fee_merge=0.01,
         auto_merge_threshold=10.0,
         db_path=tmp_path / f"{cid}.db",
         ledger_path=tmp_path / f"{cid}.json",

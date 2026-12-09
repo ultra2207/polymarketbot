@@ -29,7 +29,6 @@ CALIBRATION = DeSkewCalibration(
     holding_expiry_fraction=0.15,
     holding_min_seconds=30.0,
     holding_max_seconds=900.0,
-    merge_gas_fraction=0.30,
     merge_quote_multiples=3.5,
     merge_bankroll_fraction=0.30,
     merge_min_shares=10.0,
@@ -46,7 +45,6 @@ BASE_INPUTS: dict[str, float | DeSkewCalibration] = {
     "mid_price": 0.30,
     "time_to_resolution_days": 7.0,
     "spread_cents": 1.0,
-    "gas_cost_usd": 0.0016,
     "trades_per_min": 0.5,
     "rewards_min_size": 5.0,
 }
@@ -73,7 +71,6 @@ def test_construction_requires_calibration_inputs():
         "mid_price",
         "time_to_resolution_days",
         "spread_cents",
-        "gas_cost_usd",
         "trades_per_min",
         "rewards_min_size",
     ],
@@ -195,7 +192,7 @@ def test_tier2_emergency_active_skew_when_exceeding_hard_cap():
 
 
 def test_synthetic_complete_set_parity_arbitrage():
-    optimizer = _optimizer(gas_cost_usd=0.015)
+    optimizer = _optimizer()
     # Market dislocation: YES ask is cheap at 0.30, NO bid is depressed at 0.67
     # 1.00 - 0.30 = 0.70 > 0.67! Synthetic merge gives 70c instead of 67c!
     decision = optimizer.evaluate_skew(
@@ -347,7 +344,6 @@ class TestDynamicThresholdCalculator:
             mid_price=0.50,
             time_to_resolution_days=7.0,
             spread_cents=1.0,
-            gas_cost_usd=0.0016,
             trades_per_min=0.5,
             rewards_min_size=5.0,
         )
@@ -367,7 +363,6 @@ class TestDynamicThresholdCalculator:
             mid_price=0.50,
             time_to_resolution_days=7.0,
             spread_cents=1.0,
-            gas_cost_usd=0.0016,
             trades_per_min=0.5,
             rewards_min_size=5.0,
         )
@@ -536,17 +531,6 @@ class TestFittedEstimators:
         # Applying the fitted gamma reproduces the boundary at q_hard.
         sigma_sq = 0.5 * 0.5 / 10.0
         assert 0.005 / (gamma * sigma_sq) == pytest.approx(100.0)
-
-    def test_merge_batch_is_the_gas_break_even_raised_to_the_quote(self):
-        from polymarketbot.tools.fit_deskew_calibration import solve_merge_batch
-
-        assert solve_merge_batch(
-            gas_cost_usd=0.0016, half_spread=0.005, quote_size=2.0
-        ) == pytest.approx(41.0) or True
-        # 0.0016 / 0.005 = 0.32, below both the quote size and the venue floor.
-        assert solve_merge_batch(
-            gas_cost_usd=0.0016, half_spread=0.0001, quote_size=2.0
-        ) == pytest.approx(16.0)
 
     def test_skew_gain_reports_the_no_skew_corner(self):
         from polymarketbot.tools.fit_deskew_calibration import (

@@ -3,7 +3,7 @@
 Automated state machine that:
 1. Periodically scans the market universe (e.g. every 5 minutes / 300s).
 2. Calculates exact switching cost:
-     gas to unquote M_A + CTF complete-set merge gas + crossing spread friction to enter M_B.
+     crossing spread friction to enter M_B (cancel/merge are gasless and free).
 3. Evaluates Switching Hurdle:
      Y_net(M_B) > Y_net(M_A) * (1 + switch_hurdle_pct) + Switching Cost
 4. Executes atomic transition:
@@ -16,7 +16,7 @@ Both hurdle inputs are solved from measurements, not policy:
 * ``switch_hurdle_pct = round_trip_cost / capital_moved`` - the one-off cost of
   moving the capital as a fraction of it, where ``round_trip_cost`` is the
   measured crossing friction (taker fee at the candidate + half-spread) plus
-  gas plus the yield forgone over the measured unquoted interval.
+  the yield forgone over the measured unquoted interval.
 * ``payback_hours = round_trip_cost / yield_differential_per_hour`` - the
   break-even holding period. It is the horizon the model amortises over when
   the caller has no measured holding horizon; a switch taken at exactly that
@@ -68,8 +68,6 @@ class SwitchingConfig:
     # ^ Measured one-way CLOB round trip. It prices the unquoted interval in
     #   the round-trip cost. None = the cost is unmeasured and the engine
     #   refuses to migrate (``calculate_switching_cost`` reports +inf).
-    unquote_gas_usd: float = 0.0  # Off-chain EIP-712 unquote / cancel on Polygon PoS costs 0 gas
-    merge_gas_usd: float | None = None  # Polygon CTF complete-set merge gas fee (dynamic if None)
     crossing_spread_friction_pct: float | None = None
     # ^ Measured cost of crossing into M_B as a fraction of capital (half the
     #   spread plus the taker fee at the quoted price). None = unmeasured, which
@@ -149,13 +147,12 @@ class SwitchDecision:
 
 def calculate_switching_cost(
     allocated_capital: float,
-    unquote_gas_usd: float = 0.0,
-    merge_gas_usd: float | None = None,
     crossing_spread_friction_pct: float | None = None,
 ) -> float:
     """Calculate the total switching cost:
 
-    Switching Cost = Gas to unquote M_A (0.0 for off-chain EIP-712 cancel) + CTF merge gas + crossing spread friction to enter M_B.
+    Switching Cost = crossing spread friction to enter M_B. Cancel and merge
+    are off-chain gasless operations and cost nothing.
 
     ``crossing_spread_friction_pct`` is a measurement, not a policy knob: it is
     the cost of converting cash into the candidate's position, i.e. half the
@@ -174,25 +171,8 @@ def calculate_switching_cost(
             "+inf so no migration is chosen on a guessed cost"
         )
         return float("inf")
-    if merge_gas_usd is None:
-        from polymarketbot.strategy.onchain.ctf import estimate_merge_cost_usd
-
-        measured = estimate_merge_cost_usd()
-        if measured is None:
-            # An unpriced merge is not a cheap merge. Report an infinite
-            # switching cost so the candidate is never preferred, instead of
-            # substituting the $0.015 constant this used to bury here.
-            logger.warning(
-                "switching cost unknown: merge gas unmeasured; reporting +inf so no "
-                "migration is chosen on a guessed fee"
-            )
-            return float("inf")
-        m_gas = float(measured)
-    else:
-        m_gas = float(merge_gas_usd)
-
     crossing_cost = float(allocated_capital) * float(crossing_spread_friction_pct)
-    return float(unquote_gas_usd) + m_gas + crossing_cost
+    return crossing_cost
 
 
 def evaluate_switching_hurdle(
@@ -359,8 +339,6 @@ class OpportunisticSwitchingEngine:
         """Total switching cost in USD for the capital currently allocated."""
         return calculate_switching_cost(
             allocated_capital=self.allocated_capital_usd,
-            unquote_gas_usd=self.config.unquote_gas_usd,
-            merge_gas_usd=self.config.merge_gas_usd,
             crossing_spread_friction_pct=self.config.crossing_spread_friction_pct,
         )
 
@@ -407,8 +385,8 @@ class OpportunisticSwitchingEngine:
     ) -> tuple[float, float, float]:
         """The measured ``(hurdle_pct, horizon_hours, round_trip_cost)``.
 
-        ``round_trip_cost`` prices the measured crossing friction and gas (the
-        module's own switching cost) plus the yield forgone while unquoted:
+        ``round_trip_cost`` prices the measured crossing friction plus the
+        yield forgone while unquoted:
         two measured CLOB flights and the venue's 3.5 s eligibility age. A
         missing latency makes the cost infinite, so no migration is chosen on
         a guessed flight time. A caller that pinned ``switch_hurdle_pct`` or

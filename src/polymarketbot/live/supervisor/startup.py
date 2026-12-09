@@ -140,7 +140,7 @@ async def prepare_venue(ctx: RunContext) -> int | None:
 
 
 async def resolve_wallet(ctx: RunContext) -> int | None:
-    """Read the wallet the sizing cap is derived from (gas reads are diagnostics)."""
+    """Read the wallet the sizing cap is derived from."""
     # -- Wallet: the CLOB collateral balance is the wallet. -----------------
     if ctx.dry_run:
         dry_initial = _coerce_float(ctx.args.initial_cash)
@@ -174,27 +174,6 @@ async def resolve_wallet(ctx: RunContext) -> int | None:
             f"(locked ${locked_cash:.2f})."
         )
 
-    # On-chain reads are gas diagnostics only; they never size the position.
-    wallet_addr = str(getattr(ctx.clob_client, "maker_address", "") or "")
-    uses_relayer = bool(getattr(ctx.ctf_client, "uses_relayer", False))
-    if wallet_addr and not ctx.dry_run:
-        if uses_relayer:
-            onchain_pusd = await _thread_optional(
-                "on-chain pUSD read", ctx.ctf_client.get_usdc_balance, wallet_addr
-            )
-            log.info(
-                f"[GAS DIAGNOSTICS] Polymarket relayer sponsors gas | on-chain pUSD "
-                f"${onchain_pusd} (diagnostic only; not used for sizing)."
-            )
-        else:
-            pol_balance, onchain_usdc = await asyncio.gather(
-                _thread_optional("POL balance read", ctx.ctf_client.get_pol_balance, wallet_addr),
-                _thread_optional("on-chain USDC read", ctx.ctf_client.get_usdc_balance, wallet_addr),
-            )
-            log.info(
-                f"[GAS DIAGNOSTICS] POL {pol_balance} | on-chain USDC.e ${onchain_usdc} "
-                "(diagnostics only; not used for sizing)."
-            )
     return None
 
 

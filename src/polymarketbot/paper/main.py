@@ -4,7 +4,7 @@
 Runs the exact live runner, supervisor, WebSocket feed, KKT portfolio allocator,
 Bonsai catalyst researcher, microstructure gate, quoting, de-skew, and CTF
 accounting pipelines against ``PaperClobClient`` and ``PaperCtfClient`` (L3 FIFO
-queue replay + measured CLOB RTT + measured Polygon gas/block latency).
+queue replay + measured CLOB RTT + measured Polygon block latency).
 """
 
 from __future__ import annotations

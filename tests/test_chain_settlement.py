@@ -162,7 +162,7 @@ def test_live_merge_with_invalid_key_refuses_without_touching_rpc():
     assert ctf.dry_run is False
     assert ctf.is_settlement_enabled is False
 
-    res = ctf.merge_positions(CONDITION_ID, 10.0, pol_usd_price=0.1)
+    res = ctf.merge_positions(CONDITION_ID, 10.0)
 
     assert res.success is False
     assert res.error
@@ -204,8 +204,8 @@ def test_live_merge_proxy_wallet_is_refused_not_simulated():
     )
     assert ctf.is_settlement_enabled is False
 
-    merge_res = ctf.merge_positions(CONDITION_ID, 10.0, pol_usd_price=0.1)
-    redeem_res = ctf.redeem_positions(CONDITION_ID, pol_usd_price=0.1)
+    merge_res = ctf.merge_positions(CONDITION_ID, 10.0)
+    redeem_res = ctf.redeem_positions(CONDITION_ID)
 
     assert merge_res.success is False
     assert "signature_type=1" in (merge_res.error or "")
@@ -233,8 +233,6 @@ def test_settlement_enabled_only_for_live_eoa_with_valid_key():
 def test_dry_run_merge_and_redeem_unchanged(monkeypatch):
     monkeypatch.delenv("POLY_PRIVATE_KEY", raising=False)
     ctf = PolygonCtfClient(dry_run=True)
-    monkeypatch.setattr(ctf, "get_dynamic_gas_price_gwei", lambda: 40.0)
-    monkeypatch.setattr("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", lambda: 0.092)
     merge_res = ctf.merge_positions(CONDITION_ID, 20.0)
     redeem_res = ctf.redeem_positions(CONDITION_ID)
 
@@ -243,8 +241,6 @@ def test_dry_run_merge_and_redeem_unchanged(monkeypatch):
     assert merge_res.complete_sets_merged == 20.0
     assert merge_res.usdc_unlocked == 20.0
     assert merge_res.tx_hash.startswith("0xmock_tx_")
-    assert merge_res.gas_fee_usd > 0.0
-    assert merge_res.gas_units_used == 78_000
 
     assert redeem_res.success is True
     assert redeem_res.is_dry_run is True
@@ -274,7 +270,7 @@ def test_live_merge_aborts_when_position_balance_is_insufficient():
     chain.eth_call.return_value = hex(5 * 1_000_000)  # 5 shares held
     ctf = _enabled_ctf(chain)
 
-    res = ctf.merge_positions(CONDITION_ID, 10.0, pol_usd_price=0.1)
+    res = ctf.merge_positions(CONDITION_ID, 10.0)
 
     assert res.success is False
     assert "insufficient CTF balance" in (res.error or "")
@@ -293,7 +289,7 @@ def test_live_merge_aborts_when_balance_cannot_be_read():
     chain.eth_call.return_value = "0x"
     ctf = _enabled_ctf(chain)
 
-    res = ctf.merge_positions(CONDITION_ID, 10.0, pol_usd_price=0.1)
+    res = ctf.merge_positions(CONDITION_ID, 10.0)
 
     assert res.success is False
     assert "balance verification failed" in (res.error or "").lower()
@@ -329,8 +325,6 @@ def test_live_merge_uses_supplied_token_ids_for_balance_check():
     tokens = ("0x" + "11" * 32, "0x" + "22" * 32)
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(ctf, "get_dynamic_gas_price_gwei", lambda: 40.0)
-        mp.setattr("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", lambda: 0.1)
         chain.get_transaction_count.return_value = 3
         chain.estimate_gas.return_value = 80_000
         chain.send_raw_transaction.side_effect = (
@@ -354,7 +348,7 @@ def test_live_merge_uses_supplied_token_ids_for_balance_check():
 # ---------------------------------------------------------------------------
 
 
-def test_live_merge_broadcasts_signed_tx_and_uses_receipt_gas():
+def test_live_merge_broadcasts_signed_tx_and_uses_receipt():
     chain = MagicMock()
     chain.eth_call.return_value = hex(50 * 1_000_000)  # 50 shares of each outcome
     chain.get_transaction_count.return_value = 9
@@ -376,18 +370,13 @@ def test_live_merge_broadcasts_signed_tx_and_uses_receipt_gas():
         return real_sign(key, **kwargs)
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(ctf, "get_dynamic_gas_price_gwei", lambda: 40.0)
-        mp.setattr("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", lambda: 0.10)
         mp.setattr("polymarketbot.strategy.onchain.ctf.rlp.sign_eip1559_transaction", spy_sign)
-        res = ctf.merge_positions(CONDITION_ID, 25.0, pol_usd_price=0.10)
+        res = ctf.merge_positions(CONDITION_ID, 25.0)
 
     assert res.success is True
     assert res.is_dry_run is False
     assert res.complete_sets_merged == 25.0
     assert res.usdc_unlocked == 25.0
-    assert res.gas_units_used == 70_000
-    # 70,000 gas * 100 Gwei = 0.007 POL; at $0.10/POL -> $0.0007.
-    assert res.gas_fee_usd == pytest.approx(0.0007)
 
     raw = chain.send_raw_transaction.call_args.args[0]
     assert raw.startswith("0x02")  # type-2 envelope
@@ -414,8 +403,6 @@ def test_live_merge_revert_returns_failure_without_crediting_usdc():
     ctf = _enabled_ctf(chain)
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(ctf, "get_dynamic_gas_price_gwei", lambda: 40.0)
-        mp.setattr("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", lambda: 0.10)
         res = ctf.merge_positions(CONDITION_ID, 25.0)
 
     assert res.success is False
@@ -428,8 +415,6 @@ def test_live_merge_revert_returns_failure_without_crediting_usdc():
     assert res.tx_hash == "0x" + keccak256(bytes.fromhex(sent_raw[2:])).hex()
     assert chain.send_raw_transaction.call_count == 1  # a revert is never re-sent
     # Gas was really spent even though the merge did not happen.
-    assert res.gas_fee_usd == pytest.approx(0.0005)
-    assert res.gas_units_used == 50_000
     row = ctf.settlement_store.get(res.tx_hash)
     assert row["status"] == "REVERTED"
     assert row["raw_tx"] == sent_raw
@@ -445,7 +430,6 @@ def test_live_merge_receipt_timeout_is_pending_and_rebroadcasts_identical_bytes(
     ctf = _enabled_ctf(chain)
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(ctf, "get_dynamic_gas_price_gwei", lambda: 40.0)
         mp.setattr(ctf, "receipt_timeout_s", 0.0)
         mp.setattr(ctf, "receipt_poll_interval_s", 0.0)
         mp.setattr(ctf, "receipt_rebroadcast_wait_s", 0.0)

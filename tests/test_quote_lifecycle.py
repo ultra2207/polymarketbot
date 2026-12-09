@@ -31,7 +31,6 @@ _CALIBRATION = DeSkewCalibration(
     holding_expiry_fraction=0.15,
     holding_min_seconds=30.0,
     holding_max_seconds=900.0,
-    merge_gas_fraction=0.30,
     merge_quote_multiples=3.5,
     merge_bankroll_fraction=0.30,
     merge_min_shares=10.0,
@@ -51,7 +50,6 @@ def _deskew_optimizer(*, bankroll: float) -> DynamicDeSkewOptimizer:
         mid_price=0.50,
         time_to_resolution_days=7.0,
         spread_cents=2.0,
-        gas_cost_usd=0.0016,
         trades_per_min=0.5,
         rewards_min_size=20.0,
     )

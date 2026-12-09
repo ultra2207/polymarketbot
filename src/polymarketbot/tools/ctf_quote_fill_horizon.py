@@ -447,7 +447,7 @@ def measure_decay(
                 "a complementary pair at grid time t, both legs quoted at best_bid + tick, "
                 "conditioned on pair_edge(t) > 0"
             ),
-            "pair_edge": "1 - (best_bid_a + best_bid_b + 2*tick), per share, before fees and gas",
+            "pair_edge": "1 - (best_bid_a + best_bid_b + 2*tick), per share, before fees",
             "survival_any": "share of opportunities whose pair_edge is still > 0 at t + horizon",
             "retained_edge": "mean of max(pair_edge(t+h), 0) / pair_edge(t)",
             "still_best_bid": (

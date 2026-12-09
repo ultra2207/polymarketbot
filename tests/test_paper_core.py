@@ -53,7 +53,7 @@ def test_merge_burns_pairs_and_pays_par(tmp_path):
     ledger.buy("S", condition_id="c", token_id="yes", shares=10.0, price=0.40)
     ledger.buy("S", condition_id="c", token_id="no", shares=6.0, price=0.55)
     before = ledger.cash("S")
-    pnl = ledger.merge("S", condition_id="c", token_id="yes", pair_shares=6.0, gas=0.0)
+    pnl = ledger.merge("S", condition_id="c", token_id="yes", pair_shares=6.0)
     assert pnl == pytest.approx(6.0 * 1.0 - 6.0 * (0.40 + 0.55))
     assert ledger.cash("S") == pytest.approx(before + 6.0)
     assert {lot.token_id: lot.shares for lot in ledger.positions("S")} == {"yes": 4.0}

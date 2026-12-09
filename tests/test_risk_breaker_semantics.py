@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 import pytest
 
 from polymarketbot.risk.manager import (
-    GasMergeManager,
+    MergeManager,
     PriceVolatilityMonitor,
     RiskManager,
 )
@@ -149,20 +149,16 @@ def test_price_jump_cooldown_is_clamped():
 # UTC daily rollover
 # =========================================================================
 
-def test_utc_daily_rollover_resets_day_start_and_gas():
+def test_utc_daily_rollover_resets_day_start_and_keeps_merges():
     rm = RiskManager(RiskConfig())
     rm.update_portfolio_pnl(300.0, 0.0, 0.0, timestamp=_day(1))
-    rm.record_merge(30.0, gas_fee_usd=0.02)
-    assert rm.gas_merge_manager.daily_gas_spent == pytest.approx(0.02)
-    assert rm.portfolio_state.daily_gas_spent_usd == pytest.approx(0.02)
+    rm.record_merge(30.0)
 
     rm.update_portfolio_pnl(310.0, 5.0, 5.0, timestamp=_day(2))
 
     assert rm.portfolio_state.day_start_equity_usd == pytest.approx(310.0)
     assert rm.portfolio_state.daily_loss_usd == pytest.approx(0.0)
-    assert rm.gas_merge_manager.daily_gas_spent == pytest.approx(0.0)
-    assert rm.portfolio_state.daily_gas_spent_usd == pytest.approx(0.0)
-    assert rm.gas_merge_manager.total_merges_count == 1
+    assert rm.merge_manager.total_merges_count == 1
 
 
 def test_daily_loss_halt_persists_across_rollover():
@@ -235,40 +231,36 @@ def test_sell_without_inventory_is_allowed_when_shorts_enabled():
 
 def test_merge_below_notional_is_rejected():
     cfg = RiskConfig(min_merge_threshold_shares=1.0, min_merge_notional_usd=1.0)
-    gm = GasMergeManager(cfg)
+    gm = MergeManager(cfg)
 
     can, reason = gm.can_merge(
-        shares=5.0, captured_spread_usd=0.5, gas_fee_usd=0.001
+        shares=5.0, captured_spread_usd=0.5
     )
     assert can is False
     assert "below minimum merge notional" in reason
 
     can, reason = gm.can_merge(
-        shares=5.0, captured_spread_usd=1.5, gas_fee_usd=0.001
+        shares=5.0, captured_spread_usd=1.5
     )
     assert can is True
 
 
-def test_merge_gate_requires_measured_spread_and_gas():
-    gm = GasMergeManager(RiskConfig())
-    # A 30-share merge at a measured $0.30 captured spread with $0.01 gas.
+def test_merge_gate_requires_measured_spread():
+    gm = MergeManager(RiskConfig())
+    # A 30-share merge at a measured $0.30 captured spread.
     can, reason = gm.can_merge(
-        shares=30.0, captured_spread_usd=0.30, gas_fee_usd=0.01
+        shares=30.0, captured_spread_usd=0.30
     )
     assert can is True
     assert "permitted" in reason.lower()
 
     can, reason = gm.can_merge(
-        shares=20.0, captured_spread_usd=0.30, gas_fee_usd=0.01
+        shares=20.0, captured_spread_usd=0.30
     )
     assert can is False
     assert "below small capital threshold" in reason
 
-    # Neither the captured spread nor the gas price has a fallback any more:
-    # the old defaults were 1c/share and $0.015.
-    can, reason = gm.can_merge(shares=30.0, captured_spread_usd=None, gas_fee_usd=0.01)
-    assert can is False
-    assert "unmeasured" in reason.lower()
-    can, reason = gm.can_merge(shares=30.0, captured_spread_usd=0.30, gas_fee_usd=None)
+    # The captured spread has no fallback; the old default was 1c/share.
+    can, reason = gm.can_merge(shares=30.0, captured_spread_usd=None)
     assert can is False
     assert "unmeasured" in reason.lower()

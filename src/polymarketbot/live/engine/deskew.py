@@ -929,7 +929,6 @@ class DeskewMixin:
             ts=landing_ts,
             crossed_cents=abs(target_price - float(decision.target_price)) * 100.0,
             taker_fee_usd=float(taker_fee),
-            gas_usd=0.0,
             inventory_before=shares_before,
             inventory_after=float(getattr(self, shares_attr, 0.0) or 0.0),
             note="simulated tier2 cross (dry-run)",

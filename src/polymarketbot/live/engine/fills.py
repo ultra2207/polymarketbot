@@ -316,7 +316,6 @@ class FillMixin:
                 ts=ts,
                 crossed_cents=abs(float(price) - reference) * 100.0,
                 taker_fee_usd=float(fee),
-                gas_usd=0.0,
                 inventory_before=shares_before,
                 inventory_after=shares_after,
                 note=f"tier2 taker fill ({note})",

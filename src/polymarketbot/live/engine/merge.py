@@ -51,7 +51,7 @@ class MergeMixin:
         """Merge complete sets only when real on-chain settlement is possible.
 
         The inventory and cash mutation is driven exclusively by a confirmed
-        merge receipt plus its actual gas cost. Every refusal path leaves state
+        merge receipt. Every refusal path leaves state
         untouched.
 
         Three phases keep ``self._lock`` off every I/O call: claim (snapshot

@@ -175,7 +175,6 @@ def build_dashboard_lines(
         f"({_num(t, 'budget_pct', '.1f')}% of wallet, cap not cash)"
     )
     lines.append(
-        f"  {C_BOLD}POL Gas:{C_RESET}        {_num(t, 'pol_balance', '.4f')} POL    "
         f"{C_BOLD}Fees Paid:{C_RESET}      ${_num(t, 'fees_paid', '.4f')}    "
     )
     lines.append(

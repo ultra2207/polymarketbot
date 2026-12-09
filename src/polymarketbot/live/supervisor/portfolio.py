@@ -56,7 +56,7 @@ log = get_logger("real_money_trader")
 def _engine_pnl_split(engine: Any) -> tuple[float, float]:
     """The slot's own ledger PnL as ``(realized, unrealized)``.
 
-    ``realized_pnl`` is net of taker fees and merge gas (see ``_apply_fill``),
+    ``realized_pnl`` is net of taker fees (see ``_apply_fill``),
     so no separate fee subtraction belongs here. Read from the engine's
     *position* ledger only: the coordinator's shared free cash and locked
     collateral are reservation state, so they must never define PnL or a risk
@@ -553,7 +553,7 @@ class PortfolioCoordinator:
     def _portfolio_trading_cash(self) -> float:
         """Cumulative cash the position ledger has consumed: realized − inventory basis.
 
-        ``realized_pnl`` is net of fees and gas, so there is no separate fee term.
+        ``realized_pnl`` is net of fees, so there is no separate fee term.
 
         Anchors are deliberately excluded. A slot resize or a market rotation
         re-bases a slice (``initial_equity``) without moving a dollar at the
@@ -716,7 +716,6 @@ class PortfolioCoordinator:
             total_shares_y = 0.0
             total_shares_n = 0.0
             total_fees = 0.0
-            total_gas = 0.0
             total_merges = 0
             total_splits = 0
             total_volume = 0.0
@@ -780,7 +779,7 @@ class PortfolioCoordinator:
             # Equity is an identity on the position ledger, never on reservation
             # state:
             #   equity = initial_wallet + external_flows + Σ(realized + unrealized)
-            # ``realized_pnl`` is net of taker fees and merge gas, so
+            # ``realized_pnl`` is net of taker fees, so
             # ``equity − initial_wallet == Σ(realized + unrealized)`` exactly —
             # the identity ``portfolio_snapshots`` and the run audit assert.
             # ``free_cash``/``locked_cash``/``market_value`` below are display
@@ -904,8 +903,8 @@ class PortfolioCoordinator:
                         """
                         INSERT INTO portfolio_snapshots (
                             timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
-                            total_pnl, total_rewards, total_gas_fees, fees_paid, total_merges, total_splits, total_volume
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            total_pnl, total_rewards, fees_paid, total_merges, total_splits, total_volume
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             time.time(),
@@ -2001,7 +2000,7 @@ def rotate_crowded_slots(
     Compares each active non-draining slot's live refreshed expected daily yield
     (under current ``slot.comp_score``) against the highest-yielding non-active
     candidate funded at the same capital slice. Enforces exact measured crossing
-    friction + CTF merge gas + unquoted interval hurdle via ``switching.py``;
+    friction + unquoted interval hurdle via ``switching.py``;
     drains at most one slot per scan so capital transitions safely once flat.
     """
     active_slots = [
@@ -2057,15 +2056,12 @@ def rotate_crowded_slots(
         eng = slot.engine
         pos = eng.get_position(slot.condition_id) if hasattr(eng, "get_position") else None
         is_flat = bool(pos is None or (abs(pos.shares_yes) <= 1e-6 and abs(pos.shares_no) <= 1e-6))
-        merge_gas = 0.0 if is_flat else _coerce_float(getattr(eng, "gas_fee_merge", None))
         crossing_pct = measure_friction(
             condition_id=top_cid,
             token_yes=str(top_cand.get("yes_token") or ""),
             http_session=getattr(ctx, "l2_session", None),
         )
         switching_cost = calculate_switching_cost(
-            unquote_gas_usd=0.0,
-            merge_gas_usd=merge_gas,
             crossing_spread_friction_pct=crossing_pct,
             allocated_capital=cap,
         )

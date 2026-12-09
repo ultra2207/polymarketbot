@@ -45,7 +45,6 @@ def _make_engine(
         daily_reward_rate=25.0,
         rewards_max_spread_cents=4.0,
         rewards_min_size=5.0,
-        gas_fee_merge=0.01,
         auto_merge_threshold=10.0,
         db_path=tmp_path / "live_multi.db",
         ledger_path=tmp_path / "live_multi.json",
@@ -115,11 +114,11 @@ def test_utc_day_reward_summary_and_net_projection_across_restart(tmp_path):
         eng._conn.execute(
             """
             INSERT INTO ctf_merges (
-                timestamp, condition_id, complete_sets, usdc_gross, gas_fee,
+                timestamp, condition_id, complete_sets, usdc_gross,
                 net_cash, realized_gain, cash_after
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (now_ts - 900.0, "0xcond_a", 10.0, 10.0, 0.01, 9.99, 0.15, 30.0),
+            (now_ts - 900.0, "0xcond_a", 10.0, 10.0, 9.99, 0.15, 30.0),
         )
         eng._conn.commit()
 
@@ -528,7 +527,6 @@ class _SlotRecordingEngine:
             "actual_daily_rewards_usd": 0.12,
             "daily_yield_usd": 0.45,
             "fees_paid": 0.0,
-            "total_gas_fees": 0.0,
             "total_merges": 0,
             "total_splits": 0,
             "total_volume_usd": 0.0,
@@ -745,7 +743,6 @@ def test_reprice_credits_replaceable_lock_and_enforces_budget_ceiling(tmp_path):
         daily_reward_rate=100.0,
         rewards_max_spread_cents=5.0,
         rewards_min_size=20.0,
-        gas_fee_merge=0.01,
         db_path=tmp_path / "cap.db",
         ledger_path=tmp_path / "cap.json",
         dry_run=False,
@@ -882,8 +879,6 @@ def test_rescan_merges_full_universe_soft_pool_beyond_top_50(monkeypatch):
         config=SwitchingConfig(
             round_trip_latency_seconds=0.2,
             amortization_horizon_hours=24.0,
-            merge_gas_usd=0.0,
-            unquote_gas_usd=0.0,
         ),
         bankroll_usd=40.0,
         concentration_pct=1.0,
@@ -951,7 +946,7 @@ def test_rewards_rescan_switch_uses_ctf_client_and_resets_market_reward(monkeypa
     new_cid = "0xnew_bok"
     switcher = OpportunisticSwitchingEngine(
         scanner=SimpleNamespace(scan_and_rank_markets=lambda **_k: []),
-        config=SwitchingConfig(round_trip_latency_seconds=0.3, merge_gas_usd=0.0, crossing_spread_friction_pct=0.0),
+        config=SwitchingConfig(round_trip_latency_seconds=0.3, crossing_spread_friction_pct=0.0),
         bankroll_usd=37.0,
         concentration_pct=1.0,
     )
@@ -1221,7 +1216,7 @@ def test_plain_opportunity_scanner_skips_redundant_50_market_scan(monkeypatch):
     }
     switcher = OpportunisticSwitchingEngine(
         scanner=OpportunityScanner(),
-        config=SwitchingConfig(round_trip_latency_seconds=0.2, merge_gas_usd=0.0, unquote_gas_usd=0.0),
+        config=SwitchingConfig(round_trip_latency_seconds=0.2),
         bankroll_usd=40.0,
         concentration_pct=1.0,
     )
@@ -1313,7 +1308,7 @@ def test_cooldown_eviction_passes_timestamp_and_does_not_overwrite_yield(monkeyp
 
     switcher = OpportunisticSwitchingEngine(
         scanner=OpportunityScanner(),
-        config=SwitchingConfig(round_trip_latency_seconds=0.2, merge_gas_usd=0.0, unquote_gas_usd=0.0),
+        config=SwitchingConfig(round_trip_latency_seconds=0.2),
         bankroll_usd=40.0,
         concentration_pct=1.0,
     )
@@ -1682,7 +1677,6 @@ def test_portfolio_coordinator_reanchors_slot_peak_equity_away_from_shared_walle
             daily_reward_rate=25.0,
             rewards_max_spread_cents=4.0,
             rewards_min_size=5.0,
-            gas_fee_merge=0.0,
             auto_merge_threshold=10.0,
             db_path=tmp_path / f"slot_{idx}.db",
             ledger_path=tmp_path / f"slot_{idx}.json",

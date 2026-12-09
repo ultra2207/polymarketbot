@@ -133,32 +133,6 @@ class PreflightMixin:
             recs.append(
                 f"CLOB free collateral is $0.00. Fund the maker wallet ({addr}) on Polymarket to begin quoting."
             )
-        pol_error_ok = True
-        if addr and not gasless_relayer:
-            try:
-                pol = self.ctf_client.get_pol_balance(addr)
-            except Exception as e:  # noqa: BLE001 - a preflight report must never raise
-                pol = None
-                pol_error_ok = False
-                recs.append(f"POL gas balance could not be read from RPC: {e}")
-            else:
-                if pol is None:
-                    pol_error_ok = False
-                    recs.append(
-                        "POL gas balance could not be measured (no RPC figure); "
-                        "CTF merges need gas."
-                    )
-                else:
-                    self.pol_balance = float(pol)
-        current_pol = self.pol_balance
-        if not gasless_relayer and current_pol is not None and current_pol < 0.05:
-            recs.append(
-                f"POL Gas balance is low ({current_pol:.4f} POL). Deposit at least 1-2 POL for CTF merges."
-            )
-        if gasless_relayer:
-            recs.append(
-                "Polymarket Relayer sponsors settlement gas; no POL balance is required."
-            )
         if not approved:
             ready = False
             recs.append(
@@ -179,11 +153,15 @@ class PreflightMixin:
                 "Settlement is disabled (dry-run, missing signer, or no relayer for a "
                 "smart wallet): complete-set merges will be refused; quoting is unaffected."
             )
+        if gasless_relayer:
+            recs.append(
+                "Polymarket Relayer sponsors settlement gas; no POL balance is required."
+            )
 
         return PreflightReport(
             ready_for_live=ready and not self.dry_run,
             api_key_configured=api_ok and has_key and not format_errors,
-            rpc_connected=rpc_ok and pol_error_ok,
+            rpc_connected=rpc_ok,
             wallet_address=addr,
             usdc_balance=free_cash,
             pol_balance=self.pol_balance,
@@ -240,26 +218,6 @@ class PreflightMixin:
             # An authoritative balance read is the only place external capital
             # can enter equity. Reservation state never does.
             self.settle_venue_balance(self.cash)
-        if not self.dry_run and not bool(
-            getattr(self.ctf_client, "uses_relayer", False)
-        ):
-            addr = str(getattr(self.clob_client, "maker_address", "") or "")
-            if addr:
-                try:
-                    pol = self.ctf_client.get_pol_balance(addr)
-                except Exception as e:  # noqa: BLE001 - balance sync must never raise
-                    logger.warning(f"Failed to read POL gas balance for {addr}: {e}")
-                else:
-                    if pol is None:
-                        # Unmeasured stays unmeasured: the last figure is kept
-                        # rather than replaced by a fabricated zero.
-                        logger.warning(
-                            f"POL gas balance for {addr} was not measurable; "
-                            f"keeping the last figure ({self.pol_balance})"
-                        )
-                    else:
-                        self.pol_balance = float(pol)
-
         self.total_wallet_balance = (
             self.get_cash() + self.get_locked_cash() + self._inventory_value()
         )

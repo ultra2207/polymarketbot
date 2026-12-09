@@ -16,7 +16,7 @@ from polymarketbot.risk.fast_signer import (
     keccak256,
 )
 from polymarketbot.risk.manager import (
-    GasMergeManager,
+    MergeManager,
     PriceVolatilityMonitor,
     RiskManager,
 )
@@ -39,7 +39,7 @@ __all__ = [
     "FastEIP712Signer",
     "FastOrder",
     "FlowAssessment",
-    "GasMergeManager",
+    "MergeManager",
     "MarketRiskState",
     "PortfolioRiskState",
     "PriceVolatilityMonitor",

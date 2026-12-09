@@ -436,18 +436,14 @@ def _has_pooling_stats(payload: Mapping[str, Any], artifact: str) -> bool:
         if not all(is_histogram(block.get(name)) for name in _DESKEW_HISTOGRAMS):
             return False
         skew = block.get("skew")
-        gas = block.get("merge_gas")
         return (
             isinstance(skew, Mapping)
             and isinstance(skew.get("grid"), list)
             and bool(skew["grid"])
-            and isinstance(gas, Mapping)
-            and _numeric(gas.get("denominator")) not in (None, 0.0)
         )
     if not is_histogram(block.get("jump_abs")):
         return False
-    actions = block.get("merge_actions")
-    return isinstance(actions, Mapping) and isinstance(actions.get("markets"), Mapping)
+    return True
 
 
 def _write_failure_marker(
@@ -2294,48 +2290,6 @@ def _pool_deskew_fields(
                 unreconciled=unreconciled,
             )
 
-    # Merge gas: the gas paid and the batch x spread it is charged against add
-    # over partitions, so the fraction is a ratio of those sums.
-    gas_total = 0.0
-    gas_base = 0.0
-    gas_missing: list[str] = []
-    for payload, label in zip(payloads, labels):
-        block = payload.get("sufficient_statistics")
-        gas = block.get("merge_gas") if isinstance(block, Mapping) else None
-        paid = _numeric(gas.get("gas_usd")) if isinstance(gas, Mapping) else None
-        base = _numeric(gas.get("denominator")) if isinstance(gas, Mapping) else None
-        if paid is None or base is None or base <= 0.0:
-            gas_missing.append(label)
-            continue
-        gas_total += paid
-        gas_base += base
-    if gas_base > 0.0 and not gas_missing:
-        value = max(1e-9, gas_total / gas_base)
-        _path_set(combined, ("merge_gas_fraction",), value)
-        pooling["merge_gas_fraction"] = (
-            "ratio of summed merge gas to the summed batch x spread it is "
-            "charged against"
-        )
-        unreconciled.pop("merge_gas_fraction", None)
-    else:
-        reason = (
-            "merge gas totals are missing from "
-            f"{len(gas_missing)} partial(s); re-fit those partitions"
-            if gas_missing
-            else "no partial carries a merge gas denominator"
-        )
-        _carry_previous(
-            combined,
-            previous,
-            field="merge_gas_fraction",
-            top_path=("merge_gas_fraction",),
-            note=reason,
-            pooling=pooling,
-            unreconciled=unreconciled,
-            mean_fallback=False,
-        )
-
-
 def _pool_reserve_fields(
     combined: dict[str, Any],
     payloads: Sequence[Mapping[str, Any]],
@@ -2391,95 +2345,10 @@ def _pool_reserve_fields(
             unreconciled=unreconciled,
         )
 
-    # The two gas-action fields are a sum and a median over the measured
-    # markets.  The partials carry per-market crossing/hours counts, which add
-    # across partitions for the same market, so the pooled expectation is one
-    # action per market from the merged counts -- not a sum of per-partition
-    # sums over overlapping market sets.
-    markets: dict[str, list[float]] = {}
-    constants: list[tuple[float, float, float]] = []
-    missing: list[str] = []
-    for payload, label in zip(payloads, labels):
-        block = payload.get("sufficient_statistics")
-        actions = block.get("merge_actions") if isinstance(block, Mapping) else None
-        cells = actions.get("markets") if isinstance(actions, Mapping) else None
-        horizon = _numeric(actions.get("horizon_seconds")) if isinstance(actions, Mapping) else None
-        batch = _numeric(actions.get("fills_per_batch")) if isinstance(actions, Mapping) else None
-        hours_total = _numeric(actions.get("hours_total")) if isinstance(actions, Mapping) else None
-        if (
-            not isinstance(cells, Mapping)
-            or horizon is None
-            or horizon <= 0.0
-            or batch is None
-            or batch <= 0.0
-            or hours_total is None
-            or hours_total <= 0.0
-        ):
-            missing.append(label)
-            continue
-        constants.append((hours_total, horizon, batch))
-        for asset, cell in cells.items():
-            if not isinstance(cell, Mapping):
-                continue
-            fills = _numeric(cell.get("fills"))
-            hours = _numeric(cell.get("hours"))
-            if fills is None or hours is None or hours <= 0.0:
-                continue
-            entry = markets.setdefault(str(asset), [0.0, 0.0])
-            entry[0] += fills
-            entry[1] += hours
-    if markets and constants and not missing:
-        weight = sum(item[0] for item in constants)
-        horizon_hours = sum(item[0] * item[1] for item in constants) / weight / 3600.0
-        fills_per_batch = sum(item[0] * item[2] for item in constants) / weight
-        per_market = {
-            asset: (fills / hours) * horizon_hours / fills_per_batch
-            for asset, (fills, hours) in markets.items()
-            if hours > 0.0
-        }
-        if per_market:
-            base = float(sum(per_market.values()))
-            median = float(statistics.median(per_market.values()))
-            _path_set(combined, ("base_gas_actions",), base)
-            _path_set(combined, ("per_market_gas_actions",), median)
-            pooling["base_gas_actions"] = (
-                "sum over pooled markets of (crossings / hours) x horizon / "
-                "fills-per-batch, from the merged per-market counts"
-            )
-            pooling["per_market_gas_actions"] = (
-                "median over pooled markets of (crossings / hours) x horizon / "
-                "fills-per-batch, from the merged per-market counts"
-            )
-            unreconciled.pop("base_gas_actions", None)
-            unreconciled.pop("per_market_gas_actions", None)
-            _path_set(combined, ("diagnostics", "merged_markets"), len(per_market))
-        else:
-            missing = ["(every pooled market has zero measured hours)"]
-    if "base_gas_actions" in unreconciled or missing:
-        reason = (
-            f"{len(missing)} of {len(labels)} partial(s) carry no per-market "
-            f"merge counts: {', '.join(missing[:6])}; re-fit those partitions"
-            if missing
-            else "the partials carry no per-market merge counts"
-        )
-        for field in ("base_gas_actions", "per_market_gas_actions"):
-            _carry_previous(
-                combined,
-                previous,
-                field=field,
-                top_path=(field,),
-                note=reason,
-                pooling=pooling,
-                unreconciled=unreconciled,
-                mean_fallback=False,
-            )
-
     # The carried top-level values are the measured statistics; keep their
     # diagnostic mirrors consistent instead of leaving the weight-mean copies.
     for diagnostic, field in (
         ("jump_abs_quantile", "jump_shock_factor"),
-        ("base_actions", "base_gas_actions"),
-        ("per_market_actions", "per_market_gas_actions"),
     ):
         value = _numeric(combined.get(field))
         if value is not None:

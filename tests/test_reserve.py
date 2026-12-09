@@ -18,9 +18,6 @@ from polymarketbot.strategy.reward.reserve import (
 CALIBRATION = ReserveCalibration(
     jump_shock_factor=0.20,
     diversification_weight=0.50,
-    base_gas_actions=3.0,
-    per_market_gas_actions=2.0,
-    gas_floor_usd=0.01,
 )
 
 
@@ -44,8 +41,6 @@ def test_the_shipped_artifact_carries_every_field():
     calibration = load_reserve_calibration(RESERVE_CALIBRATION_ARTIFACT)
     assert calibration is not None
     assert calibration.diversification_weight > 0.0
-    assert calibration.gas_floor_usd > 0.0
-    assert calibration.base_gas_actions >= calibration.per_market_gas_actions
 
 
 def test_reserve_is_the_measured_formula():
@@ -56,12 +51,10 @@ def test_reserve_is_the_measured_formula():
     result = calculate_endogenous_reserve(
         allocations,
         1000.0,
-        base_gas_buffer_usd=0.0,
         calibration=CALIBRATION,
     )
-    # h_i = 50 each; sqrt(sum h^2) = 70.71, weighted by 0.5; tail = 50 * 0.2;
-    # gas = 2 markets * (0.01 * 2 actions).
-    expected = math.sqrt(2 * 50.0**2) * 0.50 + 50.0 * 0.20 + 2 * (0.01 * 2.0)
+    # h_i = 50 each; sqrt(sum h^2) = 70.71, weighted by 0.5; tail = 50 * 0.2.
+    expected = math.sqrt(2 * 50.0**2) * 0.50 + 50.0 * 0.20
     assert result == pytest.approx(round(expected, 2))
 
 
@@ -73,11 +66,10 @@ def test_overrides_replace_the_fit_without_becoming_defaults():
     jump_only = calculate_endogenous_reserve(
         allocations,
         1000.0,
-        base_gas_buffer_usd=0.0,
         jump_shock_factor=1.0,
         calibration=CALIBRATION,
     )
-    expected = math.sqrt(2 * 50.0**2) * 0.50 + 50.0 * 1.0 + 2 * 0.01 * 2.0
+    expected = math.sqrt(2 * 50.0**2) * 0.50 + 50.0 * 1.0
     assert jump_only == pytest.approx(round(expected, 2))
 
 

@@ -153,16 +153,12 @@ def test_endogenous_reserve_scaling(allocator):
     calibration = ReserveCalibration(
         jump_shock_factor=0.20,
         diversification_weight=0.15,
-        base_gas_actions=3.0,
-        per_market_gas_actions=2.0,
-        gas_floor_usd=0.01,
     )
     # Single market: reserve should be between 10% and 35% of bankroll
     single_alloc = [{"capital": 100.0, "mid": 0.50}]
     res_single = allocator.calculate_endogenous_reserve(
         single_alloc,
         bankroll_usd=150.0,
-        base_gas_buffer_usd=0.0,
         calibration=calibration,
     )
     assert 10.0 <= res_single <= 45.0
@@ -172,7 +168,6 @@ def test_endogenous_reserve_scaling(allocator):
     res_multi = allocator.calculate_endogenous_reserve(
         multi_alloc,
         bankroll_usd=1500.0,
-        base_gas_buffer_usd=0.0,
         calibration=calibration,
     )
     # Total capital = 1000, diversified reserve should be <= 350 and > 40

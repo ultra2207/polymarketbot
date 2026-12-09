@@ -29,10 +29,9 @@ POLYGON_CHAIN_ID = 137
 # CTF position amounts are denominated in the 6-decimal collateral.
 CTF_SHARE_DECIMALS = 1_000_000
 
-# Settlement fee fields are derived from the chain at signing time (measured
-# oracle + the block's own baseFeePerGas and EIP-1559 next-block projection in
-# ``fees._eip1559_fee_params_wei``). There are deliberately no Wei clamps here:
-# a fixed floor/ceiling overrode the measured price in both directions.
+# Settlement fee fields are wire-level EIP-1559 fields derived from the latest
+# block's baseFeePerGas at signing time. They are never priced in USD, never
+# subtracted from PnL and never reported as a cost.
 
 RECEIPT_POLL_INTERVAL_S = 0.5
 RECEIPT_TIMEOUT_S = 60.0

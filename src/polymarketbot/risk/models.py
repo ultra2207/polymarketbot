@@ -33,7 +33,6 @@ class CircuitBreakerReason(str, Enum):
     POSITION_LIMIT_EXCEEDED = "POSITION_LIMIT_EXCEEDED"
     PORTFOLIO_EXPOSURE_EXCEEDED = "PORTFOLIO_EXPOSURE_EXCEEDED"
     CAPITAL_CAP_EXCEEDED = "CAPITAL_CAP_EXCEEDED"
-    GAS_SPEND_CAP_EXCEEDED = "GAS_SPEND_CAP_EXCEEDED"
     MANUAL_KILL = "MANUAL_KILL"
 
 
@@ -188,11 +187,9 @@ class RiskConfig:
     toxicity_size_reduction_pct: float = 0.5  # Reduce quote size by 50% when widened
     toxicity_cooldown_seconds: float = 120.0  # Reset after 2 minutes of no toxic fills
 
-    # 5. Gas & Complete-Set Merge Manager
+    # 5. Complete-Set Merge Manager
     min_merge_threshold_shares: float = 30.0  # Small capital merge threshold (25-50 shares, default 30)
     min_merge_notional_usd: float = 0.0  # Min captured spread (USD) a merge must unlock; 0 = no gate, live engine sets it
-    max_gas_spread_pct: float = 0.05  # Gas fee cannot exceed 5% of the measured captured spread
-    daily_gas_cap_usd: float = 1.50  # Hard daily gas cap ($1.50)
 
     # 6. Emergency Kill-Switch & Disconnect Monitor
     heartbeat_timeout_seconds: float = 15.0  # Trip on WS/REST heartbeat loss > 15s
@@ -240,8 +237,6 @@ class PortfolioRiskState:
     daily_loss_usd: float = 0.0
     cumulative_drawdown_usd: float = 0.0
     cumulative_drawdown_pct: float = 0.0
-    daily_gas_spent_usd: float = 0.0
-    total_gas_spent_usd: float = 0.0
     total_merges_count: int = 0
     status: RiskStatus = RiskStatus.HEALTHY
     kill_switch_active: bool = False
@@ -262,7 +257,6 @@ class PortfolioRiskState:
             "daily_loss_usd": round(self.daily_loss_usd, 2),
             "cumulative_drawdown_usd": round(self.cumulative_drawdown_usd, 2),
             "cumulative_drawdown_pct": round(self.cumulative_drawdown_pct, 4),
-            "daily_gas_spent_usd": round(self.daily_gas_spent_usd, 4),
             "total_merges_count": self.total_merges_count,
             "kill_switch_active": self.kill_switch_active,
             "is_halted": self.is_halted,

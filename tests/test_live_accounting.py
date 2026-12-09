@@ -143,12 +143,6 @@ class FakeCtf:
         self.merge_calls: list[dict] = []
         self.settle_calls: list[dict] = []
 
-    def estimate_merge_cost_usd(self) -> float:
-        return 0.01
-
-    def calculate_optimal_merge_threshold(self, gas_cost_usd: float = 0.01) -> float:
-        return 1.0
-
     def get_pol_balance(self, address: str) -> float:
         return 1.0
 
@@ -169,8 +163,6 @@ class FakeCtf:
             condition_id=condition_id,
             complete_sets_merged=amount_shares,
             usdc_unlocked=amount_shares,
-            gas_fee_usd=0.01,
-            gas_units_used=1,
             is_dry_run=False,
         )
 
@@ -192,8 +184,6 @@ class FakeCtf:
             condition_id=condition_id,
             complete_sets_merged=amount_shares,
             usdc_unlocked=amount_shares,
-            gas_fee_usd=0.02,
-            gas_units_used=1,
             is_dry_run=False,
             status="success",
         )
@@ -213,7 +203,6 @@ def make_engine(tmp_path, *, cash: float = 100.0, clob=None, ctf=None,
         db_path=tmp_path / "engine.db",
         ledger_path=tmp_path / "ledger.json",
         dry_run=True,
-        gas_fee_merge=0.01,
         auto_merge_threshold=1.0,
         spread_offset_cents=0.50,
         # The fixture market declares fees disabled; its schedule is derived
@@ -1073,7 +1062,6 @@ def _fake_slot_engine(cid: str, *, mark: float, shares: float, realized: float):
                 "shares_yes": self.shares_yes,
                 "shares_no": 0.0,
                 "fees_paid": 0.0,
-                "total_gas_fees": 0.0,
                 "total_merges": 0,
                 "total_splits": 0,
                 "total_volume_usd": 0.0,
@@ -1573,8 +1561,6 @@ def test_merge_failure_does_not_mutate_state(tmp_path):
         condition_id="0xCOND",
         complete_sets_merged=0.0,
         usdc_unlocked=0.0,
-        gas_fee_usd=0.0,
-        gas_units_used=0,
         error="rpc failed",
     )
     engine.cash = 100.0

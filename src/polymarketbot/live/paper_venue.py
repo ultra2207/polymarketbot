@@ -36,8 +36,6 @@ from polymarketbot.strategy.latency import RttProbe
 from polymarketbot.strategy.onchain.ctf import (
     MergeExecutionResult,
     RedeemExecutionResult,
-    calculate_optimal_merge_threshold,
-    estimate_merge_cost_usd,
 )
 from polymarketbot.strategy.onchain.ctf.measure import load_measured_block_interval_s
 from polymarketbot.strategy.reward.accrual import (
@@ -932,24 +930,6 @@ class PaperCtfClient:
         self.chain_client = _PaperChainClient()
         self.settlement_store: Any | None = None
 
-    def estimate_merge_cost_usd(self) -> float | None:
-        if self.uses_relayer:
-            return 0.0
-        return estimate_merge_cost_usd()
-
-    @staticmethod
-    def calculate_optimal_merge_threshold(
-        gas_cost_usd: float | None = None,
-        fee_basis_points: float = 0.0,
-        *,
-        pol_usd_price: float | None = None,
-    ) -> float:
-        return calculate_optimal_merge_threshold(
-            gas_cost_usd=gas_cost_usd,
-            fee_basis_points=fee_basis_points,
-            pol_usd_price=pol_usd_price,
-        )
-
     @staticmethod
     def get_pol_balance(_address: str) -> float:
         return 100.0
@@ -972,7 +952,7 @@ class PaperCtfClient:
         if sets <= 0.0:
             return MergeExecutionResult(
                 success=False, tx_hash="", condition_id=condition_id, complete_sets_merged=0.0,
-                usdc_unlocked=0.0, gas_fee_usd=0.0, gas_units_used=0, error="non-positive sets", status="failed",
+                usdc_unlocked=0.0, error="non-positive sets", status="failed",
             )
         block_s = load_measured_block_interval_s()
         if block_s is not None and block_s > 0.0:
@@ -987,15 +967,14 @@ class PaperCtfClient:
             if not y_tok or not n_tok:
                 return MergeExecutionResult(
                     success=False, tx_hash="", condition_id=condition_id, complete_sets_merged=0.0,
-                    usdc_unlocked=0.0, gas_fee_usd=0.0, gas_units_used=0, error="unknown outcome tokens", status="failed",
+                usdc_unlocked=0.0, error="unknown outcome tokens", status="failed",
                 )
             y_bal = float(self.state.erc1155_balances.get(y_tok, 0.0))
             n_bal = float(self.state.erc1155_balances.get(n_tok, 0.0))
             if y_bal + 1e-9 < sets or n_bal + 1e-9 < sets:
                 return MergeExecutionResult(
                     success=False, tx_hash="", condition_id=condition_id, complete_sets_merged=0.0,
-                    usdc_unlocked=0.0, gas_fee_usd=0.0, gas_units_used=0,
-                    error=f"insufficient sets YES={y_bal:.4f} NO={n_bal:.4f}",
+                    usdc_unlocked=0.0,                    error=f"insufficient sets YES={y_bal:.4f} NO={n_bal:.4f}",
                     status="failed",
                 )
             self.state.erc1155_balances[y_tok] = max(0.0, y_bal - sets)
@@ -1014,10 +993,9 @@ class PaperCtfClient:
         condition_id: str,
         amount_shares: float,
         index_sets: list[int] | None = None,
-        pol_usd_price: float | None = None,
         token_ids: tuple[str, ...] | None = None,
     ) -> MergeExecutionResult:
-        del index_sets, pol_usd_price
+        del index_sets
         return self._simulate_merge(condition_id, amount_shares, token_ids=token_ids)
 
     def execute_settlement(
@@ -1027,10 +1005,9 @@ class PaperCtfClient:
         to_address: str,
         condition_id: str,
         amount_shares: float,
-        pol_usd_price: float | None = None,
         kind: str = "merge",
     ) -> MergeExecutionResult:
-        del calldata, to_address, pol_usd_price, kind
+        del calldata, to_address, kind
         return self._simulate_merge(condition_id, amount_shares)
 
     def redeem_positions(
@@ -1039,21 +1016,14 @@ class PaperCtfClient:
         index_sets: list[int] | None = None,
         collateral_token: str | None = None,
         parent_collection_id: str = "",
-        pol_usd_price: float | None = None,
     ) -> RedeemExecutionResult:
-        del collateral_token, parent_collection_id, pol_usd_price
+        del collateral_token, parent_collection_id
         indices = list(index_sets or [1, 2])
-        gas_usd = self.estimate_merge_cost_usd()
-        if gas_usd is None:
-            return RedeemExecutionResult(
-                success=False, tx_hash="", condition_id=condition_id, index_sets=indices,
-                gas_fee_usd=0.0, gas_units_used=0, error="unmeasured redeem gas", status="failed",
-            )
         meta = GammaClient().market_meta(condition_id)
         if not isinstance(meta, dict) or not bool(meta.get("closed")):
             return RedeemExecutionResult(
                 success=False, tx_hash="", condition_id=condition_id, index_sets=indices,
-                gas_fee_usd=0.0, gas_units_used=0, error="market not closed on Gamma", status="failed",
+                error="market not closed on Gamma", status="failed",
             )
         block_s = load_measured_block_interval_s()
         if block_s is not None and block_s > 0.0:
@@ -1074,10 +1044,9 @@ class PaperCtfClient:
                 # Clear resolved balances cleanly even if losing outcome.
                 self.state.erc1155_balances.pop(y_tok, None)
                 self.state.erc1155_balances.pop(n_tok, None)
-            self.state.free_usdc = max(0.0, self.state.free_usdc + payout - float(gas_usd))
+            self.state.free_usdc = max(0.0, self.state.free_usdc + payout)
             return RedeemExecutionResult(
                 success=True, tx_hash=f"0xpaper_{uuid.uuid4().hex[:16]}",
                 condition_id=condition_id, index_sets=indices,
-                gas_fee_usd=float(gas_usd), gas_units_used=90_000,
                 is_dry_run=False, status="confirmed",
             )
