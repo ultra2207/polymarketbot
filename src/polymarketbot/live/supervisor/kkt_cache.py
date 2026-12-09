@@ -626,6 +626,8 @@ def build_prioritized_catalyst_targets(
     waitlist_limit: int | None = DEFAULT_WAITLIST_CATALYST_LIMIT,
     coordinator: Any | None = None,
     allocations_by_cid: Mapping[str, Mapping[str, Any]] | None = None,
+    compute_horizon_seconds: float | None = None,
+    admission_out: dict[str, Any] | None = None,
 ) -> list[tuple[str, str, float, bool]]:
     """Build the Bonsai LLM queue ordered by capital at risk: funded markets, then waitlist.
 
@@ -645,6 +647,7 @@ def build_prioritized_catalyst_targets(
     """
     seen: set[str] = set()
     selected: list[tuple[str, str, float, bool]] = []
+    active_slot_cids: set[str] = set()
 
     def _slot_capital(slot: Any, mkt: Mapping[str, Any]) -> float:
         capital = getattr(slot, "allocated_capital_usd", None)
@@ -664,6 +667,7 @@ def build_prioritized_catalyst_targets(
         if not cid or not q or cid in seen:
             continue
         seen.add(cid)
+        active_slot_cids.add(cid)
         selected.append((cid, q, _slot_capital(slot, mkt), True))
 
     # The rest of the KKT-selected book: capital is already allocated here, so these
@@ -703,6 +707,101 @@ def build_prioritized_catalyst_targets(
             capital = 0.0
         waitlist.append((cid, q, capital, False))
 
+    selected.sort(key=lambda t: t[2], reverse=True)
+    waitlist.sort(key=lambda t: t[2], reverse=True)
+
+    # ---- research-slot water-filling -----------------------------------------------------
+    # Slots are a scarce measured resource. Capacity is the coordinator's measured analysis
+    # rate over the effective compute horizon (the remaining run window when the caller knows
+    # it, otherwise the queue horizon); candidate value is the expected reward over the
+    # catalyst analysis validity horizon per analysis-second of slot time. Admit the highest
+    # value density until capacity clears, defer the tail: deferred markets remain in the
+    # tradable universe (allocations_by_cid is untouched) and simply stop pending analyses.
+    rate = None
+    try:
+        rate = float(getattr(coordinator, "analyses_per_minute", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        rate = None
+    if rate is not None and rate > 0.0:
+        horizon_s = float(
+            compute_horizon_seconds
+            if compute_horizon_seconds is not None
+            else (getattr(coordinator, "queue_horizon_seconds", None) or 3600.0)
+        )
+        horizon_s = max(1.0, horizon_s)
+        capacity = max(1, int(round(rate * horizon_s / 60.0)))
+        validity_s = float(getattr(coordinator, "unscheduled_ttl_seconds", 12 * 3600.0) or 12 * 3600.0)
+        validity_days = max(1e-6, validity_s / 86400.0)
+        latency_s = float(getattr(coordinator, "basis_latency_seconds", 0.0) or 1.0)
+        value_by_cid: dict[str, float] = {}
+        for cid, _q, cap, _sel in selected:
+            plan = (allocations_by_cid or {}).get(cid) or {}
+            value_by_cid[cid] = max(0.0, float(plan.get("expected_net_daily") or 0.0)) * validity_days
+        waitlist_value = {
+            str(c.get("condition_id") or ""): max(
+                0.0,
+                float(c.get("lot_capital_usd") or 0.0)
+                * float(c.get("marginal_yield") or 0.0)
+                * validity_days,
+            )
+            for c in waitlist_candidates
+        }
+        for cid, _q, lot_cap, _sel in waitlist:
+            # prospective: entry-lot capital x its marginal yield x validity horizon
+            value_by_cid[cid] = waitlist_value.get(cid, max(0.0, lot_cap * validity_days))
+        active_entries = [t for t in selected if t[0] in active_slot_cids]
+        alloc_entries = [t for t in selected if t[0] not in active_slot_cids]
+        active_cids = set(active_slot_cids)
+        # Active slots are already deployed: admit them first, then fill the remaining
+        # capacity by value density (all analyses cost the measured mean latency).
+        ranked = sorted(alloc_entries, key=lambda t: value_by_cid.get(t[0], 0.0), reverse=True)
+        remaining = max(0, capacity - len(active_entries))
+        admitted_alloc = ranked[:remaining]
+        deferred = ranked[remaining:]
+        admitted_ids = {t[0] for t in admitted_alloc}
+        admitted_wait: list[tuple[str, str, float, bool]] = []
+        for entry in waitlist:
+            if len(active_entries) + len(admitted_alloc) + len(admitted_wait) >= capacity:
+                break
+            admitted_wait.append(entry)
+        total_cap = sum(float(t[2]) for t in selected)
+        deferred_cap = sum(float(t[2]) for t in deferred)
+        shadow = 0.0
+        if deferred:
+            shadow = max(value_by_cid.get(t[0], 0.0) for t in deferred) / max(1e-9, latency_s)
+        tail_eta = (
+            (len(active_entries) + len(admitted_alloc) + len(deferred)) * 60.0 / rate
+            if rate
+            else 0.0
+        )
+        if admission_out is not None:
+            admission_out.update(
+                {
+                    "capacity": capacity,
+                    "admitted": len(active_entries) + len(admitted_alloc),
+                    "deferred": len(deferred),
+                    "deferred_cids": tuple(t[0] for t in deferred),
+                    "shadow_price_usd_per_analysis_s": shadow,
+                    "deferred_capital_fraction": deferred_cap / max(1e-9, total_cap),
+                    "tail_eta_seconds": tail_eta,
+                    "rate_per_min": rate,
+                    "horizon_seconds": horizon_s,
+                }
+            )
+        log.info(
+            f"[CATALYST] Water-filling admitted {len(active_entries) + len(admitted_alloc)}/"
+            f"{len(selected)} selected + {len(admitted_wait)} waitlist (capacity={capacity}, "
+            f"rate={rate:.2f}/min, horizon={horizon_s:.0f}s, shadow=${shadow:.4f}/analysis-s, "
+            f"deferred={len(deferred)} ({deferred_cap / max(1e-9, total_cap):.1%} of capital), "
+            f"tail_eta={tail_eta:.0f}s)."
+        )
+        selected = active_entries + admitted_alloc
+        waitlist = admitted_wait
+        if deferred:
+            log.info(
+                "[CATALYST] Deferred markets remain in the tradable universe; only their "
+                "pending analyses are dropped (no exclusion, no min-size change)."
+            )
     selected.sort(key=lambda t: t[2], reverse=True)
     waitlist.sort(key=lambda t: t[2], reverse=True)
     return selected + waitlist

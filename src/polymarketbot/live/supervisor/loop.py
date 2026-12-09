@@ -1283,6 +1283,7 @@ async def run_loop(ctx: RunContext) -> int:
                     waitlist_limit=DEFAULT_WAITLIST_CATALYST_LIMIT,
                     coordinator=coord,
                     allocations_by_cid=getattr(book, "allocations_by_cid", None),
+                    compute_horizon_seconds=_remaining,
                 )
                 if not prioritized_targets and getattr(ctx, "market", None):
                     prioritized_targets = [

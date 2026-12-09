@@ -706,12 +706,19 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
     coord = getattr(ctx, "catalyst_coordinator", None)
     if coord is not None:
         book = cache.snapshot()
+        _duration = float(getattr(getattr(ctx, "args", None), "duration", 0.0) or 0.0)
+        _remaining = (
+            max(1.0, _duration - max(0.0, now - float(getattr(ctx, "start_time", now) or now)))
+            if _duration > 0.0
+            else None
+        )
         targets = build_prioritized_catalyst_targets(
             active_slots,
             waitlist,
             waitlist_limit=DEFAULT_WAITLIST_CATALYST_LIMIT,
             coordinator=coord,
             allocations_by_cid=getattr(book, "allocations_by_cid", None),
+            compute_horizon_seconds=_remaining,
         )
         if targets:
             try:
