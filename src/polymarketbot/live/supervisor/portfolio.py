@@ -988,9 +988,15 @@ def extract_engine_cooldown_window(
                 until_ts = t_until
                 started_ts = float(getattr(vm, "cooldown_started", {}).get(tok, started_ts) or started_ts)
     if until_ts <= now:
-        default_dur = float(
-            getattr(getattr(rm, "config", None), "cooldown_duration_seconds", 300.0) or 300.0
-        )
+        # No resting cooldown: use the monitor's measured/nominal default, never
+        # a hardcoded duration.
+        if vm is not None:
+            default_dur = float(vm.default_cooldown_seconds())
+        else:
+            default_dur = float(
+                getattr(getattr(rm, "config", None), "price_jump_window_seconds", 60.0)
+                or 60.0
+            )
         until_ts = now + default_dur
     if started_ts <= 0.0 or started_ts > now:
         started_ts = now

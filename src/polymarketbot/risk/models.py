@@ -163,9 +163,20 @@ class RiskConfig:
     max_drawdown_breaker_enabled: bool = True
 
     # 3. Price Jump & Volatility Circuit Breaker
-    price_jump_threshold_cents: float = 2.0  # Cancel quotes if mid moves > 2.0c
-    price_jump_window_seconds: float = 60.0  # Rolling 60s monitor window
-    cooldown_duration_seconds: float = 300.0  # 5 minutes cooldown (300s)
+    # The threshold and the cooldown are derived per market from that market's
+    # own realised mid-price volatility inside ``price_jump_window_seconds``:
+    # the realised variance of consecutive distinct mid prints is scaled to the
+    # window and compared against a k-sigma control limit. Two numbers are
+    # protocol constants (the venue's minimum tick and the observation window);
+    # everything else is measured. ``price_jump_threshold_cents`` and
+    # ``cooldown_duration_seconds`` are explicit operator/test overrides: None
+    # means "measure it", never "use a default".
+    price_jump_threshold_cents: float | None = None  # None = measured per market
+    price_jump_window_seconds: float = 60.0  # Rolling monitor window (protocol horizon)
+    price_jump_min_samples: int = 20  # distinct-mid returns before the breaker arms
+    price_jump_sigma_multiplier: float = 3.0  # control limit on the window move
+    price_jump_tick_size: float = 0.001  # Polymarket CLOB minimum tick (protocol constant)
+    cooldown_duration_seconds: float | None = None  # None = derived from the same measurement
     max_price_jump_cooldown_seconds: float = 3600.0  # Hard cap so a pathological jump cannot cooldown forever
 
     # 4. Asymmetric Toxicity / Inventory Skew Limiter

@@ -133,9 +133,9 @@ class RealMoneyTradingEngine(
         rm = risk_manager or RiskManager(
             RiskConfig(
                 total_bankroll_usd=init_cash,
+                # Jump threshold and cooldown are measured by the risk
+                # manager's volatility monitor, never pinned here.
                 price_jump_window_seconds=60.0,
-                price_jump_threshold_cents=2.0,
-                cooldown_duration_seconds=300.0,
                 daily_loss_limit_usd=round(init_cash * 0.05, 2) if init_cash > 0 else 15.0,
                 daily_loss_limit_pct=0.05,
                 max_drawdown_usd=round(init_cash * 0.10, 2) if init_cash > 0 else 30.0,

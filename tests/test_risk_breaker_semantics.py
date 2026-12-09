@@ -46,7 +46,7 @@ def _day(day_of_month: int) -> float:
 # =========================================================================
 
 def test_price_jump_sets_cooldown_not_halt():
-    rm = RiskManager(RiskConfig())
+    rm = RiskManager(RiskConfig(price_jump_threshold_cents=2.0))
     unquoted: list[tuple[str | None, str]] = []
     rm.register_unquote_callback(lambda aid, reason: unquoted.append((aid, reason)))
 
@@ -67,7 +67,9 @@ def test_price_jump_sets_cooldown_not_halt():
 
 
 def test_cooldown_shows_warning_then_auto_clears_to_healthy():
-    rm = RiskManager(RiskConfig(cooldown_duration_seconds=300.0))
+    rm = RiskManager(
+        RiskConfig(price_jump_threshold_cents=2.0, cooldown_duration_seconds=300.0)
+    )
     rm.update_market_price("tok", "cid", 0.50, timestamp=T0)
     rm.update_market_price("tok", "cid", 0.53, timestamp=T0 + 1.0)
 
@@ -95,7 +97,7 @@ def test_cooldown_shows_warning_then_auto_clears_to_healthy():
 
 
 def test_expired_cooldown_for_one_asset_keeps_warning_if_another_is_active():
-    rm = RiskManager(RiskConfig())
+    rm = RiskManager(RiskConfig(price_jump_threshold_cents=2.0))
     for asset in ("a", "b"):
         rm.update_market_price(asset, "cid", 0.50, timestamp=T0)
         rm.update_market_price(asset, "cid", 0.53, timestamp=T0 + 1.0)
@@ -108,18 +110,18 @@ def test_expired_cooldown_for_one_asset_keeps_warning_if_another_is_active():
 
 
 def test_duplicate_mids_are_deduped_and_cannot_trip():
-    monitor = PriceVolatilityMonitor(RiskConfig())
-    assert monitor.record_mid_price("tok", "cid", 0.50, T0) == (False, 0.0)
-    assert monitor.record_mid_price("tok", "cid", 0.50, T0 + 30.0) == (False, 0.0)
+    monitor = PriceVolatilityMonitor(RiskConfig(price_jump_threshold_cents=1.0))
+    assert monitor.record_mid_price("tok", "cid", 0.50, T0) is None
+    assert monitor.record_mid_price("tok", "cid", 0.50, T0 + 30.0) is None
     assert len(monitor.history["tok"]) == 1
 
     # record_price is a compatibility alias that routes through the same logic.
-    assert monitor.record_price("tok", "cid", 0.50, T0 + 60.0) == (False, 0.0)
+    assert monitor.record_price("tok", "cid", 0.50, T0 + 60.0) is None
     assert len(monitor.history["tok"]) == 1
 
 
 def test_price_jump_does_not_downgrade_existing_halt():
-    rm = RiskManager(RiskConfig())
+    rm = RiskManager(RiskConfig(price_jump_threshold_cents=2.0))
     rm.trip_circuit_breaker(CircuitBreakerReason.DAILY_LOSS_LIMIT, "daily loss", timestamp=T0)
     assert rm.portfolio_state.status == RiskStatus.HALTED
 
@@ -132,7 +134,11 @@ def test_price_jump_does_not_downgrade_existing_halt():
 
 
 def test_price_jump_cooldown_is_clamped():
-    cfg = RiskConfig(cooldown_duration_seconds=99_999.0, max_price_jump_cooldown_seconds=3600.0)
+    cfg = RiskConfig(
+        price_jump_threshold_cents=2.0,
+        cooldown_duration_seconds=99_999.0,
+        max_price_jump_cooldown_seconds=3600.0,
+    )
     rm = RiskManager(cfg)
     rm.update_market_price("tok", "cid", 0.50, timestamp=T0)
     rm.update_market_price("tok", "cid", 0.53, timestamp=T0 + 1.0)

@@ -84,7 +84,9 @@ class FeedMixin:
         if mid is not None:
             asset_id = self.asset_id_yes if tok == "YES" else self.asset_id_no
             try:
-                healthy, message = self.risk_manager.update_market_price(
+                # ``update_market_price`` logs the single jump-breaker event
+                # when one fires; the cooldown itself needs no second line.
+                self.risk_manager.update_market_price(
                     asset_id=asset_id,
                     condition_id=self.condition_id,
                     mid_price=mid,
@@ -92,12 +94,6 @@ class FeedMixin:
                 )
             except Exception as e:  # noqa: BLE001 - telemetry must never block quoting
                 logger.warning(f"Failed to record mid price for {asset_id}: {e}")
-            else:
-                if not healthy:
-                    logger.debug(
-                        f"[PRICE JUMP COOLDOWN] {tok}: {message} "
-                        "(quotes cool down, engine is not halted)"
-                    )
 
         # Circuit breaker / risk halt guard
         if self.risk_manager.portfolio_state.is_halted or self.risk_manager.portfolio_state.kill_switch_active:

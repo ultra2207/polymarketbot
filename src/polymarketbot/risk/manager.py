@@ -3,7 +3,9 @@
 Enforces:
 1. Hard Capital & Position Limits ($300 bankroll, $60/market, 150 shares/token).
 2. Max Drawdown & Daily Loss Circuit Breakers ($15/5% daily loss, $30/10% drawdown).
-3. Price Jump & High-Frequency Volatility Breaker (>2.0c move within 60s -> 5m cooldown).
+3. Price Jump & High-Frequency Volatility Breaker: a per-market jump beyond the
+   market's own measured 60 s realised volatility (k-sigma control limit) enters
+   a cooldown derived from the same measurement.
 4. Unified microstructure gate: delegates each quote to ``UnifiedRiskEngine``
    (flow, L3 queue position, adverse-fill streak) when one is attached.
 5. Gas & Complete-Set Merge Manager (scaled to 25-50 shares, gas fee <= 5% of captured spread).
@@ -16,6 +18,7 @@ import math
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -33,38 +36,39 @@ from polymarketbot.risk.models import (
 logger = get_logger("risk_management")
 
 
-_JUMP_THRESHOLD_DEFERRAL_LOGGED = False
+@dataclass(frozen=True)
+class JumpEvaluation:
+    """A measured jump event: the observation and the measured basis it beat."""
 
-
-def _record_jump_threshold_deferral(configured_cents: float) -> None:
-    """Log once that the 60 s jump threshold has no measured artifact.
-
-    ``data/derived/`` carries the OFI trigger fit and the de-skew
-    ``drift_toxicity_cents`` (a 10-event micro-price drift tail), neither of
-    which is a 60 s mid-price jump statistic. The closest candidate,
-    ``reserve_calibration.json:jump_shock_factor``, is a 0.99 quantile of
-    fractional mid shocks over a ~409 s bucket horizon (377 assets, 2,853
-    horizon shocks), not cents over 60 s. Until a matching fit exists the
-    configured threshold stands; nothing is borrowed across definitions.
-    """
-    global _JUMP_THRESHOLD_DEFERRAL_LOGGED
-    if _JUMP_THRESHOLD_DEFERRAL_LOGGED:
-        return
-    _JUMP_THRESHOLD_DEFERRAL_LOGGED = True
-    logger.info(
-        "[RISK DEFERRAL] price-jump threshold not fitted: no measured 60 s "
-        "mid-price jump statistic exists in data/derived/ (reserve_calibration's "
-        "jump_shock_factor is a ~409 s fractional shock quantile); keeping the "
-        f"configured {float(configured_cents)}c."
-    )
+    observed_cents: float
+    threshold_cents: float
+    cooldown_seconds: float
+    basis: str  # "measured" | "explicit"
+    sample_returns: int
+    sigma_cents_per_sqrt_s: float
+    floor_cents: float
 
 
 class PriceVolatilityMonitor:
-    """Monitors high-frequency price movements and detects sudden price jumps."""
+    """Detects jumps against each market's own measured 60 s volatility.
+
+    The basis is realised variance of consecutive distinct mid prints. Each
+    return ``r`` over ``dt`` seconds contributes ``r^2 / dt`` (cents^2 per
+    second); the mean over the rolling window is the per-second variance, so
+    ``sigma_60s = sigma * sqrt(window)``. A jump is a window range beyond
+    ``k * sigma_60s`` (``price_jump_sigma_multiplier``), floored at one venue
+    tick (the smallest resolvable move, a protocol constant). Before
+    ``price_jump_min_samples`` returns exist there is no measured basis and the
+    breaker stays disarmed rather than inventing a threshold.
+    """
 
     def __init__(self, config: RiskConfig) -> None:
         self.config = config
         self.history: dict[str, deque[tuple[float, float]]] = {}  # asset_id -> deque of (ts, mid)
+        # asset_id -> per-return realised variance terms (r_cents^2 / dt),
+        # aligned with ``history``: term i is the return from point i to i+1.
+        self._variance_terms: dict[str, deque[float]] = {}
+        self._variance_sum: dict[str, float] = {}
         self.cooldowns: dict[str, float] = {}  # asset_id -> cooldown_expiry_ts
         self.cooldown_started: dict[str, float] = {}  # asset_id -> cooldown_started_ts
         self.last_mid: dict[str, float] = {}  # asset_id -> last recorded mid (dedupe)
@@ -72,12 +76,60 @@ class PriceVolatilityMonitor:
         # (asset, rolling window), so a book churning around the threshold
         # cannot log the same jump repeatedly.
         self.event_windows: dict[str, int] = {}
+        self._warmup_logged: set[str] = set()
+
+    @property
+    def window_seconds(self) -> float:
+        return float(self.config.price_jump_window_seconds)
 
     def _window_index(self, now: float) -> int:
-        window = float(self.config.price_jump_window_seconds)
+        window = self.window_seconds
         if window <= 0.0:
             return 0
         return int(now // window)
+
+    def _floor_cents(self) -> float:
+        """One venue tick: the smallest move the protocol can print."""
+        return max(0.0, float(self.config.price_jump_tick_size) * 100.0)
+
+    def measured_threshold_cents(self, asset_id: str) -> tuple[float, str, int, float]:
+        """Return ``(threshold_cents, basis, sample_returns, sigma)`` for an asset."""
+        terms = self._variance_terms.get(asset_id)
+        n = len(terms) if terms is not None else 0
+        sigma = (
+            math.sqrt(max(0.0, self._variance_sum.get(asset_id, 0.0)) / n) if n else 0.0
+        )
+        override = self.config.price_jump_threshold_cents
+        if override is not None:
+            return float(override), "explicit", n, sigma
+        if n < int(self.config.price_jump_min_samples):
+            return 0.0, "warming_up", n, sigma
+        threshold = (
+            float(self.config.price_jump_sigma_multiplier) * sigma * math.sqrt(self.window_seconds)
+        )
+        return max(self._floor_cents(), threshold), "measured", n, sigma
+
+    def resolve_cooldown(self, observed_cents: float, threshold_cents: float) -> float:
+        """Cooldown from the measured severity, or the explicit override.
+
+        Derived cooldown = observation window x (observed / threshold), clamped
+        to ``[window, max_price_jump_cooldown_seconds]``: a move at the control
+        limit buys one window of quiet, a 3x move buys three.
+        """
+        max_cooldown = max(0.0, float(self.config.max_price_jump_cooldown_seconds))
+        override = self.config.cooldown_duration_seconds
+        if override is not None:
+            return max(0.0, min(float(override), max_cooldown))
+        window = self.window_seconds
+        severity = max(1.0, float(observed_cents) / max(float(threshold_cents), 1e-9))
+        return min(max_cooldown, max(window, window * severity))
+
+    def default_cooldown_seconds(self) -> float:
+        """Cooldown used when no observation is available (external trip)."""
+        override = self.config.cooldown_duration_seconds
+        if override is not None:
+            return max(0.0, min(float(override), float(self.config.max_price_jump_cooldown_seconds)))
+        return min(self.window_seconds, float(self.config.max_price_jump_cooldown_seconds))
 
     def record_mid_price(
         self,
@@ -85,71 +137,91 @@ class PriceVolatilityMonitor:
         condition_id: str,
         mid: float,
         timestamp: float | None = None,
-    ) -> tuple[bool, float]:
-        """Record a trusted mid-price observation and detect a rolling jump.
+    ) -> JumpEvaluation | None:
+        """Record a distinct mid print and return a jump event if one is measured.
 
-        Only distinct mids are appended (|delta| >= 1e-6) and at least two
-        observations are required before a jump may trip, so duplicate prints
-        of the same mid cannot fire the breaker. At most one event is emitted
-        per (asset, rolling window).
-
-        Returns:
-            (is_jump_detected, max_delta_cents)
+        Only distinct mids are appended (|delta| >= 1e-6), so duplicate prints
+        cannot fire the breaker. At most one event is emitted per (asset,
+        rolling window), and none while a cooldown is running.
         """
         now = timestamp if timestamp is not None else time.time()
         price = float(mid)
         if not math.isfinite(price):
-            return False, 0.0
+            return None
 
         last = self.last_mid.get(asset_id)
         if last is not None and abs(price - last) < 1e-6:
-            return False, 0.0
+            return None
         self.last_mid[asset_id] = price
 
-        if asset_id not in self.history:
-            self.history[asset_id] = deque()
-        queue = self.history[asset_id]
+        # Judge this print against the basis measured *before* it: letting the
+        # new return into its own volatility sample would let an outlier raise
+        # the very threshold it has to beat.
+        threshold_cents, basis, sample_returns, sigma = self.measured_threshold_cents(asset_id)
+
+        queue = self.history.setdefault(asset_id, deque())
+        terms = self._variance_terms.setdefault(asset_id, deque())
+        if queue:
+            prev_ts, prev_p = queue[-1]
+            dt = now - prev_ts
+            # One term per point after the first keeps ``terms`` aligned with
+            # ``history``; a zero/negative dt contributes no variance.
+            term = 0.0
+            if dt > 0.0:
+                r_cents = (price - prev_p) * 100.0
+                term = r_cents * r_cents / dt
+            terms.append(term)
+            self._variance_sum[asset_id] = self._variance_sum.get(asset_id, 0.0) + term
         queue.append((now, price))
 
-        # Evict timestamps older than rolling window
-        cutoff = now - self.config.price_jump_window_seconds
+        # Evict timestamps older than the rolling window, dropping the variance
+        # term of every return that leaves it.
+        cutoff = now - self.window_seconds
         while queue and queue[0][0] < cutoff:
             queue.popleft()
+            if terms:
+                self._variance_sum[asset_id] = (
+                    self._variance_sum.get(asset_id, 0.0) - terms.popleft()
+                )
+        if self._variance_sum.get(asset_id, 0.0) < 0.0:
+            self._variance_sum[asset_id] = 0.0
 
         if len(queue) < 2:
-            return False, 0.0
+            return None
 
-        min_p = min(p for _, p in queue)
-        max_p = max(p for _, p in queue)
-        delta_cents = (max_p - min_p) * 100.0
+        observed_cents = (max(p for _, p in queue) - min(p for _, p in queue)) * 100.0
+        if basis == "warming_up":
+            if asset_id not in self._warmup_logged:
+                self._warmup_logged.add(asset_id)
+                logger.debug(
+                    f"[PRICE JUMP BREAKER] {asset_id} disarmed: {sample_returns}/"
+                    f"{self.config.price_jump_min_samples} measured returns"
+                )
+            return None
+        if observed_cents <= threshold_cents + 1e-9:
+            return None
 
-        if delta_cents > self.config.price_jump_threshold_cents + 1e-9:
-            window_index = self._window_index(now)
-            if self.event_windows.get(asset_id) == window_index:
-                # Already reported this (asset, window); do not stack events.
-                return False, delta_cents
-            if now < self.cooldowns.get(asset_id, 0.0):
-                # Already cooling down; do not extend the window on every tick.
-                return False, delta_cents
-            cooldown = max(
-                0.0,
-                min(
-                    float(self.config.cooldown_duration_seconds),
-                    float(self.config.max_price_jump_cooldown_seconds),
-                ),
-            )
-            self.event_windows[asset_id] = window_index
-            self.cooldown_started[asset_id] = now
-            self.cooldowns[asset_id] = now + cooldown
-            logger.warning(
-                f"[PRICE JUMP BREAKER] Asset {asset_id} (condition {condition_id}) "
-                f"jumped {delta_cents:.2f}c within "
-                f"{self.config.price_jump_window_seconds}s (limit: {self.config.price_jump_threshold_cents}c). "
-                f"Entering {cooldown:.0f}s cooldown."
-            )
-            return True, delta_cents
+        window_index = self._window_index(now)
+        if self.event_windows.get(asset_id) == window_index:
+            # Already reported this (asset, window); do not stack events.
+            return None
+        if now < self.cooldowns.get(asset_id, 0.0):
+            # Already cooling down; do not extend the window on every tick.
+            return None
 
-        return False, delta_cents
+        cooldown = self.resolve_cooldown(observed_cents, threshold_cents)
+        self.event_windows[asset_id] = window_index
+        self.cooldown_started[asset_id] = now
+        self.cooldowns[asset_id] = now + cooldown
+        return JumpEvaluation(
+            observed_cents=observed_cents,
+            threshold_cents=threshold_cents,
+            cooldown_seconds=cooldown,
+            basis=basis,
+            sample_returns=sample_returns,
+            sigma_cents_per_sqrt_s=sigma,
+            floor_cents=self._floor_cents(),
+        )
 
     def record_price(
         self,
@@ -157,7 +229,7 @@ class PriceVolatilityMonitor:
         condition_id: str,
         mid_price: float,
         timestamp: float | None = None,
-    ) -> tuple[bool, float]:
+    ) -> JumpEvaluation | None:
         """Backwards-compatible alias for :meth:`record_mid_price`."""
         return self.record_mid_price(asset_id, condition_id, mid_price, timestamp)
 
@@ -287,7 +359,6 @@ class RiskManager:
 
     def __init__(self, config: RiskConfig | None = None) -> None:
         self.config = config or RiskConfig()
-        self._note_jump_threshold_deferral()
         self.portfolio_state = PortfolioRiskState(
             bankroll_usd=self.config.total_bankroll_usd,
             peak_equity_usd=self.config.total_bankroll_usd,
@@ -315,18 +386,6 @@ class RiskManager:
 
         # Unquote callbacks
         self._unquote_callbacks: list[Callable[[str | None, str], None]] = []
-
-    def _note_jump_threshold_deferral(self) -> None:
-        """Keep the configured 60 s jump threshold; record the unfitted gap once.
-
-        ``data/derived/deskew_calibration.json`` carries
-        ``drift_toxicity_cents``, the ``1 - alpha`` quantile of the micro-price
-        drift measured over de-skew events. That is a different quantity from a
-        60 s mid-price jump: wiring it in fired the breaker ~60 times in a
-        13-minute run at a 1.17c limit. The configured threshold stands until a
-        genuine 60 s jump statistic is fitted.
-        """
-        _record_jump_threshold_deferral(self.config.price_jump_threshold_cents)
 
     def set_micro_risk(self, engine: Any) -> None:
         """Attach the unified microstructure risk engine used by ``validate_quote``."""
@@ -392,6 +451,59 @@ class RiskManager:
         self.auto_clear_cooldowns(timestamp)
         return self.volatility_monitor.is_in_cooldown(asset_id, timestamp)
 
+    def _start_jump_cooldown(
+        self,
+        asset_id: str | None,
+        condition_id: str | None,
+        cooldown_seconds: float,
+        details: str,
+        now: float,
+    ) -> None:
+        """Register a per-market jump cooldown, its event and its unquote.
+
+        Shared by the measured path (:meth:`update_market_price`) and the
+        external trip API so both record exactly one circuit-breaker event and
+        never downgrade a halt or kill switch.
+        """
+        cooldown = max(0.0, float(cooldown_seconds))
+        if asset_id is not None:
+            if now >= self.volatility_monitor.cooldowns.get(asset_id, 0.0):
+                self.volatility_monitor.cooldown_started[asset_id] = now
+                self.volatility_monitor.cooldowns[asset_id] = now + cooldown
+            self._market_state(asset_id, condition_id).status = RiskStatus.COOLDOWN
+        st = self.portfolio_state
+        if not st.kill_switch_active and not st.is_halted:
+            st.status = RiskStatus.COOLDOWN if asset_id is not None else RiskStatus.WARNING
+
+        event = CircuitBreakerEvent(
+            timestamp=now,
+            reason=CircuitBreakerReason.PRICE_JUMP_VOLATILITY,
+            details=details,
+            condition_id=condition_id,
+            asset_id=asset_id,
+            action_taken="COOLDOWN_AND_CANCEL_QUOTES" if asset_id is None else f"CANCEL_QUOTES_{asset_id}",
+        )
+        self.portfolio_state.circuit_breaker_events.append(event)
+        self._trigger_unquote(asset_id, details)
+
+    def register_jump_cooldown(
+        self,
+        asset_id: str,
+        condition_id: str | None,
+        cooldown_seconds: float,
+        details: str,
+        timestamp: float | None = None,
+    ) -> None:
+        """Register a jump cooldown measured by a caller that logs its own event.
+
+        The engine's own breaker measures its jump against the book it just
+        read, so it owns the log line; this keeps the risk state (cooldown,
+        market status, event history) in one place and never logs a second
+        restatement.
+        """
+        now = timestamp if timestamp is not None else time.time()
+        self._start_jump_cooldown(asset_id, condition_id, cooldown_seconds, details, now)
+
     def trip_circuit_breaker(
         self,
         reason: CircuitBreakerReason,
@@ -403,42 +515,21 @@ class RiskManager:
         """Trip a circuit breaker.
 
         ``PRICE_JUMP_VOLATILITY`` enters a bounded per-asset cooldown and
-        cancels that asset's quotes without halting the engine. All other
+        cancels that asset's quotes without halting the engine. The measured
+        path (:meth:`update_market_price`) passes its derived cooldown through
+        ``_start_jump_cooldown`` directly; this entry point is for callers that
+        have no observation and uses the monitor's default cooldown. All other
         reasons are permanent halts until :meth:`resume` is called.
         """
         now = timestamp if timestamp is not None else time.time()
 
         if reason == CircuitBreakerReason.PRICE_JUMP_VOLATILITY:
-            cooldown = max(
-                0.0,
-                min(
-                    float(self.config.cooldown_duration_seconds),
-                    float(self.config.max_price_jump_cooldown_seconds),
-                ),
-            )
-            if asset_id is not None:
-                if now >= self.volatility_monitor.cooldowns.get(asset_id, 0.0):
-                    self.volatility_monitor.cooldown_started[asset_id] = now
-                    self.volatility_monitor.cooldowns[asset_id] = now + cooldown
-                self._market_state(asset_id, condition_id).status = RiskStatus.COOLDOWN
-            st = self.portfolio_state
-            if not st.kill_switch_active and not st.is_halted:
-                st.status = RiskStatus.COOLDOWN if asset_id is not None else RiskStatus.WARNING
-
-            event = CircuitBreakerEvent(
-                timestamp=now,
-                reason=reason,
-                details=details,
-                condition_id=condition_id,
-                asset_id=asset_id,
-                action_taken="COOLDOWN_AND_CANCEL_QUOTES" if asset_id is None else f"CANCEL_QUOTES_{asset_id}",
-            )
-            self.portfolio_state.circuit_breaker_events.append(event)
+            cooldown = self.volatility_monitor.default_cooldown_seconds()
+            self._start_jump_cooldown(asset_id, condition_id, cooldown, details, now)
             logger.warning(
                 f"[VOLATILITY COOLDOWN] {reason.value}: {details} "
                 f"(cooldown {cooldown:.0f}s, not halted)"
             )
-            self._trigger_unquote(asset_id, details)
             return
 
         self.portfolio_state.is_halted = True
@@ -509,25 +600,29 @@ class RiskManager:
         self.record_heartbeat(now)
         self.auto_clear_cooldowns(now)
 
-        jump_detected, delta_cents = self.volatility_monitor.record_mid_price(
+        event = self.volatility_monitor.record_mid_price(
             asset_id, condition_id, mid_price, now
         )
+        if event is None:
+            return True, None
 
-        if jump_detected:
-            msg = (
-                f"Asset {asset_id} mid-price moved {delta_cents:.2f}c within "
-                f"{self.config.price_jump_window_seconds}s > threshold {self.config.price_jump_threshold_cents}c"
-            )
-            self.trip_circuit_breaker(
-                CircuitBreakerReason.PRICE_JUMP_VOLATILITY,
-                msg,
-                condition_id=condition_id,
-                asset_id=asset_id,
-                timestamp=now,
-            )
-            return False, msg
-
-        return True, None
+        msg = (
+            f"Asset {asset_id} mid-price moved {event.observed_cents:.2f}c within "
+            f"{self.volatility_monitor.window_seconds:g}s > "
+            f"{event.threshold_cents:.2f}c ({event.basis} basis: "
+            f"{event.sample_returns} returns, sigma "
+            f"{event.sigma_cents_per_sqrt_s:.3f}c/sqrt(s), k="
+            f"{self.config.price_jump_sigma_multiplier:g}, floor {event.floor_cents:.2f}c)"
+        )
+        # One event, one line: the details above are the single record of this
+        # jump, so the cooldown path must not log it again.
+        logger.warning(
+            f"[PRICE JUMP BREAKER] {msg}. Entering {event.cooldown_seconds:.0f}s cooldown."
+        )
+        self._start_jump_cooldown(
+            asset_id, condition_id, event.cooldown_seconds, msg, now
+        )
+        return False, msg
 
     def validate_quote(
         self,
@@ -912,6 +1007,10 @@ class RiskManager:
             "daily_loss_limit_usd": self.config.daily_loss_limit_usd,
             "max_drawdown_usd": self.config.max_drawdown_usd,
             "price_jump_threshold_cents": self.config.price_jump_threshold_cents,
+            "price_jump_window_seconds": self.config.price_jump_window_seconds,
+            "price_jump_sigma_multiplier": self.config.price_jump_sigma_multiplier,
+            "price_jump_min_samples": self.config.price_jump_min_samples,
+            "cooldown_duration_seconds": self.config.cooldown_duration_seconds,
             "min_merge_threshold_shares": self.config.min_merge_threshold_shares,
             "max_gas_spread_pct": self.config.max_gas_spread_pct,
         }

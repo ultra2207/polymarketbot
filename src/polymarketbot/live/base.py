@@ -601,9 +601,9 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         self.event_hook: Callable[[str, dict[str, Any]], None] | None = None
         self.risk_manager = risk_manager or RiskManager(
             RiskConfig(
+                # The jump threshold and cooldown are measured per market by the
+                # volatility monitor; only the observation window is configured.
                 price_jump_window_seconds=60.0,
-                price_jump_threshold_cents=2.0,
-                cooldown_duration_seconds=300.0,
                 daily_loss_limit_usd=economics.daily_loss_limit_usd,
                 max_drawdown_usd=economics.max_drawdown_usd,
             )
@@ -1065,12 +1065,16 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             self._last_cooldown_log_time = now
             self.cancel_all_quotes()
             msg = f"Mid-price jump {jump_cents:.2f}c > {dyn_thresh:.2f}c within 60s."
-            # Register a *per-market* cooldown with the risk manager's volatility monitor.
-            # Do NOT trip the global circuit breaker here: `is_halted` has no auto-resume,
-            # so a single 2c print would permanently stop the engine.
-            self.risk_manager.volatility_monitor.cooldown_started[self.asset_id_yes] = now
-            self.risk_manager.volatility_monitor.cooldowns[self.asset_id_yes] = (
-                self._volatility_cooldown_until
+            # Register the measured per-market cooldown with the risk manager so
+            # its cooldown map, market status and event history agree. The
+            # registration does not log: the line below is this event's single
+            # record. Registering is not a halt: `is_halted` has no auto-resume.
+            self.risk_manager.register_jump_cooldown(
+                asset_id=self.asset_id_yes,
+                condition_id=self.condition_id,
+                cooldown_seconds=cooldown_dur,
+                details=msg,
+                timestamp=now,
             )
             logger.warning(
                 f"[ASYMMETRIC TOXICITY DEFENSE] Dynamic price jump volatility breaker triggered: {msg} "
