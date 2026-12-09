@@ -38,6 +38,28 @@ def _merge_interval_seconds(intervals: list[tuple[float, float]]) -> float:
     return total + (cur_end - cur_start)
 
 
+def _ensure_fees_paid_column(cur: sqlite3.Cursor) -> None:
+    """Add ``portfolio_snapshots.fees_paid`` once, even under concurrent starts.
+
+    Every slot engine opens the same database and runs this migration from its
+    own connection. A check-then-ALTER races: several threads can all observe the
+    old schema, then all but one fail with ``duplicate column name``. Treat that
+    error as the migration having been won by a sibling, and only surface any
+    other failure.
+    """
+    cur.execute("PRAGMA table_info(portfolio_snapshots);")
+    columns = {str(row[1]) for row in cur.fetchall()}
+    if "fees_paid" in columns:
+        return
+    try:
+        cur.execute(
+            "ALTER TABLE portfolio_snapshots ADD COLUMN fees_paid REAL NOT NULL DEFAULT 0;"
+        )
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" not in str(exc).lower():
+            raise
+
+
 class StoreMixin:
     """Schema creation and row inserts for the engine's SQLite database."""
 
@@ -72,12 +94,7 @@ class StoreMixin:
         # Older databases predate the fee column: ``realized_pnl`` now carries
         # fees net, so the snapshots must also expose what was actually paid
         # (taker fees + merge gas) instead of reporting zero.
-        cur.execute("PRAGMA table_info(portfolio_snapshots);")
-        snapshot_columns = {str(row[1]) for row in cur.fetchall()}
-        if "fees_paid" not in snapshot_columns:
-            cur.execute(
-                "ALTER TABLE portfolio_snapshots ADD COLUMN fees_paid REAL NOT NULL DEFAULT 0;"
-            )
+        _ensure_fees_paid_column(cur)
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS positions (
