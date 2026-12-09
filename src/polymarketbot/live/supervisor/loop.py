@@ -1277,6 +1277,23 @@ async def run_loop(ctx: RunContext) -> int:
                     else list(getattr(ctx, "_prefetched_scan_candidates", None) or [])
                 )
                 book = kkt_cache.snapshot() if kkt_cache is not None else None
+                _duration = float(
+                    getattr(getattr(ctx, "args", None), "duration", 0.0) or 0.0
+                )
+                _now_ts = time.time()
+                _remaining = (
+                    max(
+                        1.0,
+                        _duration
+                        - max(
+                            0.0,
+                            _now_ts
+                            - float(getattr(ctx, "start_time", _now_ts) or _now_ts),
+                        ),
+                    )
+                    if _duration > 0.0
+                    else None
+                )
                 prioritized_targets = build_prioritized_catalyst_targets(
                     slots_now,
                     waitlist,
