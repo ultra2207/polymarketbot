@@ -61,6 +61,12 @@ class LedgerMixin:
         PnL come from the position ledger so a reservation moving between free
         and locked collateral cannot show up as trading PnL.
         """
+        if getattr(self, "_conn", None) is None:
+            # A slot closed during the run (rotation/drain) has already
+            # checkpointed and released its store; the final shutdown loop may
+            # still list it.  There is nothing to write to a closed connection.
+            logger.debug("Ledger flush skipped: persistence already closed")
+            return
         cash_val, locked_val, inventory_val = self._accounting_snapshot()
         equity_val = self._ledger_equity()
         pos = self.get_position(self.condition_id)
