@@ -23,12 +23,17 @@ Three measurements decide what the loaded coefficients deserve:
    live ``n``; the log names the breaching feature and quantile.  A
    structural-only breach never refits or pulls: selection bias moves the
    pooled sketch without a regime change.
-3. **Rolling refit.**  An inconsistent OFI or a structural breach triggers the
-   fitter on the live tape's last ``refit_hours``.  Only a complete artifact
-   measured solely on the dedicated live root, with an advanced and not
-   narrower measured window, is published.  The previous artifact and a backup
-   are kept on any failure, and a failed or partial refit pulls every quote
-   instead.
+3. **Live-scoped reference.**  The all-market research artifact describes a
+   different, broader token universe, so a sane, persistent OFI difference is
+   expected on the selected live universe.  A single poll is never enough: two
+   consecutive live fits must agree with each other under their own measured
+   HC1 intervals.  The monitor then publishes a live-scoped artifact measured
+   on the live rolling root, keeping the research artifact verbatim under
+   ``prior``.  It first runs the full live refit (advanced live-only hours; its
+   own measured window, even when smaller than the research window), and if
+   that cannot run publishes the stable live OFI fit with the research
+   pull/widen/streak policy.  The previous artifact and a backup are kept on
+   failure; only when both routes fail does the monitor pull every quote.
 
 The monitor reads one dedicated live tape root (``<tape_root>/clob_events``
 and ``<tape_root>/clob_trades``) and spawns the refit subprocess only.  It
@@ -40,9 +45,10 @@ the provenance laundering the loader refuses.  Coefficients are validated in
 place and replaced only by a complete rolling refit.
 
 A complete but quiet window stays provisional: the row-rate ETA is logged
-for the operator and never pulls.  The only pulls are a well-identified,
-sane, inconsistent OFI fit whose refit fails, or a rejected refit (mixed
-hours, non-advancing or narrower window).
+for the operator and never pulls.  An inconclusive fit never pulls.  An
+inconsistent fit is first required to reproduce itself; a stable difference is
+absorbed by a live-scoped reference.  The only pull is a stable inconsistent
+fit whose full live refit *and* live-scoped publication both fail.
 
 No poll raises into the loop: every failure becomes ``last_error`` plus the
 state the loop should apply.
@@ -145,6 +151,11 @@ class LiveMeasurement:
     #: Observed span of the panel's rows, not the requested window: a partition
     #: that has only been recording for a minute must not look like a quiet hour.
     span_hours: float = 1.0
+    #: The partition hours this panel was measured from, for live provenance.
+    hours: tuple[tuple[str, str], ...] = ()
+    #: The measured live panel itself; the live-scoped reference derives its
+    #: window, sample count and live drift envelope from it.
+    panel: Any | None = None
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -627,6 +638,7 @@ class CalibrationMonitor:
         self._validated_once = False
         self._next_refit_ts = 0.0
         self._last_transition: tuple[bool, bool] | None = None
+        self._last_live_ofi: dict[str, Any] | None = None
 
         # A partial or failed refit must never overwrite the published artifact;
         # the fitter writes a ``partial`` payload on a bounded timeout.
@@ -713,8 +725,9 @@ class CalibrationMonitor:
             if state.pull:
                 log.error(
                     "[CALIBRATION] PULL ALL: the loaded gate could not be validated "
-                    "against the live tape and the rolling refit failed; every quote "
-                    f"is refused until a valid artifact is published ({state.last_error})"
+                    "against the live tape and neither a live refit nor a "
+                    "live-scoped publication succeeded; every quote is refused "
+                    f"until a valid artifact is published ({state.last_error})"
                 )
             elif state.validated:
                 log.info(
@@ -738,6 +751,7 @@ class CalibrationMonitor:
 
         parts = self._live_partitions(now, self.window_hours)
         if not parts:
+            self._reset_live_stability()
             return self._provisional(
                 now,
                 live_n=0,
@@ -756,6 +770,7 @@ class CalibrationMonitor:
                 "[CALIBRATION] OFI fit INCONCLUSIVE (measurement failed; gate "
                 f"kept, no refit or pull): {type(exc).__name__}: {exc}"
             )
+            self._reset_live_stability()
             return self._provisional(
                 now,
                 live_n=0,
@@ -768,6 +783,7 @@ class CalibrationMonitor:
             # Nothing below may decide on it: no OFI verdict, no structural
             # comparison, no refit and no pull.
             self._log_span(now, measurement)
+            self._reset_live_stability()
             return self._provisional(
                 now,
                 live_n=measurement.n,
@@ -798,6 +814,7 @@ class CalibrationMonitor:
                 )
 
         if verdict.consistent:
+            self._reset_live_stability()
             self._log_health("consistent", verdict.detail)
             return MonitorState(
                 pull=False,
@@ -810,6 +827,7 @@ class CalibrationMonitor:
             )
 
         if measurement.n < need:
+            self._reset_live_stability()
             return self._provisional(
                 now,
                 live_n=measurement.n,
@@ -822,6 +840,7 @@ class CalibrationMonitor:
             )
 
         if verdict.inconclusive:
+            self._reset_live_stability()
             self._log_health("inconclusive", verdict.detail)
             return self._provisional(
                 now,
@@ -854,9 +873,30 @@ class CalibrationMonitor:
                 f"threshold was calibrated on the full feature set and this "
                 f"comparison excludes {EXCLUDED_FEATURE}. Largest breach: {breach}"
             )
-        return self._refit(
+
+        # A sane, identified difference from the research artifact is expected
+        # on the selected live universe.  Before adopting it, require the live
+        # fit to agree with the immediately previous live fit under its own
+        # measured uncertainty: one noisy poll is not a universe difference.
+        if not self._record_live_fit(measurement.ofi):
+            detail = (
+                f"{verdict.detail}; the live fit differs but has not yet been "
+                "reproduced by the previous poll, so the current gate is kept "
+                "and no refit or pull is made"
+            )
+            log.warning(f"[CALIBRATION] live reference pending: {detail}")
+            return self._provisional(
+                now,
+                live_n=measurement.n,
+                need=need,
+                error=detail,
+                observed_hours=measurement.span_hours,
+            )
+
+        return self._adapt(
             now,
             measurement,
+            artifact,
             reason=verdict.detail,
             statistic=statistic,
             threshold=threshold,
@@ -878,8 +918,9 @@ class CalibrationMonitor:
         """Stay on the loaded gate while the live window grows to ``need``.
 
         A complete but quiet window is not evidence the gate is wrong: the row
-        budget is logged for the operator and never pulls.  Only a well-
-        identified inconsistent OFI fit or a rejected refit may pull.
+        budget is logged for the operator and never pulls.  Even a sane,
+        inconsistent fit keeps the gate while its live replacement is being
+        measured; only a failure of both publication routes may pull.
         """
         if self._validated_once:
             # A later quiet/inconclusive window is not evidence against an
@@ -922,10 +963,11 @@ class CalibrationMonitor:
             f"{eta_s / 60.0:.0f} min"
         )
 
-    def _refit(
+    def _adapt(
         self,
         now: float,
         measurement: LiveMeasurement,
+        artifact: Mapping[str, Any],
         *,
         reason: str,
         statistic: float | None,
@@ -933,25 +975,46 @@ class CalibrationMonitor:
         previous_end: float | None,
         need: int,
     ) -> MonitorState:
-        if now < self._next_refit_ts:
-            # A recent attempt failed; keep its verdict without re-spawning.
-            previous = self.snapshot()
-            return MonitorState(
-                pull=previous.pull,
-                validated=False,
-                statistic=statistic,
-                threshold=threshold,
-                live_n=measurement.n,
-                last_error=previous.last_error,
-                last_check_ts=now,
+        """Replace the research reference with a live-scoped one.
+
+        A full live refit is preferred because it re-measures every policy
+        coefficient.  If it cannot run (for example not enough live fills for
+        the streak replay), the stable live OFI fit is published with the
+        research policy retained as the prior.  Only when both routes fail does
+        the monitor pull every quote.
+        """
+        refit_due = now >= self._next_refit_ts
+        refit_error: str | None = None
+        if refit_due:
+            self._next_refit_ts = now + REFIT_RETRY_S
+            ok, refit_error = self._run_refit(
+                previous_end=previous_end, need=need
             )
-        self._next_refit_ts = now + REFIT_RETRY_S
-        ok, error = self._run_refit(previous_end=previous_end, need=need)
+            if ok:
+                log.info(
+                    "[CALIBRATION] rolling live refit published a fresh "
+                    f"live-scoped artifact ({reason}); gate stays on"
+                )
+                self._reset_live_stability()
+                return MonitorState(
+                    pull=False,
+                    validated=True,
+                    statistic=statistic,
+                    threshold=threshold,
+                    live_n=measurement.n,
+                    last_error=None,
+                    last_check_ts=now,
+                )
+        ok, adopt_error = self._publish_live_reference(
+            measurement, artifact, now
+        )
         if ok:
             log.info(
-                "[CALIBRATION] rolling refit published a fresh artifact "
-                f"({reason}); gate stays on"
+                "[CALIBRATION] live-scoped OFI reference published from the "
+                "selected live window; the research artifact is kept as the "
+                f"prior ({reason}); gate stays on"
             )
+            self._reset_live_stability()
             return MonitorState(
                 pull=False,
                 validated=True,
@@ -961,13 +1024,19 @@ class CalibrationMonitor:
                 last_error=None,
                 last_check_ts=now,
             )
+        if not refit_due:
+            previous = self.snapshot()
+            refit_error = previous.last_error or "a recent live refit failed"
         return MonitorState(
             pull=True,
             validated=False,
             statistic=statistic,
             threshold=threshold,
             live_n=measurement.n,
-            last_error=f"{reason}; rolling refit failed: {error}",
+            last_error=(
+                f"{reason}; live refit failed: {refit_error}; "
+                f"live-scoped publish failed: {adopt_error}"
+            ),
             last_check_ts=now,
         )
 
@@ -1051,7 +1120,182 @@ class CalibrationMonitor:
             ofi=ofi,
             z_score=z_score,
             span_hours=span_hours,
+            hours=tuple(hours),
+            panel=panel,
         )
+
+    # -- live-scoped reference ---------------------------------------------
+
+    def _reset_live_stability(self) -> None:
+        """Forget the previous live fit: only consecutive polls count as stable."""
+        self._last_live_ofi = None
+
+    def _live_fits_agree(
+        self,
+        current: Mapping[str, Any],
+        previous: Mapping[str, Any],
+    ) -> bool:
+        """Whether two consecutive live fits are consistent with each other.
+
+        The test is the fits' own measured uncertainty: both 95 % intervals
+        must be usable and must overlap for ``c_depth`` and ``beta_vol``.  It
+        is deliberately not a comparison with the research artifact, whose
+        token universe is different by construction.
+        """
+        for key in ("c_depth_ci", "beta_vol_ci"):
+            if _degenerate_interval(current.get(key)) is not None:
+                return False
+            if _degenerate_interval(previous.get(key)) is not None:
+                return False
+            if _intervals_overlap(current.get(key), previous.get(key)) is not True:
+                return False
+        return True
+
+    def _record_live_fit(self, fit: Mapping[str, Any]) -> bool:
+        """Store this fit and report whether it agrees with the previous poll."""
+        previous = self._last_live_ofi
+        self._last_live_ofi = dict(fit)
+        if previous is None:
+            return False
+        return self._live_fits_agree(fit, previous)
+
+    def _publish_live_reference(
+        self,
+        measurement: LiveMeasurement,
+        artifact: Mapping[str, Any],
+        now: float,
+    ) -> tuple[bool, str | None]:
+        """Publish the live-selected OFI fit as the monitor's own reference.
+
+        The loaded research artifact stays the prior: its pull/widen/streak
+        policy is retained verbatim under ``prior``.  The four OFI
+        coefficients, the sketch, the drift envelope and the measured window
+        all come from this live panel, so the reference describes the universe
+        the bot actually quotes.  A live-scoped reference has its own measured
+        window and is therefore not a narrow or mixed historical artifact.
+        """
+        fit = measurement.ofi
+        if not isinstance(fit, Mapping):
+            return False, "no live OFI fit to publish"
+        prior = artifact.get("ofi")
+        if not isinstance(prior, Mapping):
+            return False, "the published artifact has no prior ofi block"
+        missing = [
+            key
+            for key in (
+                "pull_multiplier",
+                "widen_offset_multiplier",
+                "consecutive_fills_threshold",
+            )
+            if _finish(prior.get(key)) is None
+        ]
+        if missing:
+            return False, f"the research prior has no measured policy fields {missing}"
+        c_depth = _finish(fit.get("c_depth"))
+        beta_vol = _finish(fit.get("beta_vol"))
+        v_ref = _finish(fit.get("v_ref"))
+        z_score = _finish(measurement.z_score)
+        c_depth_ci = _interval_bounds(fit.get("c_depth_ci"))
+        beta_vol_ci = _interval_bounds(fit.get("beta_vol_ci"))
+        if (
+            c_depth is None
+            or c_depth <= 0.0
+            or beta_vol is None
+            or v_ref is None
+            or v_ref <= 0.0
+            or z_score is None
+            or z_score <= 0.0
+            or c_depth_ci is None
+            or beta_vol_ci is None
+        ):
+            return False, "the live OFI fit has no publishable coefficients"
+        panel = measurement.panel
+        if panel is None or "ts_ns" not in getattr(panel, "columns", []):
+            return False, "the live panel carries no measured window"
+        ts = panel["ts_ns"].dropna()
+        if ts.empty:
+            return False, "the live panel has no rows"
+        start = datetime.fromtimestamp(int(ts.min()) / 1e9, UTC).isoformat()
+        end = datetime.fromtimestamp(int(ts.max()) / 1e9, UTC).isoformat()
+        # The structural envelope is informational only (the OFI verdict is
+        # decisive).  Keep the prior null curve instead of re-bootstrapping on
+        # the same live panel: a null measured from the window under test
+        # would absorb the very shift it is meant to describe.
+        drift = artifact.get("drift")
+        hours = [f"{date}T{hour}" for date, hour in measurement.hours]
+        tokens = 0
+        if "asset" in getattr(panel, "columns", []):
+            tokens = int(panel["asset"].nunique())
+        payload: dict[str, Any] = {
+            "generated_at": datetime.fromtimestamp(now, UTC).isoformat(),
+            "window": {"start": start, "end": end},
+            "sample_size": {
+                "windows": int(measurement.n),
+                "tokens": tokens,
+                "hours": hours,
+            },
+            "source": {
+                "events": str(self.events_root),
+                "trades": str(self.trades_root),
+                "tape_root": str(self.tape_root),
+                "live_scoped": True,
+            },
+            "live_scoped": True,
+            "prior": {
+                "artifact": str(self.artifact_path),
+                "generated_at": artifact.get("generated_at"),
+                "window": artifact.get("window"),
+                "ofi": dict(prior),
+                "live_scoped": bool(artifact.get("live_scoped")),
+            },
+            "ofi": {
+                "c_depth": c_depth,
+                "z_score": z_score,
+                "v_ref": v_ref,
+                "beta_vol": beta_vol,
+                "pull_multiplier": float(prior["pull_multiplier"]),
+                "widen_offset_multiplier": float(prior["widen_offset_multiplier"]),
+                "consecutive_fills_threshold": int(
+                    prior["consecutive_fills_threshold"]
+                ),
+                "widen_action_enabled": bool(
+                    prior.get("widen_action_enabled", True)
+                ),
+            },
+            "ofi_model": {
+                "identified": True,
+                "c_depth": c_depth,
+                "c_depth_ci": list(c_depth_ci),
+                "beta_vol": beta_vol,
+                "beta_vol_ci": list(beta_vol_ci),
+                "v_ref": v_ref,
+                "coef_log_x": _finish(fit.get("coef_log_x")),
+                "coef_log_x_se": _finish(fit.get("coef_log_x_se")),
+                "windows": int(fit.get("windows") or measurement.n),
+                "source": "live panel",
+            },
+            "sketch": measurement.sketch,
+            "drift": drift,
+            "definition": {
+                "note": (
+                    "Live-scoped OFI reference measured on the selected live "
+                    "universe; the research artifact is retained as the prior "
+                    "for the pull/widen/streak policy and for provenance."
+                )
+            },
+        }
+        self._write_backup()
+        temporary = self._staging_path.with_name(self._staging_path.name + ".tmp")
+        try:
+            self.artifact_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(
+                json.dumps(payload, indent=2, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(temporary, self.artifact_path)
+        except (OSError, ValueError) as exc:
+            return False, f"could not publish the live reference: {exc}"
+        return True, None
 
     # -- rolling refit -----------------------------------------------------
 
@@ -1138,9 +1382,40 @@ class CalibrationMonitor:
             previous_span_hours=previous_span,
             need=need,
             live_hours=requested,
+            live_scoped=True,
         )
         if error is not None:
             return False, error
+        # This refit is measured solely on the live rolling root.  Mark its
+        # provenance and keep the previous artifact (the research prior, or a
+        # previous live reference) verbatim beside it.
+        artifact = _read_json(self.artifact_path)
+        prior = artifact.get("ofi")
+        payload["live_scoped"] = True
+        payload["prior"] = {
+            "artifact": str(self.artifact_path),
+            "generated_at": artifact.get("generated_at"),
+            "window": artifact.get("window"),
+            "ofi": dict(prior) if isinstance(prior, Mapping) else None,
+            "live_scoped": bool(artifact.get("live_scoped")),
+        }
+        source = payload.get("source")
+        if isinstance(source, Mapping):
+            source = dict(source)
+            source["live_scoped"] = True
+            payload["source"] = source
+        else:
+            payload["source"] = {
+                "events": str(self.events_root),
+                "trades": str(self.trades_root),
+                "live_scoped": True,
+            }
+        try:
+            staging.write_text(
+                json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+            )
+        except (OSError, ValueError) as exc:
+            return False, f"could not mark the live-scoped refit: {exc}"
         try:
             os.replace(staging, self.artifact_path)
         except OSError as exc:
@@ -1168,8 +1443,14 @@ class CalibrationMonitor:
         previous_span_hours: float | None,
         need: int,
         live_hours: Sequence[str],
+        live_scoped: bool = False,
     ) -> str | None:
-        """Reject partial, mixed/stale-hour, narrower or coefficient-less refits."""
+        """Reject partial, mixed/stale-hour or coefficient-less refits.
+
+        A live-scoped refit is allowed to have a smaller measured window than
+        the research artifact: the smaller-window rule is for historical
+        artifacts, not for the selected live universe's own reference.
+        """
         if not payload:
             return "the fitter wrote no artifact"
         if payload.get("partial"):
@@ -1218,7 +1499,7 @@ class CalibrationMonitor:
         span = _window_span_hours(payload)
         if span is None:
             return "the refit artifact has no readable measured window span"
-        if previous_span_hours is not None and span < previous_span_hours:
+        if not live_scoped and previous_span_hours is not None and span < previous_span_hours:
             return (
                 f"the refit window spans {span:.2f} h, smaller than the published "
                 f"{previous_span_hours:.2f} h; keeping the previous artifact"

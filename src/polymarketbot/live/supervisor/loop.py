@@ -866,9 +866,9 @@ async def render_tick(ctx: RunContext, now: float) -> None:
                 ctx._last_status_line = line
         if getattr(ctx, "portfolio", None) is not None and getattr(ctx, "slots", None):
             try:
-                ctx.portfolio.flush_portfolio_ledger()
+                ctx.portfolio.flush_portfolio_ledger(force=True)
             except Exception as exc:  # noqa: BLE001
-                log.debug(f"[PORTFOLIO] Periodic ledger flush failed: {exc}")
+                log.warning(f"[PORTFOLIO] Periodic ledger flush failed: {exc}")
         ctx.last_render = now
 
 

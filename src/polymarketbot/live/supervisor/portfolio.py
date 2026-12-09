@@ -834,8 +834,13 @@ class PortfolioCoordinator:
             except Exception as exc:  # noqa: BLE001
                 log.debug(f"[PORTFOLIO] Reward sync failed for {s.condition_id[:12]}: {exc}")
 
-    def get_portfolio_telemetry(self) -> dict[str, Any]:
-        """Aggregate cash, locked notional, inventory, quotes, PnL and LR across slots."""
+    def get_portfolio_telemetry(self, *, persist: bool = True) -> dict[str, Any]:
+        """Aggregate cash, locked notional, inventory, quotes, PnL and LR across slots.
+
+        ``persist=False`` skips the opportunistic snapshot read here so a caller
+        that publishes the exact telemetry it built (``flush_portfolio_ledger``)
+        writes one row, not two.
+        """
         with self._lock:
             slots = list(self.slots)
             if not slots:
@@ -1028,17 +1033,25 @@ class PortfolioCoordinator:
             # mark moved from its book mid to its cost basis when the book went
             # stale between the two reads. Publishing here keeps the snapshot
             # and the shutdown summary one ledger.
-            self._publish_ledger_snapshot(telemetry)
+            if persist:
+                self._publish_ledger_snapshot(telemetry)
             return telemetry
 
-    def _publish_ledger_snapshot(self, telemetry: Mapping[str, Any]) -> None:
+    def _publish_ledger_snapshot(
+        self, telemetry: Mapping[str, Any], *, force: bool = False
+    ) -> None:
         """Persist one ``portfolio_snapshots`` row for exactly ``telemetry``.
 
-        Caller holds ``self._lock``. An unchanged ledger state is not
-        re-published: the dashboard, the balance sync and the periodic flush all
-        read the same method, and writing on every read would multiply rows
-        without adding information. A failed insert is informational — a
-        snapshot must never break trading or the shutdown summary.
+        Caller holds ``self._lock``. A *read* of an unchanged ledger does not
+        re-publish: the dashboard, the balance sync and the feed health probe
+        all read the same method, and writing on every read would multiply rows
+        without adding information. The periodic flush passes ``force=True``
+        because the row count is the run's durable progress signal: on
+        2026-12-10 03:14-04:18 IST an idle ledger (0 fills, equity flat at
+        $100,000.00 for 55 minutes) published 6 rows in 60 minutes against the
+        ~360 the interval implies, so a run with no events left no heartbeat
+        behind. A failed insert is informational — a snapshot must never break
+        trading or the shutdown summary — but it is no longer silent.
         """
         slots = list(self.slots)
         if not slots:
@@ -1067,7 +1080,7 @@ class PortfolioCoordinator:
             float(int(telemetry.get("total_splits") or 0)),
             float(telemetry.get("total_volume_usd") or 0.0),
         )
-        if self._last_published_columns == columns:
+        if not force and self._last_published_columns == columns:
             return
         try:
             conn.execute(
@@ -1081,22 +1094,25 @@ class PortfolioCoordinator:
             )
             conn.commit()
         except Exception as exc:  # noqa: BLE001
-            log.debug(f"[PORTFOLIO] Snapshot insert skipped: {exc}")
+            log.warning(f"[PORTFOLIO] Snapshot insert skipped: {exc}")
             return
         self._last_published_columns = columns
 
-    def flush_portfolio_ledger(self) -> None:
-        """Write one unified portfolio snapshot row and JSON ledger across slots."""
+    def flush_portfolio_ledger(self, *, force: bool = False) -> None:
+        """Write one unified portfolio snapshot row and JSON ledger across slots.
+
+        ``force=True`` is the periodic supervisor flush: it always publishes,
+        so an idle ledger still leaves one row per interval behind. Slot-level
+        flushes (fills, cancels, merges) leave ``force`` alone and publish only
+        the states the last read has not already written.
+        """
         with self._lock:
             slots = list(self.slots)
             if not slots:
                 return
             primary = slots[0].engine
-            t = self.get_portfolio_telemetry()
-            # The row for this ledger state was already published by the
-            # telemetry pass that produced ``t``; this is a no-op unless the
-            # state changed since the last reader.
-            self._publish_ledger_snapshot(t)
+            t = self.get_portfolio_telemetry(persist=False)
+            self._publish_ledger_snapshot(t, force=force)
             ledger_path = getattr(primary, "ledger_path", None)
             if ledger_path is not None:
                 payload = {

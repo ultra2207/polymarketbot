@@ -2213,8 +2213,15 @@ def test_snapshot_equity_matches_the_shutdown_summary_ledger(tmp_path):
         engine.close()
 
 
-def test_unchanged_ledger_is_not_republished(tmp_path):
-    """Reading telemetry is not a write when the ledger did not move."""
+def test_periodic_flush_writes_one_snapshot_per_interval_when_idle(tmp_path):
+    """An idle ledger still publishes one heartbeat row per flush interval.
+
+    Run 2026-12-10 03:14-04:18 IST: 0 fills, 0 positions, 0 deskew and an
+    equity that sat at $100,000.00 for the last 55 of 60 minutes left 6
+    ``portfolio_snapshots`` rows behind, so the run's durable progress signal
+    (AGENTS.md: one row per interval) vanished exactly when the run was quiet.
+    Reads of an unchanged ledger stay free; each periodic flush is one row.
+    """
     engine, _clob, _ctf = make_engine(tmp_path, cash=100.0)
     go_live(engine)
     try:
@@ -2223,15 +2230,40 @@ def test_unchanged_ledger_is_not_republished(tmp_path):
         coord = _coordinator_for(tmp_path, engine)
         prime_yes_book(engine)
 
+        def snapshots():
+            return engine._conn.execute(
+                "SELECT timestamp, equity, cash FROM portfolio_snapshots ORDER BY id"
+            ).fetchall()
+
+        # The dashboard/balance-sync/feed probes read the same ledger many
+        # times per tick; the first read publishes the anchor row and the rest
+        # are free.
         coord.get_portfolio_telemetry()
-        first = engine._conn.execute(
-            "SELECT count(*) FROM portfolio_snapshots"
-        ).fetchone()[0]
-        assert first == 1
-        coord.get_portfolio_telemetry()
+        assert len(snapshots()) == 1
+        for _ in range(4):
+            coord.get_portfolio_telemetry()
+        assert len(snapshots()) == 1
+
+        # A slot-level flush (fill, cancel, merge) of an unchanged ledger is
+        # not a new row: 77 markets must not each add one per tick.
         coord.flush_portfolio_ledger()
-        assert engine._conn.execute(
-            "SELECT count(*) FROM portfolio_snapshots"
-        ).fetchone()[0] == first
+        assert len(snapshots()) == 1
+
+        # N supervisor ticks at a fixed interval, ledger never moving: one
+        # heartbeat row each, exactly as ``render_tick`` asks for.
+        flushes = 12
+        for _ in range(flushes):
+            coord.flush_portfolio_ledger(force=True)
+        rows = snapshots()
+        assert len(rows) == flushes + 1
+        assert [row[1] for row in rows] == [pytest.approx(100.0)] * (flushes + 1)
+        assert [row[2] for row in rows] == [pytest.approx(100.0)] * (flushes + 1)
+        stamps = [float(row[0]) for row in rows]
+        assert stamps == sorted(stamps)
+
+        # A forced flush publishes exactly one row, not the telemetry read
+        # plus the flush.
+        coord.get_portfolio_telemetry()
+        assert len(snapshots()) == flushes + 1
     finally:
         engine.close()

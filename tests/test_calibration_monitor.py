@@ -7,6 +7,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pandas as pd
 import pytest
 
 from polymarketbot.live.calibration_monitor import (
@@ -126,6 +127,8 @@ def _measure(
     ofi=None,
     z=None,
     span_hours: float = 1.0,
+    panel=None,
+    hours: tuple[tuple[str, str], ...] = (),
 ) -> None:
     measurement = LiveMeasurement(
         sketch=sketch,
@@ -133,6 +136,8 @@ def _measure(
         ofi=ofi,
         z_score=z,
         span_hours=span_hours,
+        hours=hours,
+        panel=panel,
     )
     monitor._measure_live = lambda hours: measurement  # type: ignore[method-assign]
 
@@ -148,6 +153,57 @@ def _consistent_ofi() -> dict:
         "beta_vol_ci": [0.02, 0.20],
         "v_ref": 1_400.0,
     }
+
+def _live_panel(*, span_hours: float = 1.2, rows: int = 80) -> "pd.DataFrame":
+    """A minimal measured live panel spanning ``span_hours``."""
+    end = datetime.now(UTC)
+    start = end - timedelta(hours=span_hours)
+    stamps = [start + (end - start) * index / (rows - 1) for index in range(rows)]
+    return pd.DataFrame(
+        {
+            "ts_ns": [int(stamp.timestamp() * 1e9) for stamp in stamps],
+            "asset": ["a" if index % 2 else "b" for index in range(rows)],
+            "ofi_sum": [0.10 + 0.001 * index for index in range(rows)],
+            "n_events": [10] * rows,
+            "d_harm": [100.0] * rows,
+            "micro0": [0.50] * rows,
+            "mid0": [0.50] * rows,
+        }
+    )
+
+
+def _research_payload() -> dict:
+    """The all-market research artifact: a different selected universe."""
+    payload = _artifact_payload()
+    payload["ofi"].update({"c_depth": 18.83, "beta_vol": -0.0017})
+    payload["ofi_model"].update(
+        {
+            "c_depth": 18.83,
+            "c_depth_ci": [15.0, 23.6],
+            "beta_vol": -0.0017,
+            "beta_vol_ci": [-0.0496, 0.0462],
+        }
+    )
+    return payload
+
+
+def _incident_live_fit(*, c_depth: float, beta_vol: float) -> dict:
+    """A stable, sane live-selected fit from the 03:50 run."""
+    return {
+        **_consistent_ofi(),
+        "c_depth": c_depth,
+        "c_depth_ci": [c_depth * 0.72, c_depth * 1.62],
+        "beta_vol": beta_vol,
+        "beta_vol_ci": [max(0.001, beta_vol - 0.03), beta_vol + 0.03],
+        "v_ref": 1_600.0,
+        "coef_log_x": 0.08,
+        "coef_log_x_se": 0.02,
+    }
+
+
+def _incident_live_hours() -> tuple[tuple[str, str], ...]:
+    now = datetime.now(UTC)
+    return tuple(_partition(now - timedelta(hours=offset)) for offset in (0, 1))
 
 
 def test_a_partial_window_stays_provisional_and_never_refits_or_pulls(tmp_path):
@@ -361,6 +417,9 @@ def test_a_disjoint_ofi_fit_refits_and_validates(tmp_path):
 
     monitor._run_refit = _refit  # type: ignore[method-assign]
 
+    first = monitor.poll_once()
+    assert first.pull is False
+    assert first.validated is False
     state = monitor.poll_once()
 
     assert state.validated is True
@@ -380,11 +439,12 @@ def test_a_failed_refit_pulls_every_quote(tmp_path):
     )
     monitor._run_refit = lambda **kwargs: (False, "fitter exit 1")  # type: ignore[method-assign]
 
+    assert monitor.poll_once().pull is False
     state = monitor.poll_once()
 
     assert state.pull is True
     assert state.validated is False
-    assert "rolling refit failed" in (state.last_error or "")
+    assert "live refit failed" in (state.last_error or "")
 
 
 def test_a_quiet_full_window_never_pulls(tmp_path):
@@ -428,6 +488,7 @@ def test_an_inconsistent_live_ofi_fit_refits_even_when_the_sketch_matches(tmp_pa
 
     monitor._run_refit = _refit  # type: ignore[method-assign]
 
+    assert monitor.poll_once().validated is False
     state = monitor.poll_once()
 
     assert state.validated is True
@@ -464,6 +525,96 @@ def test_a_measurement_error_never_raises_and_keeps_the_state(tmp_path):
     assert state.pull is False
     assert state.validated is False
     assert "tape unreadable" in (state.last_error or "")
+
+
+def test_the_0350_stable_live_selected_fit_is_adopted_not_pulled(tmp_path):
+    """The selected universe differs persistently; publish its own reference.
+
+    Run 3 measured a sane, stable live fit (c_depth 5.78-6.24 vs the research
+    18.83, disjoint) for the whole session.  Comparing it with the all-market
+    research intervals is the wrong test: the live universe is selected.  One
+    poll is not enough (a noisy fit could differ once); the second consecutive
+    fit, consistent with the first under its own measured intervals, publishes
+    the live-scoped reference with the research artifact kept as the prior.
+    """
+    monitor = _monitor(tmp_path)
+    monitor.artifact_path.write_text(
+        json.dumps(_research_payload()), encoding="utf-8"
+    )
+    panel = _live_panel()
+    hours = _incident_live_hours()
+    refits: list[dict] = []
+    monitor._run_refit = lambda **kwargs: refits.append(kwargs) or (  # type: ignore[method-assign]
+        False,
+        "not enough live fills for the streak replay",
+    )
+
+    _measure(
+        monitor,
+        _sketch(2_000, shift=1.0),
+        ofi=_incident_live_fit(c_depth=5.78, beta_vol=0.036),
+        z=5.1,
+        span_hours=1.2,
+        panel=panel,
+        hours=hours,
+    )
+    first = monitor.poll_once()
+
+    assert first.pull is False
+    assert first.validated is False
+    assert refits == []
+    assert "reproduced by the previous poll" in (first.last_error or "")
+    assert "INCONSISTENT" not in (first.last_error or "")
+
+    _measure(
+        monitor,
+        _sketch(2_000, shift=1.0),
+        ofi=_incident_live_fit(c_depth=6.10, beta_vol=0.09),
+        z=5.1,
+        span_hours=1.2,
+        panel=panel,
+        hours=hours,
+    )
+    second = monitor.poll_once()
+
+    assert second.validated is True
+    assert second.pull is False
+    assert second.last_error is None
+    assert len(refits) == 1
+
+    published = json.loads(monitor.artifact_path.read_text(encoding="utf-8"))
+    assert published["live_scoped"] is True
+    assert published["ofi"]["c_depth"] == pytest.approx(6.10)
+    assert published["ofi"]["beta_vol"] == pytest.approx(0.09)
+    # The research policy is retained verbatim, and the prior is stored.
+    assert published["ofi"]["pull_multiplier"] == pytest.approx(2.0)
+    assert published["ofi"]["consecutive_fills_threshold"] == 3
+    assert published["prior"]["ofi"]["c_depth"] == pytest.approx(18.83)
+    assert published["prior"]["ofi"]["beta_vol"] == pytest.approx(-0.0017)
+    # Its own measured window/sample, not the research window.
+    window_start = datetime.fromisoformat(published["window"]["start"])
+    window_end = datetime.fromisoformat(published["window"]["end"])
+    assert (window_end - window_start).total_seconds() == pytest.approx(
+        1.2 * 3600.0, abs=1.0
+    )
+    assert published["sample_size"]["hours"] == [
+        f"{date}T{hour}" for date, hour in hours
+    ]
+    assert published["ofi_model"]["c_depth_ci"] == pytest.approx(
+        [6.10 * 0.72, 6.10 * 1.62]
+    )
+
+    backup = json.loads(monitor._backup_path.read_text(encoding="utf-8"))
+    assert backup["ofi"]["c_depth"] == pytest.approx(18.83)
+
+    # The live-scoped reference now validates the same live regime itself;
+    # no further refit or pull is needed.
+    third = monitor.poll_once()
+    assert third.validated is True
+    assert third.pull is False
+    assert len(refits) == 1
+    again = json.loads(monitor.artifact_path.read_text(encoding="utf-8"))
+    assert again["ofi"]["c_depth"] == pytest.approx(6.10)
 
 
 def test_a_quiet_window_after_a_pull_is_not_sticky(tmp_path):
@@ -726,6 +877,9 @@ def test_a_valid_refit_subprocess_is_published(tmp_path, monkeypatch):
     backup = json.loads(monitor._backup_path.read_text(encoding="utf-8"))
     assert backup["window"]["end"] == "2026-12-07T05:45:00+00:00"
     assert published["window"]["end"] != backup["window"]["end"]
+    assert published["live_scoped"] is True
+    assert published["prior"]["ofi"]["c_depth"] == pytest.approx(0.40)
+    assert published["prior"]["artifact"] == str(monitor.artifact_path)
     command = commands[0]
     assert "--panel-only" not in command
     assert command[command.index("--streak-horizon") + 1] == "225"
@@ -751,13 +905,16 @@ def _refit_payload(hours: list[str], *, span_hours: float = 12.0) -> dict:
     }
 
 
-def _validate(monitor, payload, *, previous_span=1.0, previous_end=0.0):
+def _validate(
+    monitor, payload, *, previous_span=1.0, previous_end=0.0, live_scoped=False
+):
     return monitor._validate_refit(
         payload,
         previous_end=previous_end,
         previous_span_hours=previous_span,
         need=64,
         live_hours=["2026-12-09T00", "2026-12-09T01"],
+        live_scoped=live_scoped,
     )
 
 
@@ -798,4 +955,12 @@ def test_refit_validation_rejects_mixed_hours_and_a_smaller_window(tmp_path):
     smaller = _refit_payload(["2026-12-09T00", "2026-12-09T01"], span_hours=1.0)
     assert "smaller than the published" in (
         _validate(monitor, smaller, previous_span=9.0) or ""
+    )
+    # A live-scoped refit has its own measured window: the research artifact's
+    # 9 h span is a prior, not a minimum the live window must reproduce.
+    assert (
+        _validate(
+            monitor, smaller, previous_span=9.0, live_scoped=True
+        )
+        is None
     )
