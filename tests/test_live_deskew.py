@@ -2,14 +2,20 @@
 
 from __future__ import annotations
 
+import sqlite3
+from pathlib import Path
+
 import pytest
 
 from polymarketbot.fees import FeeSchedule
 from polymarketbot.live.engine.accounting import AccountingMixin
 from polymarketbot.live.engine.deskew import DeskewMixin, Tier2Flight
 from polymarketbot.live.engine.markout import RealMoneyFillRecord
+from polymarketbot.live.quoting import QuotingMixin
+from polymarketbot.live.store import StoreMixin
 from polymarketbot.live.supervisor.portfolio import MarketSlot, PortfolioCoordinator
 from polymarketbot.strategy.reward.deskew import (
+    DeSkewDecision,
     DeSkewPathway,
     DynamicDeSkewOptimizer,
     load_deskew_calibration,
@@ -473,11 +479,16 @@ def test_a_toxic_cross_must_clear_its_own_friction():
 
 
 def test_g3k_aged_inventory_holds_instead_of_a_negative_savings_cross():
-    """G3k #2: SELL 204 YES @ $0.25 with -0.37c optimizer savings must HOLD.
+    """A cross that loses to holding is still a hold *inside* the fitted bound.
 
     The fitted holding model prices a held position at the measured mean loss
-    for its inventory band; with the 2c book the best exit earned less than
-    that, so both pathways lost to simply keeping the inventory.
+    for its inventory band; with the 2c book the best exit earns less than
+    that, so both pathways lose to simply keeping the inventory - for as long
+    as the fit says the inventory may be kept. 2026-12-10 showed the other
+    half of this rule: a position held past the fitted maximum holding is not
+    a holding alternative at all (the age trigger above already fires), and a
+    11255-share one-sided NO was held for 53 minutes because this node vetoed
+    that exit on a single-horizon markout. Same book, before the bound.
     """
     optimizer = _production_optimizer(taker_fee_bps=75.0)
     decision = optimizer.evaluate_skew(
@@ -487,12 +498,27 @@ def test_g3k_aged_inventory_holds_instead_of_a_negative_savings_cross():
         best_ask_yes=0.26,
         best_bid_no=0.74,
         best_ask_no=0.75,
-        holding_time_seconds=3000.0,  # beyond the fitted holding bound
+        holding_time_seconds=optimizer.max_holding_seconds * 0.5,
     )
     assert decision.pathway == DeSkewPathway.HOLD_STABLE
     assert decision.measured is True
     assert decision.synthetic_savings_cents >= 0.0
     assert "fitted holding cost" in decision.reason
+
+    # One second past the fitted maximum holding: the fit's own answer is the
+    # exit, and the reported savings still come from the measured exit pair.
+    aged = optimizer.evaluate_skew(
+        shares_yes=204.0,
+        shares_no=0.0,
+        best_bid_yes=0.25,
+        best_ask_yes=0.26,
+        best_bid_no=0.74,
+        best_ask_no=0.75,
+        holding_time_seconds=optimizer.max_holding_seconds,
+    )
+    assert aged.pathway in (DeSkewPathway.SYNTHETIC_MERGE, DeSkewPathway.DIRECT_CROSS)
+    assert aged.synthetic_savings_cents >= 0.0
+    assert "no longer a priced alternative" in aged.reason
 
 
 def test_an_unusable_holding_model_holds_on_a_measured_basis(monkeypatch):
@@ -632,17 +658,19 @@ class _ExecEngine(_CashEngine):
         return []
 
 
-def _sell_decision(size: float = 204.0, *, savings: float = 0.25):
-    class _Decision:
-        target_token = "YES"
-        action_side = "SELL"
-        pathway = DeSkewPathway.DIRECT_CROSS
-        target_price = 0.25
-        target_size = size
-        synthetic_savings_cents = savings
-        reason = "test"
-
-    return _Decision()
+def _sell_decision(size: float = 204.0, *, savings: float = 0.25) -> DeSkewDecision:
+    return DeSkewDecision(
+        pathway=DeSkewPathway.DIRECT_CROSS,
+        urgency_level="CRITICAL_PANIC",
+        target_token="YES",
+        action_side="SELL",
+        order_type="MARKET_TAKER",
+        target_price=0.25,
+        target_size=size,
+        expected_cost_bps=0.0,
+        synthetic_savings_cents=savings,
+        reason="test",
+    )
 
 
 def test_executable_depth_is_the_displayed_size_at_the_touched_side():
@@ -766,6 +794,161 @@ def test_a_negative_savings_cross_never_reaches_the_venue():
     assert engine.placed == []
     assert engine._deskew_order is None
     assert any("negative versus holding" in line for line in messages)
+
+
+class _OneSidedEngine(_ExecEngine, StoreMixin):
+    """Live-path stub whose one-sided inventory is recorded to a real database.
+
+    ``_record_deskew_event`` is the engine's own writer, so the rows this test
+    reads back are the rows a run would have written.
+    """
+
+    _record_deskew_event = QuotingMixin._record_deskew_event
+
+    def __init__(
+        self,
+        db_path,
+        *,
+        shares_no: float,
+        avg_cost_no: float,
+        cash: float,
+        quote_size: float = 46.75,
+    ) -> None:
+        super().__init__(shares_yes=0.0, price=0.0, quote_size=quote_size)
+        self.db_path = Path(db_path)
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._init_sqlite()
+        self.shares_no = float(shares_no)
+        self.avg_cost_no = float(avg_cost_no)
+        self.cash = float(cash)
+        # The book the run held the position in: YES 0.356 / 0.364,
+        # NO 0.636 / 0.644 (the fitted median spread, 0.78c, at a 0.36 YES mid).
+        self._best_bids = {"YES": 0.356, "NO": 0.636}
+        self._best_asks = {"YES": 0.364, "NO": 0.644}
+        self._book_depth = {"YES": ([], [(0.364, 50_000.0)]), "NO": ([(0.636, 50_000.0)], [])}
+
+    def deskew_rows(self) -> list[tuple]:
+        cur = self._conn.execute(
+            "SELECT pathway, urgency, target_token, action_side, price, size, reason "
+            "FROM deskew_events ORDER BY id"
+        )
+        try:
+            return list(cur.fetchall())
+        finally:
+            cur.close()
+
+
+def _one_sided_11255_optimizer() -> DynamicDeSkewOptimizer:
+    """The measured inputs the 2026-12-10 slot ran with: a 0.36 YES mid, the
+    fitted 0.8c spread, 46.75-share quotes and this market's fee curve."""
+    return _production_optimizer(
+        mid_price=0.36,
+        quote_size=46.75,
+        bankroll=92_740.74,
+        spread_cents=0.8,
+        trades_per_min=0.08,
+        taker_fee_bps=41.0,
+    )
+
+
+def _one_sided_no_11255_decision(
+    optimizer: DynamicDeSkewOptimizer, holding_time_seconds: float
+) -> DeSkewDecision:
+    """The decision the 2026-12-10 run needed for its one-sided 11255 NO."""
+    return optimizer.evaluate_skew(
+        shares_yes=0.0,
+        shares_no=11_255.0,
+        best_bid_yes=0.356,
+        best_ask_yes=0.364,
+        best_bid_no=0.636,
+        best_ask_no=0.644,
+        holding_time_seconds=holding_time_seconds,
+        micro_price_drift_cents=0.0,
+    )
+
+
+def test_a_one_sided_11255_no_is_crossed_at_the_fitted_holding_bound():
+    """2026-12-10 00:29-01:22:56: NO 11255 one-sided, no de-skew until shutdown.
+
+    The fitted round trip is 332.9s and the fitted maximum holding 264s, yet
+    the position sat for 53 minutes because the holding alternative was priced
+    over a single horizon against an exit paid once. Past the fitted maximum
+    holding the fit's own answer is the exit, so the optimizer must route the
+    whole inventory instead of holding it.
+    """
+    optimizer = _one_sided_11255_optimizer()
+
+    fresh = _one_sided_no_11255_decision(optimizer, 5.0)
+    assert fresh.pathway == DeSkewPathway.HOLD_STABLE
+    assert "fitted holding cost" in fresh.reason
+
+    # Inside the fitted bound holding is still the measured answer.
+    inside = _one_sided_no_11255_decision(optimizer, optimizer.max_holding_seconds * 0.5)
+    assert inside.pathway == DeSkewPathway.HOLD_STABLE
+
+    aged = _one_sided_no_11255_decision(optimizer, optimizer.max_holding_seconds)
+    assert aged.pathway == DeSkewPathway.SYNTHETIC_MERGE
+    assert (aged.target_token, aged.action_side) == ("YES", "BUY")
+    # The whole one-sided inventory is routed, not a multiple of a quote.
+    assert aged.target_size == pytest.approx(11_255.0)
+    assert "no longer a priced alternative" in aged.reason
+
+
+def test_the_11255_cross_is_placed_and_recorded_before_any_shutdown(tmp_path):
+    """The de-skew must act inside the run and leave its attempt in the table."""
+    engine = _OneSidedEngine(
+        tmp_path / "engine.db",
+        shares_no=11_255.0,
+        avg_cost_no=0.64,
+        cash=92_740.74,
+    )
+    optimizer = _one_sided_11255_optimizer()
+    decision = _one_sided_no_11255_decision(optimizer, optimizer.max_holding_seconds)
+    assert decision.pathway == DeSkewPathway.SYNTHETIC_MERGE
+
+    assert DeskewMixin._execute_tier2_taker_deskew(engine, decision, 1000.0) is True
+
+    # One marketable BUY of the whole one-sided leg, two quotes no longer.
+    assert len(engine.placed) == 1
+    placed = engine.placed[0]
+    assert (placed["side"], float(placed["size"])) == ("BUY", pytest.approx(11_255.0))
+    assert placed["post_only"] is False
+    assert engine._deskew_order is not None
+
+    rows = engine.deskew_rows()
+    assert len(rows) == 1
+    pathway, urgency, token, side, price, size, reason = rows[0]
+    assert (pathway, token, side) == ("SYNTHETIC_MERGE", "YES", "BUY")
+    assert urgency == "CRITICAL_PANIC"
+    assert size == pytest.approx(11_255.0)
+    assert price == pytest.approx(0.364)
+    # The row states what the landing decided, not just that a decision existed.
+    assert reason.startswith("cross approved after the")
+    assert "Tier 2 Active Synthetic Merge" in reason
+
+
+def test_a_refused_landing_is_recorded_even_though_nothing_was_placed(tmp_path):
+    """2026-12-10 01:22:55/56: three flights paid, no row, nothing placed."""
+    engine = _OneSidedEngine(
+        tmp_path / "engine.db",
+        shares_no=11_255.0,
+        avg_cost_no=0.64,
+        cash=92_740.74,
+    )
+    optimizer = _one_sided_11255_optimizer()
+    decision = _one_sided_no_11255_decision(optimizer, optimizer.max_holding_seconds)
+    # The book moved 3.6c against the cross while it was in flight: the
+    # decision-time ask is 0.364, the ask the cross would land on is 0.400.
+    engine._prices = [0.364, 0.400]
+
+    assert DeskewMixin._execute_tier2_taker_deskew(engine, decision, 1000.0) is True
+
+    assert engine.placed == []
+    rows = engine.deskew_rows()
+    assert len(rows) == 1
+    assert rows[0][4] == pytest.approx(0.400)
+    assert rows[0][5] == pytest.approx(11_255.0)
+    assert rows[0][6].startswith("landing refused:")
 
 
 def test_slice_starved_cross_names_the_bound_that_refused_it():

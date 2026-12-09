@@ -18,6 +18,9 @@ from polymarketbot.strategy.reward.regime import (
 )
 from polymarketbot.strategy.sizing import (
     DEFAULT_MAX_BUDGET_PCT,
+    MINUTES_PER_DAY,
+    PROTOCOL_MIN_DAILY_PAYOUT_USD,
+    SECONDS_PER_DAY,
     load_fill_policy_table,
     resolve_sizing_cap,
 )
@@ -404,6 +407,128 @@ def matched_pair_quote_size(
     return size, size * (yes_bid + no_bid)
 
 
+def reward_bounded_pair_size(
+    *,
+    mid_price: float,
+    max_spread_cents: float,
+    spread_offset_cents: float,
+    tick_size_cents: float,
+    daily_reward_pool: float,
+    competing_score: float,
+    maker_fee_usd_per_share: float,
+    trades_per_min: float,
+    fill_rows: Any,
+    min_floor_size: float,
+    min_daily_payout_usd: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
+) -> tuple[float, str]:
+    """Largest symmetric pair the measured reward/queue economics can carry.
+
+    Returns ``(shares, reason)`` where ``shares`` is the net-maximising integer
+    count at the chosen quote distance, or ``0.0`` when no quotable pair is
+    justified. The caller must treat ``0.0`` as "do not quote this market" and
+    must still fit the returned count inside ``allocation_usd``.
+
+    The venue pays a *diminishing* share of the pool,
+    ``pool * a*s / (a*s + competing)`` with ``a = ratio**2`` and ``ratio`` the
+    fraction of the reward band the quote keeps, so reward is concave in
+    shares. Every measured fill costs ``fills_per_day * shares * (markout +
+    maker fee)``, which is linear. Net daily is therefore concave with a single
+    maximum; the first-order condition is::
+
+        pool*a*K / (a*s + K)**2 = c   ->   s* = (sqrt(pool*a*K/c) - K) / a
+
+    with ``K`` the measured competing score and ``c`` the measured per-share
+    daily fill cost. ``s*`` is the largest size whose *marginal* reward still
+    covers its *marginal* fill risk; at ``s*`` total reward strictly exceeds
+    total fill risk, so this is a reward-funded risk budget rather than a
+    capital slice. A non-positive measured cost (favourite markout, or a tape
+    that never prints) leaves the allocation as the only bound. Refuses when
+    ``s*`` lies below the venue lot or earns less than the protocol's daily
+    payout floor: resting there takes fill risk for no payable reward.
+    """
+    pool = float(daily_reward_pool)
+    competing = float(competing_score)
+    band = float(max_spread_cents)
+    tick_c = float(tick_size_cents)
+    mid = float(mid_price)
+    if pool <= 0.0 or competing <= 0.0 or band <= 0.0 or tick_c <= 0.0:
+        return 0.0, (
+            f"no measured reward pool ({pool:g}/day), competing score "
+            f"({competing:g}) or reward band ({band:g}c)"
+        )
+    if not 0.0 < mid < 1.0:
+        return 0.0, f"no measured mid ({mid:g}) to locate the quote on the venue grid"
+    tick = tick_c / 100.0
+    target_cents = min(band, max(0.0, float(spread_offset_cents)))
+    # The achieved distance is not ``k * tick`` when the measured mid sits off
+    # the tick grid; locate the integer depth whose floored bid the optimizer
+    # actually priced, and use that row's own distance.
+    candidates: list[tuple[int, float]] = []
+    for kk in range(int(math.floor(band / tick_c + 1e-9)) + 1):
+        price = round(math.floor((mid - kk * tick) / tick + 1e-6) * tick, 6)
+        if not tick - 1e-12 <= price <= 1.0 - tick + 1e-12:
+            continue
+        distance_c = (mid - price) * 100.0
+        if distance_c > band + 1e-9:
+            continue
+        candidates.append((kk, max(0.0, distance_c)))
+    if not candidates:
+        return 0.0, f"no quotable depth inside the {band:g}c reward band"
+    k, s_cents = min(candidates, key=lambda item: abs(item[1] - target_cents))
+    row = fill_rows.row(k) if fill_rows is not None else None
+    if row is None:
+        return 0.0, f"the measured fill policy has no P(fill) row for depth {k}"
+    horizon = float(getattr(fill_rows, "horizon_s", 0.0) or 0.0)
+    if horizon <= 0.0:
+        return 0.0, "the measured fill policy carries no positive horizon"
+
+    ratio = (band - s_cents) / band
+    a = ratio * ratio
+    if a <= 0.0:
+        return 0.0, (
+            f"a {s_cents:g}c quote keeps no reward band "
+            f"(max spread {band:g}c)"
+        )
+    prints_per_day = max(0.0, float(trades_per_min)) * MINUTES_PER_DAY
+    raw_fills = float(row.p_fill) * (SECONDS_PER_DAY / horizon)
+    fills_per_day = min(raw_fills, prints_per_day) if prints_per_day > 0.0 else 0.0
+    markout_usd = float(row.adverse_markout_cents) / 100.0
+    per_share_daily_cost = fills_per_day * (
+        markout_usd + max(0.0, float(maker_fee_usd_per_share))
+    )
+    if per_share_daily_cost <= 0.0:
+        return float("inf"), (
+            f"measured fill cost is non-positive ({per_share_daily_cost:.6g}/share/day); "
+            "the allocation is the only bound"
+        )
+
+    break_even = (math.sqrt(pool * a * competing / per_share_daily_cost) - competing) / a
+    if break_even <= 0.0:
+        return 0.0, (
+            f"expected marginal fill cost ${per_share_daily_cost:.6g}/share/day exceeds "
+            f"the ${pool:g}/day pool against score {competing:g}; no size pays"
+        )
+    shares = float(math.floor(break_even + 1e-9))
+    if shares + 1e-9 < float(min_floor_size):
+        return 0.0, (
+            f"reward/queue break-even {break_even:.1f}sh is below the venue lot "
+            f"{float(min_floor_size):.0f}sh"
+        )
+    gross = pool * (a * shares) / (a * shares + competing)
+    if gross < float(min_daily_payout_usd) - 1e-9:
+        return 0.0, (
+            f"reward/queue break-even {shares:.0f}sh accrues ${gross:.4f}/day, below the "
+            f"${float(min_daily_payout_usd):.2f}/day payout floor"
+        )
+    return shares, (
+        f"net-max {shares:.0f}sh at {s_cents:g}c: pool ${pool:g}/day x score "
+        f"{a * shares:.0f}/{a * shares + competing:.0f} -> ${gross:.2f}/day against "
+        f"${per_share_daily_cost * shares:.2f}/day fill risk "
+        f"(P(fill)={float(row.p_fill):.4g}, markout={float(row.adverse_markout_cents):.2f}c, "
+        f"{fills_per_day:.2f} fills/day)"
+    )
+
+
 def apply_quote_sizing(ctx: RunContext) -> int | None:
     """Derive the quote size and spread offset, and record them for the dashboard."""
     ctx.daily_rew = ctx.args.daily_reward if ctx.args.daily_reward is not None else ctx.market["daily_reward"]
@@ -434,6 +559,8 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
         )
         return 1
 
+    measured: dict[str, Any] | None = None
+    quote_capped = False
     if ctx.args.spread_offset is not None:
         # An operator-stated distance is the required input, not a fallback.
         ctx.spread_off = float(ctx.args.spread_offset)
@@ -499,6 +626,40 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
                 min_k_ticks=min_k,
                 **measured,
             )
+
+    # The capital slice is a spending limit, not an economic justification for
+    # resting it: the quote's expected fill risk must be covered by the reward
+    # the venue pool actually pays at that size. A $34/day pool cannot fund a
+    # $7,200 pair merely because the KKT slice handed out $10,917 of capital.
+    # An operator-stated size bypasses this (allow_resize=False below).
+    if measured is not None and ctx.args.quote_size is None:
+        reward_cap, cap_reason = reward_bounded_pair_size(
+            mid_price=float(ctx.market["mid_price"]),
+            max_spread_cents=float(ctx.max_spr),
+            spread_offset_cents=float(ctx.spread_off),
+            tick_size_cents=float(ctx.market["tick_size_cents"]),
+            daily_reward_pool=float(ctx.daily_rew),
+            competing_score=float(measured["competing_score"]),
+            maker_fee_usd_per_share=float(measured["maker_fee_usd_per_share"]),
+            trades_per_min=float(measured["trades_per_min"]),
+            fill_rows=measured["fill_rows"],
+            min_floor_size=float(ctx.min_sz or 0.0),
+        )
+        if reward_cap <= 0.0:
+            log.critical(
+                f"[SIZING] No pair size is funded by the measured reward/queue "
+                f"economics for {ctx.market['condition_id'][:12]}: {cap_reason}. "
+                "Refusing to rest fill risk for unpaid reward."
+            )
+            return 1
+        if reward_cap + 1e-9 < ctx.quote_sz:
+            log.info(
+                f"[SIZING] quote size {ctx.quote_sz:.0f} -> {reward_cap:.0f} shares: "
+                f"{cap_reason}; allocation ${float(ctx.trading_bankroll):.2f} is the "
+                "ceiling, the reward/queue break-even is the binding bound."
+            )
+            ctx.quote_sz = reward_cap
+            quote_capped = True
     # The venue's order minimum is a dollar notional, so the configured share
     # count may not be placeable on the cheap leg. Raise both legs to the one
     # count that clears it, and refuse rather than quote two unequal sizes.
@@ -520,14 +681,25 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
         min_order_usd=order_min_usd,
     )
     prev_budget = float(ctx.trading_bankroll)
+    pair_budget = prev_budget
+    if quote_capped and pair_size > 0.0:
+        unit_cost = pair_cost / pair_size
+        pair_budget = min(prev_budget, pair_size * unit_cost)
     pair_size, pair_cost, effective_budget = fit_pair_to_budget(
         pair_size=pair_size,
         pair_cost=pair_cost,
-        budget_usd=prev_budget,
+        budget_usd=pair_budget,
         total_wallet_usd=float(ctx.total_wallet),
         min_floor_size=min_floor_size,
         allow_resize=ctx.args.quote_size is None,
     )
+    if quote_capped and pair_size <= 0.0:
+        log.critical(
+            f"[SIZING] The venue's {min_floor_size:.0f}-share lot cannot be funded by the "
+            f"${pair_budget:.2f} reward/queue bound for "
+            f"{ctx.market['condition_id'][:12]}; refusing to quote a sub-lot pair."
+        )
+        return 1
     if effective_budget > prev_budget + 1e-9:
         log.info(
             f"[SIZING] Matched pair costs ${pair_cost:.2f} (${pair_cost - prev_budget:.2f} "

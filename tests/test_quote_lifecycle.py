@@ -9,6 +9,7 @@ from polymarketbot.live.base import BaseMarketMakingEngine, PositionView
 from polymarketbot.live.quoting import clear_live_pair_lots, clear_unfunded_latches
 from polymarketbot.strategy.reward.deskew import (
     DeSkewCalibration,
+    DeSkewPathway,
     DynamicDeSkewOptimizer,
 )
 
@@ -393,3 +394,39 @@ def test_reward_epoch_index_aligns_to_wall_clock_and_does_not_extrapolate(engine
     )
     assert result["floor_met"] is False
     assert result["epoch_payout_usd"] == 0.0
+
+
+def test_one_sided_no_ask_still_reaches_the_deskew(engine):
+    # The 2026-12-10 run held a long-NO inventory while the NO ask was absent:
+    # the all-four-side gate returned before the de-skew and the sell could not
+    # hit the live NO bid. The available side is priced against the binary
+    # no-arbitrage bound and the optimizer must be reached.
+    engine.position.shares_yes = 0.0
+    engine.position.shares_no = 500.0
+    engine.position.avg_cost_no = 0.50
+    # Held past the fitted maximum: the one-sided position must be exited, not
+    # parked (the run held the 11,255 NO for 53 minutes).
+    engine._inventory_since = 1000.0 - 3_600.0
+    # Both asks are absent (the all-four-side gate case); the live bids remain.
+    _set_book(engine, "YES", 0.48, None)
+    _set_book(engine, "NO", 0.47, None)
+
+    seen: dict = {}
+    original = engine.deskew_optimizer.evaluate_skew
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return original(*args, **kwargs)
+
+    engine.deskew_optimizer.evaluate_skew = spy
+    engine.evaluate_quotes(timestamp=1000.0)
+
+    assert seen, "the de-skew optimizer must run with one-sided bid books"
+    assert seen["best_bid_no"] == pytest.approx(0.47)
+    # The absent asks are priced at their own live bids, so the sell can hit
+    # the real NO bid instead of being skipped.
+    assert seen["best_ask_no"] == pytest.approx(0.47)
+    decision = engine.latest_deskew_decision
+    assert decision is not None
+    assert "refused" not in decision.reason
+    assert decision.pathway is not DeSkewPathway.HOLD_STABLE

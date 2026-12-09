@@ -722,3 +722,217 @@ def test_fitted_pair_never_exceeds_the_slice_plus_measured_slack() -> None:
     assert size >= 20.0
     assert cost <= 1000.0 + SMALL_OVERAGE_TOLERANCE_USD + 1e-9
     assert cap <= 1000.0 + SMALL_OVERAGE_TOLERANCE_USD + 1e-9
+
+
+# ---------------------------------------------------------------------------
+# Reward/queue economics, not the KKT slice, bound the resting pair
+# ---------------------------------------------------------------------------
+
+_RUN_DAY_POOL = 1_035.0     # venue rewardsDailyRate for the 2026-12-10 NO market
+_RUN_COMPETING = 1_406.0    # measured in-band competing score at the fill
+_RUN_MARKOUT_CENTS = 3.0    # measured adverse markout of a filled leg
+_RUN_P_FILL = 0.0365        # measured per-placement fill probability at 1.5c
+
+
+def _run_fill_policy():
+    from polymarketbot.strategy.sizing import FillPolicyRow, FillPolicyTable
+
+    return FillPolicyTable(
+        horizon_s=400.0,
+        scope="tick=1.0|band=3.5",
+        rows=tuple(
+            FillPolicyRow(
+                ticks=k,
+                p_fill=_RUN_P_FILL,
+                p_fill_stderr=0.001,
+                p_fill_ci_low=0.0,
+                p_fill_ci_high=0.10,
+                adverse_markout_cents=_RUN_MARKOUT_CENTS,
+                adverse_markout_stderr_cents=0.5,
+                markout_fills=10,
+                trials=1_000,
+            )
+            for k in range(5)
+        ),
+    )
+
+
+def _run_measured_inputs():
+    return {
+        "competing_score": _RUN_COMPETING,
+        "mid_price": 0.655,
+        "trades_per_min": 2.0,
+        "capital_usd": 10_917.35,
+        "maker_fee_usd_per_share": 0.0,
+        "fill_rows": _run_fill_policy(),
+    }
+
+
+def _run_market():
+    return {
+        "condition_id": "0x46375e6b36",
+        "token_yes": "111",
+        "token_no": "222",
+        "mid_price": 0.655,
+        "tick_size": 0.01,
+        "tick_size_cents": 1.0,
+        "daily_reward": _RUN_DAY_POOL,
+        "max_spread": 3.5,
+        "min_size": 20.0,
+        "order_min_usd": 5.0,
+        "competing_score_override": _RUN_COMPETING,
+    }
+
+
+def _run_context(monkeypatch, *, allocation_usd: float, configured_size: float):
+    from types import SimpleNamespace
+
+    from polymarketbot.live.supervisor import sizing as sizing_mod
+
+    monkeypatch.setattr(
+        sizing_mod, "measure_spread_inputs", lambda **kwargs: _run_measured_inputs()
+    )
+    args = SimpleNamespace(
+        daily_reward=None,
+        max_spread=None,
+        min_size=None,
+        competing_score=None,
+        quote_size=None,
+        spread_offset=None,
+    )
+    deps = SimpleNamespace(
+        derive_quote_size=lambda **kwargs: configured_size,
+        optimize_spread_offset=lambda **kwargs: (1.5, {}),
+    )
+    return SimpleNamespace(
+        args=args,
+        market=_run_market(),
+        deps=deps,
+        trading_bankroll=allocation_usd,
+        total_wallet=allocation_usd,
+        l2_session=None,
+        comp_score=_RUN_COMPETING,
+        quote_sz=0.0,
+        spread_off=0.0,
+        daily_rew=0.0,
+        max_spr=0.0,
+        min_sz=0.0,
+        competing_override=False,
+        spread_policy={},
+    )
+
+
+def test_slice_sized_pair_is_what_produced_the_11255_share_order() -> None:
+    from polymarketbot.live.supervisor.sizing import (
+        fit_pair_to_budget,
+        matched_pair_quote_size,
+    )
+
+    # The old path: the slot was granted $10,917.35 and ``fit_pair_to_budget``
+    # grew the pair to spend the whole slice at 0.64/0.33 ($0.97 a share).
+    size, cost = matched_pair_quote_size(
+        configured_size=10_917.0,
+        mid_price=0.655,
+        spread_offset_cents=1.5,
+        tick_size=0.01,
+        min_order_usd=5.0,
+    )
+    fitted, fitted_cost, cap = fit_pair_to_budget(
+        pair_size=size,
+        pair_cost=cost,
+        budget_usd=10_917.35,
+        total_wallet_usd=100_000.0,
+        min_floor_size=20.0,
+        allow_resize=True,
+    )
+    assert fitted == 11_255.0
+    assert fitted_cost == pytest.approx(10_917.35, abs=0.01)
+    assert fitted * 0.64 > 7_000.0   # the $7,203.20 NO resting notional
+    assert cap > 10_000.0
+
+
+def test_reward_bound_caps_the_pair_to_the_measured_break_even() -> None:
+    from polymarketbot.live.supervisor.sizing import reward_bounded_pair_size
+
+    cap, reason = reward_bounded_pair_size(
+        mid_price=0.655,
+        max_spread_cents=3.5,
+        spread_offset_cents=1.5,
+        tick_size_cents=1.0,
+        daily_reward_pool=_RUN_DAY_POOL,
+        competing_score=_RUN_COMPETING,
+        maker_fee_usd_per_share=0.0,
+        trades_per_min=2.0,
+        fill_rows=_run_fill_policy(),
+        min_floor_size=20.0,
+    )
+    # The pool's diminishing share against 1,406 competing score cannot pay for
+    # the fills a slice-sized pair attracts; the break-even is ~34 shares, not
+    # the 11,255 the $10,917 capital slice allowed.
+    assert 20.0 <= cap <= 40.0
+    assert "fill risk" in reason
+
+
+def test_reward_bound_refuses_a_pool_that_cannot_pay_its_fills() -> None:
+    from polymarketbot.live.supervisor.sizing import reward_bounded_pair_size
+
+    cap, reason = reward_bounded_pair_size(
+        mid_price=0.655,
+        max_spread_cents=3.5,
+        spread_offset_cents=1.5,
+        tick_size_cents=1.0,
+        daily_reward_pool=1.0,
+        competing_score=_RUN_COMPETING,
+        maker_fee_usd_per_share=0.0,
+        trades_per_min=2.0,
+        fill_rows=_run_fill_policy(),
+        min_floor_size=20.0,
+    )
+    assert cap == 0.0
+    assert "no size pays" in reason or "below the venue lot" in reason
+
+
+def test_size_market_for_allocation_cannot_emit_the_slice_sized_pair(monkeypatch) -> None:
+    from polymarketbot.live.supervisor.portfolio import size_market_for_allocation
+
+    ctx = _run_context(monkeypatch, allocation_usd=10_917.35, configured_size=11_255.0)
+    sized = size_market_for_allocation(
+        ctx,
+        market=ctx.market,
+        allocation_usd=10_917.35,
+        remaining_wallet_slack_usd=0.0,
+    )
+    assert sized is not None
+    quote_size, spread_off, effective_cap, _policy, _comp = sized
+    assert spread_off == 1.5
+    # The KKT slice is a ceiling; the measured reward/queue break-even binds.
+    assert quote_size <= 40.0
+    assert effective_cap <= 40.0
+    assert quote_size * 0.64 < 34.0   # NO leg notional, was $7,203.20
+    assert quote_size * 0.97 <= 40.0  # matched-pair notional
+
+
+def test_size_market_for_allocation_fits_a_thirty_four_dollar_slice(monkeypatch) -> None:
+    from polymarketbot.live.supervisor.portfolio import size_market_for_allocation
+
+    ctx = _run_context(monkeypatch, allocation_usd=34.0, configured_size=11_255.0)
+    sized = size_market_for_allocation(
+        ctx,
+        market=ctx.market,
+        allocation_usd=34.0,
+        remaining_wallet_slack_usd=0.0,
+    )
+    assert sized is not None
+    quote_size, _spread_off, effective_cap, _policy, _comp = sized
+    assert quote_size <= 34.0
+    assert effective_cap <= 34.0
+    assert quote_size * 0.97 <= 34.0 + 0.49
+
+
+def test_apply_quote_sizing_caps_the_engine_quote_too(monkeypatch) -> None:
+    from polymarketbot.live.supervisor.sizing import apply_quote_sizing
+
+    ctx = _run_context(monkeypatch, allocation_usd=10_917.35, configured_size=11_255.0)
+    assert apply_quote_sizing(ctx) is None
+    assert ctx.quote_sz <= 40.0
+    assert ctx.quote_sz * 0.64 < 34.0

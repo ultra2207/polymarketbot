@@ -6,7 +6,7 @@ import json
 import math
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from polymarketbot.fees import FeeScheduleUnreadable, maker_fee_rebate, taker_fee
@@ -338,8 +338,17 @@ class DeskewMixin:
 
         Shared by the live and dry-run paths so the simulated cross cannot book
         a size the live engine would have clamped away.
+
+        The cross is an emergency inventory exit, so its size is the inventory
+        the optimizer sized, bounded only by measured and configured limits: the
+        displayed depth at the executable price (:meth:`_depth_bounded_taker_size`,
+        applied by the caller), the configured quote-size and inventory caps,
+        and the shares actually owned when shorting is disabled. A multiple of
+        the resting quote size is deliberately *not* one of them: a one-sided
+        11255-share fill on 2026-12-10 was clamped to two quotes per 30 s
+        attempt, an hour of crossings for inventory that had to leave at once.
         """
-        target_size = min(float(decision.target_size), self.quote_size * 2.0)
+        target_size = max(0.0, float(decision.target_size))
         max_quote_shares = float(
             getattr(self.risk_manager.config, "max_quote_size_shares", 0.0) or 0.0
         )
@@ -565,6 +574,35 @@ class DeskewMixin:
         suffix = " at landing" if at_landing else ""
         logger.warning(f"Tier 2 de-skew refused{suffix}: {refusal}")
 
+    def _record_deskew_attempt(
+        self,
+        decision: DeSkewDecision,
+        ts: float,
+        *,
+        outcome: str,
+        price: float,
+        size: float,
+    ) -> None:
+        """Persist one Tier-2 attempt or landing to ``deskew_events``.
+
+        Only an executed cross used to be written here, so a run whose de-skew
+        never landed left the table empty: on 2026-12-10 three Tier-2 flights
+        were paid at 01:22:55/56 and the landings were refused, which wrote
+        nothing, and the 53 minutes of one-sided inventory before them wrote
+        nothing either. The attempt and its landing outcome are the audit trail
+        the de-skew is judged on, so each is written with the price and size it
+        was decided at and the outcome it reached.
+        """
+        self._record_deskew_event(
+            replace(
+                decision,
+                target_price=float(price),
+                target_size=float(size),
+                reason=f"{outcome} | {decision.reason}",
+            ),
+            ts,
+        )
+
     def _execute_tier2_taker_deskew(self, decision: DeSkewDecision, ts: float) -> bool:
         """Execute Tier 2 emergency cross-spread taker execution on CLOB.
 
@@ -596,6 +634,21 @@ class DeskewMixin:
             return True
 
         if not self.trading_enabled or self.market_closed:
+            # A silent skip here is what made the 2026-12-10 drain opaque: the
+            # emergency exit returned without a line, so the only trace of the
+            # one-sided inventory was the shutdown flatten. Say it once per
+            # state change; the exit itself still waits for trading to return.
+            state = (
+                f"trading_enabled={bool(self.trading_enabled)} "
+                f"market_closed={bool(self.market_closed)}"
+                f" ({getattr(self, 'halt_reason', None)})"
+            )
+            if getattr(self, "_tier2_disabled_state", None) != state:
+                self._tier2_disabled_state = state
+                logger.warning(
+                    f"Tier 2 de-skew skipped for {self.condition_id[:12]}: {state}; "
+                    f"{target_token} inventory stays open until the next tick"
+                )
             return True
         if not self.has_fresh_book(target_token):
             logger.warning(
@@ -704,11 +757,25 @@ class DeskewMixin:
         # re-taken at that landing price and size; it never re-sleeps.
         flight = self._await_tier2_landing(decision.pathway)
         if flight is None:
+            self._record_deskew_attempt(
+                decision,
+                ts,
+                outcome="attempt refused: no measured landing time",
+                price=target_price,
+                size=target_size,
+            )
             return True
         flight_s = flight.total_s
         landing_ts = ts + flight_s
         landing_price = self._marketable_price(target_token, target_side)
         if landing_price is None:
+            self._record_deskew_attempt(
+                decision,
+                landing_ts,
+                outcome=f"landing refused: no valid {target_side} price for {target_token}",
+                price=target_price,
+                size=target_size,
+            )
             logger.warning(
                 f"Tier 2 de-skew skipped: {target_token} book has no valid "
                 f"{target_side} price at landing"
@@ -718,6 +785,13 @@ class DeskewMixin:
             target_price, landing_price, target_side, decision_spread
         )
         if slippage_refusal is not None:
+            self._record_deskew_attempt(
+                decision,
+                landing_ts,
+                outcome=f"landing refused: {slippage_refusal}",
+                price=landing_price,
+                size=target_size,
+            )
             self._record_tier2_refusal(
                 slippage_refusal, target_size, landing_price, ts, at_landing=True
             )
@@ -730,6 +804,16 @@ class DeskewMixin:
                 spread_now = float(a_now) - float(b_now)
                 max_cross_spread = max(0.05, float(getattr(self, "rewards_max_spread", 4.5)) / 100.0)
                 if spread_now > max_cross_spread + 1e-9:
+                    self._record_deskew_attempt(
+                        decision,
+                        landing_ts,
+                        outcome=(
+                            f"landing deferred: spread ${spread_now:.3f} > "
+                            f"${max_cross_spread:.3f}, passive unwind instead"
+                        ),
+                        price=landing_price,
+                        size=target_size,
+                    )
                     logger.warning(
                         f"Tier 2 DIRECT_CROSS skipped on {target_token}: spread "
                         f"${spread_now:.3f} > ${max_cross_spread:.3f}; falling back to passive unwind"
@@ -750,6 +834,13 @@ class DeskewMixin:
             intended_size, target_token, target_side, target_price
         )
         if depth_refusal is not None:
+            self._record_deskew_attempt(
+                decision,
+                landing_ts,
+                outcome=f"landing refused: {depth_refusal}",
+                price=target_price,
+                size=intended_size,
+            )
             self._record_tier2_refusal(
                 depth_refusal, intended_size, target_price, ts, at_landing=True
             )
@@ -758,12 +849,25 @@ class DeskewMixin:
             target_token, target_side, target_size, target_price
         )
         if refusal is not None:
+            self._record_deskew_attempt(
+                decision,
+                landing_ts,
+                outcome=f"landing refused: {refusal}",
+                price=target_price,
+                size=target_size,
+            )
             self._record_tier2_refusal(
                 refusal, target_size, target_price, ts, at_landing=True
             )
             return True
 
-        self._record_deskew_event(decision, landing_ts)
+        self._record_deskew_attempt(
+            decision,
+            landing_ts,
+            outcome=f"cross approved after the {flight_s:.3f}s measured flight",
+            price=target_price,
+            size=target_size,
+        )
         taker_fee = self._taker_fee(target_size, target_price)
         logger.warning(
             f"REAL TRADER: EXECUTING TIER 2 EMERGENCY DE-SKEW ({decision.pathway.value}): "
@@ -794,6 +898,13 @@ class DeskewMixin:
         )
         self._last_deskew_attempt_ts = landing_ts
         if not res.success:
+            self._record_deskew_attempt(
+                decision,
+                landing_ts,
+                outcome=f"landing rejected by the venue: {res.error_message}",
+                price=target_price,
+                size=target_size,
+            )
             logger.warning(f"Tier 2 taker order rejected: {res.error_message}")
             self._deskew_order = None
             return True
@@ -878,7 +989,13 @@ class DeskewMixin:
                 f"[DRY-RUN] Tier 2 cross refused: {refusal or 'no executable depth'}"
             )
             return
-        self._record_deskew_event(decision, landing_ts)
+        self._record_deskew_attempt(
+            decision,
+            landing_ts,
+            outcome=f"simulated cross after the {flight_s:.3f}s measured flight (dry-run)",
+            price=target_price,
+            size=target_size,
+        )
         logger.warning(
             f"[DRY-RUN] TIER 2 EMERGENCY DE-SKEW ({decision.pathway.value}): "
             f"{target_side} {target_size:.2f} {target_token} @ ${target_price:.3f} | "

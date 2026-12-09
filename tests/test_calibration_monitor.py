@@ -15,7 +15,7 @@ from polymarketbot.live.calibration_monitor import (
     MonitorState,
     live_ofi_consistency,
     live_partitions,
-    provisional_deadline,
+    row_budget_eta,
     structural_drift,
 )
 from polymarketbot.strategy.reward.risk_calibration_sketch import (
@@ -152,7 +152,7 @@ def _consistent_ofi() -> dict:
 
 def test_a_partial_window_stays_provisional_and_never_refits_or_pulls(tmp_path):
     monitor = _monitor(tmp_path)
-    # A drifted sketch and an expired row budget would normally refit/pull; a
+    # A drifted sketch and a full row count would normally refit/pull; a
     # partial tape must not be evaluated at all.
     _measure(monitor, _sketch(2_000, shift=1.0), span_hours=10.0 / 60.0)
     refits: list[dict] = []
@@ -162,7 +162,6 @@ def test_a_partial_window_stays_provisional_and_never_refits_or_pulls(tmp_path):
         return True, None
 
     monitor._run_refit = _refit  # type: ignore[method-assign]
-    monitor._budget_deadline = time.time() - 1.0
 
     for _ in range(2):
         state = monitor.poll_once()
@@ -176,7 +175,9 @@ def test_a_partial_window_stays_provisional_and_never_refits_or_pulls(tmp_path):
 
 def test_a_full_window_is_evaluated(tmp_path):
     monitor = _monitor(tmp_path)
-    _measure(monitor, _sketch(2_000), span_hours=1.0)
+    _measure(
+        monitor, _sketch(2_000), ofi=_consistent_ofi(), z=2.40, span_hours=1.0
+    )
 
     state = monitor.poll_once()
 
@@ -237,7 +238,6 @@ def test_historical_plus_short_current_root_stays_provisional(tmp_path):
         return True, None
 
     monitor._run_refit = _refit  # type: ignore[method-assign]
-    monitor._budget_deadline = time.time() - 1.0
 
     state = monitor.poll_once()
 
@@ -311,17 +311,19 @@ def test_a_failed_refit_keeps_the_artifact_and_a_backup(tmp_path, monkeypatch):
     assert monitor._backup_path.read_text(encoding="utf-8") == before
 
 
-def test_a_matching_structural_sketch_validates(tmp_path):
+def test_a_structural_match_alone_does_not_validate_an_inconclusive_fit(tmp_path):
+    """The sketch is context, not a fallback verdict without a healthy OFI fit."""
     monitor = _monitor(tmp_path)
     _measure(monitor, _sketch(2_000))
+    refits: list[dict] = []
+    monitor._run_refit = lambda **kwargs: refits.append(kwargs) or (True, None)  # type: ignore[method-assign]
 
     state = monitor.poll_once()
 
-    assert state.validated is True
+    assert state.validated is False
     assert state.pull is False
-    assert state.live_n == 2_000
-    assert state.statistic == pytest.approx(0.0)
-    assert state.threshold == pytest.approx(THRESHOLD)
+    assert refits == []
+    assert "OFI fit inconclusive" in (state.last_error or "")
 
 
 def test_a_consistent_live_ofi_fit_validates_a_shifted_sketch(tmp_path):
@@ -340,13 +342,17 @@ def test_a_consistent_live_ofi_fit_validates_a_shifted_sketch(tmp_path):
 
     assert state.validated is True
     assert state.pull is False
-    assert state.statistic == pytest.approx(1.0)
     assert refits == []
 
 
-def test_a_shifted_sketch_refits_and_validates(tmp_path):
+def test_a_disjoint_ofi_fit_refits_and_validates(tmp_path):
     monitor = _monitor(tmp_path)
-    _measure(monitor, _sketch(2_000, shift=1.0))
+    _measure(
+        monitor,
+        _sketch(2_000, shift=1.0),
+        ofi={**_consistent_ofi(), "c_depth": 1.5, "c_depth_ci": [1.2, 1.8]},
+        z=2.40,
+    )
     refits: list[dict] = []
 
     def _refit(**kwargs):
@@ -366,7 +372,12 @@ def test_a_shifted_sketch_refits_and_validates(tmp_path):
 
 def test_a_failed_refit_pulls_every_quote(tmp_path):
     monitor = _monitor(tmp_path)
-    _measure(monitor, _sketch(2_000, shift=1.0))
+    _measure(
+        monitor,
+        _sketch(2_000, shift=1.0),
+        ofi={**_consistent_ofi(), "c_depth": 1.5, "c_depth_ci": [1.2, 1.8]},
+        z=2.40,
+    )
     monitor._run_refit = lambda **kwargs: (False, "fitter exit 1")  # type: ignore[method-assign]
 
     state = monitor.poll_once()
@@ -376,16 +387,17 @@ def test_a_failed_refit_pulls_every_quote(tmp_path):
     assert "rolling refit failed" in (state.last_error or "")
 
 
-def test_an_expired_provisional_budget_pulls(tmp_path):
+def test_a_quiet_full_window_never_pulls(tmp_path):
     monitor = _monitor(tmp_path)
     _measure(monitor, _sketch(10))
-    monitor._budget_deadline = time.time() - 1.0
 
-    state = monitor.poll_once()
+    for _ in range(2):
+        state = monitor.poll_once()
 
-    assert state.pull is True
+    assert state.pull is False
     assert state.validated is False
-    assert "provisional budget expired" in (state.last_error or "")
+    assert "smallest measured n" in (state.last_error or "")
+    assert monitor._last_row_log > 0.0
 
 
 def test_insufficient_rows_without_an_expired_budget_stay_provisional(tmp_path):
@@ -397,7 +409,7 @@ def test_insufficient_rows_without_an_expired_budget_stay_provisional(tmp_path):
     assert state.pull is False
     assert state.validated is False
     assert "smallest measured n" in (state.last_error or "")
-    assert monitor._budget_deadline is not None
+    assert state.pull is False
 
 
 def test_an_inconsistent_live_ofi_fit_refits_even_when_the_sketch_matches(tmp_path):
@@ -488,6 +500,118 @@ def test_live_ofi_consistency_rejects_disjoint_measured_intervals():
     assert "no overlap" in verdict.detail
 
 
+def test_a_degenerate_interval_is_inconclusive_by_standard_error():
+    degenerate = {
+        **_consistent_ofi(),
+        "c_depth": 3.42e4,
+        "c_depth_ci": [316.0, 3.7e6],
+    }
+
+    verdict = live_ofi_consistency(degenerate, 5.1, _artifact_payload())
+
+    assert verdict.status == "inconclusive"
+    assert "standard t < 1" in verdict.detail
+
+
+def test_a_slope_not_larger_than_its_standard_error_is_inconclusive():
+    live = {
+        **_consistent_ofi(),
+        "coef_log_x": 0.01,
+        "coef_log_x_se": 0.5,
+    }
+
+    verdict = live_ofi_consistency(live, 2.40, _artifact_payload())
+
+    assert verdict.status == "inconclusive"
+    assert "standard t < 1" in verdict.detail
+
+
+def test_a_near_singular_logistic_fit_is_unidentified():
+    import numpy as np
+    import pandas as pd
+
+    from polymarketbot.tools.fit_risk_calibration import fit_ofi
+
+    rng = np.random.default_rng(7)
+    count = 800
+    tick = 0.01
+    panel = pd.DataFrame(
+        {
+            "tick": np.full(count, tick),
+            "d_harm": np.full(count, 100.0),
+            "ofi_sum": rng.choice([-1.0, 1.0], count)
+            * rng.uniform(50.0, 500.0, count),
+            "mid0": np.full(count, 0.5),
+            "mid1": 0.5 + rng.choice([-2.0, 2.0], count) * tick,
+            "asset": ["a"] * count,
+            "volume_24h": rng.uniform(100.0, 10_000.0, count),
+        }
+    )
+
+    fit = fit_ofi(panel)
+
+    assert fit["identified"] is False
+    assert "standard error" in fit["why_not_identified"]
+    assert "c_depth" not in fit
+    assert live_ofi_consistency(fit, 2.4, _artifact_payload()).status == "inconclusive"
+
+
+def test_an_unidentified_fit_is_inconclusive_not_inconsistent():
+    verdict = live_ofi_consistency(
+        {**_consistent_ofi(), "identified": False},
+        5.1,
+        _artifact_payload(),
+    )
+
+    assert verdict.status == "inconclusive"
+
+
+def test_the_live_degenerate_sequence_keeps_a_validated_gate(tmp_path):
+    """01:14 consistent -> 01:16 degenerate fit + structural breach: keep gate."""
+    monitor = _monitor(tmp_path)
+    _measure(monitor, _sketch(2_000, shift=1.0), ofi=_consistent_ofi(), z=2.40)
+    first = monitor.poll_once()
+    assert first.validated is True
+
+    # A singular logistic fit reports an order-spanning c_depth interval while
+    # the selection-biased sketch breaches structurally; neither may pull.
+    degenerate = {
+        **_consistent_ofi(),
+        "c_depth": 3.42e4,
+        "c_depth_ci": [316.0, 3.7e6],
+    }
+    _measure(monitor, _sketch(2_000, shift=5.0), ofi=degenerate, z=5.1)
+    refits: list[dict] = []
+    monitor._run_refit = lambda **kwargs: refits.append(kwargs) or (False, "should not run")  # type: ignore[method-assign]
+
+    second = monitor.poll_once()
+
+    assert second.validated is True
+    assert second.pull is False
+    assert refits == []
+    assert "OFI fit inconclusive" in (second.last_error or "")
+
+
+def test_the_live_overflow_sequence_keeps_a_validated_gate(tmp_path):
+    monitor = _monitor(tmp_path)
+    _measure(monitor, _sketch(2_000), ofi=_consistent_ofi(), z=2.40)
+    assert monitor.poll_once().validated is True
+
+    def _overflow(hours):
+        raise OverflowError("math range error")
+
+    monitor._measure_live = _overflow  # type: ignore[method-assign]
+    refits: list[dict] = []
+    monitor._run_refit = lambda **kwargs: refits.append(kwargs) or (False, "should not run")  # type: ignore[method-assign]
+
+    state = monitor.poll_once()
+
+    assert state.validated is True
+    assert state.pull is False
+    assert refits == []
+    assert "OverflowError" in (state.last_error or "")
+
+
 def test_a_z_score_or_v_ref_shift_alone_does_not_flip_the_verdict():
     verdict = live_ofi_consistency(
         {**_consistent_ofi(), "v_ref": 1.0e12},
@@ -499,14 +623,16 @@ def test_a_z_score_or_v_ref_shift_alone_does_not_flip_the_verdict():
     assert "informational" in verdict.detail
 
 
-def test_a_missing_live_or_reference_interval_is_not_consistent():
+def test_a_missing_live_or_reference_interval_is_inconclusive():
     live = _consistent_ofi()
     live.pop("c_depth_ci")
-    assert live_ofi_consistency(live, 2.40, _artifact_payload()).consistent is False
+    assert live_ofi_consistency(live, 2.40, _artifact_payload()).status == "inconclusive"
 
     reference = _artifact_payload()
     reference.pop("ofi_model")
-    assert live_ofi_consistency(_consistent_ofi(), 2.40, reference).consistent is False
+    verdict = live_ofi_consistency(_consistent_ofi(), 2.40, reference)
+    assert verdict.status == "inconclusive"
+    assert not verdict.inconsistent
 
 
 def test_no_invented_consistency_band_remains():
@@ -591,13 +717,11 @@ def test_a_valid_refit_subprocess_is_published(tmp_path, monkeypatch):
     assert command[command.index("--streak-horizon") + 1] == "225"
 
 
-def test_provisional_deadline_is_the_measured_rows_per_hour():
-    now = 1_000.0
+def test_row_budget_eta_is_informational_only():
+    eta_s = row_budget_eta(10, 64, observed_hours=1.0)
 
-    deadline = provisional_deadline(now, 10, 64, observed_hours=1.0)
-
-    assert deadline == pytest.approx(now + 54 * 360.0)
-    assert provisional_deadline(now, 0, 64, observed_hours=1.0) is None
+    assert eta_s == pytest.approx(54 * 360.0)
+    assert row_budget_eta(0, 64, observed_hours=1.0) is None
 
 
 def _refit_payload(hours: list[str], *, span_hours: float = 12.0) -> dict:

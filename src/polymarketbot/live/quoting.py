@@ -258,14 +258,58 @@ class QuotingMixin:
             # slot; retrying would repeat the refusal on every quote tick.
             return
 
-        b_yes, a_yes = self.get_best_bid_ask("YES")
-        b_no, a_no = self.get_best_bid_ask("NO")
-        if b_yes is None or a_yes is None or b_no is None or a_no is None:
+        # ``get_best_bid_ask`` cross-infers a *complete* complementary book but
+        # returns nothing when both tokens are one-sided. Read the raw touched
+        # sides as a fallback so a live bid is not discarded with the absent ask.
+        raw_bids = getattr(self, "_best_bids", {})
+        raw_asks = getattr(self, "_best_asks", {})
+
+        def _touched(side: str) -> tuple[float | None, float | None]:
+            # Prefer the real observed touch; cross-inference from the partner
+            # token is only the fallback when a side was never seen.
+            bid = raw_bids.get(side)
+            ask = raw_asks.get(side)
+            if bid is None or ask is None:
+                inferred_bid, inferred_ask = self.get_best_bid_ask(side)
+                if bid is None:
+                    bid = inferred_bid
+                if ask is None:
+                    ask = inferred_ask
+            return bid, ask
+
+        b_yes, a_yes = _touched("YES")
+        b_no, a_no = _touched("NO")
+        if b_yes is None and b_no is None:
             logger.debug(
-                f"No complete book for {self.condition_id}; skipping quote evaluation"
+                f"Neither side of {self.condition_id} is touched; skipping quote evaluation"
             )
             return
-
+        # A missing ask is priced at the lowest consistent value: its own live
+        # bid, or the binary no-arbitrage floor ``1 - other ask`` when that
+        # other ask is real. This keeps the de-skew reachable — a long-NO
+        # inventory can still sell into the live NO bid — instead of the
+        # invisible all-four-side refusal that held a one-sided position for 53
+        # minutes on 2026-12-10.
+        observed_a_yes, observed_a_no = a_yes, a_no
+        if a_yes is None and b_yes is not None:
+            floor = 1.0 - observed_a_no if observed_a_no is not None else b_yes
+            a_yes = self.round_quote_price(max(b_yes, floor), "YES")
+            logger.info(
+                f"[BOOK] {self.condition_id}: YES ask absent; de-skew prices it at "
+                f"{a_yes:.4f} (live YES bid {b_yes:.4f})."
+            )
+        if a_no is None and b_no is not None:
+            floor = 1.0 - observed_a_yes if observed_a_yes is not None else b_no
+            a_no = self.round_quote_price(max(b_no, floor), "NO")
+            logger.info(
+                f"[BOOK] {self.condition_id}: NO ask absent; de-skew prices it at "
+                f"{a_no:.4f} (live NO bid {b_no:.4f})."
+            )
+        if b_yes is None or a_yes is None or b_no is None or a_no is None:
+            logger.debug(
+                f"No priceable book for {self.condition_id}; skipping quote evaluation"
+            )
+            return
         mid_yes = (b_yes + a_yes) / 2.0
 
         # Check Price Jump Volatility Circuit Breaker against external mid (excluding our own quotes)

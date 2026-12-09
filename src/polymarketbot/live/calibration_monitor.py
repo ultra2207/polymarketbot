@@ -12,13 +12,17 @@ Three measurements decide what the loaded coefficients deserve:
    own ``fit_ofi`` and its measured standardised-OFI quantile.  The live and
    reference HC1 intervals must overlap for both ``c_depth`` and ``beta_vol``;
    that means the old gate still prices the regime, so the coefficients stay
-   and nothing is pulled.  ``z_score`` and ``v_ref`` are logged only.
-2. **Structural drift.**  Only if the OFI check cannot vouch for the gate is
-   the live sketch compared with the artifact's reference sketch, excluding
-   ``mid0`` (the price level).  The threshold is the artifact's measured null
-   envelope at the live ``n``; the log names the breaching feature and
-   quantile.  The published threshold was calibrated on the full feature set,
-   so the comparison is conservative and says so.
+   and nothing is pulled.  A degenerate/unidentified fit (``identified=False``,
+   a non-finite/empty/negative-bound interval, a standard error at least the
+   coefficient magnitude, an overflow) is INCONCLUSIVE: it keeps the current
+   gate and never refits or pulls.  ``z_score`` and ``v_ref`` are logged only.
+2. **Structural drift.**  After a well-identified, sane OFI fit is found
+   inconsistent, the live sketch is also compared with the artifact's
+   reference sketch, excluding ``mid0`` (the price level), as operator
+   context.  The threshold is the artifact's measured null envelope at the
+   live ``n``; the log names the breaching feature and quantile.  A
+   structural-only breach never refits or pulls: selection bias moves the
+   pooled sketch without a regime change.
 3. **Rolling refit.**  An inconsistent OFI or a structural breach triggers the
    fitter on the live tape's last ``refit_hours``.  Only a complete artifact
    measured solely on the dedicated live root, with an advanced and not
@@ -34,6 +38,11 @@ rewrites the artifact from a one-hour window: a panel-only rewrite would keep
 the old measured ``window`` while changing its coefficients, which is exactly
 the provenance laundering the loader refuses.  Coefficients are validated in
 place and replaced only by a complete rolling refit.
+
+A complete but quiet window stays provisional: the row-rate ETA is logged
+for the operator and never pulls.  The only pulls are a well-identified,
+sane, inconsistent OFI fit whose refit fails, or a rejected refit (mixed
+hours, non-advancing or narrower window).
 
 No poll raises into the loop: every failure becomes ``last_error`` plus the
 state the loop should apply.
@@ -83,8 +92,8 @@ REFIT_STREAK_HORIZON_S = 225.0
 REFIT_MAX_SECONDS = 240.0
 REFIT_RETRY_S = 1800.0
 
-#: Provisional-budget log throttle.
-BUDGET_LOG_INTERVAL_S = 1800.0
+#: Throttle for repeated provisional/health log lines.
+LOG_THROTTLE_S = 1800.0
 
 
 @dataclass(frozen=True)
@@ -102,10 +111,24 @@ class MonitorState:
 
 @dataclass(frozen=True)
 class OfiVerdict:
-    """Whether the live OFI fit agrees with the artifact's coefficients."""
+    """What a live OFI fit says about the artifact's coefficients."""
 
-    consistent: bool
+    status: str
+    """``consistent``, ``inconsistent`` or ``inconclusive``."""
+
     detail: str
+
+    @property
+    def consistent(self) -> bool:
+        return self.status == "consistent"
+
+    @property
+    def inconsistent(self) -> bool:
+        return self.status == "inconsistent"
+
+    @property
+    def inconclusive(self) -> bool:
+        return self.status == "inconclusive"
 
 
 @dataclass(frozen=True)
@@ -278,6 +301,24 @@ def _intervals_overlap(live: Any, reference: Any) -> bool | None:
     return live_bounds[0] <= reference_bounds[1] and reference_bounds[0] <= live_bounds[1]
 
 
+def _degenerate_interval(interval: Any, *, positive: bool = False) -> str | None:
+    """Reason a measured interval cannot identify a coefficient, or ``None``.
+
+    Only measured properties are used: a non-finite or empty interval, or a
+    non-positive lower bound for a coefficient that must be positive.  Width
+    itself is not judged here; the fit's own standard error does that.
+    """
+    bounds = _interval_bounds(interval)
+    if bounds is None:
+        return "missing or non-finite interval"
+    low, high = bounds
+    if positive and low <= 0.0:
+        return f"non-positive lower bound {low:.6g}"
+    if high <= low:
+        return "empty interval"
+    return None
+
+
 def _ratio_note(live_value: float | None, reference_value: float | None) -> str:
     """Informational live/reference value and ratio; never a verdict."""
     if live_value is None or reference_value is None:
@@ -310,17 +351,15 @@ def live_ofi_consistency(
     live_z_score: float | None,
     artifact: Mapping[str, Any],
 ) -> OfiVerdict:
-    """Whether the live and reference HC1 intervals overlap for the two slopes.
+    """Classify a live OFI fit against the artifact's measured intervals.
 
-    ``c_depth`` and ``beta_vol`` are the identified coefficients: the live
-    ``fit_ofi`` returns their HC1 intervals and the artifact stores the
-    intervals measured on its own panel.  Two measured sampling intervals that
-    do not overlap are evidence the live regime differs.  A missing interval on
-    either side cannot vouch for the gate, so it is not consistent.
-
-    ``z_score`` and ``v_ref`` are logged with their ratios for the operator but
-    never decide: the artifact stores no interval for either, and an invented
-    relative band would be a calibration default, not a measurement.
+    ``consistent`` requires both ``c_depth`` and ``beta_vol`` HC1 intervals to
+    be present, non-degenerate and overlapping with the artifact's intervals.
+    ``inconsistent`` is reserved for a well-identified fit whose sane intervals
+    are disjoint.  A degenerate or unidentified fit is ``inconclusive``: it is
+    evidence that the fit failed, not that the regime changed, so it may never
+    pull the gate.  ``z_score`` and ``v_ref`` are logged for the operator only;
+    the artifact stores no interval for either.
     """
     model = artifact.get("ofi_model")
     reference_model: Mapping[str, Any] = model if isinstance(model, Mapping) else {}
@@ -330,28 +369,77 @@ def live_ofi_consistency(
     live_beta = _finish(live_ofi.get("beta_vol"))
     art_c_depth = _finish(reference.get("c_depth")) or _finish(reference_model.get("c_depth"))
     art_beta = _finish(reference.get("beta_vol")) or _finish(reference_model.get("beta_vol"))
+    z_note = _ratio_note(live_z_score, _finish(reference.get("z_score")))
+    v_ref_note = _ratio_note(
+        _finish(live_ofi.get("v_ref")),
+        _finish(reference.get("v_ref")) or _finish(reference_model.get("v_ref")),
+    )
+
+    if live_ofi.get("identified") is False:
+        return OfiVerdict(
+            "inconclusive",
+            "live OFI fit reports identified=False "
+            f"({live_ofi.get('windows')} usable windows, "
+            f"{live_ofi.get('volume_windows')} with measured volume)",
+        )
+
+    health: list[str] = []
+    for label, interval, positive in (
+        ("live c_depth_ci", live_ofi.get("c_depth_ci"), True),
+        ("live beta_vol_ci", live_ofi.get("beta_vol_ci"), False),
+        ("reference c_depth_ci", reference_model.get("c_depth_ci"), True),
+        ("reference beta_vol_ci", reference_model.get("beta_vol_ci"), False),
+    ):
+        reason = _degenerate_interval(interval, positive=positive)
+        if reason is not None:
+            health.append(f"{label}: {reason}")
+    if health:
+        return OfiVerdict(
+            "inconclusive",
+            "the OFI fit cannot identify the gate ("
+            + "; ".join(health)
+            + f"); c_depth live={live_c_depth} artifact={art_c_depth}, "
+            f"beta_vol live={live_beta} artifact={art_beta}, "
+            f"z_score ({z_note}), v_ref ({v_ref_note})",
+        )
+
+    # Standard t < 1: the fitted slope (or, for an older fit, the c_depth
+    # estimate) must be larger than its own measured standard error.  The CI
+    # half-width / 1.96 is the same normal approximation the fitter used to
+    # build it; no invented width cutoff is involved.
+    slope = _finish(live_ofi.get("coef_log_x"))
+    slope_se = _finish(live_ofi.get("coef_log_x_se"))
+    if slope is not None and slope_se is not None:
+        if (
+            not math.isfinite(slope_se)
+            or slope_se <= 0.0
+            or abs(slope) <= slope_se
+        ):
+            return OfiVerdict(
+                "inconclusive",
+                "the OFI log-flow slope is not identified: standard t < 1 "
+                f"(|coef|={abs(slope):.6g}, se={slope_se:.6g}); "
+                f"c_depth live={live_c_depth} artifact={art_c_depth}, "
+                f"beta_vol live={live_beta} artifact={art_beta}",
+            )
+    else:
+        bounds = _interval_bounds(live_ofi.get("c_depth_ci"))
+        if bounds is not None and live_c_depth is not None:
+            standard_error = (bounds[1] - bounds[0]) / (2.0 * 1.96)
+            if standard_error >= abs(live_c_depth):
+                return OfiVerdict(
+                    "inconclusive",
+                    "the c_depth estimate is not identified: standard t < 1 "
+                    f"(|c_depth|={abs(live_c_depth):.6g}, "
+                    f"se~{standard_error:.6g}); "
+                    f"c_depth CI={live_ofi.get('c_depth_ci')}",
+                )
 
     depth_overlap = _intervals_overlap(
         live_ofi.get("c_depth_ci"), reference_model.get("c_depth_ci")
     )
     beta_overlap = _intervals_overlap(
         live_ofi.get("beta_vol_ci"), reference_model.get("beta_vol_ci")
-    )
-    missing = [
-        name
-        for name, value in (
-            ("live c_depth_ci", live_ofi.get("c_depth_ci")),
-            ("reference c_depth_ci", reference_model.get("c_depth_ci")),
-            ("live beta_vol_ci", live_ofi.get("beta_vol_ci")),
-            ("reference beta_vol_ci", reference_model.get("beta_vol_ci")),
-        )
-        if _interval_bounds(value) is None
-    ]
-
-    z_note = _ratio_note(live_z_score, _finish(reference.get("z_score")))
-    v_ref_note = _ratio_note(
-        _finish(live_ofi.get("v_ref")),
-        _finish(reference.get("v_ref")) or _finish(reference_model.get("v_ref")),
     )
     detail = (
         "c_depth "
@@ -372,19 +460,19 @@ def live_ofi_consistency(
         )
         + f"; z_score informational ({z_note}); v_ref informational ({v_ref_note})"
     )
-    if missing:
-        return OfiVerdict(False, f"missing measured interval(s) {missing}; {detail}")
-    return OfiVerdict(bool(depth_overlap and beta_overlap), detail)
+    status = "consistent" if depth_overlap and beta_overlap else "inconsistent"
+    return OfiVerdict(status, detail)
 
 
-def provisional_deadline(
-    now: float, live_n: int, need: int, observed_hours: float
+def row_budget_eta(
+    live_n: int, need: int, observed_hours: float
 ) -> float | None:
-    """When the measured rows/hour will reach ``need`` windows, or ``None``.
+    """Informational seconds until the measured rows/hour reaches ``need``.
 
     ``observed_hours`` is the span the panel's rows actually cover, so a
     partition that has only been recording for a minute is not mistaken for a
-    quiet hour.  A window with no rows yields no measured rate and no deadline.
+    quiet hour.  A window with no rows yields no measured rate and no ETA.
+    This value is logged only; it never changes the gate.
     """
     if live_n <= 0 or need <= 0:
         return None
@@ -392,7 +480,7 @@ def provisional_deadline(
     rows_per_hour = live_n / span_hours
     if rows_per_hour <= 0.0:
         return None
-    return now + max(0, need - live_n) / rows_per_hour * 3600.0
+    return max(0, need - live_n) / rows_per_hour * 3600.0
 
 
 def _discover_partitions(root: Path) -> list[tuple[str, str]]:
@@ -526,9 +614,10 @@ class CalibrationMonitor:
         self._thread: threading.Thread | None = None
         self._polling = False
         self._state = MonitorState()
-        self._budget_deadline: float | None = None
-        self._last_budget_log = 0.0
+        self._last_row_log = 0.0
         self._last_span_log = 0.0
+        self._last_health_at = 0.0
+        self._last_health_text = ""
         self._validated_once = False
         self._next_refit_ts = 0.0
         self._last_transition: tuple[bool, bool] | None = None
@@ -652,17 +741,20 @@ class CalibrationMonitor:
                     f"{self.window_hours * 60.0:.0f} min under {self.events_root}; "
                     "historical partitions outside the lookback do not count"
                 ),
-                allow_pull=False,
             )
 
         try:
             measurement = self._measure_live(parts)
-        except Exception as exc:  # noqa: BLE001 - a transient read is not evidence
+        except Exception as exc:  # noqa: BLE001 - a failed fit is not inconsistency
+            log.warning(
+                "[CALIBRATION] OFI fit INCONCLUSIVE (measurement failed; gate "
+                f"kept, no refit or pull): {type(exc).__name__}: {exc}"
+            )
             return self._provisional(
                 now,
                 live_n=0,
                 need=need,
-                error=f"live panel measurement failed: {type(exc).__name__}: {exc}",
+                error=f"live panel measurement failed (inconclusive): {type(exc).__name__}: {exc}",
             )
 
         if measurement.span_hours < self.window_hours:
@@ -681,39 +773,31 @@ class CalibrationMonitor:
                     "min of tape before it is evaluated"
                 ),
                 observed_hours=measurement.span_hours,
-                allow_pull=False,
             )
 
-        statistic = threshold = None
-        breach = ""
-        drift_error: str | None = None
-        if reference and measurement.sketch:
-            try:
-                statistic, threshold, breach = structural_drift(
-                    measurement.sketch, reference, curve, measurement.n
-                )
-            except Exception as exc:  # noqa: BLE001 - the OFI check still speaks
-                drift_error = f"drift comparison failed: {type(exc).__name__}: {exc}"
-
-        verdict: OfiVerdict | None = None
-        if measurement.ofi is not None:
+        if measurement.ofi is None:
+            verdict = OfiVerdict(
+                "inconclusive",
+                "live OFI fit unavailable (the fit failed or the panel is too small)",
+            )
+        else:
             try:
                 verdict = live_ofi_consistency(
                     measurement.ofi, measurement.z_score, artifact
                 )
-            except Exception as exc:  # noqa: BLE001 - fall back to structural drift
+            except Exception as exc:  # noqa: BLE001 - a comparison failure is not evidence
                 verdict = OfiVerdict(
-                    False,
+                    "inconclusive",
                     f"OFI comparison failed: {type(exc).__name__}: {exc}",
                 )
 
-        if verdict is not None and verdict.consistent:
-            log.info(f"[CALIBRATION] live OFI fit is consistent: {verdict.detail}")
+        if verdict.consistent:
+            self._log_health("consistent", verdict.detail)
             return MonitorState(
                 pull=False,
                 validated=True,
-                statistic=statistic,
-                threshold=threshold,
+                statistic=None,
+                threshold=None,
                 live_n=measurement.n,
                 last_error=None,
                 last_check_ts=now,
@@ -724,52 +808,50 @@ class CalibrationMonitor:
                 now,
                 live_n=measurement.n,
                 need=need,
-                statistic=statistic,
-                threshold=threshold,
-                observed_hours=measurement.span_hours,
                 error=(
                     f"live panel has {measurement.n} windows; the drift curve's "
                     f"smallest measured n is {need}"
                 ),
+                observed_hours=measurement.span_hours,
             )
 
+        if verdict.inconclusive:
+            self._log_health("inconclusive", verdict.detail)
+            return self._provisional(
+                now,
+                live_n=measurement.n,
+                need=need,
+                error=f"OFI fit inconclusive: {verdict.detail}",
+                observed_hours=measurement.span_hours,
+            )
+
+        # Only a well-identified, sane, disjoint OFI fit may move the gate.
+        # The structural sketch is context for the operator after that verdict;
+        # a structural-only breach never refits or pulls.
+        statistic = threshold = None
+        breach = ""
+        if reference and measurement.sketch:
+            try:
+                statistic, threshold, breach = structural_drift(
+                    measurement.sketch, reference, curve, measurement.n
+                )
+            except Exception as exc:  # noqa: BLE001 - the OFI verdict stands
+                log.warning(
+                    f"[CALIBRATION] structural context unavailable: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+        self._log_health("inconsistent", verdict.detail)
         if breach:
             log.warning(
-                f"[CALIBRATION] structural drift {statistic:.4g} > measured "
+                f"[CALIBRATION] structural context: drift {statistic:.4g} > "
                 f"threshold {threshold:.4g} at n={measurement.n}; reference "
                 f"threshold was calibrated on the full feature set and this "
                 f"comparison excludes {EXCLUDED_FEATURE}. Largest breach: {breach}"
             )
-        elif verdict is None and statistic is not None:
-            # No usable OFI fit but the structural sketch matches: the only
-            # measured evidence available agrees with the artifact.
-            log.info(
-                "[CALIBRATION] live OFI fit unavailable; structural sketch matches "
-                f"the reference (statistic={statistic:.4g} <= threshold={threshold:.4g})"
-            )
-            return MonitorState(
-                pull=False,
-                validated=True,
-                statistic=statistic,
-                threshold=threshold,
-                live_n=measurement.n,
-                last_error=None,
-                last_check_ts=now,
-            )
-
-        if verdict is not None:
-            reason = verdict.detail
-        elif breach:
-            reason = f"structural drift breach: {breach}"
-        else:
-            reason = drift_error or (
-                "the artifact carries no comparable sketch and the live OFI fit "
-                "is unavailable"
-            )
         return self._refit(
             now,
             measurement,
-            reason=reason,
+            reason=verdict.detail,
             statistic=statistic,
             threshold=threshold,
             previous_end=previous_end,
@@ -786,9 +868,13 @@ class CalibrationMonitor:
         statistic: float | None = None,
         threshold: float | None = None,
         observed_hours: float | None = None,
-        allow_pull: bool = True,
     ) -> MonitorState:
-        """Stay on the loaded gate while the live window grows to ``need``."""
+        """Stay on the loaded gate while the live window grows to ``need``.
+
+        A complete but quiet window is not evidence the gate is wrong: the row
+        budget is logged for the operator and never pulls.  Only a well-
+        identified inconsistent OFI fit or a rejected refit may pull.
+        """
         previous = self.snapshot()
         if previous.pull:
             # Once pulling, only a validated artifact may restore the gate.
@@ -803,7 +889,7 @@ class CalibrationMonitor:
             )
         if self._validated_once:
             # A later quiet window is not evidence against an already validated
-            # calibration, and the provisional budget was already spent.
+            # calibration.
             return MonitorState(
                 pull=False,
                 validated=True,
@@ -813,43 +899,8 @@ class CalibrationMonitor:
                 last_error=error,
                 last_check_ts=now,
             )
-        if not allow_pull:
-            # The window is not yet a complete measurement; its row rate cannot
-            # create a budget and no decision may pull the book.
-            return MonitorState(
-                pull=False,
-                validated=False,
-                statistic=statistic,
-                threshold=threshold,
-                live_n=live_n,
-                last_error=error,
-                last_check_ts=now,
-            )
-        span = observed_hours if observed_hours and observed_hours > 0.0 else self.window_hours
-        deadline = provisional_deadline(now, live_n, need, span)
-        if deadline is not None:
-            if self._budget_deadline is None:
-                self._budget_deadline = deadline
-            else:
-                # Rates may look better on a later poll; the budget must not
-                # slide forward and never expire.
-                self._budget_deadline = min(self._budget_deadline, deadline)
-            self._log_budget(now, live_n, need, span)
-            if now >= self._budget_deadline:
-                return MonitorState(
-                    pull=True,
-                    validated=False,
-                    statistic=statistic,
-                    threshold=threshold,
-                    live_n=live_n,
-                    last_error=(
-                        f"provisional budget expired: the live window carries "
-                        f"{live_n} windows over {span:g} h but the drift "
-                        f"curve's smallest measured n is {need}, so the loaded "
-                        "coefficients cannot be validated"
-                    ),
-                    last_check_ts=now,
-                )
+        if live_n < need and live_n > 0 and observed_hours and observed_hours > 0.0:
+            self._log_row_budget(now, live_n, need, observed_hours)
         return MonitorState(
             pull=False,
             validated=False,
@@ -860,19 +911,21 @@ class CalibrationMonitor:
             last_check_ts=now,
         )
 
-    def _log_budget(
+    def _log_row_budget(
         self, now: float, live_n: int, need: int, observed_hours: float
     ) -> None:
-        if self._budget_deadline is None:
+        """Informational row-rate ETA; it never changes the gate."""
+        if now - self._last_row_log < LOG_THROTTLE_S and self._last_row_log:
             return
-        if now - self._last_budget_log < BUDGET_LOG_INTERVAL_S and self._last_budget_log:
+        self._last_row_log = now
+        eta_s = row_budget_eta(live_n, need, observed_hours)
+        if eta_s is None:
             return
-        self._last_budget_log = now
-        remaining = max(0.0, self._budget_deadline - now)
         log.info(
-            "[CALIBRATION] provisional budget: the live panel measured "
-            f"{live_n} windows over {observed_hours:g} h, the drift curve's "
-            f"smallest measured n is {need}; ETA {remaining / 60.0:.0f} min"
+            "[CALIBRATION] row budget (informational, no pull): the live panel "
+            f"measured {live_n} windows over {observed_hours:g} h, the drift "
+            f"curve's smallest measured n is {need}; ETA "
+            f"{eta_s / 60.0:.0f} min"
         )
 
     def _refit(
@@ -932,8 +985,26 @@ class CalibrationMonitor:
         moment = datetime.fromtimestamp(now, UTC)
         return live_partitions(self.events_root, hours_back, moment)
 
+    def _log_health(self, status: str, detail: str) -> None:
+        """Log the fit verdict, throttling an unchanged repeated line."""
+        now = time.time()
+        text = f"{status}: {detail}"
+        if text == self._last_health_text and now - self._last_health_at < LOG_THROTTLE_S:
+            return
+        self._last_health_text = text
+        self._last_health_at = now
+        if status == "consistent":
+            log.info(f"[CALIBRATION] OFI fit consistent: {detail}")
+        elif status == "inconclusive":
+            log.warning(
+                "[CALIBRATION] OFI fit INCONCLUSIVE (gate kept; no structural "
+                f"breach, refit or pull on it): {detail}"
+            )
+        else:
+            log.warning(f"[CALIBRATION] OFI fit INCONSISTENT: {detail}")
+
     def _log_span(self, now: float, measurement: LiveMeasurement) -> None:
-        if now - self._last_span_log < BUDGET_LOG_INTERVAL_S and self._last_span_log:
+        if now - self._last_span_log < LOG_THROTTLE_S and self._last_span_log:
             return
         self._last_span_log = now
         remaining_min = max(
@@ -972,7 +1043,7 @@ class CalibrationMonitor:
         except Exception as exc:  # noqa: BLE001 - the sketch still validates
             log.warning(
                 f"[CALIBRATION] live OFI fit failed ({type(exc).__name__}: {exc}); "
-                "falling back to the structural sketch comparison"
+                "treating the fit as INCONCLUSIVE and keeping the current gate"
             )
             ofi = None
         span_hours = 0.0

@@ -981,6 +981,42 @@ def fit_ofi(panel: pd.DataFrame) -> dict[str, Any]:
         result["volume_windows"] = int(target.size)
         return result
 
+    # Standard t < 1: a slope no larger than its own standard error cannot
+    # localise the gate's flow threshold.  Inverting it would produce
+    # numerically degenerate coefficients (the 01:16 c_depth=3.4e4 fit with a
+    # [316, 3.7M] interval), so the fit is not identified rather than
+    # published.  The slope's HC1 covariance is the measured uncertainty.
+    covariance_ok = bool(np.all(np.isfinite(covariance))) and bool(
+        np.all(np.diag(covariance) > 0.0)
+    )
+    slope_variance = float(covariance[1, 1])
+    b_x_se = math.sqrt(slope_variance) if slope_variance > 0.0 else float("nan")
+    if (
+        not covariance_ok
+        or not math.isfinite(b_x_se)
+        or b_x_se <= 0.0
+        or abs(b_x) <= b_x_se
+    ):
+        reason = (
+            "the logistic covariance is not finite and positive-definite"
+            if not covariance_ok
+            else (
+                "the OFI log-flow slope is not larger than its own standard "
+                f"error (|b|={abs(b_x):.6g}, se={b_x_se:.6g}); the gate's "
+                "flow threshold cannot be localised"
+            )
+        )
+        result.update(
+            {
+                "identified": False,
+                "volume_windows": int(target.size),
+                "coef_log_x": float(b_x),
+                "coef_log_x_se": b_x_se,
+                "why_not_identified": reason,
+            }
+        )
+        return result
+
     beta_vol = -c_v / b_x
     log_c_depth = -a / b_x + beta_vol * math.log(v_ref)
     # Delta method: beta = -c/b and log c_depth = -a/b + beta*mean(log V).

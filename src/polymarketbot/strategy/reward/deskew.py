@@ -632,9 +632,12 @@ class DynamicDeSkewOptimizer:
         )
 
     def _holding_cost_cents(
-        self, inventory_size: float, micro_price_drift_cents: float
+        self,
+        inventory_size: float,
+        micro_price_drift_cents: float,
+        holding_time_seconds: float,
     ) -> float | None:
-        """Fitted adverse markout a held position carries over one horizon.
+        """Fitted adverse markout a held position has already carried.
 
         Preferred source is ``diagnostics.inventory_buckets``: the realised
         loss per share over the measured ``holding_horizon_seconds`` for the
@@ -643,6 +646,19 @@ class DynamicDeSkewOptimizer:
         only other adverse move the artifact measures. A live drift above the
         fitted toxicity trigger is the larger measured adverse move and
         governs the holding value.
+
+        The fit measures that markout over **one** horizon, so it is charged
+        once per horizon the position has actually been held: an exit is paid
+        once, and holding the inventory past the measured round trip repeats
+        the measured adverse walk instead of ending it. Run 2026-12-10 held a
+        one-sided 11255 NO for 53 minutes (9.6 fitted horizons) while the
+        optimizer kept charging the single 0.188c/sh interval against the
+        0.4c/sh half-spread, so it held forever and the flatten never happened
+        before shutdown. The markout is a first-moment statistic of that walk,
+        so over ``N`` measured horizons it scales as ``sqrt(N)`` (the walk's
+        own scaling law, not an invented multiple). ``N`` is floored at one,
+        so a position younger than the fitted horizon is charged exactly the
+        fitted interval.
 
         ``None`` means the fit carries neither a usable holding model nor a
         usable drift markout: the caller must HOLD rather than price a guess.
@@ -671,7 +687,10 @@ class DynamicDeSkewOptimizer:
         observed = abs(float(micro_price_drift_cents or 0.0))
         if observed > self.drift_thresh_cents:
             cost_cents = max(cost_cents, observed)
-        return cost_cents
+        # The fitted interval repeats for every horizon the position is held;
+        # the walk scales as the square root of that count (never below one).
+        horizons = max(1.0, float(holding_time_seconds) / horizon)
+        return cost_cents * math.sqrt(horizons)
 
     def evaluate_skew(
         self,
@@ -889,9 +908,14 @@ class DynamicDeSkewOptimizer:
 
         # Holding is always an alternative to crossing. The fit measures the
         # adverse markout a held position carries over its holding horizon; a
-        # cross that earns less than that markout is a loss against simply
-        # keeping the inventory, no matter which of the two exits it beats.
-        hold_cost_cents = self._holding_cost_cents(abs_q, micro_price_drift_cents)
+        # cross that earns less than the markout already accrued over the time
+        # the inventory has been held is a loss against simply keeping it, no
+        # matter which of the two exits it beats. The accrued markout grows
+        # with the holding time while the exit cost is paid once, so an aged
+        # one-sided position converges on a cross instead of holding forever.
+        hold_cost_cents = self._holding_cost_cents(
+            abs_q, micro_price_drift_cents, holding_time_seconds
+        )
         if hold_cost_cents is None:
             reason = (
                 "measured-basis refusal: the fit carries no usable holding "
@@ -939,7 +963,13 @@ class DynamicDeSkewOptimizer:
         hold_cents = mid_side * 100.0 - hold_cost_cents
         best_exit_cents = max(direct_cents, synthetic_cents)
 
-        if hold_cents >= best_exit_cents - 1e-12:
+        # Holding past the fitted maximum holding time is not a measured
+        # alternative: ``max_holding_seconds`` is the fitted time by which the
+        # market's own print rate would have filled the quote anyway
+        # (``compute_holding_time``), and the age trigger above already fires on
+        # it. Vetoing that exit here on a one-horizon markout is what kept a
+        # one-sided 11255 NO held for 53 minutes on 2026-12-10.
+        if hold_cents >= best_exit_cents - 1e-12 and not is_aged_inventory:
             savings_cents = max(0.0, hold_cents - best_exit_cents)
             return DeSkewDecision(
                 pathway=DeSkewPathway.HOLD_STABLE,
@@ -953,12 +983,24 @@ class DynamicDeSkewOptimizer:
                 synthetic_savings_cents=round(savings_cents, 3),
                 reason=(
                     f"Tier 2 hold: fitted holding cost {hold_cost_cents:.3f}c/sh over "
-                    f"the measured horizon leaves {hold_cents:.3f}c/sh, not worse than "
-                    f"the best exit {best_exit_cents:.3f}c/sh (direct {direct_cents:.3f}, "
-                    f"synthetic {synthetic_cents:.3f}); holding {abs_q:.0f} {side_label}"
+                    f"the {holding_time_seconds:.0f}s held leaves {hold_cents:.3f}c/sh, "
+                    f"not worse than the best exit {best_exit_cents:.3f}c/sh "
+                    f"(direct {direct_cents:.3f}, synthetic {synthetic_cents:.3f}); "
+                    f"holding {abs_q:.0f} {side_label}"
                 ),
             )
 
+        # An aged position is crossed even when the one-horizon hold value is
+        # higher: past the fitted maximum holding time the fit's own answer is
+        # to exit, and the reason must say so rather than claim the cross beat
+        # a holding value it did not beat.
+        hold_basis = (
+            f"past the fitted maximum holding {eff_max_holding:.0f}s "
+            f"({holding_time_seconds:.0f}s held), so holding is no longer a "
+            "priced alternative"
+            if is_aged_inventory and hold_cents >= best_exit_cents - 1e-12
+            else f"above the fitted holding value {hold_cents:.3f}c/sh"
+        )
         if synthetic_cents >= direct_cents:
             savings_cents = synthetic_cents - direct_cents
             return DeSkewDecision(
@@ -974,8 +1016,8 @@ class DynamicDeSkewOptimizer:
                 reason=(
                     f"Tier 2 Active Synthetic Merge: buying {abs_q:.0f} {synthetic_token} "
                     f"@ ${synthetic_price:.3f} + merge yields {synthetic_cents:.3f}c/sh, "
-                    f"{savings_cents:.2f}c/sh over the direct {side_label} bid and above "
-                    f"the fitted holding value {hold_cents:.3f}c/sh."
+                    f"{savings_cents:.2f}c/sh over the direct {side_label} bid and "
+                    f"{hold_basis}."
                 ),
             )
         savings_cents = direct_cents - synthetic_cents
@@ -992,8 +1034,7 @@ class DynamicDeSkewOptimizer:
             reason=(
                 f"Tier 2 Active Direct Cross: selling {abs_q:.0f} {direct_token} "
                 f"@ ${direct_price:.3f} yields {direct_cents:.3f}c/sh, "
-                f"{savings_cents:.2f}c/sh over the synthetic merge and above the "
-                f"fitted holding value {hold_cents:.3f}c/sh."
+                f"{savings_cents:.2f}c/sh over the synthetic merge and {hold_basis}."
             ),
         )
 

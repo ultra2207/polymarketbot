@@ -1405,6 +1405,11 @@ def size_market_for_allocation(
 ) -> tuple[float, float, float, dict[str, Any] | None, float | None] | None:
     """Measure spread offset and matched-pair size inside ``allocation_usd``.
 
+    ``allocation_usd`` is a spending ceiling, not the size authority: the pair
+    is first bounded by the measured reward/queue break-even
+    (:func:`sizing.reward_bounded_pair_size`) so a small daily pool cannot fund
+    a slice-sized resting fill, then fitted inside the allocation.
+
     Returns ``(quote_sz, spread_off, effective_cap, spread_policy, comp_score)`` or ``None``.
     """
     mid = float(market["mid_price"])
@@ -1466,6 +1471,47 @@ def size_market_for_allocation(
             **measured_inputs,
         )
 
+    # The KKT slice is a spending ceiling, not an economic reason to rest it.
+    # Bound the pair by the measured reward/queue break-even: a small pool
+    # against a large competing score cannot pay for the fills a slice-sized
+    # pair attracts, however much capital the water-filler granted it.
+    cid_short = str(market.get("condition_id") or "")[:12]
+    reward_cap: float | None = None
+    quote_capped = False
+    if (
+        measured_inputs is not None
+        and measured_inputs.get("fill_rows") is not None
+        and "trades_per_min" in measured_inputs
+    ):
+        reward_cap, cap_reason = _sizing_mod.reward_bounded_pair_size(
+            mid_price=mid,
+            max_spread_cents=float(market["max_spread"]),
+            spread_offset_cents=float(spread_off),
+            tick_size_cents=tick_c,
+            daily_reward_pool=float(market["daily_reward"]),
+            competing_score=float(measured_inputs["competing_score"]),
+            maker_fee_usd_per_share=float(
+                measured_inputs.get("maker_fee_usd_per_share") or 0.0
+            ),
+            trades_per_min=float(measured_inputs["trades_per_min"]),
+            fill_rows=measured_inputs["fill_rows"],
+            min_floor_size=min_sz,
+        )
+        if reward_cap <= 0.0:
+            log.warning(
+                f"[PORTFOLIO KKT] {cid_short} has no reward-funded pair size: {cap_reason}; "
+                "dropping the slice instead of resting fill risk for unpaid reward."
+            )
+            return None
+        if reward_cap + 1e-9 < raw_size:
+            log.info(
+                f"[PORTFOLIO KKT] {cid_short} pair size {raw_size:.0f} -> {reward_cap:.0f} "
+                f"shares (allocation ${float(allocation_usd):.2f} is only the ceiling): "
+                f"{cap_reason}."
+            )
+            raw_size = float(reward_cap)
+            quote_capped = True
+
     pair_size, pair_cost = matched_pair_quote_size(
         configured_size=raw_size,
         mid_price=mid,
@@ -1473,6 +1519,13 @@ def size_market_for_allocation(
         tick_size=tick_usd,
         min_order_usd=order_min,
     )
+    if quote_capped and reward_cap is not None and pair_size > reward_cap + 1e-9:
+        log.warning(
+            f"[PORTFOLIO KKT] {cid_short}: the venue's {pair_size:.0f}-share lot/minimum "
+            f"exceeds the reward/queue break-even {reward_cap:.0f} shares; dropping the "
+            "slice rather than quoting at a measured loss."
+        )
+        return None
     min_floor_size, _ = matched_pair_quote_size(
         configured_size=max(1.0, min_sz),
         mid_price=mid,
@@ -1480,11 +1533,14 @@ def size_market_for_allocation(
         tick_size=tick_usd,
         min_order_usd=order_min,
     )
+    pair_budget = float(allocation_usd)
+    if quote_capped and pair_size > 0.0:
+        pair_budget = min(pair_budget, pair_size * (pair_cost / pair_size))
     max_wallet_for_slot = float(allocation_usd) + max(0.0, float(remaining_wallet_slack_usd))
     pair_size, pair_cost, effective_cap = fit_pair_to_budget(
         pair_size=pair_size,
         pair_cost=pair_cost,
-        budget_usd=float(allocation_usd),
+        budget_usd=pair_budget,
         total_wallet_usd=max_wallet_for_slot,
         min_floor_size=min_floor_size,
         allow_resize=True,
