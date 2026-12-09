@@ -43,6 +43,9 @@ from polymarketbot.strategy.reward.catalyst_guard import (
 log = get_logger(__name__)
 
 _DEFAULT_LLM_URL = "http://127.0.0.1:2207"
+# The search backend is best-effort: one slow/hung query must not hold a slot for minutes.
+# 8 s is the operational bound on a single query, not a capacity assumption.
+_SEARCH_TIMEOUT_SECONDS = 8.0
 _DEFAULT_UNSCHEDULED_TTL_SECONDS = 12 * 3600.0
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
@@ -212,12 +215,55 @@ def _default_web_search(query: str) -> str:
         from ddgs import DDGS
 
         rows = list(DDGS().text(query, max_results=5))
-        return json.dumps(
-            [{"title": r.get("title"), "url": r.get("href"), "snippet": r.get("body")} for r in rows],
-            ensure_ascii=False,
-        )
+        out: list[dict[str, Any]] = []
+        for row in rows:
+            url = str(row.get("href") or row.get("url") or "").strip()
+            if url.startswith("/"):
+                # DDGS sometimes returns its own /go/... link gutter; fetch_page follows it.
+                url = f"https://duckduckgo.com{url}"
+            out.append({"title": row.get("title"), "url": url, "snippet": row.get("body")})
+        return json.dumps(out, ensure_ascii=False)
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": str(exc)})
+
+
+async def _search_bounded(query: str, timeout_s: float = _SEARCH_TIMEOUT_SECONDS) -> str:
+    """Run one search in a thread with a hard deadline; a timeout is a recorded failure."""
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_default_web_search, query), timeout=float(timeout_s)
+        )
+    except Exception as exc:  # noqa: BLE001 - timeouts and backend errors both mean "no evidence"
+        return json.dumps({"error": f"search unavailable: {type(exc).__name__}"})
+
+
+def _first_evidence_failure(search_jsons: list[str]) -> str:
+    """Return the first concrete search failure, or a plain 'no results' marker."""
+    for raw in search_jsons:
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            return "unparseable search payload"
+        if isinstance(payload, dict) and payload.get("error"):
+            return str(payload["error"])
+        if isinstance(payload, list) and not payload:
+            return "search returned no results"
+    return "search returned no usable result URL"
+
+
+def _has_search_evidence(search_jsons: list[str]) -> bool:
+    """True when at least one search payload carries a usable result URL."""
+    for raw in search_jsons:
+        try:
+            items = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(items, list) and any(
+            isinstance(item, dict) and str(item.get("url") or "").startswith("http")
+            for item in items
+        ):
+            return True
+    return False
 
 
 def _pick_prefetch_urls(search_jsons: list[str], limit: int = 2) -> list[str]:
@@ -434,6 +480,10 @@ class CatalystQueueCoordinator:
         self._known_cached_until: dict[str, tuple[float, str]] = {}
         self._catalyst_conn: sqlite3.Connection | None = None
         self._analysed_total: int = 0
+        self._llm_requests_total: int = 0
+        self._json_schema_supported: bool | None = None
+        self._evidence_less_total: int = 0
+        self._evidence_failure_logged: bool = False
         self._failed_total: int = 0
         self._timeout_total: int = 0
         self._dropped_total: int = 0
@@ -448,6 +498,11 @@ class CatalystQueueCoordinator:
     def active_slot_cap(self) -> int:
         """Concurrency the measure currently allows, never above the resolved slot budget."""
         return max(1, int(self._active_slot_cap))
+
+    @property
+    def analyses_per_minute(self) -> float:
+        """Measured aggregate analysis rate at the current latency and usable slots."""
+        return 60.0 * float(self.active_slot_cap) / float(self.basis_latency_seconds)
 
     @property
     def capacity_markets_per_horizon(self) -> float:
@@ -598,6 +653,7 @@ class CatalystQueueCoordinator:
             "pending_cap": self._pending_cap,
             "admission_cap": self._admission_cap,
             "capacity_markets_per_horizon": self.capacity_markets_per_horizon,
+            "analyses_per_min": self.analyses_per_minute,
             "slots": self.max_slots,
             "active_slot_cap": self.active_slot_cap,
             "per_slot_ctx": self._per_slot_ctx,
@@ -605,6 +661,7 @@ class CatalystQueueCoordinator:
                 min(1.0, len(self._in_flight) / max(1, self.active_slot_cap))
             ),
             "mean_latency_s": latency,
+            "p50_latency_s": self._percentile_latency(50.0),
             "p95_latency_s": self._percentile_latency(95.0),
             "eta_seconds": eta,
             "eta_capital_50_s": self.eta_for_capital_fraction(0.5),
@@ -619,6 +676,13 @@ class CatalystQueueCoordinator:
             "cache_hits": hits,
             "cache_misses": seen - hits,
             "analysed": self._analysed_total,
+            "llm_requests": self._llm_requests_total,
+            "evidence_less": self._evidence_less_total,
+            "requests_per_analysis": (
+                self._llm_requests_total / self._analysed_total
+                if self._analysed_total
+                else None
+            ),
             "failed": self._failed_total,
             "timeouts": self._timeout_total,
             "dropped": self._dropped_total,
@@ -647,6 +711,7 @@ class CatalystQueueCoordinator:
             f"(selected={snap['selected_pending']}, admitted<={snap['admission_cap']}) "
             f"in_flight={snap['in_flight']}/{snap['active_slot_cap']} "
             f"usable_capacity={snap['capacity_markets_per_horizon']:.0f}mkts/horizon "
+            f"rate={snap['analyses_per_min']:.2f}/min "
             f"per_slot_ctx={ctx_str} "
             f"slot_util={snap['slot_utilisation']:.0%} "
             f"latency mean={self.mean_latency_seconds or 0.0:.1f}s p95={p95_str} "
@@ -1090,7 +1155,9 @@ class CatalystQueueCoordinator:
                         self._analysed_total += 1
                         log.info(
                             f"[CATALYST] Cached {cid[:12]} | regime={analyzed.get('regime')} "
-                            f"status={analyzed.get('event_status')} next={analyzed.get('next_event_utc')} "
+                            f"status={analyzed.get('event_status')} "
+                            f"evidence={analyzed.get('evidence_status')} "
+                            f"next={analyzed.get('next_event_utc')} "
                             f"in {time.monotonic() - attempt_started:.1f}s"
                         )
                         if self._on_complete is not None:
@@ -1123,6 +1190,31 @@ class CatalystQueueCoordinator:
                         self._idle_event.set()
                     self._maybe_log_stats()
 
+    def _stamp_evidence(
+        self,
+        analysis: dict[str, Any],
+        evidence_status: str,
+        evidence_failure: str,
+    ) -> dict[str, Any]:
+        """Persist an explicit evidence provenance on every stored analysis.
+
+        An analysis produced without any usable search result or page content is marked
+        ``evidence_status="none"`` so no consumer can present it as research-backed, and the
+        first such failure of the run is logged once with its concrete reason.
+        """
+        analysis["evidence_status"] = evidence_status
+        if evidence_status != "none":
+            return analysis
+        analysis["evidence_failure"] = evidence_failure
+        self._evidence_less_total += 1
+        if not self._evidence_failure_logged:
+            self._evidence_failure_logged = True
+            log.warning(
+                f"[CATALYST] Evidence-less analyses: search and page fetch both failed "
+                f"({evidence_failure}); stored with evidence_status=none (first occurrence logged once)."
+            )
+        return analysis
+
     async def _analyze_one_via_llm(
         self,
         client: httpx.AsyncClient,
@@ -1130,25 +1222,8 @@ class CatalystQueueCoordinator:
         question: str,
         slot_id: int,
     ) -> dict[str, Any] | None:
-        q1 = question
-        q2 = f"{question} official date schedule calendar 2026 2027"
-        obs1, obs2 = await asyncio.gather(
-            asyncio.to_thread(_default_web_search, q1),
-            asyncio.to_thread(_default_web_search, q2),
-        )
-        tool_trace: list[dict[str, Any]] = [
-            {"tool": "web_search", "args": {"query": q1}},
-            {"tool": "web_search", "args": {"query": q2}},
-        ]
-        tool_outputs: list[str] = [obs1, obs2]
-        prefetch_urls = _pick_prefetch_urls([obs1, obs2], limit=2)
-        fetched_blocks: list[str] = []
-        if prefetch_urls:
-            pages = await asyncio.gather(*[_default_fetch_page(client, u) for u in prefetch_urls])
-            for url_str, page_obs in zip(prefetch_urls, pages):
-                tool_trace.append({"tool": "fetch_page", "args": {"url": url_str}})
-                tool_outputs.append(page_obs)
-                fetched_blocks.append(f"Page ({url_str}): {page_obs}")
+        # One clock read and one metadata extraction per analysis: the seed is parsed before
+        # searching so a deterministically dated market does not pay for a redundant search.
         now_dt = datetime.now(UTC)
         now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
         from polymarketbot.strategy.reward.scanner.candidates import (
@@ -1156,10 +1231,44 @@ class CatalystQueueCoordinator:
         )
 
         exp_dt, exp_src = extract_explicit_market_event(question, now_dt)
+        seed_present = exp_dt is not None
         exp_line = (
             f"Deterministically parsed question date/time hint ({exp_src}): {exp_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
-            if exp_dt is not None
+            if seed_present
             else ""
+        )
+        q1 = question
+        q2 = f"{question} official date schedule calendar 2026 2027"
+        queries = [q1] if seed_present else [q1, q2]
+        obs_list = list(await asyncio.gather(*[_search_bounded(q) for q in queries]))
+        # Per-analysis reuse: a tool turn that repeats one of these queries or URLs costs no
+        # network round trip, and the prefetched evidence below is the same text the model sees.
+        search_cache: dict[str, str] = dict(zip(queries, obs_list))
+        page_cache: dict[str, str] = {}
+        tool_trace: list[dict[str, Any]] = [
+            {"tool": "web_search", "args": {"query": q}} for q in queries
+        ]
+        tool_outputs: list[str] = list(obs_list)
+        prefetch_urls = _pick_prefetch_urls(tool_outputs, limit=1)
+        fetched_blocks: list[str] = []
+        page_failure = ""
+        if prefetch_urls:
+            pages = await asyncio.gather(*[_default_fetch_page(client, u) for u in prefetch_urls])
+            for url_str, page_obs in zip(prefetch_urls, pages):
+                try:
+                    page_body = json.loads(page_obs)
+                except (TypeError, ValueError):
+                    page_body = {}
+                content = str(page_body.get("content") or "") if isinstance(page_body, dict) else ""
+                if not (isinstance(page_body, dict) and page_body.get("success") and content):
+                    page_failure = str(page_body.get("error") or "page fetch returned no content")
+                    continue
+                page_cache[url_str] = page_obs
+                tool_trace.append({"tool": "fetch_page", "args": {"url": url_str}})
+                tool_outputs.append(page_obs)
+                fetched_blocks.append(f"Page ({url_str}): {page_obs}")
+        evidence_lines = "\n".join(
+            f"Search {idx + 1} ({q}): {obs}" for idx, (q, obs) in enumerate(zip(queries, obs_list))
         )
         user_content = (
             f"Current date/time UTC: {now_iso}\n"
@@ -1167,7 +1276,7 @@ class CatalystQueueCoordinator:
             f"{exp_line}"
             f"Research this Polymarket market and confirm/adjust event timing, intermediate swing risks, and exit lead time in JSON:\n"
             f"Question: {question}\n\n"
-            f"Pre-fetched search evidence:\nSearch 1 ({q1}): {obs1}\nSearch 2 ({q2}): {obs2}"
+            f"Pre-fetched search evidence:\n{evidence_lines}"
         )
         if fetched_blocks:
             user_content += "\n\nPre-fetched primary pages:\n" + "\n".join(fetched_blocks)
@@ -1177,7 +1286,21 @@ class CatalystQueueCoordinator:
             {"role": "user", "content": user_content},
         ]
 
-        max_tool_turns = 1 if fetched_blocks else 2
+        # One model round trip whenever the evidence is already sufficient: a compacted primary
+        # page, or no usable search result at all (a tool turn could only repeat the failure).
+        # A dated market additionally skips the redundant second search above.
+        evidence_available = _has_search_evidence(tool_outputs[: len(queries)])
+        evidence_status = "search+page" if fetched_blocks else ("search" if evidence_available else "none")
+        evidence_failure = (
+            ""
+            if evidence_status != "none"
+            else (page_failure or _first_evidence_failure(tool_outputs[: len(queries)]))
+        )
+        # Whatever evidence was obtained is already in the prompt; a tool turn would only
+        # re-issue those same requests (and when none was obtained, it could only repeat the
+        # failure). One JSON round trip, with the contract's abstain path when evidence is thin.
+        single_shot = True
+        max_tool_turns = 0 if single_shot else (1 if fetched_blocks else 2)
         repair_attempts = 0
         followup_done = False
         fallback_parsed: dict[str, Any] | None = None
@@ -1188,7 +1311,11 @@ class CatalystQueueCoordinator:
                 req_messages.append(
                     {
                         "role": "user",
-                        "content": "Tools disabled. Output ONLY strict JSON backed by verbatim quotes & URLs from evidence above.",
+                        "content": (
+                            "Tools disabled. Output ONLY strict JSON backed by verbatim quotes & URLs "
+                            "from the evidence above; include intermediate_swing_risks with exact "
+                            "quotes and source_urls, or [] when none."
+                        ),
                     }
                 )
             payload: dict[str, Any] = {
@@ -1217,26 +1344,44 @@ class CatalystQueueCoordinator:
                     payload["reasoning_budget_tokens"] = (
                         0 if repair_attempts > 0 else int(self.wrap_reasoning_budget)
                     )
-                payload["response_format"] = {
-                    "type": "json_schema",
-                    "json_schema": {"name": "catalyst_analysis", "strict": True, "schema": CATALYST_JSON_SCHEMA},
-                }
+                if self._json_schema_supported is not False:
+                    payload["response_format"] = {
+                        "type": "json_schema",
+                        "json_schema": {"name": "catalyst_analysis", "strict": True, "schema": CATALYST_JSON_SCHEMA},
+                    }
+            self._llm_requests_total += 1
             r = await client.post(f"{self.llm_url}/v1/chat/completions", json=payload, timeout=240.0)
             if r.status_code == 400 and "response_format" in payload:
+                # This server build rejects the schema grammar; remember it for the whole run
+                # instead of paying the failed round trip on every analysis.
+                self._json_schema_supported = False
                 payload.pop("response_format", None)
+                self._llm_requests_total += 1
                 r = await client.post(f"{self.llm_url}/v1/chat/completions", json=payload, timeout=240.0)
             if r.status_code != 200:
-                return fallback_parsed
+                return (
+            self._stamp_evidence(fallback_parsed, evidence_status, evidence_failure)
+            if fallback_parsed is not None
+            else None
+        )
             msg = r.json()["choices"][0]["message"]
             tcalls = msg.get("tool_calls") or []
             messages.append(msg)
             if not tcalls:
                 raw_parsed = _extract_json(str(msg.get("content") or ""))
-                if raw_parsed is None and repair_attempts < 2:
+                if raw_parsed is None and repair_attempts < 1:
                     repair_attempts += 1
                     messages.append({"role": "user", "content": "Output valid JSON matching the exact schema."})
                     continue
-                if raw_parsed is not None and not followup_done and needs_swing_risk_followup(raw_parsed, now_utc=datetime.now(UTC)):
+                # With a single-shot wrap the model already holds all prefetched evidence, so
+                # the second "add swing risks" pass is folded into that one prompt instead of
+                # paying another model round trip per market.
+                if (
+                    not single_shot
+                    and raw_parsed is not None
+                    and not followup_done
+                    and needs_swing_risk_followup(raw_parsed, now_utc=datetime.now(UTC))
+                ):
                     followup_done = True
                     fallback_parsed = raw_parsed
                     messages.append(
@@ -1263,7 +1408,7 @@ class CatalystQueueCoordinator:
                     fail_closed=False,
                 )
                 hard_repairs = [item for item in (rep.get("repair_reasons") or []) if not item.startswith("past swing")]
-                if hard_repairs and repair_attempts < 2:
+                if hard_repairs and repair_attempts < 1:
                     repair_attempts += 1
                     fallback_parsed = cand
                     messages.append(
@@ -1286,7 +1431,7 @@ class CatalystQueueCoordinator:
                     enforce_quote_grounding=True,
                     fail_closed=True,
                 )
-                return cleaned
+                return self._stamp_evidence(cleaned, evidence_status, evidence_failure)
 
             batch_tcs = tcalls[:4]
             async def _exec_tc(tc: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
@@ -1296,9 +1441,17 @@ class CatalystQueueCoordinator:
                 except Exception:
                     args = {}
                 if fn == "web_search":
-                    out = await asyncio.to_thread(_default_web_search, str(args.get("query") or question))
+                    query = str(args.get("query") or question)
+                    out = search_cache.get(query)
+                    if out is None:
+                        out = await asyncio.to_thread(_default_web_search, query)
+                        search_cache[query] = out
                 elif fn == "fetch_page":
-                    out = await _default_fetch_page(client, str(args.get("url") or ""))
+                    url = str(args.get("url") or "")
+                    out = page_cache.get(url)
+                    if out is None:
+                        out = await _default_fetch_page(client, url)
+                        page_cache[url] = out
                 else:
                     out = json.dumps({"error": f"unknown tool {fn}"})
                 return fn, {"tool": fn, "args": args}, out
@@ -1308,7 +1461,11 @@ class CatalystQueueCoordinator:
                 tool_trace.append(tr_entry)
                 tool_outputs.append(out_str)
                 messages.append({"role": "tool", "tool_call_id": tc["id"], "content": out_str})
-        return fallback_parsed
+        return (
+            self._stamp_evidence(fallback_parsed, evidence_status, evidence_failure)
+            if fallback_parsed is not None
+            else None
+        )
 
 
 def _default_llama_server_bin() -> Path | None:

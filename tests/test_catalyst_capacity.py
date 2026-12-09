@@ -7,10 +7,12 @@ The stub analyzer sleeps a fixed latency, so time-to-clear is a pure function of
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 from itertools import pairwise
 import sqlite3
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -940,3 +942,332 @@ def test_waitlist_does_not_refill_the_selected_queue(tmp_path) -> None:
     assert after["pending"] == 0 and after["selected_pending"] == 0
     assert added_waitlist == n_waitlist
     assert admitted["pending"] == n_waitlist
+
+
+def _bench_config(
+    slots: int,
+    *,
+    ok: int,
+    wall_s: float,
+    lat_mean_s: float,
+    failed: int = 0,
+    kv: float | None = None,
+    n_ctx: int = 130_048,
+) -> dict[str, Any]:
+    return {
+        "slots": slots,
+        "started": True,
+        "props_total_slots": slots,
+        "props_n_ctx": n_ctx,
+        "batches": [
+            {
+                "n": slots,
+                "wall_s": wall_s,
+                "ok": ok,
+                "failed": failed,
+                "lat_mean_s": lat_mean_s,
+                "kv_usage": kv,
+            }
+        ],
+    }
+
+
+def test_measured_throughput_slots_picks_the_measured_knee(tmp_path, monkeypatch) -> None:
+    """The slot count comes from benchmark throughput/reliability, never a hardcoded 6 or 8."""
+    from polymarketbot.strategy.reward.catalyst_guard import measured_throughput_slots
+
+    bench = tmp_path / "bench.json"
+    bench.write_text(
+        json.dumps(
+            [
+                _bench_config(4, ok=4, wall_s=60.0, lat_mean_s=55.0, kv=0.15),
+                _bench_config(6, ok=6, wall_s=60.0, lat_mean_s=70.0, kv=0.25),
+                _bench_config(8, ok=7, wall_s=60.0, lat_mean_s=95.0, kv=0.42, failed=1),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("POLYMARKET_CATALYST_SLOT_BENCH", str(bench))
+    slots, basis = measured_throughput_slots()
+    # 8 slots ties on raw throughput but dropped a request; reliability wins.
+    assert slots == 6
+    assert "-> 6 slot(s)" in basis
+    assert "8s=" in basis and "fail=1" in basis
+
+    # Within 10% throughput the lower measured latency wins, so the knee is chosen.
+    bench.write_text(
+        json.dumps(
+            [
+                _bench_config(6, ok=30, wall_s=60.0, lat_mean_s=80.0),
+                _bench_config(8, ok=31, wall_s=60.0, lat_mean_s=95.0),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert measured_throughput_slots()[0] == 6
+
+    # A benchmark recorded for a different KV pool does not describe this one.
+    assert measured_throughput_slots(n_ctx_total=49_152) is None
+
+
+def test_clear_gpu_uses_the_measured_optimum_while_shared_gpu_constrains(
+    tmp_path, monkeypatch
+) -> None:
+    from polymarketbot.strategy.reward.catalyst_guard import select_slots_from_gpu_state
+
+    bench = tmp_path / "bench.json"
+    bench.write_text(
+        json.dumps(
+            [
+                _bench_config(4, ok=4, wall_s=60.0, lat_mean_s=50.0),
+                _bench_config(8, ok=8, wall_s=60.0, lat_mean_s=65.0),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("POLYMARKET_CATALYST_SLOT_BENCH", str(bench))
+    slots, ctx, reason = select_slots_from_gpu_state(
+        mem_used_mb=0, mem_free_mb=11995, gpu_util_pct=0, temp_c=46, compute_apps=[]
+    )
+    assert (slots, ctx) == (8, 130_000)
+    assert "bench" in reason and "-> 8 slot(s)" in reason
+    # A shared/thermal GPU keeps its measured constraint regardless of the benchmark.
+    assert select_slots_from_gpu_state(
+        mem_used_mb=1553, mem_free_mb=10443, gpu_util_pct=25, temp_c=86, compute_apps=["Melvor2.exe"]
+    )[0] == 2
+
+
+def test_queue_drains_at_the_measured_optimum_concurrency(tmp_path, monkeypatch) -> None:
+    """A stable selected set drains monotonically at the benchmark-selected slot count."""
+    bench = tmp_path / "bench.json"
+    bench.write_text(
+        json.dumps([_bench_config(6, ok=6, wall_s=60.0, lat_mean_s=40.0)]),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("POLYMARKET_CATALYST_SLOT_BENCH", str(bench))
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher.detect_gpu_slot_budget",
+        lambda: (6, 130_048, "gpu_idle_clear;bench->6"),
+    )
+    n = 18
+    depths: list[int] = []
+
+    async def _run() -> dict[str, Any]:
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / "measured_drain.db",
+            analyzer_fn=_slow_analyzer(0.01),
+            market_timeout_seconds=30.0,
+        )
+        assert coord.max_slots == 6
+        targets = [(f"0xq{i:03d}", f"Q {i}?", float(100 - i), True) for i in range(n)]
+        assert coord.enqueue(targets) == n
+        while True:
+            snap = coord.stats_snapshot()
+            total = int(snap["pending"]) + int(snap["in_flight"])
+            depths.append(total)
+            if total == 0:
+                break
+            assert coord.enqueue(targets) == 0
+            assert snap["cache_hit_rate"] <= 1.0
+            await asyncio.sleep(0.002)
+        snap = coord.stats_snapshot()
+        await coord.shutdown()
+        return snap
+
+    snap = asyncio.run(_run())
+    assert snap["analysed"] == n
+    assert depths[0] == n and depths[-1] == 0
+    assert all(later <= earlier for earlier, later in pairwise(depths)), depths
+
+
+class _StubResponse:
+    def __init__(self, status_code: int, body: dict[str, Any]):
+        self.status_code = status_code
+        self._body = body
+
+    def json(self) -> dict[str, Any]:
+        return self._body
+
+
+class _StubLLM:
+    """Counts POSTs and returns a scripted sequence of responses."""
+
+    def __init__(self, responses: list[tuple[int, dict[str, Any]]]):
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    async def post(self, _url: str, *, json: dict[str, Any], timeout: float) -> _StubResponse:
+        self.calls.append(json)
+        status, body = self._responses.pop(0) if len(self._responses) > 1 else self._responses[0]
+        return _StubResponse(status, body)
+
+
+def _llm_json(content: dict[str, Any], tool_calls: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    return {"choices": [{"message": {"content": json.dumps(content), "tool_calls": tool_calls or []}}]}
+
+
+_VALID_ANALYSIS = {
+    "regime": "slow_burn",
+    "event_status": "ambiguous",
+    "next_event_utc": None,
+    "next_event_quote": None,
+    "next_event_url": None,
+    "intermediate_swing_risks": [],
+    "recommended_pre_event_exit_minutes": 0,
+    "confidence": 0.5,
+    "evidence_sources": [],
+}
+
+
+def _coordinator(tmp_path, name: str) -> Any:
+    return CatalystQueueCoordinator(db_path=tmp_path / name, max_slots=1)
+
+
+def test_analysis_is_one_model_round_trip_without_usable_evidence(tmp_path, monkeypatch) -> None:
+    """No search evidence: a tool turn can only repeat the failure, so the wrap is the only POST."""
+    coord = _coordinator(tmp_path, "roundtrip.db")
+    coord._json_schema_supported = True
+    searches: list[str] = []
+
+    def _no_evidence(query: str) -> str:
+        searches.append(query)
+        return json.dumps({"error": "No module named 'ddgs'"})
+
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher._default_web_search", _no_evidence
+    )
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher.needs_swing_risk_followup",
+        lambda *_a, **_k: False,
+    )
+    llm = _StubLLM([(200, _llm_json(_VALID_ANALYSIS))])
+    result = asyncio.run(coord._analyze_one_via_llm(llm, "0xabc", "Will team X win the cup?", 0))
+    assert result is not None
+    assert len(llm.calls) == 1, "an evidence-free analysis must be one round trip"
+    assert llm.calls[0]["tool_choice"] == "none"
+    assert len(searches) == 2  # no deterministic seed -> both searches, but neither can succeed
+
+
+def test_deterministic_seed_skips_the_redundant_search(tmp_path, monkeypatch) -> None:
+    coord = _coordinator(tmp_path, "seed.db")
+    coord._json_schema_supported = True
+    searches: list[str] = []
+
+    def _no_evidence(query: str) -> str:
+        searches.append(query)
+        return json.dumps({"error": "no results"})
+
+    class _Seed:
+        @staticmethod
+        def extract_explicit_market_event(_question: str, _now: Any):
+            return datetime(2026, 12, 18, 19, 0, tzinfo=UTC), "test-seed"
+
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher._default_web_search", _no_evidence
+    )
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.scanner.candidates.extract_explicit_market_event",
+        _Seed.extract_explicit_market_event,
+    )
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher.needs_swing_risk_followup",
+        lambda *_a, **_k: False,
+    )
+    llm = _StubLLM([(200, _llm_json(_VALID_ANALYSIS))])
+    result = asyncio.run(coord._analyze_one_via_llm(llm, "0xdef", "FOMC decision market?", 0))
+    assert result is not None
+    assert len(searches) == 1, "the deterministic date seed must skip the second search"
+    assert len(llm.calls) == 1
+
+
+def test_repair_is_capped_at_one_turn(tmp_path, monkeypatch) -> None:
+    coord = _coordinator(tmp_path, "repair.db")
+    coord._json_schema_supported = True
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher._default_web_search",
+        lambda _q: json.dumps({"error": "x"}),
+    )
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher.needs_swing_risk_followup",
+        lambda *_a, **_k: False,
+    )
+    invalid = {"choices": [{"message": {"content": "not json at all", "tool_calls": []}}]}
+    llm = _StubLLM([(200, invalid), (200, invalid), (200, _llm_json(_VALID_ANALYSIS))])
+    result = asyncio.run(coord._analyze_one_via_llm(llm, "0xghi", "Will it rain?", 0))
+    assert result is None
+    assert len(llm.calls) == 2, "at most one repair turn"
+
+
+def test_schema_probe_failure_is_remembered_for_the_run(tmp_path, monkeypatch) -> None:
+    """The server rejects json_schema: pay that failed round trip once, never per analysis."""
+    coord = _coordinator(tmp_path, "schema.db")
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher._default_web_search",
+        lambda _q: json.dumps({"error": "x"}),
+    )
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher.needs_swing_risk_followup",
+        lambda *_a, **_k: False,
+    )
+    calls: list[dict[str, Any]] = []
+
+    class _Client:
+        async def post(self, _url: str, *, json: dict[str, Any], timeout: float) -> _StubResponse:
+            calls.append(json)
+            if "response_format" in json:
+                return _StubResponse(400, {"error": "failed to parse grammar"})
+            return _StubResponse(200, _llm_json(_VALID_ANALYSIS))
+
+    client = _Client()
+    for cid in ("0xone", "0xtwo"):
+        result = asyncio.run(coord._analyze_one_via_llm(client, cid, "Question?", 0))
+        assert result is not None
+    assert len(calls) == 3, "first analysis retried once, the second must not repeat the probe"
+    assert "response_format" not in calls[-1]
+
+
+def test_evidence_less_analysis_is_marked_and_counted(tmp_path, monkeypatch) -> None:
+    coord = _coordinator(tmp_path, "evidence_none.db")
+    coord._json_schema_supported = True
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher._default_web_search",
+        lambda _q: json.dumps([{"error": "search backend blocked"}]),
+    )
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher.needs_swing_risk_followup",
+        lambda *_a, **_k: False,
+    )
+    llm = _StubLLM([(200, _llm_json(_VALID_ANALYSIS))])
+    result = asyncio.run(coord._analyze_one_via_llm(llm, "0xjkl", "Undated market question?", 0))
+    assert result is not None
+    assert result["evidence_status"] == "none"
+    assert result["evidence_failure"]
+    assert coord.stats_snapshot()["evidence_less"] == 1
+
+
+def test_search_and_page_evidence_is_marked_positive(tmp_path, monkeypatch) -> None:
+    coord = _coordinator(tmp_path, "evidence_ok.db")
+    coord._json_schema_supported = True
+    result_url = "https://www.federalreserve.gov/newsevents/2026-december.htm"
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher._default_web_search",
+        lambda _q: json.dumps([{"title": "Fed", "url": result_url, "snippet": "December 8-9"}]),
+    )
+
+    async def _page(_client: Any, _url: str) -> str:
+        return json.dumps({"success": True, "status": 200, "content": "FOMC meeting December 8-9, 2026"})
+
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher._default_fetch_page", _page
+    )
+    monkeypatch.setattr(
+        "polymarketbot.strategy.reward.catalyst_researcher.needs_swing_risk_followup",
+        lambda *_a, **_k: False,
+    )
+    llm = _StubLLM([(200, _llm_json(_VALID_ANALYSIS))])
+    result = asyncio.run(coord._analyze_one_via_llm(llm, "0xmno", "FOMC December 2026?", 0))
+    assert result is not None
+    assert result["evidence_status"] == "search+page"
+    assert "evidence_failure" not in result
+    assert coord.stats_snapshot()["evidence_less"] == 0
+    assert len(llm.calls) == 1

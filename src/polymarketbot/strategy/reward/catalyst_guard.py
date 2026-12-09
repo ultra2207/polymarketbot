@@ -16,6 +16,7 @@ import re
 import subprocess
 import urllib.request
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -597,6 +598,152 @@ def needs_swing_risk_followup(
     return True
 
 
+def select_pool_from_gpu_state(
+    *,
+    mem_used_mb: float,
+    mem_free_mb: float,
+    gpu_util_pct: float = 0.0,
+    temp_c: float = 0.0,
+    compute_apps: list[str] | None = None,
+) -> tuple[int, int | None, str]:
+    """Return the shared KV pool and any GPU-state concurrency constraint.
+
+    The pool is the ``-c`` total under ``--kv-unified`` (130K when the laptop GPU is clear,
+    49K when it is shared/thermal-throttled). ``constrained`` is the measured GPU-state cap
+    (``None`` when the GPU is clear, i.e. the concurrency is decided by throughput instead
+    of by a hardware-state class).
+    """
+    apps = [str(a).strip() for a in (compute_apps or []) if str(a).strip()]
+    llama_active = any("llama-server" in a.lower() for a in apps)
+    other_apps = [a for a in apps if "llama-server" not in a.lower()]
+    if other_apps:
+        return 49152, 2, f"competing_gpu_apps={','.join(other_apps[:2])}"
+    if float(temp_c) >= 78.0:
+        return 49152, 2, f"gpu_warm={float(temp_c):.0f}C"
+    if not llama_active:
+        if float(mem_used_mb) >= 768.0 or float(mem_free_mb) < 10500.0:
+            return 49152, 2, f"vram_tight(used={mem_used_mb:.0f}MB,free={mem_free_mb:.0f}MB)"
+        if float(gpu_util_pct) >= 20.0:
+            return 49152, 2, f"gpu_busy(util={gpu_util_pct:.0f}%)"
+    return 130_000, None, "gpu_idle_clear"
+
+
+#: Operator override for the persisted concurrency benchmark (JSON produced by
+#: ``.tmp/bench_catalyst_slots.py`` / the ``tools`` benchmark; see ``measured_throughput_slots``).
+_SLOT_BENCH_ENV = "POLYMARKET_CATALYST_SLOT_BENCH"
+_DEFAULT_SLOT_BENCH_PATH = "data/logs/catalyst_slot_bench.json"
+#: Measured fallback when no benchmark file is present.  2026-12-09 benchmark on
+#: ``Ternary-Bonsai-2.5-27B``, 130K unified pool, 12GB laptop GPU, researcher prompt footprint
+#: (~3.5K prompt + 512 output tokens, unique prompts): 4 slots sustained 36.5 s/request and
+#: 6.29 analyses/min at 11.14GB used; 6 slots already sat at 11.97GB (18MB free), collapsed
+#: prompt processing from 973 to 18.6 tok/s and dropped below 3 analyses/min; 8 slots timed out.
+#: The VRAM/latency knee, not the KV-token count, is the binding constraint.  A fresh benchmark
+#: file replaces this automatically; it is never a slot-count assumption.
+_MEASURED_OPTIMAL_SLOTS = 4
+_MEASURED_OPTIMAL_BASIS = (
+    "measured 2026-12-09 Bonsai benchmark (4 slots: 36.5s/req, 6.29 analyses/min, 11.14GB; "
+    "6/8 slots collapse on 12GB VRAM)"
+)
+
+
+def _benchmark_configs(path: Path) -> list[dict[str, Any]]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if isinstance(raw, dict):
+        raw = raw.get("configs") or []
+    return [row for row in raw if isinstance(row, dict)] if isinstance(raw, list) else []
+
+
+def measured_throughput_slots(
+    path: str | Path | None = None,
+    *,
+    n_ctx_total: int | None = None,
+) -> tuple[int, str] | None:
+    """Throughput-optimal concurrency from the persisted benchmark, never a hardcoded count.
+
+    Each benchmark config records ``--parallel``, the pool it ran with, and per-batch
+    ``ok``/``wall_s``/latency/KV figures. The optimum is the config that maximises aggregate
+    analyses per minute among configs that actually started (so VRAM/OOM is a measured bound)
+    and whose measured pool matches ``n_ctx_total`` when given. Configs within 10% of the best
+    throughput are treated as tied and the lower mean latency wins, then the smaller count, so
+    the answer is the throughput knee rather than the largest number the pool could address.
+    Returns ``(slots, basis)`` or ``None`` when no benchmark has been recorded.
+    """
+    bench_path = Path(
+        str(path or "").strip()
+        or str(os.environ.get(_SLOT_BENCH_ENV) or "").strip()
+        or _DEFAULT_SLOT_BENCH_PATH
+    )
+    measured = _benchmark_configs(bench_path)
+    if not measured:
+        return None
+    scored: list[dict[str, Any]] = []
+    for row in measured:
+        if not row.get("started"):
+            continue
+        batches = [b for b in (row.get("batches") or []) if isinstance(b, dict)]
+        wall = sum(float(b.get("wall_s") or 0.0) for b in batches)
+        ok = sum(int(b.get("ok") or 0) for b in batches)
+        failed = sum(int(b.get("failed") or 0) for b in batches)
+        if wall <= 0.0:
+            continue
+        row_ctx = row.get("props_n_ctx")
+        # The launcher passes -c 130000 while the server reports the rounded 130048; a 10%
+        # band matches the same pool class without matching the 49K fallback.
+        if (
+            n_ctx_total is not None
+            and row_ctx is not None
+            and abs(int(row_ctx) - int(n_ctx_total)) > max(4096, int(n_ctx_total) // 10)
+        ):
+            continue
+        lat_mean = [
+            float(b["lat_mean_s"]) for b in batches if b.get("lat_mean_s") is not None
+        ]
+        kvs = [float(b["kv_usage"]) for b in batches if b.get("kv_usage") is not None]
+        attempted = sum(int(b.get("n") or 0) for b in batches)
+        scored.append(
+            {
+                "slots": int(row.get("slots") or 0),
+                "analyses_per_min": ok * 60.0 / wall,
+                "mean_latency_s": (sum(lat_mean) / len(lat_mean)) if lat_mean else float("inf"),
+                "kv_peak": max(kvs) if kvs else None,
+                "vram": str(row.get("vram_after_batch") or "").split(",")[0].strip(),
+                "attempted": attempted,
+                "failed": failed,
+            }
+        )
+    table_rows = list(scored)
+    # A config that dropped every request is not a candidate: at the VRAM edge the server
+    # times out instead of running slowly, so its throughput is recorded as zero.
+    scored = [item for item in scored if item["analyses_per_min"] > 0.0]
+    if not scored:
+        return None
+    # A config that dropped requests is not a throughput winner: reliability is part of the
+    # measurement (VRAM edge, timeouts), so failure-free configs outrank faster-but-lossy ones.
+    reliable = [item for item in scored if item["failed"] == 0]
+    if reliable:
+        scored = reliable
+    best = max(item["analyses_per_min"] for item in scored)
+    tied = [item for item in scored if item["analyses_per_min"] >= best * 0.90]
+    chosen = min(tied, key=lambda item: (item["mean_latency_s"], item["slots"]))
+    def _cell(item: dict[str, Any]) -> str:
+        parts = [f"{item['slots']}s={item['analyses_per_min']:.2f}/min"]
+        if item["analyses_per_min"] > 0.0:
+            parts.append(f"lat={item['mean_latency_s']:.0f}s")
+        if item["kv_peak"] is not None:
+            parts.append(f"kv={item['kv_peak']:.2f}")
+        if item["vram"]:
+            parts.append(f"vram={item['vram']}MB")
+        if item["failed"]:
+            parts.append(f"fail={item['failed']}/{item['attempted']}")
+        return ",".join(parts)
+
+    table = ", ".join(_cell(item) for item in sorted(table_rows, key=lambda item: item["slots"]))
+    return int(chosen["slots"]), f"bench {bench_path} [{table}] -> {chosen['slots']} slot(s)"
+
+
 def select_slots_from_gpu_state(
     *,
     mem_used_mb: float,
@@ -605,28 +752,31 @@ def select_slots_from_gpu_state(
     temp_c: float = 0.0,
     compute_apps: list[str] | None = None,
 ) -> tuple[int, int, str]:
-    """Return the GPU-state concurrency class and the shared KV pool for it.
+    """Return the throughput-optimal concurrency and the shared KV pool for it.
 
     The context value is the **shared** KV pool passed as ``-c`` to a ``--kv-unified``
     server, not a per-slot allocation: the pool is split dynamically, so an idle slot's
-    context is available to the slots that are actually generating. The returned count is a
-    hardware-state class (clear GPU vs shared/warm GPU); the launch concurrency itself is
-    computed from that pool in
+    context is available to the slots that are actually generating. For a clear GPU the
+    slot count is the measured throughput optimum (:func:`measured_throughput_slots`); the
+    GPU-state class only *constrains* it when the hardware is shared/thermal-throttled. The
+    launch path then bounds it by the pool in
     :func:`polymarketbot.strategy.reward.catalyst_researcher.plan_slot_concurrency`.
     """
-    apps = [str(a).strip() for a in (compute_apps or []) if str(a).strip()]
-    llama_active = any("llama-server" in a.lower() for a in apps)
-    other_apps = [a for a in apps if "llama-server" not in a.lower()]
-    if other_apps:
-        return 2, 49152, f"competing_gpu_apps={','.join(other_apps[:2])}"
-    if float(temp_c) >= 78.0:
-        return 2, 49152, f"gpu_warm={float(temp_c):.0f}C"
-    if not llama_active:
-        if float(mem_used_mb) >= 768.0 or float(mem_free_mb) < 10500.0:
-            return 2, 49152, f"vram_tight(used={mem_used_mb:.0f}MB,free={mem_free_mb:.0f}MB)"
-        if float(gpu_util_pct) >= 20.0:
-            return 2, 49152, f"gpu_busy(util={gpu_util_pct:.0f}%)"
-    return 4, 130_000, "gpu_idle_clear"
+    ctx_total, constrained, reason = select_pool_from_gpu_state(
+        mem_used_mb=mem_used_mb,
+        mem_free_mb=mem_free_mb,
+        gpu_util_pct=gpu_util_pct,
+        temp_c=temp_c,
+        compute_apps=compute_apps,
+    )
+    measured = measured_throughput_slots(n_ctx_total=ctx_total)
+    if measured is not None:
+        slots, bench_basis = measured
+    else:
+        slots, bench_basis = _MEASURED_OPTIMAL_SLOTS, _MEASURED_OPTIMAL_BASIS
+    if constrained is not None:
+        slots = min(slots, max(1, int(constrained)))
+    return max(1, int(slots)), ctx_total, f"{reason};{bench_basis}"
 
 
 def _http_get_text(url: str, timeout_s: float) -> str:

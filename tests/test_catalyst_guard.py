@@ -459,15 +459,24 @@ def test_dynamic_marginal_opportunity_queue_orders_and_reprioritizes(tmp_path) -
 
 
 def test_gpu_auto_slot_selector_drops_to_2_slots_when_gpu_shared(tmp_path, monkeypatch) -> None:
-    from polymarketbot.strategy.reward.catalyst_guard import select_slots_from_gpu_state
+    from polymarketbot.strategy.reward.catalyst_guard import (
+        _MEASURED_OPTIMAL_SLOTS,
+        select_slots_from_gpu_state,
+    )
     from polymarketbot.strategy.reward.catalyst_researcher import CatalystQueueCoordinator
 
-    assert select_slots_from_gpu_state(
+    # No persisted benchmark here: the documented measured basis is the clear-GPU slot count,
+    # and a shared/thermal-throttled GPU still constrains it to 2.
+    monkeypatch.setenv("POLYMARKET_CATALYST_SLOT_BENCH", str(tmp_path / "absent.json"))
+    slots, ctx, reason = select_slots_from_gpu_state(
         mem_used_mb=0, mem_free_mb=11995, gpu_util_pct=0, temp_c=46, compute_apps=[]
-    ) == (4, 130_000, "gpu_idle_clear")
-    assert select_slots_from_gpu_state(
+    )
+    assert (slots, ctx) == (_MEASURED_OPTIMAL_SLOTS, 130_000)
+    assert reason.startswith("gpu_idle_clear;") and "measured" in reason
+    slots, ctx, reason = select_slots_from_gpu_state(
         mem_used_mb=9548, mem_free_mb=2400, gpu_util_pct=90, temp_c=70, compute_apps=["llama-server.exe"]
-    ) == (4, 130_000, "gpu_idle_clear")
+    )
+    assert (slots, ctx) == (_MEASURED_OPTIMAL_SLOTS, 130_000)
     assert select_slots_from_gpu_state(
         mem_used_mb=1553, mem_free_mb=10443, gpu_util_pct=25, temp_c=86, compute_apps=["Melvor2.exe"]
     )[0] == 2
