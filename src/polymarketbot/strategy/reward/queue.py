@@ -725,12 +725,8 @@ class CapitalMigrationEngine:
         fee_rate = _validated_fee_rate(
             taker_fee_rate, "CapitalMigrationEngine.compute_switching_cost"
         )
-        env = self.gas_env
-        if env is None:
-            env = PolygonPoSEnvironment.measured()
-            self.gas_env = env
-        merge_gas = env.gas_units_to_usd(self.ctf_profile.gas_merge_direct_typical)
-
+        # Merging a complete set is free: there is no on-chain cost to
+        # measure, so nothing here is unmeasured and nothing is refused.
         # 1. Queue Priority Loss
         q_loss = self.compute_queue_loss(
             resting_bid_size=resting_bid_size,
@@ -750,14 +746,8 @@ class CapitalMigrationEngine:
             taker_fee_rate=fee_rate,
         )
 
-        # 3. Gas Fees: off-chain cancel is $0.00; mergePositions is merge_gas
-        # Avoid double counting: if synthetic merge won, merge gas is inside liq.optimal_friction_usd
-        if liq.route == LiquidationRoute.SYNTHETIC_MERGE:
-            gas_fees = 0.0
-        elif has_matched_complete_sets:
-            gas_fees = merge_gas
-        else:
-            gas_fees = 0.0
+        # 3. Merge/redeem are off-chain gasless operations, so migration
+        # friction is queue loss + liquidation + downtime only.
 
         # 4. Downtime Opportunity Cost
         # A migration is sequential: the old quote pays its cancel flight, the

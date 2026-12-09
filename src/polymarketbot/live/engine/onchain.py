@@ -206,9 +206,9 @@ class OnchainMixin:
                 now = preflight.now
                 self._last_merge_ts = now
                 # The sets leave inventory at their average cost basis, so the
-                # gain is the collateral unlocked minus that basis and the gas.
-                # A merge is not a zero-PnL event: buying a set for 0.96 and
-                # merging it for 1.00 realises 0.04 per set.
+                # gain is the collateral unlocked minus that basis. A merge is
+                # not a zero-PnL event: buying a set for 0.96 and merging it for
+                # 1.00 realises 0.04 per set.
                 if self._cost_basis_unknown:
                     realized_gain = 0.0
                     logger.warning(

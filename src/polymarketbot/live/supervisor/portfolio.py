@@ -128,6 +128,28 @@ class PortfolioCoordinator:
     #: switch, shutdown). Without it a closed slot's fills would vanish from the
     #: portfolio's PnL and equity would step by its realized amount.
     carried_pnl_usd: float = 0.0
+    #: The same banked PnL, split so the published ``realized_pnl`` /
+    #: ``unrealized_pnl`` still sum to it. Equity is built from
+    #: ``carried_pnl_usd``; the audit's identity (and the snapshot columns) are
+    #: built from the published split, so banking only the total left the two
+    #: disagreeing by exactly the detached slot's result — the $1.3738 breach of
+    #: 2026-12-09 10:52 (0x010147a0's pair-completion cross).
+    carried_realized_usd: float = 0.0
+    carried_unrealized_usd: float = 0.0
+    #: Cumulative counters of detached slots. A linked engine keeps filling and
+    #: cancelling after it leaves ``slots``; without banking its totals the
+    #: aggregate published ``fees_paid`` / volume / rebates for the run
+    #: short by everything that slot ever did (run 2026-12-09 11:16: snapshot
+    #: fees_paid $4.9555 vs $6.7872 paid by the fills).
+    carried_fees_paid_usd: float = 0.0
+    carried_merges: int = 0
+    carried_splits: int = 0
+    carried_volume_usd: float = 0.0
+    carried_rebates_credited_usd: float = 0.0
+    carried_rewards_credited_usd: float = 0.0
+    carried_actual_rewards_usd: float = 0.0
+    carried_actual_daily_rewards_usd: float = 0.0
+    carried_actual_rebates_usd: float = 0.0
     #: Capital that arrived at or left the venue without a fill (deposit,
     #: withdrawal, reward payout). It raises equity but is never trading PnL.
     external_flows_usd: float = 0.0
@@ -294,7 +316,17 @@ class PortfolioCoordinator:
                 rm_state.cumulative_drawdown_pct = 0.0
 
     def detach_slot(self, condition_id: str) -> MarketSlot | None:
-        """Remove ``condition_id`` from active slots and return it."""
+        """Remove ``condition_id`` from active slots, banking what it did here.
+
+        The engine keeps its own ledger after detaching, and the aggregate
+        telemetry is built from ``slots`` alone — so everything cumulative it
+        ever booked (its PnL split, fees, volume, merges, rebates) has to
+        move into the carried totals here. Banking only the combined PnL left
+        the published ``realized_pnl`` short by the slot's result (equity
+        follows ``carried_pnl_usd``; the identity assert reads the split) and
+        ``fees_paid`` short by its fees (run 2026-12-09 11:16: $4.9555 reported
+        against $6.7872 actually paid).
+        """
         with self._lock:
             for idx, slot in enumerate(self.slots):
                 if slot.condition_id == condition_id:

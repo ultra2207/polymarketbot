@@ -984,8 +984,7 @@ class PaperCtfClient:
             txh = f"0xpaper_{uuid.uuid4().hex[:16]}"
             return MergeExecutionResult(
                 success=True, tx_hash=txh, condition_id=condition_id, complete_sets_merged=sets,
-                usdc_unlocked=unlocked, gas_fee_usd=float(gas_usd), gas_units_used=120_000,
-                is_dry_run=False, status="confirmed",
+                usdc_unlocked=unlocked,                is_dry_run=False, status="confirmed",
             )
 
     def merge_positions(

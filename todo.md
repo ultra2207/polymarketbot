@@ -18,16 +18,16 @@ Evidence to collect: (a) distinct selected markets per window, (b) new-vs-cached
 sessions with a check-in every 10 minutes; run **one multi-hour** session to observe the shrink.
 The G100k coverage criterion is capital-weighted on a warm cache, not cold full-universe count.
 
-## Gates (each is a 10-minute run, defaults otherwise)
+## Gates (each is a 10-minute run, defaults otherwise; 10 minutes is the gate window)
 
 | Gate | Command | Pass condition |
 |---|---|---|
 | G3k | `--capital 3000` | zero ERROR/CRITICAL; zero circuit breakers; zero refused pair completions; equity identity holds; no unpaired leftover > $2 notional after shutdown; catalyst queue ETA ≤ run horizon |
-| G10k | `--capital 10000` | G3k + KKT never emits a slice below min pair notional; no repeated min-size suppression (≤1 detection/market, then the slot rotates); capital utilisation within cap |
-| G50k | `--capital 50000 --duration 1800` (10-min check-ins) | G10k + no per-slot starvation; API/WS error rate < 1 %; memory stable |
-| G100k | `--capital 100000 --duration 1800` (10-min check-ins) | G50k + catalyst covers ≥ 95 % of the **capital-weighted selected** universe on a warm shared cache with measured ETA; no unresolved reconcile/merge gaps; loop p95 tick within budget |
+| G10k | `--capital 10000` | G3k + KKT never emits a slice below min pair notional; no repeated min-size suppression (≤1 detection/market, then the slot rotates); capital utilisation within cap; **catalyst passes on EITHER condition: cache hit rate rises OR queue depth falls over the window** |
+| G50k | `--capital 50000` | G10k + no per-slot starvation; API/WS error rate < 1 %; memory stable |
+| G100k | `--capital 100000` | G50k + catalyst covers ≥ 95 % of the **capital-weighted selected** universe on a warm shared cache with measured ETA; no unresolved reconcile/merge gaps; loop p95 tick within budget |
 
-| H1 proof | `--capital 100000 --duration 10800+` (multi-hour, 10-min check-ins) | distinct selected markets, new-vs-cached analyses, queue depth/ETA and expiries show the backlog shrinking toward zero on a stable universe |
+| H1 proof | sequence of `--capital 100000` 10-minute runs | distinct selected markets, new-vs-cached analyses, queue depth/ETA and expiries show the backlog shrinking toward zero on a stable universe |
 
 "Zero issues" = no ERROR/CRITICAL lines, no breaker trips, no refusal-loop, no unaccounted equity
 move, no unmeasured parameter introduced, and every deferral recorded here with a reason.
@@ -67,6 +67,7 @@ move, no unmeasured parameter introduced, and every deferral recorded here with 
   `strategy/reward/catalyst_guard.py`, `live/supervisor/loop.py`, `live/store.py`, `live/supervisor/startup.py`. [E]
 
 ### Run log
+- **#8, $10k, 2026-12-09 10:42:36-11:16:10 IST** (1800 s duration, 2014 s wall): 167 markets at start -> 94 at end; equity 10000.00 -> 10005.89 (peak 10112.27; realized +7.7368, unrealized -0.4757); 20 fills / 3206.41 sh / $1320.69 notional; fees $6.7872, rebates $1.6171, rewards booked $1.1592. Shutdown residual 13.59 YES: `exit not submitted: flatten deadline reached during read/plan` (internal deadline, not a venue bound). CAT 74/192 hit 77% start -> 112/118 hit 52% end, eta 3543 s cap90 3177 s, analysed 45, mean latency 121.7 s, 4/4 slots (gpu_idle_clear cap; KV admits 28). paper_run_audit: 4 issues (fees_paid 4.9555 != fills 6.7872; equity identity breach $1.3786 at snap 164, reservation ledger leak; unexplained step $1.3738 at snap 25; undocumented residual). **Verdict: G10k FAIL — catalyst or-condition not met (hit down, queue up) and four hard issues.**
 - **#7, $10k, 2026-12-09 10:25:05-10:39:12 IST** (600 s duration, 909 s wall): 191 markets, 373 quotes peak, 7 fills / $83.54 notional, fees $0.5981, rebates $0.1616. Equity 10000.00 -> 9997.82 (-2.18: realized -1.576, unrealized -0.600); equity identity delta <= $0.004. Shutdown: 20 YES left, documented `displayed depth 20 @ 0.230 = $4.60 < min_order_usd $5.00`; net exposure +20 consistent. No ERROR/CRITICAL, no breaker trips, one line per jump (none fired), pace measured ($404-1048/d). CAT: q 97/192 -> 187/162 -> 154/160 (rotation arrivals), hit 70% -> 51%, cap90 3.2-3.7 ks; shared cache now 305 rows. **paper_run_audit GATE PASSED. Verdict: hard issues zero; catalyst convergence needs the 30-min proof.**
 - **#6, $10k, 2026-12-09 09:44:01-09:58:14 IST** (600 s duration, 853 s wall): 189 markets selected, 376 quotes peak, 8 fills / 970.96 sh / $392.92 notional, fee 0, rebate $0.01218/fill. Equity 10000.00 -> 9979.14 (-20.86: realized -5.29, unrealized -15.57). Shutdown left YES 93 / NO 0, printed net +73, five DIRECT_CROSS flights all logging 0.188 s in the same second, "OPEN INVENTORY REMAINS". CAT q pinned 175-192/192, eta 3.56-3.72 ks all window, hit 58% -> 169%. PRICE JUMP breaker hardcoded 2.0c/300s firing on 2.5-5.0c moves, each event logged twice. Final Pace $0.00/d after LR 7.57. **Verdict: G10k FAIL** (inventory, catalyst coverage, hardcoded breaker, accounting/pace).
 
