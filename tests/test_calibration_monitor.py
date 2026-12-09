@@ -89,7 +89,9 @@ def _artifact(path: Path, *, window_end: str = "2026-12-07T05:45:00+00:00") -> P
 def _monitor(tmp_path: Path) -> CalibrationMonitor:
     events = tmp_path / "tape" / "clob_events"
     trades = tmp_path / "tape" / "clob_trades"
-    events.mkdir(parents=True)
+    partition = events / "date=2026-12-09" / "hour=10"
+    partition.mkdir(parents=True)
+    (partition / "minute=00.parquet").touch()
     trades.mkdir(parents=True)
     return CalibrationMonitor(
         artifact_path=_artifact(tmp_path / "risk_calibration.json"),
@@ -101,15 +103,22 @@ def _monitor(tmp_path: Path) -> CalibrationMonitor:
     )
 
 
-def _measure(monitor: CalibrationMonitor, sketch: dict, *, ofi=None, z=None) -> None:
+def _measure(
+    monitor: CalibrationMonitor,
+    sketch: dict,
+    *,
+    ofi=None,
+    z=None,
+    span_hours: float = 1.0,
+) -> None:
     measurement = LiveMeasurement(
         sketch=sketch,
         n=int(sketch["n"]),
         ofi=ofi,
         z_score=z,
+        span_hours=span_hours,
     )
     monitor._measure_live = lambda hours: measurement  # type: ignore[method-assign]
-    monitor._window_partitions = lambda: [("2026-12-09", "10")]  # type: ignore[method-assign]
 
 
 def _consistent_ofi() -> dict:
@@ -123,6 +132,40 @@ def _consistent_ofi() -> dict:
         "beta_vol_ci": [0.02, 0.20],
         "v_ref": 1_400.0,
     }
+
+
+def test_a_partial_window_stays_provisional_and_never_refits_or_pulls(tmp_path):
+    monitor = _monitor(tmp_path)
+    # A drifted sketch and an expired row budget would normally refit/pull; a
+    # partial tape must not be evaluated at all.
+    _measure(monitor, _sketch(2_000, shift=1.0), span_hours=10.0 / 60.0)
+    refits: list[dict] = []
+
+    def _refit(**kwargs):
+        refits.append(kwargs)
+        return True, None
+
+    monitor._run_refit = _refit  # type: ignore[method-assign]
+    monitor._budget_deadline = time.time() - 1.0
+
+    for _ in range(2):
+        state = monitor.poll_once()
+
+    assert state.pull is False
+    assert state.validated is False
+    assert refits == []
+    assert "configured 60 min window" in (state.last_error or "")
+    assert "ETA 50 min" in (state.last_error or "")
+
+
+def test_a_full_window_is_evaluated(tmp_path):
+    monitor = _monitor(tmp_path)
+    _measure(monitor, _sketch(2_000), span_hours=1.0)
+
+    state = monitor.poll_once()
+
+    assert state.validated is True
+    assert state.pull is False
 
 
 def test_a_matching_structural_sketch_validates(tmp_path):
@@ -238,18 +281,10 @@ def test_an_inconsistent_live_ofi_fit_refits_even_when_the_sketch_matches(tmp_pa
 
 
 def test_a_consistent_ofi_fit_validates_without_a_drift_curve(tmp_path):
-    artifact = _artifact(tmp_path / "risk_calibration.json")
-    payload = json.loads(artifact.read_text(encoding="utf-8"))
+    monitor = _monitor(tmp_path)
+    payload = json.loads(monitor.artifact_path.read_text(encoding="utf-8"))
     payload.pop("drift")
-    artifact.write_text(json.dumps(payload), encoding="utf-8")
-    monitor = CalibrationMonitor(
-        artifact_path=artifact,
-        events_root=tmp_path / "tape" / "clob_events",
-        trades_root=tmp_path / "tape" / "clob_trades",
-        window_hours=1.0,
-        refit_hours=12.0,
-        poll_interval_s=60.0,
-    )
+    monitor.artifact_path.write_text(json.dumps(payload), encoding="utf-8")
     _measure(monitor, _sketch(2_000, shift=1.0), ofi=_consistent_ofi(), z=2.40)
     monitor._run_refit = lambda **kwargs: (_ for _ in ()).throw(  # type: ignore[method-assign]
         AssertionError("a consistent OFI fit must not refit")
@@ -268,7 +303,6 @@ def test_a_measurement_error_never_raises_and_keeps_the_state(tmp_path):
         raise RuntimeError("tape unreadable")
 
     monitor._measure_live = _boom  # type: ignore[method-assign]
-    monitor._window_partitions = lambda: [("2026-12-09", "10")]  # type: ignore[method-assign]
 
     state = monitor.poll_once()
 
@@ -368,9 +402,6 @@ def test_a_valid_refit_subprocess_is_published(tmp_path, monkeypatch):
     from polymarketbot.live import calibration_monitor as module
 
     monitor = _monitor(tmp_path)
-    partition = monitor.events_root / "date=2026-12-09" / "hour=10"
-    partition.mkdir(parents=True)
-    (partition / "minute=00.parquet").touch()
     commands: list[list[str]] = []
 
     def _fake_run(command, **kwargs):

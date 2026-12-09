@@ -392,8 +392,8 @@ def provisional_deadline(
     return now + max(0, need - live_n) / rows_per_hour * 3600.0
 
 
-def _partitions(root: Path, hours_back: float) -> list[tuple[str, str]]:
-    """The most recent ``ceil(hours_back)`` hourly partitions under ``root``."""
+def _discover_partitions(root: Path) -> list[tuple[str, str]]:
+    """Every ``date=/hour=`` partition with at least one part under ``root``."""
     out: list[tuple[str, str]] = []
     for date_dir in sorted(Path(root).glob("date=*")):
         date = date_dir.name.split("=", 1)[1]
@@ -401,6 +401,12 @@ def _partitions(root: Path, hours_back: float) -> list[tuple[str, str]]:
             hour = hour_dir.name.split("=", 1)[1]
             if any(hour_dir.glob("*.parquet")):
                 out.append((date, hour))
+    return out
+
+
+def _partitions(root: Path, hours_back: float) -> list[tuple[str, str]]:
+    """The most recent ``ceil(hours_back)`` hourly partitions under ``root``."""
+    out = _discover_partitions(root)
     count = max(1, int(math.ceil(float(hours_back))))
     return out[-count:]
 
@@ -437,6 +443,7 @@ class CalibrationMonitor:
         self._state = MonitorState()
         self._budget_deadline: float | None = None
         self._last_budget_log = 0.0
+        self._last_span_log = 0.0
         self._validated_once = False
         self._next_refit_ts = 0.0
         self._last_transition: tuple[bool, bool] | None = None
@@ -546,8 +553,8 @@ class CalibrationMonitor:
         previous_end = _window_end(artifact)
         need = _smallest_curve_n(curve) or DRIFT_MIN_SAMPLE
 
-        hours = self._window_partitions()
-        if not hours:
+        parts = _discover_partitions(self.events_root)
+        if not parts:
             return self._provisional(
                 now,
                 live_n=0,
@@ -556,13 +563,32 @@ class CalibrationMonitor:
             )
 
         try:
-            measurement = self._measure_live(hours)
+            measurement = self._measure_window(parts)
         except Exception as exc:  # noqa: BLE001 - a transient read is not evidence
             return self._provisional(
                 now,
                 live_n=0,
                 need=need,
                 error=f"live panel measurement failed: {type(exc).__name__}: {exc}",
+            )
+
+        if measurement.span_hours < self.window_hours:
+            # A current, partial hour is not a complete measurement window.
+            # Nothing below may decide on it: no OFI verdict, no structural
+            # comparison, no refit and no pull.
+            self._log_span(now, measurement)
+            return self._provisional(
+                now,
+                live_n=measurement.n,
+                need=need,
+                error=(
+                    f"live panel covers {measurement.span_hours * 60.0:.0f} min of "
+                    f"the configured {self.window_hours * 60.0:.0f} min window; "
+                    f"ETA {max(0.0, self.window_hours - measurement.span_hours) * 60.0:.0f} "
+                    "min of tape before it is evaluated"
+                ),
+                observed_hours=measurement.span_hours,
+                allow_pull=False,
             )
 
         statistic = threshold = None
@@ -667,6 +693,7 @@ class CalibrationMonitor:
         statistic: float | None = None,
         threshold: float | None = None,
         observed_hours: float | None = None,
+        allow_pull: bool = True,
     ) -> MonitorState:
         """Stay on the loaded gate while the live window grows to ``need``."""
         previous = self.snapshot()
@@ -687,6 +714,18 @@ class CalibrationMonitor:
             return MonitorState(
                 pull=False,
                 validated=True,
+                statistic=statistic,
+                threshold=threshold,
+                live_n=live_n,
+                last_error=error,
+                last_check_ts=now,
+            )
+        if not allow_pull:
+            # The window is not yet a complete measurement; its row rate cannot
+            # create a budget and no decision may pull the book.
+            return MonitorState(
+                pull=False,
+                validated=False,
                 statistic=statistic,
                 threshold=threshold,
                 live_n=live_n,
@@ -794,8 +833,35 @@ class CalibrationMonitor:
 
     # -- live measurement --------------------------------------------------
 
-    def _window_partitions(self) -> list[tuple[str, str]]:
-        return _partitions(self.events_root, self.window_hours)
+    def _measure_window(
+        self, parts: Sequence[tuple[str, str]]
+    ) -> LiveMeasurement:
+        """Measure at least ``window_hours`` of tape, never a partial hour alone.
+
+        Partitions are hourly, so one extra partition is selected; when the
+        tape is still shorter than the window every available partition is
+        measured and the caller keeps the gate provisional.
+        """
+        count = max(1, int(math.ceil(self.window_hours))) + 1
+        selected = parts[-count:]
+        measurement = self._measure_live(selected)
+        if measurement.span_hours >= self.window_hours or len(selected) >= len(parts):
+            return measurement
+        return self._measure_live(parts)
+
+    def _log_span(self, now: float, measurement: LiveMeasurement) -> None:
+        if now - self._last_span_log < BUDGET_LOG_INTERVAL_S and self._last_span_log:
+            return
+        self._last_span_log = now
+        remaining_min = max(
+            0.0, self.window_hours - measurement.span_hours
+        ) * 60.0
+        log.info(
+            "[CALIBRATION] provisional window: the live panel covers "
+            f"{measurement.span_hours * 60.0:.0f} min of the configured "
+            f"{self.window_hours * 60.0:.0f} min; ETA {remaining_min:.0f} min of "
+            "tape before the calibration is evaluated"
+        )
 
     def _refit_partitions(self) -> list[tuple[str, str]]:
         return _partitions(self.events_root, self.refit_hours)
