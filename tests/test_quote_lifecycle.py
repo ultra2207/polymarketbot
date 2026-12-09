@@ -6,6 +6,7 @@ import pytest
 
 from polymarketbot.fees import FeeSchedule, schedule_for_market
 from polymarketbot.live.base import BaseMarketMakingEngine, PositionView
+from polymarketbot.live.quoting import clear_live_pair_lots, clear_unfunded_latches
 from polymarketbot.strategy.reward.deskew import (
     DeSkewCalibration,
     DynamicDeSkewOptimizer,
@@ -132,6 +133,15 @@ class _HarnessEngine(BaseMarketMakingEngine):
 def _set_book(engine: _HarnessEngine, side: str, bid: float, ask: float) -> None:
     engine._best_bids[side] = bid
     engine._best_asks[side] = ask
+
+
+@pytest.fixture(autouse=True)
+def _fresh_quote_latches():
+    clear_live_pair_lots()
+    clear_unfunded_latches()
+    yield
+    clear_live_pair_lots()
+    clear_unfunded_latches()
 
 
 @pytest.fixture

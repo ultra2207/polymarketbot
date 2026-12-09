@@ -68,6 +68,57 @@ def clear_live_pair_lots() -> None:
         _LIVE_PAIR_LOTS.clear()
 
 
+# Unfunded decisions already cancelled/logged, keyed by condition id at the
+# market's own tick quantum. The latch lives outside the engine so a rebuilt
+# slot (selection, rotation, capital-only rebuild) does not re-log and
+# re-cancel the same stable state; a funded tick clears it.
+_UNFUNDED_LATCH_LOCK = threading.RLock()
+_UNFUNDED_LATCH: dict[str, tuple[int, int]] = {}
+
+
+def latch_unfunded(
+    condition_id: str,
+    *,
+    floor_shares: int,
+    pair_price: float,
+    tick: float,
+) -> bool:
+    """True when this unfunded state is new; False when already latched.
+
+    The key is the integer floor and the pair price quantized to the venue
+    tick, which is the precision the resting order actually uses: float
+    drift inside one tick (0.9699999 vs 0.9700001) is one state.
+    """
+    cid = str(condition_id or "")
+    if not cid:
+        return True
+    floor = int(floor_shares)
+    price = float(pair_price)
+    quantum_tick = float(tick or 0.0)
+    quantum = (
+        round(price / quantum_tick) if quantum_tick > 0.0 else round(price * 1e6)
+    )
+    key = (floor, quantum)
+    with _UNFUNDED_LATCH_LOCK:
+        if _UNFUNDED_LATCH.get(cid) == key:
+            return False
+        _UNFUNDED_LATCH[cid] = key
+        return True
+
+
+def clear_unfunded_latch(condition_id: str) -> None:
+    """Forget the unfunded state for ``condition_id`` (funded tick, tests)."""
+    cid = str(condition_id or "")
+    with _UNFUNDED_LATCH_LOCK:
+        _UNFUNDED_LATCH.pop(cid, None)
+
+
+def clear_unfunded_latches() -> None:
+    """Forget every unfunded state (tests, fresh session)."""
+    with _UNFUNDED_LATCH_LOCK:
+        _UNFUNDED_LATCH.clear()
+
+
 def _reservation_price(
     mid_yes: float,
     net_q: float,
@@ -629,18 +680,21 @@ class QuotingMixin:
             if unfunded:
                 self._min_size_suppressed = True
                 self._quote_floor_unfunded = True
-                # Keyed on the live lot alone: a cent of cash drift does not
-                # re-arm the latch, so the same market is cancelled and logged
-                # once until its floor or combined price actually changes.
-                floor_key = (
-                    int(floor_shares),
-                    round(float(active_price_sum), 6),
-                )
-                if getattr(self, "_quote_floor_unfunded_key", None) == floor_key:
+                # Keyed on the live lot alone, quantized to the market tick:
+                # cash drift and float noise inside a tick do not re-arm, and
+                # the latch is module-level so an engine rebuild cannot reset
+                # it. Only a genuine floor/price move re-arms.
+                floor_key = (int(floor_shares), round(float(active_price_sum), 6))
+                self._quote_floor_unfunded_key = floor_key
+                if not latch_unfunded(
+                    str(getattr(self, "condition_id", "") or ""),
+                    floor_shares=floor_shares,
+                    pair_price=active_price_sum,
+                    tick=float(getattr(self, "quote_tick_size", 0.0) or 0.0),
+                ):
                     # This exact unfunded state was already cancelled and
                     # logged: do not repeat the cancel/log churn every tick.
                     return
-                self._quote_floor_unfunded_key = floor_key
                 suppress_ts = getattr(self, "_market_suppress_timestamps", None)
                 if suppress_ts is not None:
                     suppress_ts.append(float(ts))
@@ -662,6 +716,7 @@ class QuotingMixin:
             self._min_size_suppressed = False
             self._quote_floor_unfunded = False
             self._quote_floor_unfunded_key = None
+            clear_unfunded_latch(str(getattr(self, "condition_id", "") or ""))
             # Never floor below the lot: an affordable count at or above the
             # floor quotes the configured size clamped to [floor, affordable].
             eff_size = float(min(max(configured, floor_shares), affordable_int))

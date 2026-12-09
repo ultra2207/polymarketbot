@@ -16,7 +16,12 @@ import pytest
 
 from polymarketbot.fees import schedule_for_market
 from polymarketbot.live.base import BaseMarketMakingEngine, PositionView
-from polymarketbot.live.quoting import clear_live_pair_lots, publish_live_pair_lot
+from polymarketbot.live.quoting import (
+    clear_live_pair_lots,
+    clear_unfunded_latches,
+    latch_unfunded,
+    publish_live_pair_lot,
+)
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
 from polymarketbot.strategy.reward.allocator_candidates import candidate_pair_lot
 from polymarketbot.strategy.sizing import minimum_pair_shares
@@ -89,8 +94,10 @@ def _candidate(
 @pytest.fixture(autouse=True)
 def _fresh_live_lots():
     clear_live_pair_lots()
+    clear_unfunded_latches()
     yield
     clear_live_pair_lots()
+    clear_unfunded_latches()
 
 
 def _solve(candidates: list[dict], bankroll: float):
@@ -331,6 +338,77 @@ def test_affordable_fraction_quotes_the_floor_twenty_not_nineteen(monkeypatch, t
         assert min(sizes.values()) >= 20.0
     finally:
         engine.close()
+
+
+def test_unfunded_latch_is_tick_quantized_and_floor_sensitive() -> None:
+    # The key is (floor, pair price at the venue tick): float noise inside one
+    # tick is one state; a genuine floor move re-arms once.
+    assert latch_unfunded("0xquant", floor_shares=20, pair_price=0.970, tick=0.01)
+    assert not latch_unfunded("0xquant", floor_shares=20, pair_price=0.9700001, tick=0.01)
+    assert not latch_unfunded("0xquant", floor_shares=20, pair_price=0.9699999, tick=0.01)
+    assert latch_unfunded("0xquant", floor_shares=500, pair_price=0.9700001, tick=0.01)
+    assert not latch_unfunded("0xquant", floor_shares=500, pair_price=0.9699999, tick=0.01)
+
+
+def test_unfunded_state_logs_and_cancels_once_across_float_drift(monkeypatch, tmp_path) -> None:
+    from loguru import logger as loguru_logger
+
+    monkeypatch.setattr(
+        _HarnessEngine, "_micro_leg_decision", lambda *a, **k: (False, 0.0, 1.0)
+    )
+    engine = _HarnessEngine(tmp_path, cash=7.0)
+    _book(engine)
+    for qid in ("BUY_YES", "BUY_NO", "SELL_YES", "SELL_NO"):
+        side, token = qid.split("_")
+        engine.active_quotes[qid] = {
+            "quote_id": qid,
+            "token_side": token,
+            "side": side,
+            "price": 0.47,
+            "size": 20.0,
+            "timestamp": 990.0,
+            "status": "ACTIVE",
+        }
+    messages: list[str] = []
+    sink = loguru_logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        # Mid drift below one tick must not re-arm the latch: one log, one
+        # cancel round (four quote ids), and no further churn.
+        for ts, mid in ((1000.0, 0.50), (1001.0, 0.5000001), (1002.0, 0.4999999)):
+            engine._execute_neutral_maker_quoting(mid, 0.49, 0.51, ts)
+        assert engine.active_quotes == {}
+        assert engine.canceled == ["BUY_YES", "BUY_NO", "SELL_YES", "SELL_NO"]
+        assert sum("below the integer floor" in m for m in messages) == 1
+    finally:
+        loguru_logger.remove(sink)
+        engine.close()
+
+
+def test_unfunded_latch_survives_an_engine_rebuild(monkeypatch, tmp_path) -> None:
+    from loguru import logger as loguru_logger
+
+    monkeypatch.setattr(
+        _HarnessEngine, "_micro_leg_decision", lambda *a, **k: (False, 0.0, 1.0)
+    )
+    messages: list[str] = []
+    sink = loguru_logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    first = _HarnessEngine(tmp_path, cash=7.0)
+    second = None
+    try:
+        _book(first)
+        first._execute_neutral_maker_quoting(0.50, 0.49, 0.51, 1000.0)
+        first.close()
+        # Same condition id, rebuilt engine (selection/rotation rebuild): the
+        # stable unfunded state must not log a second time.
+        second = _HarnessEngine(tmp_path, cash=7.0)
+        _book(second)
+        second._execute_neutral_maker_quoting(0.50, 0.49, 0.51, 1001.0)
+        assert second._min_size_suppressed is True
+        assert sum("below the integer floor" in m for m in messages) == 1
+    finally:
+        loguru_logger.remove(sink)
+        if second is not None:
+            second.close()
 
 
 def test_unfunded_log_fires_once_across_cash_drift(monkeypatch, tmp_path) -> None:
