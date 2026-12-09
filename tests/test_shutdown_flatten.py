@@ -121,20 +121,36 @@ def test_shutdown_sequence_flattens_two_one_sided_markets(tmp_path) -> None:
             engine.close()
 
 
-def test_flatten_leaves_residual_when_depth_cannot_absorb_size(tmp_path) -> None:
-    state, _clob, engine = _build(tmp_path)
+def test_flatten_retries_until_the_displayed_depth_is_exhausted(tmp_path) -> None:
+    state, clob, engine = _build(tmp_path)
     try:
         _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
         _seed_book(engine, state, bid=0.26, ask=0.28, bid_size=40.0)
+        original_execute = engine._execute_flatten_exit
 
-        report = engine.flatten_inventory(attempts=1)
+        def _consume_and_clear(tok, size, limit_price, report):
+            result = original_execute(tok, size, limit_price, report)
+            # The sweep consumed the only displayed level; the next REST read
+            # sees an empty book, so the loop must stop rather than invent
+            # depth for the residual.
+            engine._book_ts["YES"] = 0.0
+            engine._book_ts["NO"] = 0.0
+            clob.get_order_book = lambda _token_id: {"bids": [], "asks": []}
+            return result
 
-        # Only the 40 displayed shares may fill; the rest stays as a residual.
+        engine._execute_flatten_exit = _consume_and_clear
+        report = engine.flatten_inventory()
+
+        # Only the 40 displayed shares may fill; the rest stays as a residual
+        # with a depth refusal instead of a bounded-attempt message.
         assert engine.shares_yes == pytest.approx(150.0)
         assert report["filled_yes"] == pytest.approx(40.0)
         assert report["residual_yes"] == pytest.approx(150.0)
         assert report["flat"] is False
-        assert any("residual 150.00" in reason for reason in report["reasons"])
+        reason = next(r for r in report["reasons"] if "exit refused" in r)
+        assert reason.startswith("YES exit refused:")
+        assert "150.00 shares left" in reason
+        assert "bid" in reason
         assert state.erc1155_balances[YES_TOKEN] == pytest.approx(150.0)
     finally:
         engine.close()
@@ -239,7 +255,7 @@ def test_flatten_books_no_fill_when_venue_rejects_exit(tmp_path) -> None:
         _seed_book(engine, state, bid=0.26, ask=0.28)
         cash_before = engine.cash
 
-        report = engine.flatten_inventory(attempts=1)
+        report = engine.flatten_inventory()
 
         assert report["filled_yes"] == pytest.approx(0.0)
         assert engine.shares_yes == pytest.approx(190.0)
@@ -339,7 +355,7 @@ def test_flatten_reports_the_book_that_blocks_an_empty_band(tmp_path) -> None:
         engine.on_book_update("YES", bids, asks, timestamp=now)
         engine._best_bids["YES"] = 0.26
 
-        report = engine.flatten_inventory(attempts=1)
+        report = engine.flatten_inventory()
 
         assert report["filled_yes"] == pytest.approx(0.0)
         assert report["residual_yes"] == pytest.approx(190.0)
@@ -363,11 +379,11 @@ def test_shutdown_flatten_books_one_refused_and_one_accepted_exit(tmp_path) -> N
         clob_a.place_order = lambda **_kwargs: SimpleNamespace(
             success=False, order_id="", error_message="venue refused the exit"
         )
-        report_a = engine_a.flatten_inventory(attempts=1)
+        report_a = engine_a.flatten_inventory()
 
         _seed_inventory(engine_b, state_b, yes=190.0, no=0.0, yes_cost=0.26)
         _seed_book(engine_b, state_b, bid=0.26, ask=0.28)
-        report_b = engine_b.flatten_inventory(attempts=1)
+        report_b = engine_b.flatten_inventory()
 
         # Refused: no phantom fill, the residual is reported, nothing booked.
         assert report_a["flat"] is False
@@ -398,7 +414,7 @@ def test_flatten_deadline_already_passed_starts_no_exit(tmp_path) -> None:
         assert engine.shares_yes == pytest.approx(190.0)
         assert state.orders == {}
         assert any(
-            "exit not started: flatten deadline reached" in reason
+            "exit refused: flatten deadline reached" in reason
             for reason in report["reasons"]
         )
     finally:
@@ -484,15 +500,15 @@ def test_audit_parser_documents_only_venue_bound_exit_refusals(tmp_path) -> None
     log = tmp_path / "app.log"
     log.write_text(
         "2026-12-09 11:16:02 IST | WARNING | real_money_engine | lifecycle.py:263 | "
-        "[SHUTDOWN] Flatten 0x8488ccf93e: YES exit not submitted: flatten deadline "
-        "reached during read/plan; 13.59 shares left\n"
+        "[SHUTDOWN] Flatten 0x8488ccf93e: YES exit refused: flatten deadline "
+        "reached; 13.59 shares left\n"
         "2026-12-09 11:16:02 IST | WARNING | real_money_engine | lifecycle.py:263 | "
         "[SHUTDOWN] Flatten 0x025b744b6c: YES exit refused: no displayed bid depth "
         "at/above $0.110 (book: bid $0.160 / ask $0.200, 1 displayed bid level(s), "
         "0 shares inside the band); 20.00 shares left\n"
         "2026-12-09 11:16:03 IST | WARNING | real_money_engine | lifecycle.py:263 | "
-        "[SHUTDOWN] Flatten 0x0a2b9c4d11: YES exit filled nothing at $0.420; "
-        "13.59 shares left\n"
+        "[SHUTDOWN] Flatten 0x0a2b9c4d11: YES exit refused: the venue "
+        "filled nothing at $0.420; 13.59 shares left\n"
         "2026-12-09 11:16:04 IST | WARNING | real_money_engine | lifecycle.py:263 | "
         "[SHUTDOWN] Flatten 0x0b3c1d5e22: YES exit refused: no measured flight; "
         "8.00 shares left\n",
@@ -549,7 +565,7 @@ def test_flatten_refuses_a_genuinely_empty_book_with_its_evidence(tmp_path) -> N
         engine._best_bids["YES"] = 0.21
         engine._best_asks["YES"] = 0.71
 
-        report = engine.flatten_inventory(attempts=1)
+        report = engine.flatten_inventory()
 
         assert report["filled_yes"] == pytest.approx(0.0)
         assert report["residual_yes"] == pytest.approx(190.0)
@@ -558,5 +574,75 @@ def test_flatten_refuses_a_genuinely_empty_book_with_its_evidence(tmp_path) -> N
         assert "bid $0.210" in reason and "ask $0.710" in reason
         assert "0 displayed bid level(s)" in reason
         assert "0.00 shares inside the band" in reason
+    finally:
+        engine.close()
+
+
+def test_flatten_clears_the_run_1711_shape_beyond_two_attempts(tmp_path) -> None:
+    """Run 2026-12-09 17:51: 1711 YES, displayed 782.56 per sweep.
+
+    Two sweeps left 145.88 shares (~$72.94 at $0.50) because the old loop
+    stopped at a hard attempt count even though the book still displayed depth.
+    Terminating on the residual/depth/deadline conditions must take the third
+    sweep and end flat.
+    """
+    state, _clob, engine = _build(tmp_path, min_order_usd=5.0)
+    try:
+        _seed_inventory(engine, state, yes=1711.0, no=0.0, yes_cost=0.50)
+        _seed_book(engine, state, bid=0.50, ask=0.52, bid_size=782.56)
+
+        report = engine.flatten_inventory()
+
+        assert report["flat"] is True
+        assert report["exit_attempts"] == 3
+        assert report["filled_yes"] == pytest.approx(1711.0, abs=0.01)
+        assert report["residual_yes"] == pytest.approx(0.0, abs=1e-9)
+        assert engine.shares_yes == pytest.approx(0.0, abs=1e-9)
+        assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0, abs=1e-9)
+        assert not any("bounded exit attempt" in r for r in report["reasons"])
+    finally:
+        engine.close()
+
+
+def test_flatten_sub_min_residual_is_a_documented_refusal(tmp_path) -> None:
+    """A residual worth less than $5 cannot be placed and must say so.
+
+    The reason carries the displayed bid, the residual notional and the venue
+    minimum, so the shutdown audit attributes the leftover shares to the venue
+    bound instead of treating them as an undocumented refusal.
+    """
+    from polymarketbot.tools.paper_run_audit import _shutdown_exit_refusals
+
+    state, _clob, engine = _build(tmp_path, min_order_usd=5.0)
+    try:
+        _seed_inventory(engine, state, yes=20.0, no=0.0, yes_cost=0.20)
+        # 20 shares @ $0.20 = $4.00, below the $5 venue minimum.
+        _seed_book(engine, state, bid=0.20, ask=0.22, bid_size=20.0)
+
+        report = engine.flatten_inventory()
+
+        assert report["filled_yes"] == pytest.approx(0.0)
+        assert report["residual_yes"] == pytest.approx(20.0)
+        assert engine.shares_yes == pytest.approx(20.0)
+        assert state.orders == {}
+        assert float(report["budget_s"]) == pytest.approx(0.0)
+        reason = next(r for r in report["reasons"] if "exit refused" in r)
+        assert reason.startswith("YES exit refused:")
+        assert "residual notional $4.0000" in reason
+        assert "displayed bid $0.200" in reason
+        assert "min_order_usd $5.00" in reason
+        assert "20.00 shares left" in reason
+
+        log = tmp_path / "sub_min.log"
+        log.write_text(
+            "2026-12-09 17:51:20 IST | WARNING | real_money_engine | "
+            "lifecycle.py:357 | [SHUTDOWN] Flatten 0x56e2c0c52c: "
+            f"{reason}\n",
+            encoding="utf-8",
+        )
+        documented = _shutdown_exit_refusals(
+            log, "2026-12-09 17:00:00", "2026-12-09 18:00:00"
+        )
+        assert documented == {"0x56e2c0c52c"}
     finally:
         engine.close()

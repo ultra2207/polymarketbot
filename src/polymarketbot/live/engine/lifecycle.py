@@ -13,9 +13,11 @@ from polymarketbot.strategy.venue.clob import ClobAPIError
 
 logger = get_logger("real_money_engine")
 
-# Shutdown flattening is bounded: an exit is retried only for the shares the
-# previous displayed depth could not absorb, and each retry pays its own
-# measured flight again.
+# The supervisor sizes each engine's measured flatten budget in "attempt
+# equivalents" of the per-attempt venue-call chain (see
+# ``supervisor.loop._flatten_chain_cost_s``). This is a budget-sizing unit, not
+# an attempt cap: ``_flatten_one_sided`` keeps exiting while the residual is
+# sellable, displayed depth exists, and the measured deadline allows.
 FLATTEN_MAX_ATTEMPTS = 2
 
 
@@ -163,7 +165,6 @@ class LifecycleMixin:
     def flatten_inventory(
         self,
         *,
-        attempts: int = FLATTEN_MAX_ATTEMPTS,
         deadline_ts: float | None = None,
     ) -> dict[str, Any]:
         """Remove directional inventory at shutdown and report what remains.
@@ -227,7 +228,7 @@ class LifecycleMixin:
                 opposite = float(self.shares_no if token_side == "YES" else self.shares_yes)
             if owned - opposite <= 1e-12:
                 continue
-            self._flatten_one_sided(token_side, attempts, report, deadline_ts)
+            self._flatten_one_sided(token_side, report, deadline_ts)
 
         with self._lock:
             report["residual_yes"] = float(self.shares_yes)
@@ -267,14 +268,20 @@ class LifecycleMixin:
     def _flatten_one_sided(
         self,
         token_side: str,
-        attempts: int,
         report: dict[str, Any],
         deadline_ts: float | None = None,
     ) -> None:
-        """Market-exit one side's directional excess within the bounded budget."""
+        """Market-exit one side while the residual is sellable and depth exists.
+
+        There is no attempt-count cap. Every pass pays its own measured flight
+        and book refresh, so the supervisor's measured ``deadline_ts`` bounds
+        the chain. The loop ends when the residual reaches zero, its notional no
+        longer clears the venue minimum at the displayed bid, the displayed book
+        has no depth, or the deadline is reached; the last three leave a
+        refusal reason naming the measured/venue bound and the shares left.
+        """
         tok = str(token_side).upper()
-        max_attempts = max(1, int(attempts))
-        for _attempt in range(max_attempts):
+        while True:
             with self._lock:
                 owned = float(self.shares_yes if tok == "YES" else self.shares_no)
                 opposite = float(self.shares_no if tok == "YES" else self.shares_yes)
@@ -283,7 +290,7 @@ class LifecycleMixin:
                 return
             if self._flatten_deadline_reached(deadline_ts):
                 report["reasons"].append(
-                    f"{tok} exit not started: flatten deadline reached; "
+                    f"{tok} exit refused: flatten deadline reached; "
                     f"{remaining:.2f} shares left"
                 )
                 return
@@ -296,6 +303,24 @@ class LifecycleMixin:
                     f"{tok} exit refused: {refresh_reason}; {remaining:.2f} shares left"
                 )
                 return
+            # A residual whose whole notional at the displayed best bid is
+            # below the venue minimum cannot produce a placeable order, so do
+            # not pay a flight to discover it. The best bid is the highest
+            # price any displayed plan can use, making this a conservative
+            # bound: if it fails here, no in-band level could clear the min.
+            min_order_usd = getattr(self, "min_order_usd", None)
+            if min_order_usd is not None and float(min_order_usd) > 0.0:
+                bid, _ask = self.get_best_bid_ask(tok)
+                if bid is not None and 0.0 < float(bid) < 1.0:
+                    notional = remaining * float(bid)
+                    if notional + 1e-9 < float(min_order_usd):
+                        report["reasons"].append(
+                            f"{tok} exit refused: residual notional "
+                            f"${notional:.4f} at displayed bid ${float(bid):.3f} "
+                            f"is below min_order_usd ${float(min_order_usd):.2f}; "
+                            f"{remaining:.2f} shares left"
+                        )
+                        return
             # The marketable exit cannot land at decision time: pay the measured
             # CLOB flight, then price against the book that exists on arrival.
             flight = self._await_tier2_landing(DeSkewPathway.DIRECT_CROSS)
@@ -330,8 +355,8 @@ class LifecycleMixin:
             )
             if filled <= 1e-9:
                 report["reasons"].append(
-                    f"{tok} exit filled nothing at ${limit_price:.3f}; "
-                    f"{remaining:.2f} shares left"
+                    f"{tok} exit refused: the venue filled nothing at "
+                    f"${limit_price:.3f}; {remaining:.2f} shares left"
                 )
                 return
             if tok == "YES":
@@ -347,15 +372,6 @@ class LifecycleMixin:
                 report["reasons"].append(
                     f"{tok} exit absorbed {filled:.2f} of {size:.2f} displayed shares"
                 )
-        with self._lock:
-            owned = float(self.shares_yes if tok == "YES" else self.shares_no)
-            opposite = float(self.shares_no if tok == "YES" else self.shares_yes)
-        residual = max(0.0, owned - opposite)
-        if residual > 1e-9:
-            report["reasons"].append(
-                f"{tok} residual {residual:.2f} shares after {max_attempts} "
-                "bounded exit attempt(s)"
-            )
 
     def _ensure_fresh_flatten_book(
         self, token_side: str, report: dict[str, Any]

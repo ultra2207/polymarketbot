@@ -171,6 +171,13 @@ class PortfolioCoordinator:
     #: settlement timing / reward income instead of an unexplained cash move.
     _last_reconciled_venue_actions: int = field(default=0, init=False, repr=False)
     _last_reconciled_rewards_usd: float | None = field(default=None, init=False, repr=False)
+    #: Rebate components of ``_last_reconciled_rewards_usd`` and the simulated
+    #: venue's own cumulative rebate counter, so a maker rebate the venue credits
+    #: one poll before the engine books the fill is still classified as reward
+    #: income (run 2026-12-09 17:48: the $1.0694 rebate hit the paper venue's
+    #: cash before the final-order-state poll booked the 1711-share fill).
+    _last_reconciled_rebates_usd: float | None = field(default=None, init=False, repr=False)
+    _last_reconciled_venue_rebates_usd: float | None = field(default=None, init=False, repr=False)
     #: Columns of the last published ``portfolio_snapshots`` row, so a reader of
     #: an unchanged ledger does not re-publish it (see
     #: :meth:`_publish_ledger_snapshot`).
@@ -590,8 +597,17 @@ class PortfolioCoordinator:
                     self.venue_free_cash = avail
                     for s in self.slots:
                         s.engine.cash = avail
+                    venue_state = getattr(clob_client, "state", None)
+                    raw_rebates = getattr(venue_state, "total_rebates_usd", None)
+                    try:
+                        venue_rebates_total = (
+                            None if raw_rebates is None else float(raw_rebates)
+                        )
+                    except (TypeError, ValueError):
+                        venue_rebates_total = None
                     self._book_venue_capital_flow(
-                        simulated=bool(getattr(clob_client, "is_simulated", False))
+                        simulated=bool(getattr(clob_client, "is_simulated", False)),
+                        venue_rebates_total=venue_rebates_total,
                     )
                 return avail
         return self.venue_free_cash
@@ -620,14 +636,33 @@ class PortfolioCoordinator:
             )
         return total
 
-    def _rewards_credited_total(self) -> float:
-        """Rewards the venue has paid into cash, summed over live slots."""
-        return self.carried_rewards_credited_usd + sum(
-            float(getattr(s.engine, "total_rewards_credited", 0.0) or 0.0)
+    def _rebates_credited_total(self) -> float:
+        """Maker rebates the ledger has credited to cash, live slots + carried."""
+        return self.carried_rebates_credited_usd + sum(
+            float(getattr(s.engine, "rebates_credited_usd", 0.0) or 0.0)
             for s in self.slots
         )
 
-    def _book_venue_capital_flow(self, *, simulated: bool) -> None:
+    def _rewards_credited_total(self) -> float:
+        """Reward income the ledger has credited to cash, live slots + carried.
+
+        A maker rebate is venue-paid reward income: ``_apply_fill`` adds it to
+        cash and realized, so the collateral reconciliation has to recognize it
+        as such or books a correctly credited rebate as an unexplained move.
+        """
+        return (
+            self.carried_rewards_credited_usd
+            + self.carried_rebates_credited_usd
+            + sum(
+                float(getattr(s.engine, "total_rewards_credited", 0.0) or 0.0)
+                + float(getattr(s.engine, "rebates_credited_usd", 0.0) or 0.0)
+                for s in self.slots
+            )
+        )
+
+    def _book_venue_capital_flow(
+        self, *, simulated: bool, venue_rebates_total: float | None = None
+    ) -> None:
         """Reconcile a venue collateral read against the position ledger.
 
         Both sides of this comparison are deltas between two *venue reads*, so
@@ -639,6 +674,12 @@ class PortfolioCoordinator:
 
         - Reward income (the reward accrual grew by the residual) is capital:
           booked into ``external_flows_usd`` on a real venue so equity follows it.
+          A maker rebate is reward income too. The simulated exchange credits it
+          to the venue's cash when it matches the trade, while the engine books
+          the fill on a later order-state poll, so ``venue_rebates_total`` (the
+          venue's own cumulative rebate counter) covers that venue-first window.
+          The same rebate is counted once: the larger of the ledger and venue
+          rebate deltas, since both describe the same fills.
         - A residual in a window that also had a venue action (a fill, a BUY
           reservation placement, a cancel/amend/release or a landing) is
           settlement timing: informational, and it is *not* booked as capital.
@@ -667,10 +708,28 @@ class PortfolioCoordinator:
             if self._last_reconciled_rewards_usd is None
             else rewards_now - self._last_reconciled_rewards_usd
         )
+        rebates_now = self._rebates_credited_total()
+        rebates_delta = (
+            0.0
+            if self._last_reconciled_rebates_usd is None
+            else rebates_now - self._last_reconciled_rebates_usd
+        )
+        venue_rebates_delta = (
+            0.0
+            if venue_rebates_total is None
+            else venue_rebates_total
+            - float(self._last_reconciled_venue_rebates_usd or 0.0)
+        )
+        # ``rewards_delta`` already carries the ledger's rebates. Add only the
+        # rebates the venue has credited but the ledger has not booked yet, so
+        # one maker rebate is never counted twice.
+        income_delta = rewards_delta + max(0.0, venue_rebates_delta - rebates_delta)
         acted = self._venue_actions > self._last_reconciled_venue_actions
 
         if abs(residual) > _CASH_RECONCILIATION_TOLERANCE_USD:
-            reward_income = abs(residual - rewards_delta) <= _CASH_RECONCILIATION_TOLERANCE_USD
+            reward_income = (
+                abs(residual - income_delta) <= _CASH_RECONCILIATION_TOLERANCE_USD
+            )
             rewards_moved = abs(rewards_delta) > _CASH_RECONCILIATION_TOLERANCE_USD
             if reward_income:
                 if simulated:
@@ -723,6 +782,9 @@ class PortfolioCoordinator:
         self._last_trading_cash = trading_cash
         self._last_reconciled_venue_actions = self._venue_actions
         self._last_reconciled_rewards_usd = rewards_now
+        self._last_reconciled_rebates_usd = rebates_now
+        if venue_rebates_total is not None:
+            self._last_reconciled_venue_rebates_usd = venue_rebates_total
 
     def sync_venue_rewards(self, clob_client: Any) -> None:
         """Read account-wide CLOB rewards once and fan out per-condition metrics."""
@@ -853,6 +915,7 @@ class PortfolioCoordinator:
                 self._last_trading_cash = self._portfolio_trading_cash()
                 self._last_reconciled_venue_actions = self._venue_actions
                 self._last_reconciled_rewards_usd = self._rewards_credited_total()
+                self._last_reconciled_rebates_usd = self._rebates_credited_total()
             equity = (
                 self.initial_equity_usd
                 + self.external_flows_usd
