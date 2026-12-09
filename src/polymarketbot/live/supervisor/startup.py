@@ -33,20 +33,22 @@ if TYPE_CHECKING:  # the run record only appears in annotations
 log = get_logger("real_money_trader")
 
 #: The fitter's tape roots are the writer's hourly parts. The live bot is the
-#: permanent collector, so these are the same layout the batch harvester wrote.
+#: permanent collector, but it must never share the offline research tape: its
+#: rolling window would otherwise mix into historical fit partitions.
 TAPE_ROOT: Path | None = None
+LIVE_TAPE_DIRNAME = "tape_live"
 CALIBRATION_WINDOW_HOURS = 1.0
 CALIBRATION_REFIT_HOURS = 12.0
 CALIBRATION_POLL_INTERVAL_S = 60.0
 
 
 def _tape_root() -> Any:
-    """The rolling tape root (``data/tape`` unless a test overrides it)."""
+    """The live rolling tape root (``data/tape_live`` unless a test overrides it)."""
     if TAPE_ROOT is not None:
         return TAPE_ROOT
     from polymarketbot.live.rolling_tape import DEFAULT_ROOT
 
-    return DEFAULT_ROOT
+    return DEFAULT_ROOT.with_name(LIVE_TAPE_DIRNAME)
 
 
 def _risk_calibration_path() -> Any:
@@ -182,8 +184,7 @@ async def start_calibration_collection(ctx: RunContext) -> None:
         monitor_cls = _calibration_monitor_cls()
         monitor = monitor_cls(
             artifact_path=str(_risk_calibration_path()),
-            events_root=str(Path(root) / "clob_events"),
-            trades_root=str(Path(root) / "clob_trades"),
+            tape_root=str(root),
             window_hours=CALIBRATION_WINDOW_HOURS,
             refit_hours=CALIBRATION_REFIT_HOURS,
             poll_interval_s=CALIBRATION_POLL_INTERVAL_S,

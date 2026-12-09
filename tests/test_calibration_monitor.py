@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from polymarketbot.live.calibration_monitor import (
     LiveMeasurement,
     MonitorState,
     live_ofi_consistency,
+    live_partitions,
     provisional_deadline,
     structural_drift,
 )
@@ -86,17 +88,31 @@ def _artifact(path: Path, *, window_end: str = "2026-12-07T05:45:00+00:00") -> P
     return path
 
 
-def _monitor(tmp_path: Path) -> CalibrationMonitor:
-    events = tmp_path / "tape" / "clob_events"
-    trades = tmp_path / "tape" / "clob_trades"
-    partition = events / "date=2026-12-09" / "hour=10"
-    partition.mkdir(parents=True)
+def _label(stamp: datetime) -> str:
+    return f"{stamp:%Y-%m-%d}T{stamp:%H}"
+
+
+def _partition(stamp: datetime) -> tuple[str, str]:
+    return (f"{stamp:%Y-%m-%d}", f"{stamp:%H}")
+
+
+def _touch_partition(root: Path, stamp: datetime) -> None:
+    partition = root / f"date={stamp:%Y-%m-%d}" / f"hour={stamp:%H}"
+    partition.mkdir(parents=True, exist_ok=True)
     (partition / "minute=00.parquet").touch()
+
+
+def _monitor(tmp_path: Path) -> CalibrationMonitor:
+    tape = tmp_path / "tape_live"
+    events = tape / "clob_events"
+    trades = tape / "clob_trades"
+    now = datetime.now(UTC)
+    for offset in (0, 1):
+        _touch_partition(events, now - timedelta(hours=offset))
     trades.mkdir(parents=True)
     return CalibrationMonitor(
         artifact_path=_artifact(tmp_path / "risk_calibration.json"),
-        events_root=events,
-        trades_root=trades,
+        tape_root=tape,
         window_hours=1.0,
         refit_hours=12.0,
         poll_interval_s=60.0,
@@ -166,6 +182,133 @@ def test_a_full_window_is_evaluated(tmp_path):
 
     assert state.validated is True
     assert state.pull is False
+
+
+def test_live_partitions_use_the_real_lookback_and_contiguous_run(tmp_path):
+    now = datetime(2026, 12, 9, 18, 30, tzinfo=UTC)
+    root = tmp_path / "events"
+    for offset in (
+        timedelta(0),
+        timedelta(hours=1),
+        timedelta(hours=2),
+        timedelta(days=3),
+        timedelta(hours=-1),
+    ):
+        _touch_partition(root, now - offset)
+
+    assert live_partitions(root, 1.0, now) == [
+        _partition(now - timedelta(hours=1)),
+        _partition(now),
+    ]
+    assert live_partitions(root, 3.0, now) == [
+        _partition(now - timedelta(hours=2)),
+        _partition(now - timedelta(hours=1)),
+        _partition(now),
+    ]
+
+    gapped = tmp_path / "gapped"
+    _touch_partition(gapped, now)
+    _touch_partition(gapped, now - timedelta(hours=2))
+    assert live_partitions(gapped, 3.0, now) == [_partition(now)]
+
+
+def test_historical_plus_short_current_root_stays_provisional(tmp_path):
+    monitor = _monitor(tmp_path)
+    historical = datetime.now(UTC) - timedelta(days=30)
+    _touch_partition(monitor.events_root, historical)
+    measurement = LiveMeasurement(
+        sketch=_sketch(2_000, shift=1.0),
+        n=2_000,
+        ofi=None,
+        z_score=None,
+        span_hours=10.0 / 60.0,
+    )
+    seen: dict[str, list] = {}
+
+    def _measure_short(hours):
+        seen["hours"] = list(hours)
+        return measurement
+
+    monitor._measure_live = _measure_short  # type: ignore[method-assign]
+    refits: list[dict] = []
+
+    def _refit(**kwargs):
+        refits.append(kwargs)
+        return True, None
+
+    monitor._run_refit = _refit  # type: ignore[method-assign]
+    monitor._budget_deadline = time.time() - 1.0
+
+    state = monitor.poll_once()
+
+    assert state.pull is False
+    assert state.validated is False
+    assert refits == []
+    assert "configured 60 min window" in (state.last_error or "")
+    assert _label(historical) not in [_label_from_partition(p) for p in seen["hours"]]
+    assert _label(historical) not in [
+        _label_from_partition(p) for p in monitor._refit_partitions(time.time())
+    ]
+
+
+def _label_from_partition(partition: tuple[str, str]) -> str:
+    date, hour = partition
+    return f"{date}T{hour}"
+
+
+def test_a_mixed_refit_is_not_published(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from polymarketbot.live import calibration_monitor as module
+
+    monitor = _monitor(tmp_path)
+    before = monitor.artifact_path.read_text(encoding="utf-8")
+
+    def _fake_run(command, **kwargs):
+        first = command.index("--hours") + 1
+        hours = []
+        for token in command[first:]:
+            if token == "--output":
+                break
+            hours.append(token)
+        output = Path(command[command.index("--output") + 1])
+        payload = _refit_payload(["2026-12-06T20", *hours])
+        output.write_text(json.dumps(payload), encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="wrote", stderr="")
+
+    monkeypatch.setattr(module.subprocess, "run", _fake_run)
+
+    ok, error = monitor._run_refit(previous_end=0.0, need=64)
+
+    assert ok is False
+    assert "mixes hours outside the live lookback" in (error or "")
+    assert monitor.artifact_path.read_text(encoding="utf-8") == before
+    assert monitor._backup_path.read_text(encoding="utf-8") == before
+
+
+def test_a_failed_refit_keeps_the_artifact_and_a_backup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from polymarketbot.live import calibration_monitor as module
+
+    monitor = _monitor(tmp_path)
+    before = monitor.artifact_path.read_text(encoding="utf-8")
+
+    def _fake_run(command, **kwargs):
+        output = Path(command[command.index("--output") + 1])
+        output.write_text(
+            json.dumps({"partial": True, "stage": "replay"}), encoding="utf-8"
+        )
+        return SimpleNamespace(returncode=0, stdout="partial", stderr="")
+
+    monkeypatch.setattr(module.subprocess, "run", _fake_run)
+
+    ok, error = monitor._run_refit(previous_end=0.0, need=64)
+
+    assert ok is False
+    assert "partial" in (error or "")
+    assert monitor.artifact_path.read_text(encoding="utf-8") == before
+    assert monitor._backup_path.read_text(encoding="utf-8") == before
 
 
 def test_a_matching_structural_sketch_validates(tmp_path):
@@ -406,14 +549,22 @@ def test_a_valid_refit_subprocess_is_published(tmp_path, monkeypatch):
 
     def _fake_run(command, **kwargs):
         commands.append(list(command))
+        first = command.index("--hours") + 1
+        hours = []
+        for token in command[first:]:
+            if token == "--output":
+                break
+            hours.append(token)
         output = Path(command[command.index("--output") + 1])
+        end = datetime.now(UTC)
         output.write_text(
             json.dumps(
                 {
                     "window": {
-                        "start": "2026-12-09T00:00:00+00:00",
-                        "end": "2026-12-09T12:00:00+00:00",
+                        "start": (end - timedelta(hours=12)).isoformat(),
+                        "end": end.isoformat(),
                     },
+                    "sample_size": {"hours": hours, "windows": 5_000},
                     "ofi": _ofi_block(),
                     "sketch": _sketch(5_000),
                 }
@@ -429,9 +580,12 @@ def test_a_valid_refit_subprocess_is_published(tmp_path, monkeypatch):
     assert ok is True
     assert error is None
     assert monitor._staging_path.exists() is False
-    assert json.loads(monitor.artifact_path.read_text(encoding="utf-8"))["ofi"][
-        "c_depth"
-    ] == pytest.approx(0.4)
+    published = json.loads(monitor.artifact_path.read_text(encoding="utf-8"))
+    assert published["ofi"]["c_depth"] == pytest.approx(0.4)
+    # The previous artifact is kept as the backup beside the new one.
+    backup = json.loads(monitor._backup_path.read_text(encoding="utf-8"))
+    assert backup["window"]["end"] == "2026-12-07T05:45:00+00:00"
+    assert published["window"]["end"] != backup["window"]["end"]
     command = commands[0]
     assert "--panel-only" not in command
     assert command[command.index("--streak-horizon") + 1] == "225"
@@ -446,30 +600,64 @@ def test_provisional_deadline_is_the_measured_rows_per_hour():
     assert provisional_deadline(now, 0, 64, observed_hours=1.0) is None
 
 
-def test_refit_validation_rejects_partial_or_unadvanced_artifacts(tmp_path):
-    monitor = _monitor(tmp_path)
-    payload = {
-        "window": {"start": "2026-12-09T00:00:00+00:00", "end": "2026-12-09T12:00:00+00:00"},
+def _refit_payload(hours: list[str], *, span_hours: float = 12.0) -> dict:
+    end = datetime.now(UTC)
+    return {
+        "window": {
+            "start": (end - timedelta(hours=span_hours)).isoformat(),
+            "end": end.isoformat(),
+        },
+        "sample_size": {"hours": list(hours), "windows": 5_000},
         "ofi": _ofi_block(),
         "sketch": _sketch(5_000),
     }
 
-    assert monitor._validate_refit(payload, previous_end=0.0, need=64) is None
+
+def _validate(monitor, payload, *, previous_span=1.0, previous_end=0.0):
+    return monitor._validate_refit(
+        payload,
+        previous_end=previous_end,
+        previous_span_hours=previous_span,
+        need=64,
+        live_hours=["2026-12-09T00", "2026-12-09T01"],
+    )
+
+
+def test_refit_validation_rejects_partial_or_unadvanced_artifacts(tmp_path):
+    monitor = _monitor(tmp_path)
+    payload = _refit_payload(["2026-12-09T00", "2026-12-09T01"])
+
+    assert _validate(monitor, payload) is None
     assert "partial" in (
-        monitor._validate_refit({**payload, "partial": True}, previous_end=0.0, need=64)
-        or ""
+        _validate(monitor, {**payload, "partial": True}) or ""
     )
     assert "sketch" in (
-        monitor._validate_refit(
-            {**payload, "sketch": _sketch(10)}, previous_end=0.0, need=64
-        )
-        or ""
+        _validate(monitor, {**payload, "sketch": _sketch(10)}) or ""
     )
     assert "did not advance" in (
-        monitor._validate_refit(payload, previous_end=2.0e10, need=64) or ""
+        _validate(monitor, payload, previous_end=2.0e10) or ""
     )
     missing = dict(payload)
     missing["ofi"] = {key: value for key, value in _ofi_block().items() if key != "c_depth"}
     assert "missing measured OFI" in (
-        monitor._validate_refit(missing, previous_end=0.0, need=64) or ""
+        _validate(monitor, missing) or ""
+    )
+
+
+def test_refit_validation_rejects_mixed_hours_and_a_smaller_window(tmp_path):
+    monitor = _monitor(tmp_path)
+    mixed = _refit_payload(["2026-12-06T20", "2026-12-09T00", "2026-12-09T01"])
+    assert "mixes hours outside the live lookback" in (
+        _validate(monitor, mixed) or ""
+    )
+
+    without_hours = _refit_payload([])
+    without_hours["sample_size"].pop("hours")
+    assert "no measured hour list" in (
+        _validate(monitor, without_hours) or ""
+    )
+
+    smaller = _refit_payload(["2026-12-09T00", "2026-12-09T01"], span_hours=1.0)
+    assert "smaller than the published" in (
+        _validate(monitor, smaller, previous_span=9.0) or ""
     )

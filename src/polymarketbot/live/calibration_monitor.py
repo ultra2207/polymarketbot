@@ -9,10 +9,10 @@ raw sketch breach must not pull the book.
 Three measurements decide what the loaded coefficients deserve:
 
 1. **OFI consistency.**  The live window panel is refitted with the fitter's
-   own ``fit_ofi`` (HC1 intervals on ``c_depth`` and ``beta_vol``) and its
-   measured standardised-OFI quantile.  A live fit that is consistent with the
-   artifact's four OFI fields means the old gate still prices the regime; the
-   coefficients stay and nothing is pulled.
+   own ``fit_ofi`` and its measured standardised-OFI quantile.  The live and
+   reference HC1 intervals must overlap for both ``c_depth`` and ``beta_vol``;
+   that means the old gate still prices the regime, so the coefficients stay
+   and nothing is pulled.  ``z_score`` and ``v_ref`` are logged only.
 2. **Structural drift.**  Only if the OFI check cannot vouch for the gate is
    the live sketch compared with the artifact's reference sketch, excluding
    ``mid0`` (the price level).  The threshold is the artifact's measured null
@@ -20,12 +20,15 @@ Three measurements decide what the loaded coefficients deserve:
    quantile.  The published threshold was calibrated on the full feature set,
    so the comparison is conservative and says so.
 3. **Rolling refit.**  An inconsistent OFI or a structural breach triggers the
-   fitter on the rolling tape's last ``refit_hours``.  Only a complete, fresh
-   artifact (ofi + sketch + measured window + enough windows) is published;
-   a failed or partial refit pulls every quote instead.
+   fitter on the live tape's last ``refit_hours``.  Only a complete artifact
+   measured solely on the dedicated live root, with an advanced and not
+   narrower measured window, is published.  The previous artifact and a backup
+   are kept on any failure, and a failed or partial refit pulls every quote
+   instead.
 
-The monitor reads files and spawns the refit subprocess only.  It never
-mutates an engine; the supervisor applies
+The monitor reads one dedicated live tape root (``<tape_root>/clob_events``
+and ``<tape_root>/clob_trades``) and spawns the refit subprocess only.  It
+never mutates an engine; the supervisor applies
 :meth:`CalibrationMonitor.snapshot` at the tick boundary.  It also never
 rewrites the artifact from a one-hour window: a panel-only rewrite would keep
 the old measured ``window`` while changing its coefficients, which is exactly
@@ -47,7 +50,7 @@ import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -404,11 +407,90 @@ def _discover_partitions(root: Path) -> list[tuple[str, str]]:
     return out
 
 
-def _partitions(root: Path, hours_back: float) -> list[tuple[str, str]]:
-    """The most recent ``ceil(hours_back)`` hourly partitions under ``root``."""
-    out = _discover_partitions(root)
-    count = max(1, int(math.ceil(float(hours_back))))
-    return out[-count:]
+def _partition_start(partition: tuple[str, str]) -> datetime | None:
+    """UTC hour start of a ``(date, hour)`` partition label, or ``None``."""
+    date, hour = partition
+    try:
+        return datetime.strptime(f"{date} {hour}", "%Y-%m-%d %H").replace(tzinfo=UTC)
+    except (TypeError, ValueError):
+        return None
+
+
+def live_partitions(
+    root: Path,
+    hours_back: float,
+    now: datetime | None = None,
+) -> list[tuple[str, str]]:
+    """Partitions inside the real lookback, as one contiguous hourly run.
+
+    Partition names are wall-clock labels, not a recency ordering: a root may
+    hold days-old historical tape beside a short current tape.  Only partitions
+    whose hour interval intersects ``[now - hours_back, now]`` are eligible,
+    and the returned run must be contiguous (no missing hour) so a historical
+    partition can never inflate the measured span or join a refit.
+    """
+    moment = now or datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    start = moment - timedelta(hours=float(hours_back))
+    candidates: list[tuple[datetime, tuple[str, str]]] = []
+    for partition in _discover_partitions(root):
+        stamp = _partition_start(partition)
+        if stamp is None:
+            continue
+        if stamp + timedelta(hours=1) <= start or stamp > moment:
+            continue
+        candidates.append((stamp, partition))
+    if not candidates:
+        return []
+    candidates.sort(key=lambda item: item[0])
+    run: list[tuple[datetime, tuple[str, str]]] = [candidates[-1]]
+    for stamp, partition in reversed(candidates[:-1]):
+        if run[0][0] - stamp != timedelta(hours=1):
+            break
+        run.insert(0, (stamp, partition))
+    return [partition for _, partition in run]
+
+
+def _artifact_hours(payload: Mapping[str, Any]) -> list[str] | None:
+    """The hour labels an artifact says it was measured over, if present."""
+    for key in ("sample_size", "source", "window"):
+        block = payload.get(key)
+        if not isinstance(block, Mapping):
+            continue
+        hours = block.get("hours")
+        if (
+            isinstance(hours, Sequence)
+            and not isinstance(hours, (str, bytes))
+            and len(hours) > 0
+        ):
+            return [str(hour) for hour in hours]
+    return None
+
+
+def _window_span_hours(payload: Mapping[str, Any]) -> float | None:
+    """Measured ``window.end - window.start`` in hours, or ``None``."""
+    window = payload.get("window")
+    if not isinstance(window, Mapping):
+        return None
+    start = _finish(_timestamp(window.get("start") or window.get("start_utc")))
+    end = _finish(_timestamp(window.get("end") or window.get("end_utc")))
+    if start is None or end is None or end <= start:
+        return None
+    return (end - start) / 3600.0
+
+
+def _timestamp(value: Any) -> float | None:
+    """Epoch seconds of an ISO-8601 timestamp, or ``None``."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip())
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
 
 
 class CalibrationMonitor:
@@ -417,8 +499,7 @@ class CalibrationMonitor:
     def __init__(
         self,
         artifact_path: str | Path,
-        events_root: str | Path,
-        trades_root: str | Path,
+        tape_root: str | Path,
         window_hours: float,
         refit_hours: float,
         poll_interval_s: float,
@@ -430,8 +511,12 @@ class CalibrationMonitor:
         if float(poll_interval_s) <= 0.0:
             raise ValueError("poll_interval_s must be positive")
         self.artifact_path = Path(artifact_path)
-        self.events_root = Path(events_root)
-        self.trades_root = Path(trades_root)
+        # The live writer owns one dedicated root; the monitor derives the two
+        # tape tables from it.  A historical fit root must never be readable
+        # through this constructor.
+        self.tape_root = Path(tape_root)
+        self.events_root = self.tape_root / "clob_events"
+        self.trades_root = self.tape_root / "clob_trades"
         self.window_hours = float(window_hours)
         self.refit_hours = float(refit_hours)
         self.poll_interval_s = float(poll_interval_s)
@@ -452,6 +537,9 @@ class CalibrationMonitor:
         # the fitter writes a ``partial`` payload on a bounded timeout.
         self._staging_path = self.artifact_path.with_name(
             f"{self.artifact_path.stem}.refit{self.artifact_path.suffix}"
+        )
+        self._backup_path = self.artifact_path.with_name(
+            f"{self.artifact_path.stem}.backup{self.artifact_path.suffix}"
         )
 
     # -- lifecycle ---------------------------------------------------------
@@ -553,17 +641,22 @@ class CalibrationMonitor:
         previous_end = _window_end(artifact)
         need = _smallest_curve_n(curve) or DRIFT_MIN_SAMPLE
 
-        parts = _discover_partitions(self.events_root)
+        parts = self._live_partitions(now, self.window_hours)
         if not parts:
             return self._provisional(
                 now,
                 live_n=0,
                 need=need,
-                error=f"no live tape partitions under {self.events_root} yet",
+                error=(
+                    "no live tape partitions inside the last "
+                    f"{self.window_hours * 60.0:.0f} min under {self.events_root}; "
+                    "historical partitions outside the lookback do not count"
+                ),
+                allow_pull=False,
             )
 
         try:
-            measurement = self._measure_window(parts)
+            measurement = self._measure_live(parts)
         except Exception as exc:  # noqa: BLE001 - a transient read is not evidence
             return self._provisional(
                 now,
@@ -833,21 +926,11 @@ class CalibrationMonitor:
 
     # -- live measurement --------------------------------------------------
 
-    def _measure_window(
-        self, parts: Sequence[tuple[str, str]]
-    ) -> LiveMeasurement:
-        """Measure at least ``window_hours`` of tape, never a partial hour alone.
-
-        Partitions are hourly, so one extra partition is selected; when the
-        tape is still shorter than the window every available partition is
-        measured and the caller keeps the gate provisional.
-        """
-        count = max(1, int(math.ceil(self.window_hours))) + 1
-        selected = parts[-count:]
-        measurement = self._measure_live(selected)
-        if measurement.span_hours >= self.window_hours or len(selected) >= len(parts):
-            return measurement
-        return self._measure_live(parts)
+    def _live_partitions(
+        self, now: float, hours_back: float
+    ) -> list[tuple[str, str]]:
+        moment = datetime.fromtimestamp(now, UTC)
+        return live_partitions(self.events_root, hours_back, moment)
 
     def _log_span(self, now: float, measurement: LiveMeasurement) -> None:
         if now - self._last_span_log < BUDGET_LOG_INTERVAL_S and self._last_span_log:
@@ -863,8 +946,8 @@ class CalibrationMonitor:
             "tape before the calibration is evaluated"
         )
 
-    def _refit_partitions(self) -> list[tuple[str, str]]:
-        return _partitions(self.events_root, self.refit_hours)
+    def _refit_partitions(self, now: float) -> list[tuple[str, str]]:
+        return self._live_partitions(now, self.refit_hours)
 
     def _measure_live(self, hours: Sequence[tuple[str, str]]) -> LiveMeasurement:
         """Measure one live window panel with the fitter's own estimators."""
@@ -908,12 +991,23 @@ class CalibrationMonitor:
     # -- rolling refit -----------------------------------------------------
 
     def _run_refit(
-        self, *, previous_end: float | None, need: int
+        self,
+        *,
+        previous_end: float | None,
+        need: int,
+        now: float | None = None,
     ) -> tuple[bool, str | None]:
-        """Run the full fitter on the rolling tape and publish only if valid."""
-        hours = self._refit_partitions()
+        """Run the full fitter on the live lookback and publish only if valid."""
+        moment = time.time() if now is None else float(now)
+        hours = self._refit_partitions(moment)
         if not hours:
-            return False, f"no live tape partitions under {self.events_root}"
+            return False, (
+                "no live tape partitions inside the last "
+                f"{self.refit_hours:g} h under {self.events_root}"
+            )
+        requested = {f"{date}T{hour}" for date, hour in hours}
+        previous_span = _window_span_hours(_read_json(self.artifact_path))
+        self._write_backup()
         staging = self._staging_path
         try:
             staging.unlink(missing_ok=True)
@@ -973,7 +1067,13 @@ class CalibrationMonitor:
                 f"fitter exit {completed.returncode}: {output[-500:] or 'no output'}"
             )
         payload = _read_json(staging)
-        error = self._validate_refit(payload, previous_end=previous_end, need=need)
+        error = self._validate_refit(
+            payload,
+            previous_end=previous_end,
+            previous_span_hours=previous_span,
+            need=need,
+            live_hours=requested,
+        )
         if error is not None:
             return False, error
         try:
@@ -982,10 +1082,29 @@ class CalibrationMonitor:
             return False, f"could not publish the refit: {exc}"
         return True, None
 
+    def _write_backup(self) -> None:
+        """Keep the published artifact as the pre-refit backup."""
+        try:
+            data = self.artifact_path.read_bytes()
+        except OSError:
+            return
+        temporary = self._backup_path.with_name(self._backup_path.name + ".tmp")
+        try:
+            temporary.write_bytes(data)
+            os.replace(temporary, self._backup_path)
+        except OSError as exc:
+            log.warning(f"[CALIBRATION] could not write the calibration backup: {exc}")
+
     def _validate_refit(
-        self, payload: Mapping[str, Any], *, previous_end: float | None, need: int
+        self,
+        payload: Mapping[str, Any],
+        *,
+        previous_end: float | None,
+        previous_span_hours: float | None,
+        need: int,
+        live_hours: Sequence[str],
     ) -> str | None:
-        """Reject partial, stale-window or coefficient-less refits."""
+        """Reject partial, mixed/stale-hour, narrower or coefficient-less refits."""
         if not payload:
             return "the fitter wrote no artifact"
         if payload.get("partial"):
@@ -1017,5 +1136,26 @@ class CalibrationMonitor:
             return (
                 "the refit window did not advance "
                 f"({end:.0f} <= {previous_end:.0f})"
+            )
+        measured_hours = _artifact_hours(payload)
+        if not measured_hours:
+            return (
+                "the refit artifact carries no measured hour list, so it cannot "
+                "be proven to come from the live root alone"
+            )
+        requested = set(live_hours)
+        extra = [hour for hour in measured_hours if hour not in requested]
+        if extra:
+            return (
+                "the refit artifact mixes hours outside the live lookback "
+                f"({extra[:4]}{'...' if len(extra) > 4 else ''})"
+            )
+        span = _window_span_hours(payload)
+        if span is None:
+            return "the refit artifact has no readable measured window span"
+        if previous_span_hours is not None and span < previous_span_hours:
+            return (
+                f"the refit window spans {span:.2f} h, smaller than the published "
+                f"{previous_span_hours:.2f} h; keeping the previous artifact"
             )
         return None

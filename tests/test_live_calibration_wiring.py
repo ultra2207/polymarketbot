@@ -138,7 +138,7 @@ def test_start_attaches_tape_and_starts_monitor(tmp_path, monkeypatch):
     from polymarketbot.live.supervisor import startup
 
     FakeMonitor.instances.clear()
-    monkeypatch.setattr(startup, "TAPE_ROOT", tmp_path / "tape")
+    monkeypatch.setattr(startup, "TAPE_ROOT", tmp_path / "tape_live")
     monkeypatch.setattr(startup, "_calibration_monitor_cls", lambda: FakeMonitor)
     feed = FakeFeed()
     engine = FakeEngine()
@@ -148,14 +148,15 @@ def test_start_attaches_tape_and_starts_monitor(tmp_path, monkeypatch):
 
     writer = ctx.rolling_tape
     assert writer is not None
-    assert writer.root == tmp_path / "tape"
+    assert writer.root == tmp_path / "tape_live"
     assert len(feed.book_listeners) == 1
     assert len(feed.trade_listeners) == 1
 
     monitor = ctx.calibration_monitor
     assert monitor is not None and monitor.started
-    assert monitor.kwargs["events_root"] == str(tmp_path / "tape" / "clob_events")
-    assert monitor.kwargs["trades_root"] == str(tmp_path / "tape" / "clob_trades")
+    assert monitor.kwargs["tape_root"] == str(writer.root)
+    assert "events_root" not in monitor.kwargs
+    assert "trades_root" not in monitor.kwargs
     assert monitor.kwargs["artifact_path"].endswith("risk_calibration.json")
     assert monitor.kwargs["window_hours"] == 1.0
     assert monitor.kwargs["refit_hours"] == 12.0
@@ -167,6 +168,17 @@ def test_start_attaches_tape_and_starts_monitor(tmp_path, monkeypatch):
     assert ctx.rolling_tape is None
     assert ctx.calibration_monitor is None
     assert feed.book_listeners == []
+
+
+def test_default_live_root_is_separate_from_the_historical_tape():
+    from polymarketbot.live.rolling_tape import DEFAULT_ROOT
+    from polymarketbot.live.supervisor import startup
+
+    live_root = startup._tape_root()
+
+    assert live_root == DEFAULT_ROOT.with_name("tape_live")
+    assert live_root != DEFAULT_ROOT
+    assert live_root.name == "tape_live"
 
 
 def test_tape_attachment_carries_each_assets_condition_id(tmp_path, monkeypatch):
