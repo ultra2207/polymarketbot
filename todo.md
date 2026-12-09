@@ -74,6 +74,23 @@ move, no unmeasured parameter introduced, and every deferral recorded here with 
   shutdown with the latency contract, honest residual reporting, fix the `Reset@05:30` label.
 
 
+### Catalyst throughput — measured 2026-12-09 07:53 IST (G3k #5 window)
+Bonsai 2.5-27B, concurrency 4 (gpu_idle_clear), mean 90.9 s, p95 126.7 s, queue 153/160,
+slots 100 %, cache hits 830/514 (161 %), ETA 3568 s vs a 600 s trading window. At ~91 s/item and
+4 slots the pipeline clears ~2.6 items/min; 160 items is ~59 min. The 10-minute G3k gate cannot
+cover the eligible universe with a cold queue, and more workers only help if llama-server batches
+requests (memory-bandwidth bound at 6 GB). G100k requires either a warm-cache coverage gate
+(research persisted across runs; see cache-hit 161 %), or a triage that researches the KKT-selected
+markets only, or batched inference. Do not replace the model.
+
+- **G3k #5 - 2026-12-09 07:43:14-07:55:57 IST - PASSED.** 76->59 markets, 4 fills (2 maker, 2
+  taker), fees $0.0375, rebates $0.0096, end equity 3000.37 (+$0.37). Zero ERROR/CRITICAL, zero
+  breakers, identity delta $0.0042, unexplained step $0.0075, deskew savings +4..+6c, unpaired
+  $0.00. Fixed this gate: taker fees netted into realized (published `fees_paid`), account-level
+  daily-loss breaker, depth-bounded/holding-model Tier-2, shutdown flatten, idempotent migration.
+  Open: catalyst mean 91 s p95 127 s, queue 153, ETA ~3400 s (see catalyst section); evaluate at
+  G100k where 95 % coverage is required.
+
 ### Deferred / found later
 
 - Residual: portfolio-level pair-completion funding in `portfolio.py` (phase 2, after A).
