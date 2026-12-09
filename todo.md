@@ -64,6 +64,15 @@ move, no unmeasured parameter introduced, and every deferral recorded here with 
   re-attempting unchanged decisions. [OrderLifecycle] distinguish cancelled vs unknown orphan orders;
   no false CRITICAL. [CatalystScale2] preserve the research cache across `--fresh`, wire the live
   coordinator into the waitlist limit, finite ETA at t=0, capacity cap on the backlog.
+- **G3k #2 — 2026-12-09 06:25:59–06:38:56 IST — FAILED (2 issues).** 81→60 markets, 3 fills
+  (2 maker, 1 taker), fees $0.026, rebates $0.180, end equity 2994.98. Zero ERROR/CRITICAL; equity
+  identity delta $0.03; no unexplained step beyond $0.03. Fails: (a) aged DIRECT_CROSS SELL 204 YES
+  @0.25 with savings −0.37c, only 14 filled, 190 left, no residual handling; (b) $107.92 unpaired at
+  shutdown (YES 190 @0.26 + YES 133 @0.44). Volatility cooldowns 14 (2.0c), catalyst hit 44 %, ETA
+  finite. **Wave 3**: [Tier2ExitQuality] hold-vs-exit under the fitted model, depth-bounded taker size,
+  partial-fill residual handling, landing slippage guard. [ShutdownInventory] bounded flatten at
+  shutdown with the latency contract, honest residual reporting, fix the `Reset@05:30` label.
+
 
 ### Deferred / found later
 

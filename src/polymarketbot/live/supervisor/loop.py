@@ -664,11 +664,21 @@ async def render_tick(ctx: RunContext, now: float) -> None:
                 start_time=ctx.start_time,
                 now_ts=now,
             )
-            reset_str = (
-                f" Reset@05:30=${wallet_proj[1]:.2f} (${wallet_proj[2]:.2f}/d)"
-                if wallet_proj is not None
-                else ""
-            )
+            # The reset label must never show a projection as if it were money
+            # already accrued. The engine persists the actual accrued-since-reset
+            # figure and the projected run-rate as separate epoch fields; only
+            # fall back to the venue daily accrual and measured wallet pace when
+            # no epoch has been measured yet.
+            epoch_accrued = float(telemetry.get("accrued_daily_usd") or 0.0)
+            epoch_pace = float(telemetry.get("projected_daily_usd") or 0.0)
+            if epoch_pace > 0.0 or epoch_accrued > 0.0:
+                reset_str = (
+                    f" Accrued=${epoch_accrued:.2f} | Pace ${epoch_pace:.2f}/d"
+                )
+            elif wallet_proj is not None:
+                reset_str = f" Accrued=${rew_day:.2f} | Pace ${wallet_proj[2]:.2f}/d"
+            else:
+                reset_str = ""
             settled_str = f" Settled=${rew_settled:.2f}" if rew_settled > 0.0 else ""
             mkts = telemetry.get("markets") or []
             mkt = (
@@ -1049,6 +1059,34 @@ async def run_loop(ctx: RunContext) -> int:
                 f"Exiting with code {EXIT_ORDERS_UNCONFIRMED}; verify and cancel manually."
             )
             ctx.exit_code = EXIT_ORDERS_UNCONFIRMED
+
+        # Only after every quote is down: merge complete sets and market-exit
+        # one-sided shares against the live book. The step is bounded by the
+        # measured flight of each exit, and a refusal leaves the residual in
+        # place rather than inventing a price or a fill.
+        for eng in shutdown_engines:
+            flatten_fn = getattr(eng, "flatten_inventory", None)
+            if not callable(flatten_fn):
+                continue
+            try:
+                try:
+                    held = abs(float(getattr(eng, "shares_yes", 0.0))) + abs(
+                        float(getattr(eng, "shares_no", 0.0))
+                    )
+                except Exception:  # noqa: BLE001 - an unreadable count is not evidence of flat
+                    held = 1.0
+                if held <= 1e-9:
+                    continue
+                flatten_report = await asyncio.to_thread(flatten_fn)
+                log.info(
+                    "[SHUTDOWN] Inventory flatten: merged "
+                    f"{float(flatten_report.get('merged_sets') or 0.0):.2f} sets | "
+                    f"residual YES {float(flatten_report.get('residual_yes') or 0.0):.2f} "
+                    f"NO {float(flatten_report.get('residual_no') or 0.0):.2f} | "
+                    f"cost ${float(flatten_report.get('realized_cost_usd') or 0.0):.4f}"
+                )
+            except Exception as exc:  # noqa: BLE001 - shutdown must continue without flattening
+                log.error(f"[SHUTDOWN] Inventory flatten failed: {exc}")
 
         portfolio = getattr(ctx, "portfolio", None)
         if portfolio is not None and shutdown_slots:

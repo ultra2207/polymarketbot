@@ -91,20 +91,22 @@ def audit_db(db: Path, capital: float, rep: Report) -> None:
             "reservation ledger is leaking into equity"
         )
 
-    # Unaccounted swings: consecutive snapshots without a fill.
-    fills_by_ts = [float(r["timestamp"]) for r in conn.execute("select timestamp from fills")]
-    swing = 0.0
-    swing_at = None
+    # Every equity step must be explained by realized/unrealized/fee changes.
+    unexplained = 0.0
+    unexplained_at = None
     for prev, cur in pairwise(snaps):
-        t0, t1 = float(prev["timestamp"]), float(cur["timestamp"])
-        if any(t0 <= f <= t1 for f in fills_by_ts):
-            continue
-        d = abs(float(cur["equity"]) - float(prev["equity"]))
-        if d > swing:
-            swing, swing_at = d, cur["id"]
-    rep.fact(f"max no-fill equity swing=${swing:.4f} (snapshot {swing_at})")
-    if swing > 0.05:
-        rep.issue(f"phantom equity swing ${swing:.4f} with no fill")
+        d_eq = float(cur["equity"]) - float(prev["equity"])
+        d_expl = (float(cur["realized_pnl"]) - float(prev["realized_pnl"])) + (
+            float(cur["unrealized_pnl"]) - float(prev["unrealized_pnl"])
+        )
+        resid = abs(d_eq - d_expl)
+        if resid > unexplained:
+            unexplained, unexplained_at = resid, cur["id"]
+    rep.fact(f"max unexplained equity step=${unexplained:.4f} (snapshot {unexplained_at})")
+    if unexplained > 0.05:
+        rep.issue(
+            f"unexplained equity step ${unexplained:.4f} > $0.05 at snapshot {unexplained_at}"
+        )
 
     fills = list(conn.execute("select * from fills order by id"))
     maker = sum(1 for r in fills if int(r["is_maker"] or 0))

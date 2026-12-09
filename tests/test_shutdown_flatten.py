@@ -1,0 +1,203 @@
+"""Shutdown inventory flattening against the deterministic paper venue."""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from polymarketbot.fees import schedule_for_market
+from polymarketbot.live.engine import RealMoneyTradingEngine
+from polymarketbot.live.paper_venue import (
+    PaperClobClient,
+    PaperCtfClient,
+    PaperVenueState,
+)
+
+CID = "0xpaper_shutdown_cid"
+YES_TOKEN = "90001"
+NO_TOKEN = "90002"
+
+
+def _zero_fee():
+    return schedule_for_market({"conditionId": CID, "feesEnabled": False})
+
+
+def _build(tmp_path, *, cash: float = 3000.0):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    state = PaperVenueState(initial_cash=cash, uses_relayer=True, _injected_rtt_ms=1.0)
+    state.register_market(
+        CID, YES_TOKEN, NO_TOKEN, tick_size=0.01, fee_schedule=_zero_fee()
+    )
+    clob = PaperClobClient(state)
+    # The paper client would otherwise probe the live taker-delay endpoint.
+    clob.get_taker_delay_s = lambda _condition_id: (False, None)
+    ctf = PaperCtfClient(state, uses_relayer=True)
+    engine = RealMoneyTradingEngine(
+        condition_id=CID,
+        asset_id_yes=YES_TOKEN,
+        asset_id_no=NO_TOKEN,
+        clob_client=clob,
+        ctf_client=ctf,
+        initial_cash=cash,
+        quote_size=10.0,
+        spread_offset_cents=1.0,
+        auto_merge_threshold=1.0,
+        fee_schedule=_zero_fee(),
+        db_path=str(tmp_path / "shutdown_flatten.db"),
+        ledger_path=str(tmp_path / "shutdown_flatten.ledger.json"),
+        dry_run=False,
+        book_stale_seconds=5.0,
+    )
+    return state, clob, engine
+
+
+def _seed_inventory(engine, state, *, yes: float, no: float, yes_cost: float = 0.0, no_cost: float = 0.0) -> None:
+    with state._lock:
+        state.erc1155_balances[YES_TOKEN] = float(yes)
+        state.erc1155_balances[NO_TOKEN] = float(no)
+    engine.shares_yes = float(yes)
+    engine.shares_no = float(no)
+    engine.avg_cost_yes = float(yes_cost)
+    engine.avg_cost_no = float(no_cost)
+
+
+def _seed_book(engine, state, *, bid: float, ask: float, bid_size: float = 1000.0) -> None:
+    now = time.time()
+    levels = {"bids": [(bid, bid_size)], "asks": [(ask, bid_size)]}
+    state.on_book(YES_TOKEN, bids=levels["bids"], asks=levels["asks"], ts=now)
+    engine.on_book_update("YES", levels["bids"], levels["asks"], timestamp=now)
+
+
+@pytest.fixture(autouse=True)
+def _paper_merge_flight(monkeypatch):
+    monkeypatch.setattr(
+        "polymarketbot.live.paper_venue.load_measured_block_interval_s", lambda: 0.0
+    )
+
+
+@pytest.mark.parametrize("shares,price", [(190.0, 0.26), (133.0, 0.44)])
+def test_flatten_one_sided_exits_at_displayed_depth(tmp_path, shares, price) -> None:
+    state, _clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=shares, no=0.0, yes_cost=price)
+        _seed_book(engine, state, bid=price, ask=round(price + 0.02, 2))
+        cash_before = engine.cash
+
+        report = engine.flatten_inventory()
+
+        assert engine.shares_yes == pytest.approx(0.0, abs=1e-9)
+        assert engine.shares_no == pytest.approx(0.0, abs=1e-9)
+        assert report["flat"] is True
+        assert report["filled_yes"] == pytest.approx(shares)
+        assert report["residual_yes"] == pytest.approx(0.0)
+        # A marketable exit pays the displayed spread and nothing is inferred.
+        assert report["spread_cost_usd"] == pytest.approx(0.01 * shares)
+        assert report["proceeds_usd"] == pytest.approx(shares * price)
+        assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0)
+        assert engine.cash == pytest.approx(cash_before + shares * price)
+    finally:
+        engine.close()
+
+
+def test_shutdown_sequence_flattens_two_one_sided_markets(tmp_path) -> None:
+    """Cancel-all then flatten, per engine, for both G3k one-sided positions."""
+    for index, (shares, price) in enumerate(((190.0, 0.26), (133.0, 0.44))):
+        state, _clob, engine = _build(tmp_path / str(index))
+        try:
+            _seed_inventory(engine, state, yes=shares, no=0.0, yes_cost=price)
+            _seed_book(engine, state, bid=price, ask=round(price + 0.02, 2))
+            engine.halt_trading("shutdown", False)
+            assert engine.cancel_all_quotes() is True
+
+            report = engine.flatten_inventory()
+
+            assert report["flat"] is True
+            assert report["filled_yes"] == pytest.approx(shares)
+            assert engine.shares_yes == pytest.approx(0.0)
+            assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0)
+        finally:
+            engine.close()
+
+
+def test_flatten_leaves_residual_when_depth_cannot_absorb_size(tmp_path) -> None:
+    state, _clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
+        _seed_book(engine, state, bid=0.26, ask=0.28, bid_size=40.0)
+
+        report = engine.flatten_inventory(attempts=1)
+
+        # Only the 40 displayed shares may fill; the rest stays as a residual.
+        assert engine.shares_yes == pytest.approx(150.0)
+        assert report["filled_yes"] == pytest.approx(40.0)
+        assert report["residual_yes"] == pytest.approx(150.0)
+        assert report["flat"] is False
+        assert any("residual 150.00" in reason for reason in report["reasons"])
+        assert state.erc1155_balances[YES_TOKEN] == pytest.approx(150.0)
+    finally:
+        engine.close()
+
+
+def test_flatten_refuses_stale_book_and_infers_no_fill(tmp_path) -> None:
+    state, _clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
+        _seed_book(engine, state, bid=0.26, ask=0.28)
+        engine._book_ts["YES"] = time.time() - 60.0
+        cash_before = engine.cash
+
+        report = engine.flatten_inventory()
+
+        assert engine.shares_yes == pytest.approx(190.0)
+        assert report["filled_yes"] == pytest.approx(0.0)
+        assert report["residual_yes"] == pytest.approx(190.0)
+        assert any("stale" in reason for reason in report["reasons"])
+        assert state.erc1155_balances[YES_TOKEN] == pytest.approx(190.0)
+        assert engine.cash == pytest.approx(cash_before)
+    finally:
+        engine.close()
+
+
+def test_flatten_books_no_fill_when_venue_rejects_exit(tmp_path) -> None:
+    state, _clob, engine = _build(tmp_path)
+    try:
+        # The venue holds no shares for this token, so a SELL must be rejected
+        # and the engine must not book the requested size as a fill.
+        _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
+        state.erc1155_balances[YES_TOKEN] = 0.0
+        _seed_book(engine, state, bid=0.26, ask=0.28)
+        cash_before = engine.cash
+
+        report = engine.flatten_inventory(attempts=1)
+
+        assert report["filled_yes"] == pytest.approx(0.0)
+        assert engine.shares_yes == pytest.approx(190.0)
+        assert engine.cash == pytest.approx(cash_before)
+        assert any("filled nothing" in reason for reason in report["reasons"])
+    finally:
+        engine.close()
+
+
+def test_flatten_merges_complete_sets(tmp_path) -> None:
+    state, _clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(
+            engine, state, yes=100.0, no=100.0, yes_cost=0.40, no_cost=0.40
+        )
+        cash_before = engine.cash
+
+        report = engine.flatten_inventory()
+
+        assert report["merged_sets"] == pytest.approx(100.0)
+        assert report["flat"] is True
+        assert report["residual_yes"] == pytest.approx(0.0)
+        assert report["residual_no"] == pytest.approx(0.0)
+        assert not any("complete sets left" in reason for reason in report["reasons"])
+        assert engine.shares_yes == pytest.approx(0.0)
+        assert engine.shares_no == pytest.approx(0.0)
+        assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0)
+        assert state.erc1155_balances[NO_TOKEN] == pytest.approx(0.0)
+        assert engine.cash == pytest.approx(cash_before + 100.0)
+    finally:
+        engine.close()

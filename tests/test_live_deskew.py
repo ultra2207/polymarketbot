@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import pytest
 
+from polymarketbot.fees import FeeSchedule
 from polymarketbot.live.engine.accounting import AccountingMixin
 from polymarketbot.live.engine.deskew import DeskewMixin, Tier2Flight
+from polymarketbot.live.engine.markout import RealMoneyFillRecord
 from polymarketbot.live.supervisor.portfolio import MarketSlot, PortfolioCoordinator
 from polymarketbot.strategy.reward.deskew import (
     DeSkewPathway,
     DynamicDeSkewOptimizer,
     load_deskew_calibration,
 )
+from polymarketbot.strategy.venue.clob import OrderPlacementResult
 
 
 class _CashEngine(DeskewMixin, AccountingMixin):
@@ -256,6 +259,7 @@ def test_a_repeated_refusal_logs_once_per_deskew_interval():
         _deskew_order = None
         _last_deskew_attempt_ts = -1e9
         _last_clob_rtt_ms = None
+        quote_size = 100.0
 
         def has_fresh_book(self, token_side, max_age=None):
             return True
@@ -329,6 +333,7 @@ def test_cross_is_refused_before_the_flight_sleep(monkeypatch):
         _deskew_order = None
         _last_deskew_attempt_ts = -1e9
         _last_clob_rtt_ms = None
+        quote_size = 100.0
 
         def has_fresh_book(self, token_side, max_age=None):
             return True
@@ -466,3 +471,299 @@ def test_a_toxic_cross_must_clear_its_own_friction():
     )
     assert decision.pathway == DeSkewPathway.HOLD_STABLE
     assert "crossing friction" in decision.reason
+
+
+def test_g3k_aged_inventory_holds_instead_of_a_negative_savings_cross():
+    """G3k #2: SELL 204 YES @ $0.25 with -0.37c optimizer savings must HOLD.
+
+    The fitted holding model prices a held position at the measured mean loss
+    for its inventory band; with the 2c book the best exit earned less than
+    that, so both pathways lost to simply keeping the inventory.
+    """
+    optimizer = _production_optimizer(taker_fee_bps=75.0)
+    decision = optimizer.evaluate_skew(
+        shares_yes=204.0,
+        shares_no=0.0,
+        best_bid_yes=0.25,
+        best_ask_yes=0.26,
+        best_bid_no=0.74,
+        best_ask_no=0.75,
+        holding_time_seconds=3000.0,  # beyond the fitted holding bound
+    )
+    assert decision.pathway == DeSkewPathway.HOLD_STABLE
+    assert decision.measured is True
+    assert decision.synthetic_savings_cents >= 0.0
+    assert "fitted holding cost" in decision.reason
+
+
+def test_an_unusable_holding_model_holds_on_a_measured_basis(monkeypatch):
+    """No fitted holding markout means no cross, with the refusal logged."""
+    optimizer = _production_optimizer()
+    monkeypatch.setattr(optimizer, "_holding_cost_cents", lambda *args: None)
+
+    messages: list[str] = []
+    from loguru import logger
+
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        decision = optimizer.evaluate_skew(
+            shares_yes=204.0,
+            shares_no=0.0,
+            best_bid_yes=0.25,
+            best_ask_yes=0.26,
+            best_bid_no=0.74,
+            best_ask_no=0.75,
+            holding_time_seconds=3000.0,
+        )
+    finally:
+        logger.remove(sink)
+
+    assert decision.pathway == DeSkewPathway.HOLD_STABLE
+    assert decision.measured is False
+    assert "measured-basis refusal" in decision.reason
+    assert any("measured-basis refusal" in line for line in messages)
+
+
+class _ExecEngine(_CashEngine):
+    """Live-path stub with a displayed depth snapshot and no real flight."""
+
+    def __init__(
+        self,
+        *,
+        shares_yes: float,
+        price: float = 0.25,
+        depth: dict | None = None,
+        quote_size: float = 200.0,
+    ) -> None:
+        super().__init__(
+            cash=1000.0,
+            resting_bid=None,
+            shares_yes=shares_yes,
+            avg_cost_yes=price,
+        )
+        self.trading_enabled = True
+        self.market_closed = False
+        self.dry_run = False
+        self.deskew_min_interval_s = 30.0
+        self.tick_size = 0.01
+        self.quote_size = float(quote_size)
+        self._deskew_order = None
+        self._last_deskew_attempt_ts = -1e9
+        self._last_clob_rtt_ms = 0.001
+        self.fee_schedule = FeeSchedule(rate=0.0)
+        self.neg_risk = False
+        self.fee_rate_bps = 0
+        self.min_order_usd = 1.0
+        self.asset_id_yes = "1111"
+        self.asset_id_no = "2222"
+        self._book_depth = depth or {}
+        self._book_ts = {"YES": 1e12, "NO": 1e12}
+        self._best_bids = {"YES": price, "NO": round(1.0 - price, 4)}
+        self._best_asks = {"YES": round(price + 0.01, 4), "NO": round(1.0 - price + 0.01, 4)}
+        self._prices: list[float] = []
+        self.placed: list[dict] = []
+        self.fills_history: list[RealMoneyFillRecord] = []
+        self.fill_next = 0.0
+        self.clob_client = type("Clob", (), {"place_order": self._place})()
+
+    def _place(self, **kwargs) -> OrderPlacementResult:
+        self.placed.append(dict(kwargs))
+        return OrderPlacementResult(
+            success=True,
+            order_id=f"deskew_{len(self.placed)}",
+            status="LIVE",
+            side=str(kwargs["side"]),
+            price=float(kwargs["price"]),
+            size=float(kwargs["size"]),
+            is_dry_run=False,
+        )
+
+    def has_fresh_book(self, token_side, max_age=None) -> bool:
+        return True
+
+    def get_best_bid_ask(self, token_side):
+        tok = str(token_side).upper()
+        return self._best_bids.get(tok), self._best_asks.get(tok)
+
+    def _marketable_price(self, token_side, side):
+        if self._prices:
+            return self._prices.pop(0)
+        bid, ask = self.get_best_bid_ask(token_side)
+        return ask if str(side).upper() == "BUY" else bid
+
+    def round_quote_price(self, price, token_side):
+        return float(price)
+
+    def _await_tier2_landing(self, pathway):
+        return Tier2Flight(clob_rtt_s=0.0, taker_delay_s=0.0)
+
+    def _record_deskew_event(self, decision, ts):
+        return None
+
+    def sync_live_orders_and_fills(self, timestamp=None):
+        """Book the configured slice against the tracked deskew order once."""
+        order = self._deskew_order
+        if order is None or self.fill_next <= 0.0:
+            return []
+        qid = str(order.get("quote_id", ""))
+        tracked = self.active_quotes.get(qid)
+        if tracked is not None:
+            fill = float(self.fill_next)
+            tracked["size_matched"] = fill
+            self.fills_history.append(
+                RealMoneyFillRecord(
+                    fill_id="fill_partial",
+                    timestamp=float(timestamp or 0.0),
+                    condition_id=self.condition_id,
+                    token_side=str(order["token_side"]),
+                    side=str(order["side"]),
+                    fill_price=float(order["price"]),
+                    fill_size=fill,
+                    is_maker=False,
+                    order_id=str(order["order_id"]),
+                    notes="partial deskew fill",
+                )
+            )
+            if str(order["side"]).upper() == "SELL":
+                self.shares_yes -= fill
+            else:
+                self.shares_no += fill
+        self.active_quotes.pop(qid, None)
+        self.fill_next = 0.0
+        return []
+
+
+def _sell_decision(size: float = 204.0, *, savings: float = 0.25):
+    class _Decision:
+        target_token = "YES"
+        action_side = "SELL"
+        pathway = DeSkewPathway.DIRECT_CROSS
+        target_price = 0.25
+        target_size = size
+        synthetic_savings_cents = savings
+        reason = "test"
+
+    return _Decision()
+
+
+def test_executable_depth_is_the_displayed_size_at_the_touched_side():
+    engine = _ExecEngine(
+        shares_yes=204.0,
+        depth={
+            "YES": ([(0.25, 14.0), (0.24, 300.0)], [(0.26, 7.0), (0.27, 80.0)]),
+        },
+    )
+    assert DeskewMixin._displayed_executable_depth(engine, "YES", "SELL", 0.25) == pytest.approx(14.0)
+    assert DeskewMixin._displayed_executable_depth(engine, "YES", "BUY", 0.26) == pytest.approx(7.0)
+
+
+def test_tier2_size_is_bounded_by_the_displayed_depth():
+    engine = _ExecEngine(
+        shares_yes=204.0,
+        depth={"YES": ([(0.25, 14.0)], [(0.26, 300.0)])},
+    )
+    decision = _sell_decision(204.0)
+
+    assert DeskewMixin._execute_tier2_taker_deskew(engine, decision, 100.0) is True
+
+    assert len(engine.placed) == 1
+    assert engine.placed[0]["size"] == pytest.approx(14.0)
+    # The intended inventory exit stays visible so the residual can be priced.
+    assert engine._deskew_order["size"] == pytest.approx(14.0)
+    assert engine._deskew_order["target_size"] == pytest.approx(204.0)
+
+
+def test_a_depth_limited_slice_reconciles_and_redecides_the_residual():
+    engine = _ExecEngine(
+        shares_yes=204.0,
+        depth={"YES": ([(0.25, 14.0)], [(0.26, 300.0)])},
+    )
+    decision = _sell_decision(204.0)
+
+    assert DeskewMixin._execute_tier2_taker_deskew(engine, decision, 100.0) is True
+    first_order = dict(engine._deskew_order)
+
+    messages: list[str] = []
+    from loguru import logger
+
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        engine.fill_next = 14.0
+        # The retry interval has elapsed; the venue booked the 14-share slice.
+        assert DeskewMixin._execute_tier2_taker_deskew(engine, decision, 131.0) is True
+    finally:
+        logger.remove(sink)
+
+    reconciled = next(m for m in messages if "fill reconciled" in m)
+    assert "filled 14.00 / target 204.00" in reconciled
+    assert "residual 190.00" in reconciled
+    # The residual re-enters the router with a fresh 190-share inventory exit.
+    assert len(engine.placed) == 2
+    assert first_order["order_id"] != engine._deskew_order["order_id"]
+    assert engine._deskew_order["target_size"] == pytest.approx(190.0)
+    assert engine.placed[1]["size"] == pytest.approx(14.0)
+
+
+def test_landing_slippage_beyond_measured_refuses_the_cross():
+    engine = _ExecEngine(
+        shares_yes=204.0,
+        depth={"YES": ([(0.25, 500.0)], [(0.26, 500.0)])},
+    )
+    # Decision reads 0.25; the book gaps to 0.20 before landing while the
+    # decision-time spread is only 1c, so 5c of adverse move is unmeasured.
+    engine._prices = [0.25, 0.20]
+    decision = _sell_decision(204.0)
+
+    messages: list[str] = []
+    from loguru import logger
+
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        assert DeskewMixin._execute_tier2_taker_deskew(engine, decision, 100.0) is True
+    finally:
+        logger.remove(sink)
+
+    assert engine.placed == []
+    assert any("measured slippage" in line for line in messages)
+
+
+def test_an_empty_displayed_book_refuses_rather_than_firing_blind():
+    engine = _ExecEngine(
+        shares_yes=204.0,
+        depth={"YES": ([(0.20, 40.0)], [(0.26, 40.0)])},
+    )
+    decision = _sell_decision(204.0)
+
+    messages: list[str] = []
+    from loguru import logger
+
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        assert DeskewMixin._execute_tier2_taker_deskew(engine, decision, 100.0) is True
+    finally:
+        logger.remove(sink)
+
+    assert engine.placed == []
+    assert any("no displayed depth" in line for line in messages)
+
+
+def test_a_negative_savings_cross_never_reaches_the_venue():
+    """The G3k #2 decision (-0.37c savings) is refused at the execution gate."""
+    engine = _ExecEngine(
+        shares_yes=204.0,
+        depth={"YES": ([(0.25, 500.0)], [(0.26, 500.0)])},
+    )
+    decision = _sell_decision(204.0, savings=-0.370)
+
+    messages: list[str] = []
+    from loguru import logger
+
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        assert DeskewMixin._execute_tier2_taker_deskew(engine, decision, 100.0) is True
+    finally:
+        logger.remove(sink)
+
+    assert engine.placed == []
+    assert engine._deskew_order is None
+    assert any("negative versus holding" in line for line in messages)

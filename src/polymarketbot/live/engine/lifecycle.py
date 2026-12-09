@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import time
 from typing import Any
 
 from polymarketbot.logs import get_logger
+from polymarketbot.strategy.reward.deskew import DeSkewPathway
 from polymarketbot.strategy.venue.clob import ClobAPIError
 
 logger = get_logger("real_money_engine")
+
+# Shutdown flattening is bounded: an exit is retried only for the shares the
+# previous displayed depth could not absorb, and each retry pays its own
+# measured flight again.
+FLATTEN_MAX_ATTEMPTS = 2
 
 
 class LifecycleMixin:
@@ -152,6 +159,314 @@ class LifecycleMixin:
         self.halt_reason = None
         logger.info("Trading resumed")
         return True
+
+    def flatten_inventory(self, *, attempts: int = FLATTEN_MAX_ATTEMPTS) -> dict[str, Any]:
+        """Remove directional inventory at shutdown and report what remains.
+
+        Runs after every resting quote is cancelled. Complete sets are merged
+        first through the engine's measured settlement path (the paper venue
+        uses its own simulated merge). One-sided shares are then sold with a
+        marketable limit sized to the displayed bid depth at the live book: the
+        exit pays the same measured CLOB flight as every other taker action and
+        prices nothing itself. A stale or empty book refuses the exit and the
+        residual is reported; a fill is only ever what the venue record reports.
+
+        Returns one per-market report with merged sets, filled shares, realized
+        shutdown cost (spread + fees + merge gas), and the residual.
+        """
+        report: dict[str, Any] = {
+            "condition_id": self.condition_id,
+            "merged_sets": 0.0,
+            "merge_gas_usd": 0.0,
+            "exit_attempts": 0,
+            "budget_s": 0.0,
+            "filled_yes": 0.0,
+            "filled_no": 0.0,
+            "proceeds_usd": 0.0,
+            "spread_cost_usd": 0.0,
+            "fee_usd": 0.0,
+            "realized_cost_usd": 0.0,
+            "residual_yes": 0.0,
+            "residual_no": 0.0,
+            "reasons": [],
+        }
+
+        with self._lock:
+            complete_sets = min(float(self.shares_yes), float(self.shares_no))
+        if complete_sets > 1e-12:
+            merge_result = None
+            try:
+                merge_result = self.trigger_ctf_merge()
+            except Exception as exc:  # noqa: BLE001 - flattening must continue past a merge failure
+                report["reasons"].append(f"complete-set merge failed: {exc}")
+            if merge_result is not None and merge_result.success:
+                report["merged_sets"] = float(merge_result.complete_sets_merged)
+                report["merge_gas_usd"] = float(merge_result.gas_fee_usd)
+            else:
+                report["reasons"].append(
+                    f"{complete_sets:.2f} complete sets left at par (merge not confirmed)"
+                )
+
+        for token_side in ("YES", "NO"):
+            with self._lock:
+                owned = float(self.shares_yes if token_side == "YES" else self.shares_no)
+                opposite = float(self.shares_no if token_side == "YES" else self.shares_yes)
+            if owned - opposite <= 1e-12:
+                continue
+            self._flatten_one_sided(token_side, attempts, report)
+
+        with self._lock:
+            report["residual_yes"] = float(self.shares_yes)
+            report["residual_no"] = float(self.shares_no)
+        report["realized_cost_usd"] = (
+            float(report["spread_cost_usd"])
+            + float(report["fee_usd"])
+            + float(report["merge_gas_usd"])
+        )
+        with self._lock:
+            direction = abs(float(self.shares_yes) - float(self.shares_no))
+            pairs_left = min(float(self.shares_yes), float(self.shares_no))
+        report["flat"] = direction <= 1e-9 and pairs_left <= 1e-9
+        report["directional_shares"] = direction
+        report["complete_sets_left"] = pairs_left
+        summary = (
+            f"[SHUTDOWN] Flatten {self.condition_id[:12]}: "
+            f"merged {report['merged_sets']:.2f} sets (gas ${report['merge_gas_usd']:.4f}) | "
+            f"sold {report['filled_yes']:.2f} YES / {report['filled_no']:.2f} NO "
+            f"for ${report['proceeds_usd']:.2f} in {report['exit_attempts']} exit(s), "
+            f"flight {report['budget_s']:.3f}s | "
+            f"cost spread ${report['spread_cost_usd']:.4f} + fees ${report['fee_usd']:.4f} "
+            f"= ${report['realized_cost_usd']:.4f} | residual YES "
+            f"{report['residual_yes']:.2f} NO {report['residual_no']:.2f}"
+        )
+        if report["flat"]:
+            logger.info(summary)
+        else:
+            logger.warning(summary)
+        for reason in report["reasons"]:
+            logger.warning(f"[SHUTDOWN] Flatten {self.condition_id[:12]}: {reason}")
+        return report
+
+    def _flatten_one_sided(
+        self,
+        token_side: str,
+        attempts: int,
+        report: dict[str, Any],
+    ) -> None:
+        """Market-exit one side's directional excess within the bounded budget."""
+        tok = str(token_side).upper()
+        max_attempts = max(1, int(attempts))
+        for _attempt in range(max_attempts):
+            with self._lock:
+                owned = float(self.shares_yes if tok == "YES" else self.shares_no)
+                opposite = float(self.shares_no if tok == "YES" else self.shares_yes)
+            remaining = max(0.0, owned - opposite)
+            if remaining <= 1e-9:
+                return
+            if not self.has_fresh_book(tok):
+                report["reasons"].append(
+                    f"{tok} exit refused: book is stale; {remaining:.2f} shares left"
+                )
+                return
+            # The marketable exit cannot land at decision time: pay the measured
+            # CLOB flight, then price against the book that exists on arrival.
+            flight = self._await_tier2_landing(DeSkewPathway.DIRECT_CROSS)
+            if flight is None:
+                report["reasons"].append(
+                    f"{tok} exit refused: no measured flight; {remaining:.2f} shares left"
+                )
+                return
+            report["budget_s"] = float(report["budget_s"]) + float(flight.total_s)
+            if not self.has_fresh_book(tok):
+                report["reasons"].append(
+                    f"{tok} exit refused: book went stale during the flight; "
+                    f"{remaining:.2f} shares left"
+                )
+                return
+            plan, reason = self._displayed_exit_plan(tok, remaining)
+            if plan is None:
+                report["reasons"].append(f"{reason}; {remaining:.2f} shares left")
+                return
+            limit_price, size, mid = plan
+            report["exit_attempts"] = int(report["exit_attempts"]) + 1
+            filled, avg_price, fee = self._execute_flatten_exit(
+                tok, size, limit_price, report
+            )
+            if filled <= 1e-9:
+                report["reasons"].append(
+                    f"{tok} exit filled nothing at ${limit_price:.3f}; "
+                    f"{remaining:.2f} shares left"
+                )
+                return
+            if tok == "YES":
+                report["filled_yes"] = float(report["filled_yes"]) + filled
+            else:
+                report["filled_no"] = float(report["filled_no"]) + filled
+            report["proceeds_usd"] = float(report["proceeds_usd"]) + filled * avg_price
+            report["spread_cost_usd"] = float(report["spread_cost_usd"]) + max(
+                0.0, (float(mid) - float(avg_price)) * float(filled)
+            )
+            report["fee_usd"] = float(report["fee_usd"]) + float(fee)
+            if filled < size - 1e-9:
+                report["reasons"].append(
+                    f"{tok} exit absorbed {filled:.2f} of {size:.2f} displayed shares"
+                )
+        with self._lock:
+            owned = float(self.shares_yes if tok == "YES" else self.shares_no)
+            opposite = float(self.shares_no if tok == "YES" else self.shares_yes)
+        residual = max(0.0, owned - opposite)
+        if residual > 1e-9:
+            report["reasons"].append(
+                f"{tok} residual {residual:.2f} shares after {max_attempts} "
+                "bounded exit attempt(s)"
+            )
+
+    def _displayed_exit_plan(
+        self, token_side: str, max_size: float
+    ) -> tuple[tuple[float, float, float] | None, str | None]:
+        """Live-book exit plan: ``((limit_price, size, mid), reason_or_None)``.
+
+        The limit price is the deepest displayed bid level needed to absorb
+        ``max_size`` and never goes below the market's own spread bound, so no
+        price is invented and the order cannot dump through an empty vacuum.
+        """
+        tok = str(token_side).upper()
+        bid, ask = self.get_best_bid_ask(tok)
+        if bid is None or not (0.0 < float(bid) < 1.0):
+            return None, f"{tok} exit refused: no displayed bid"
+        best_bid = float(bid)
+        mid = best_bid
+        max_cross_spread = max(
+            0.05, float(getattr(self, "rewards_max_spread", 4.5) or 4.5) / 100.0
+        )
+        if ask is not None and 0.0 < float(ask) < 1.0:
+            best_ask = float(ask)
+            if best_ask <= best_bid:
+                return None, (
+                    f"{tok} exit refused: crossed book "
+                    f"(bid ${best_bid:.3f} >= ask ${best_ask:.3f})"
+                )
+            spread = best_ask - best_bid
+            if spread > max_cross_spread + 1e-9:
+                return None, (
+                    f"{tok} exit refused: spread ${spread:.3f} > "
+                    f"${max_cross_spread:.3f}"
+                )
+            mid = (best_bid + best_ask) / 2.0
+
+        floor_price = max(0.0, best_bid - max_cross_spread)
+        levels = self._book_depth.get(tok, ([], []))[0]
+        cumulative = 0.0
+        limit_price = best_bid
+        for level in sorted(levels, key=lambda lv: -float(lv[0])):
+            try:
+                price, size = float(level[0]), float(level[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if (
+                price <= 0.0
+                or price > best_bid + 1e-9
+                or price < floor_price - 1e-9
+                or size <= 0.0
+            ):
+                continue
+            cumulative += size
+            limit_price = price
+            if cumulative >= float(max_size) - 1e-9:
+                break
+        size = min(float(max_size), cumulative)
+        if size <= 1e-9:
+            return None, (
+                f"{tok} exit refused: no displayed bid depth at/above "
+                f"${floor_price:.3f}"
+            )
+        tick = float(getattr(self, "tick_size", 0.01) or 0.01)
+        limit_price = round(math.floor(limit_price / tick + 1e-9) * tick, 6)
+        limit_price = min(max(limit_price, tick), 1.0 - tick)
+        return (float(limit_price), float(size), float(mid)), None
+
+    def _execute_flatten_exit(
+        self,
+        token_side: str,
+        size: float,
+        limit_price: float,
+        report: dict[str, Any],
+    ) -> tuple[float, float, float]:
+        """Place the marketable exit and book only the venue-reported fill."""
+        tok = str(token_side).upper()
+        ts = time.time()
+        if self.dry_run:
+            # A dry-run engine has no venue order path that reports fills; the
+            # modelled fill is the paper path this stack already uses.
+            fee = self._taker_fee(size, limit_price)
+            self._apply_fill(tok, "SELL", size, limit_price, fee_usd=fee, ts=ts, is_taker=True)
+            logger.warning(
+                f"[DRY-RUN] Shutdown flatten SELL {size:.2f} {tok} @ "
+                f"${limit_price:.3f} | modelled fill"
+            )
+            return size, limit_price, fee
+
+        token_id = self.asset_id_yes if tok == "YES" else self.asset_id_no
+        res = self.clob_client.place_order(
+            token_id=token_id,
+            side="SELL",
+            price=limit_price,
+            size=size,
+            tick_size=self.tick_size,
+            neg_risk=self.neg_risk,
+            fee_rate_bps=self.fee_rate_bps,
+            min_order_usd=self.min_order_usd,
+            post_only=False,
+        )
+        if not res.success:
+            logger.warning(f"Shutdown flatten exit rejected: {res.error_message}")
+            return 0.0, 0.0, 0.0
+
+        qid = f"SHUTDOWN_FLAT_{tok}_{time.time_ns()}"
+        self.active_quotes[qid] = {
+            "quote_id": qid,
+            "order_id": res.order_id,
+            "market": self.condition_id,
+            "token_side": tok,
+            "side": "SELL",
+            "price": limit_price,
+            "size": size,
+            "size_matched": 0.0,
+            "queue_ahead": 0.0,
+            "score": 0.0,
+            "v_queue": 0.0,
+            "timestamp": ts,
+            "status": "LIVE",
+            "is_dry_run": res.is_dry_run,
+            "is_taker": True,
+        }
+        booked_before = len(self.fills_history)
+        # A marketable order must not survive shutdown as a resting quote. The
+        # cancel path reads the venue's own order record, so a partial fill is
+        # booked at the venue price and an unfilled remainder is removed; a
+        # fill is never inferred from the requested size.
+        self._cancel_quote(qid)
+        records = [
+            record
+            for record in self.fills_history[booked_before:]
+            if str(record.order_id) == str(res.order_id)
+        ]
+        filled = sum(float(record.fill_size) for record in records)
+        if filled <= 0.0:
+            return 0.0, 0.0, 0.0
+        proceeds = sum(
+            float(record.fill_size) * float(record.fill_price) for record in records
+        )
+        fee = sum(
+            self._taker_fee(float(record.fill_size), float(record.fill_price))
+            for record in records
+        )
+        if qid in self.active_quotes:
+            report["reasons"].append(
+                f"{tok} exit order {res.order_id} was not confirmed cancelled; "
+                "the remainder may still fill"
+            )
+        return filled, proceeds / filled, fee
 
     def update_quote_size(
         self,

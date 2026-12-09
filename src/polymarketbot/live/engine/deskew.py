@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass
@@ -178,6 +179,152 @@ class DeskewMixin:
             return None
         return price
 
+    def _executable_spread(self, token_side: str) -> float:
+        """Two-sided spread at decision time, or ``0.0`` when no full book."""
+        read = getattr(self, "get_best_bid_ask", None)
+        if not callable(read):
+            return 0.0
+        try:
+            bid, ask = read(token_side)
+        except (AttributeError, TypeError, ValueError):
+            return 0.0
+        if bid is None or ask is None:
+            return 0.0
+        return max(0.0, float(ask) - float(bid))
+
+    def _displayed_executable_depth(
+        self, target_token: str, target_side: str, price: float
+    ) -> float | None:
+        """Shares displayed at or better than the executable price.
+
+        ``None`` means this engine carries no depth snapshot for the token. The
+        live feed writes ``_book_depth`` with the same snapshot that stamps
+        book freshness, so a live cross always has one; a stub engine that only
+        seeded ``_best_bids`` cannot prove any depth and is bounded by its own
+        fitted quote size instead of an invented number.
+        """
+        tok = str(target_token).upper()
+        side = str(target_side).upper()
+        bids, asks = (getattr(self, "_book_depth", {}) or {}).get(tok, ([], []))
+        levels = bids if side == "SELL" else asks
+        if not levels:
+            return None
+        tick = max(0.0, float(getattr(self, "tick_size", 0.0) or 0.0))
+        tolerance = max(1e-9, tick / 2.0)
+        depth = 0.0
+        for level in levels:
+            try:
+                level_price = float(level[0])
+                level_size = float(level[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not (math.isfinite(level_price) and math.isfinite(level_size)):
+                continue
+            if level_size <= 0.0:
+                continue
+            at_executable = (
+                side == "SELL" and level_price >= float(price) - tolerance
+            ) or (
+                side == "BUY" and level_price <= float(price) + tolerance
+            )
+            if at_executable:
+                depth += level_size
+        return depth
+
+    def _depth_bounded_taker_size(
+        self, target_size: float, target_token: str, target_side: str, price: float
+    ) -> tuple[float, str | None]:
+        """Order size capped by the displayed depth at the executable price.
+
+        A taker order larger than the depth resting at its limit fills only
+        that slice and leaves the rest of an emergency exit silently unfilled.
+        The returned size is what the book can absorb; the caller re-decides
+        the residual on the next interval. A ``None`` refusal keeps an
+        oversized order from firing into an unmeasured book.
+        """
+        size = max(0.0, float(target_size))
+        if size <= 0.0:
+            return 0.0, "no size left for the Tier 2 cross"
+        depth = self._displayed_executable_depth(target_token, target_side, price)
+        if depth is None:
+            quote_size = max(0.0, float(getattr(self, "quote_size", 0.0) or 0.0))
+            if quote_size <= 0.0:
+                return 0.0, (
+                    f"displayed depth at ${float(price):.3f} is unmeasured and the "
+                    "engine carries no fitted quote size to bound the cross"
+                )
+            if size > quote_size + 1e-9:
+                return 0.0, (
+                    f"displayed depth at ${float(price):.3f} is unmeasured and "
+                    f"{size:.2f} shares exceed the fitted quote size {quote_size:.2f}"
+                )
+            return size, None
+        if depth <= 0.0:
+            return 0.0, (
+                f"no displayed depth at the executable ${float(price):.3f} "
+                f"for {str(target_side).upper()} {str(target_token).upper()}"
+            )
+        if size > depth + 1e-9:
+            logger.warning(
+                f"Tier 2 size bounded by displayed depth: target {size:.2f} -> "
+                f"{depth:.2f} {str(target_side).upper()} "
+                f"{str(target_token).upper()} @ ${float(price):.3f}"
+            )
+        return min(size, depth), None
+
+    def _landing_slippage_refusal(
+        self,
+        decision_price: float,
+        landing_price: float,
+        target_side: str,
+        decision_spread: float,
+        *,
+        at_landing: bool = True,
+    ) -> str | None:
+        """Refuse a cross whose landing price moved past its measured slippage.
+
+        Measured slippage is the decision-time half-spread plus the market's
+        taker fee per share. A taker order that lands further against the
+        decision than that has paid more than the edge it was routed on.
+        """
+        price = float(decision_price)
+        side = str(target_side).upper()
+        adverse = (
+            price - float(landing_price)
+            if side == "SELL"
+            else float(landing_price) - price
+        )
+        fee_per_share = 0.0
+        schedule = getattr(self, "fee_schedule", None)
+        if schedule is not None and float(getattr(schedule, "rate", 0.0) or 0.0) > 0.0:
+            fee_per_share = (
+                float(schedule.rate)
+                * ((price * (1.0 - price)) ** float(getattr(schedule, "exponent", 1.0)))
+            )
+        allowed = max(0.0, float(decision_spread)) / 2.0 + fee_per_share
+        if adverse > allowed + 1e-9:
+            where = " at landing" if at_landing else ""
+            return (
+                f"landing{where} moved {adverse * 100.0:.3f}c/sh against the "
+                f"{side} past measured slippage {allowed * 100.0:.3f}c/sh "
+                "(decision half-spread + taker fee)"
+            )
+        return None
+
+    def _deskew_order_filled_size(self, order: dict) -> float:
+        """Actual shares booked/size-matched for a Tier-2 deskew order."""
+        order_id = str(order.get("order_id", "") or "")
+        filled = 0.0
+        for record in getattr(self, "fills_history", []) or []:
+            if order_id and str(getattr(record, "order_id", "") or "") == order_id:
+                filled += float(getattr(record, "fill_size", 0.0) or 0.0)
+        qid = str(order.get("quote_id", "") or "")
+        tracked = (getattr(self, "active_quotes", {}) or {}).get(qid) if qid else None
+        if tracked is not None and str(tracked.get("order_id", "")) == order_id:
+            filled = max(filled, float(tracked.get("size_matched", 0.0) or 0.0))
+        filled = max(filled, float(order.get("filled", 0.0) or 0.0))
+        return filled
+
     def _tier2_target_size(
         self, decision: DeSkewDecision, target_token: str, target_side: str
     ) -> float:
@@ -339,6 +486,12 @@ class DeskewMixin:
             return "risk_halt"
         if "free cash" in text:
             return "free_cash"
+        if "depth" in text:
+            return "displayed_depth"
+        if "slippage" in text:
+            return "landing_slippage"
+        if "savings" in text:
+            return "negative_savings"
         if "inventory" in text:
             return "portfolio_inventory"
         return "market_cost"
@@ -393,6 +546,20 @@ class DeskewMixin:
         if target_token not in ("YES", "NO") or target_side not in ("BUY", "SELL"):
             return True
 
+        # A cross that loses to holding is never executable, even if a stale
+        # or externally supplied decision reaches the live path. The optimizer
+        # already selects HOLD in that case; this is the execution-side guard.
+        savings = float(decision.synthetic_savings_cents)
+        if savings < 0.0:
+            self._record_tier2_refusal(
+                f"optimizer savings {savings:.3f}c/sh is negative versus holding; "
+                "refusing the Tier 2 cross",
+                float(decision.target_size),
+                float(decision.target_price),
+                ts,
+            )
+            return True
+
         if self.dry_run:
             self._execute_tier2_dry_run(decision, ts)
             return True
@@ -406,37 +573,48 @@ class DeskewMixin:
             return True
 
         # Never stack taker orders: resolve the in-flight one first.
+        residual_cap: float | None = None
         if self._deskew_order is not None:
-            age = ts - float(self._deskew_order.get("timestamp", 0.0) or 0.0)
+            order = self._deskew_order
+            age = ts - float(order.get("timestamp", 0.0) or 0.0)
             if age < self.deskew_min_interval_s:
                 return True
-            qid = str(self._deskew_order.get("quote_id", "") or "")
+            qid = str(order.get("quote_id", "") or "")
+            order_id = str(order.get("order_id", "") or "")
             tracked = self.active_quotes.get(qid)
-            if tracked is None or str(tracked.get("order_id", "")) != str(
-                self._deskew_order.get("order_id", "")
-            ):
-                self._deskew_order = None
-            else:
+            if tracked is not None and str(tracked.get("order_id", "")) == order_id:
                 self.sync_live_orders_and_fills(timestamp=ts)
-                qid = str(self._deskew_order.get("quote_id", "") if self._deskew_order else "")
-                tracked = self.active_quotes.get(qid) if qid else None
-                if tracked is None or str(tracked.get("order_id", "")) != str(
-                    self._deskew_order.get("order_id", "") if self._deskew_order else ""
-                ):
-                    self._deskew_order = None
-                else:
-                    marketable = self._marketable_price(target_token, target_side)
-                    moved = (
-                        marketable is not None
-                        and abs(marketable - float(self._deskew_order.get("price", 0.0) or 0.0))
-                        >= self.tick_size - 1e-9
-                    )
-                    if moved:
-                        self._cancel_quote(qid)
-                    if self._deskew_order is not None and qid not in self.active_quotes:
-                        self._deskew_order = None
-                    if self._deskew_order is not None:
+                tracked = self.active_quotes.get(qid)
+            if tracked is not None and str(tracked.get("order_id", "")) == order_id:
+                # Still open. Keep the venue's matched-size count, and after
+                # the retry interval cancel the unexecuted remainder rather
+                # than leaving half an emergency exit resting unattended.
+                matched = float(tracked.get("size_matched", 0.0) or 0.0)
+                order["filled"] = max(float(order.get("filled", 0.0) or 0.0), matched)
+                remaining = max(0.0, float(order.get("size", 0.0) or 0.0) - float(order["filled"]))
+                if remaining > 1e-9:
+                    self._cancel_quote(qid)
+                    if qid in self.active_quotes:
+                        logger.warning(
+                            f"Tier 2 de-skew remainder {remaining:.2f} {target_token} "
+                            "kept tracked: the venue did not confirm the cancel"
+                        )
                         return True
+            # Terminal, or the remainder was cancelled: reconcile the actual
+            # fill once so no emergency exit is silently half-executed.
+            target_before = float(order.get("target_size", order.get("size", 0.0)) or 0.0)
+            filled = self._deskew_order_filled_size(order)
+            residual = max(0.0, target_before - filled)
+            logger.warning(
+                f"Tier 2 de-skew fill reconciled: filled {filled:.2f} / target "
+                f"{target_before:.2f} {target_side} {target_token}, residual "
+                f"{residual:.2f}"
+            )
+            self._deskew_order = None
+            if residual <= 1e-9:
+                self._last_deskew_attempt_ts = ts
+                return True
+            residual_cap = residual
 
         if ts - self._last_deskew_attempt_ts < self.deskew_min_interval_s:
             return True
@@ -446,12 +624,21 @@ class DeskewMixin:
             logger.warning(f"Tier 2 de-skew skipped: no valid {target_side} price for {target_token}")
             return True
         target_price = self.round_quote_price(marketable, target_token)
+        decision_spread = self._executable_spread(target_token)
 
         target_size = self._tier2_target_size(decision, target_token, target_side)
+        if residual_cap is not None:
+            target_size = min(target_size, residual_cap)
         if target_size <= 0.0:
             logger.warning(
                 f"Tier 2 de-skew skipped: size after caps is {target_size:.4f} for {target_token}"
             )
+            return True
+        target_size, depth_refusal = self._depth_bounded_taker_size(
+            target_size, target_token, target_side, target_price
+        )
+        if depth_refusal is not None:
+            self._record_tier2_refusal(depth_refusal, target_size, target_price, ts)
             return True
 
         # The same refused decision was retried on every quote tick. Suppress it
@@ -496,6 +683,14 @@ class DeskewMixin:
                 f"{target_side} price at landing"
             )
             return True
+        slippage_refusal = self._landing_slippage_refusal(
+            target_price, landing_price, target_side, decision_spread
+        )
+        if slippage_refusal is not None:
+            self._record_tier2_refusal(
+                slippage_refusal, target_size, landing_price, ts, at_landing=True
+            )
+            return True
         # Never market-dump into an empty spread vacuum (e.g., $0.04 bid vs $0.39 ask);
         # defer to passive Tier-1 ask/bid placement instead.
         if decision.pathway == DeSkewPathway.DIRECT_CROSS and target_side == "SELL":
@@ -511,22 +706,31 @@ class DeskewMixin:
                     return False
         target_price = self.round_quote_price(landing_price, target_token)
 
-        landing_size = self._tier2_target_size(decision, target_token, target_side)
-        if landing_size <= 0.0:
+        intended_size = self._tier2_target_size(decision, target_token, target_side)
+        if residual_cap is not None:
+            intended_size = min(intended_size, residual_cap)
+        if intended_size <= 0.0:
             logger.warning(
                 f"Tier 2 de-skew skipped: size after caps at landing is "
-                f"{landing_size:.4f} for {target_token}"
+                f"{intended_size:.4f} for {target_token}"
+            )
+            return True
+        target_size, depth_refusal = self._depth_bounded_taker_size(
+            intended_size, target_token, target_side, target_price
+        )
+        if depth_refusal is not None:
+            self._record_tier2_refusal(
+                depth_refusal, intended_size, target_price, ts, at_landing=True
             )
             return True
         refusal = self._taker_risk_refusal(
-            target_token, target_side, landing_size, target_price
+            target_token, target_side, target_size, target_price
         )
         if refusal is not None:
             self._record_tier2_refusal(
-                refusal, landing_size, target_price, ts, at_landing=True
+                refusal, target_size, target_price, ts, at_landing=True
             )
             return True
-        target_size = landing_size
 
         self._record_deskew_event(decision, landing_ts)
         taker_fee = self._taker_fee(target_size, target_price)
@@ -590,6 +794,8 @@ class DeskewMixin:
             "timestamp": landing_ts,
             "price": target_price,
             "size": target_size,
+            "target_size": intended_size,
+            "filled": 0.0,
             "token_side": target_token,
             "side": target_side,
         }
@@ -600,8 +806,17 @@ class DeskewMixin:
         """Simulated tier-2 cross for dry-run only: books the modelled fill."""
         target_token = str(decision.target_token).upper()
         target_side = str(decision.action_side).upper()
-        target_size = self._tier2_target_size(decision, target_token, target_side)
-        if target_size <= 0.0:
+        intended_size = self._tier2_target_size(decision, target_token, target_side)
+        if intended_size <= 0.0:
+            return
+        decision_price = self._marketable_price(target_token, target_side)
+        if decision_price is None:
+            return
+        decision_spread = self._executable_spread(target_token)
+        target_size, refusal = self._depth_bounded_taker_size(
+            intended_size, target_token, target_side, decision_price
+        )
+        if refusal is not None or target_size <= 0.0:
             return
         # Simulated or not, the cross has to travel: pay the same measured
         # flight and re-read the book that exists on arrival.
@@ -614,6 +829,23 @@ class DeskewMixin:
         price = landing_price if landing_price is not None else float(decision.target_price)
         target_price = self.round_quote_price(price, target_token)
         if not (0.0 < target_price < 1.0):
+            return
+        slippage_refusal = self._landing_slippage_refusal(
+            self.round_quote_price(decision_price, target_token),
+            price,
+            target_side,
+            decision_spread,
+        )
+        if slippage_refusal is not None:
+            logger.warning(f"[DRY-RUN] Tier 2 cross refused: {slippage_refusal}")
+            return
+        target_size, refusal = self._depth_bounded_taker_size(
+            intended_size, target_token, target_side, target_price
+        )
+        if refusal is not None or target_size <= 0.0:
+            logger.warning(
+                f"[DRY-RUN] Tier 2 cross refused: {refusal or 'no executable depth'}"
+            )
             return
         self._record_deskew_event(decision, landing_ts)
         logger.warning(

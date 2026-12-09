@@ -39,6 +39,13 @@ class DeSkewDecision:
     target_size: float
     expected_cost_bps: float
     synthetic_savings_cents: float
+    """Cents per share the chosen decision keeps over its next-best alternative.
+
+    For a Tier-2 cross this is measured against the other exit pathway (and is
+    therefore non-negative: the optimizer never selects the worse exit). A
+    ``HOLD_STABLE`` decision reports the fitted holding value's advantage over
+    the better exit, so an executed de-skew never carries a negative saving.
+    """
     reason: str
     measured: bool = True
     """False when a threshold this decision would need was never fitted.
@@ -65,8 +72,44 @@ artifact means the fit was never produced, and
 
 
 @dataclass(frozen=True)
+class DeSkewHoldingModel:
+    """The fit's measured holding cost, read from the calibration diagnostics.
+
+    ``diagnostics.holding_horizon_seconds`` is the measured median round-trip
+    holding time, and each ``diagnostics.inventory_buckets`` entry is the
+    realised adverse loss per share over that horizon for a measured inventory
+    band. That is the fitted markout a position carries while it is held, so a
+    Tier-2 exit has to beat it rather than just beating the other exit.
+    """
+
+    horizon_seconds: float
+    bucket_losses: tuple[tuple[float, float, float], ...]
+    """``(lower_shares, upper_shares, mean_loss_per_share_usd)`` per bucket."""
+
+    def mean_loss_per_share(self, inventory_size: float) -> float:
+        """Measured adverse loss per share for this inventory, in USD.
+
+        Inventory outside the measured bands is charged the nearest measured
+        band's loss: the fit covers the inventory range it observed, and the
+        nearest band is the measured value, not an invented extrapolation.
+        """
+        if not self.bucket_losses:
+            return 0.0
+        size = abs(float(inventory_size))
+        for lower, upper, loss in self.bucket_losses:
+            if lower <= size <= upper:
+                return float(loss)
+        if size < self.bucket_losses[0][0]:
+            return float(self.bucket_losses[0][2])
+        return float(self.bucket_losses[-1][2])
+
+
+@dataclass(frozen=True)
 class DeSkewCalibration:
-    """Fitted parameters of the de-skew model. Every field is required.
+    """Fitted parameters of the de-skew model.
+
+    Every numeric coefficient is required; only ``holding_model`` is optional,
+    because older fits never published the inventory-loss ``diagnostics``.
 
     There are no defaults on purpose: a default here would silently become the
     threshold that moves inventory at a measured execution cost. Sources the fit
@@ -101,6 +144,13 @@ class DeSkewCalibration:
     merge_min_shares: float
     ofi_toxicity_threshold: float
     drift_toxicity_cents: float
+    holding_model: DeSkewHoldingModel | None = None
+    """The measured loss-per-share holding model, when the fit published it.
+
+    Absence is not a missing threshold the optimizer may invent: it only means
+    the artifact carries no ``diagnostics`` section, and the fitted toxicity
+    drift remains the adverse markout on its own.
+    """
 
     def __post_init__(self) -> None:
         # Structural validity only: these are not judgement calls, they are the
@@ -126,11 +176,71 @@ class DeSkewCalibration:
                 raise ValueError(f"de-skew calibration {name} must be in (0, 1]")
         if self.holding_min_seconds <= 0.0 or self.holding_max_seconds < self.holding_min_seconds:
             raise ValueError("de-skew calibration holding bounds are inconsistent")
+        if self.holding_model is not None:
+            horizon = float(self.holding_model.horizon_seconds)
+            if not math.isfinite(horizon) or horizon <= 0.0:
+                raise ValueError(
+                    "de-skew holding model horizon must be a measured positive seconds"
+                )
+            if not self.holding_model.bucket_losses:
+                raise ValueError("de-skew holding model carries no inventory buckets")
+            for lower, upper, loss in self.holding_model.bucket_losses:
+                if not (math.isfinite(lower) and math.isfinite(upper) and math.isfinite(loss)):
+                    raise ValueError("de-skew holding model bucket is not finite")
+                if upper <= lower or loss < 0.0:
+                    raise ValueError(
+                        "de-skew holding model bucket must have upper > lower and a "
+                        "non-negative loss"
+                    )
 
 
 _CALIBRATION_FIELDS: tuple[str, ...] = tuple(
-    field.name for field in fields(DeSkewCalibration)
+    field.name for field in fields(DeSkewCalibration) if field.name != "holding_model"
 )
+
+
+def _parse_holding_model(payload: dict) -> DeSkewHoldingModel | None:
+    """The measured holding model from the artifact diagnostics, or ``None``.
+
+    An absent ``diagnostics`` section is a fit that never published the
+    inventory-loss measurement; a present but malformed section is a broken fit
+    and raises rather than silently dropping the holding cost.
+    """
+    diagnostics = payload.get("diagnostics")
+    if diagnostics is None:
+        return None
+    if not isinstance(diagnostics, dict):
+        raise TypeError("de-skew calibration diagnostics must be a JSON object")
+    buckets = diagnostics.get("inventory_buckets")
+    horizon = diagnostics.get("holding_horizon_seconds")
+    if buckets is None and horizon is None:
+        return None
+    if not isinstance(buckets, list) or not buckets or horizon is None:
+        raise ValueError(
+            "de-skew calibration diagnostics must carry holding_horizon_seconds and "
+            "a non-empty inventory_buckets list"
+        )
+    try:
+        horizon_seconds = float(horizon)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"de-skew calibration holding horizon {horizon!r} is not numeric"
+        ) from exc
+    parsed: list[tuple[float, float, float]] = []
+    for bucket in buckets:
+        if not isinstance(bucket, dict):
+            raise TypeError("de-skew calibration inventory bucket must be a JSON object")
+        try:
+            lower = float(bucket["lower_shares"])
+            upper = float(bucket["upper_shares"])
+            loss = float(bucket["mean_loss_per_share"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(
+                "de-skew calibration inventory bucket must carry numeric "
+                "lower_shares, upper_shares and mean_loss_per_share"
+            ) from exc
+        parsed.append((lower, upper, loss))
+    return DeSkewHoldingModel(horizon_seconds=horizon_seconds, bucket_losses=tuple(parsed))
 
 
 def load_deskew_calibration(
@@ -179,7 +289,9 @@ def load_deskew_calibration(
             )
         values[name] = value
 
-    return DeSkewCalibration(**values)
+    return DeSkewCalibration(
+        **values, holding_model=_parse_holding_model(payload)
+    )
 
 
 #: The venue's published minimum order size in shares (``orderMinSize``). This
@@ -533,6 +645,48 @@ class DynamicDeSkewOptimizer:
             self.time_to_resolution_days if override is None else float(override)
         )
 
+    def _holding_cost_cents(
+        self, inventory_size: float, micro_price_drift_cents: float
+    ) -> float | None:
+        """Fitted adverse markout a held position carries over one horizon.
+
+        Preferred source is ``diagnostics.inventory_buckets``: the realised
+        loss per share over the measured ``holding_horizon_seconds`` for the
+        band this inventory sits in. A fit that never published that section
+        falls back to the fitted ``drift_toxicity_cents`` markout, which is the
+        only other adverse move the artifact measures. A live drift above the
+        fitted toxicity trigger is the larger measured adverse move and
+        governs the holding value.
+
+        ``None`` means the fit carries neither a usable holding model nor a
+        usable drift markout: the caller must HOLD rather than price a guess.
+        """
+        model = self.calibration.holding_model
+        if model is not None:
+            try:
+                cost_cents = float(model.mean_loss_per_share(inventory_size)) * 100.0
+                horizon = float(model.horizon_seconds)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(cost_cents) or cost_cents < 0.0:
+                return None
+            if not math.isfinite(horizon) or horizon <= 0.0:
+                return None
+        else:
+            try:
+                cost_cents = float(self.calibration.drift_toxicity_cents)
+                horizon = float(self.max_holding_seconds)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(cost_cents) or cost_cents <= 0.0:
+                return None
+            if not math.isfinite(horizon) or horizon <= 0.0:
+                return None
+        observed = abs(float(micro_price_drift_cents or 0.0))
+        if observed > self.drift_thresh_cents:
+            cost_cents = max(cost_cents, observed)
+        return cost_cents
+
     def evaluate_skew(
         self,
         shares_yes: float,
@@ -745,88 +899,117 @@ class DynamicDeSkewOptimizer:
                 ),
             )
 
-        # 5. TIER 2: ACTIVE TAKER ROUTING (Synthetic Merge vs Direct Cross)
+        # 5. TIER 2: ACTIVE TAKER ROUTING (Synthetic Merge vs Direct Cross vs Hold)
         urgency = "CRITICAL_PANIC" if (is_toxic_flow or abs_q >= eff_q_hard) else "HIGH"
 
+        # Holding is always an alternative to crossing. The fit measures the
+        # adverse markout a held position carries over its holding horizon; a
+        # cross that earns less than that markout is a loss against simply
+        # keeping the inventory, no matter which of the two exits it beats.
+        hold_cost_cents = self._holding_cost_cents(abs_q, micro_price_drift_cents)
+        if hold_cost_cents is None:
+            reason = (
+                "measured-basis refusal: the fit carries no usable holding "
+                "markout/horizon, so the holding alternative cannot be priced; "
+                "holding instead of crossing"
+            )
+            log.warning(
+                f"{reason} (q={net_q:+.1f}, aged={is_aged_inventory}, "
+                f"toxic={is_toxic_flow})"
+            )
+            return DeSkewDecision(
+                pathway=DeSkewPathway.HOLD_STABLE,
+                urgency_level="LOW",
+                target_token="NONE",
+                action_side="NONE",
+                order_type="NONE",
+                target_price=0.0,
+                target_size=0.0,
+                expected_cost_bps=0.0,
+                synthetic_savings_cents=0.0,
+                measured=False,
+                reason=reason,
+            )
+
         if net_q > 0:
-            # Long YES (Need to flatten YES)
-            # Option A: Direct Sell YES into best bid
-            direct_proceeds_per_share = best_bid_yes * (1.0 - self.taker_fee)
-
-            # Option B: Synthetic Complete-Set Crossing -> Buy NO at best ask + Merge at $1.00
-            gas_per_share = self.gas_cost_usd / max(1.0, abs_q)
-            synthetic_proceeds_per_share = 1.00 - (best_ask_no * (1.0 + self.taker_fee)) - gas_per_share
-
-            delta_advantage_cents = (synthetic_proceeds_per_share - direct_proceeds_per_share) * 100.0
-
-            if synthetic_proceeds_per_share > direct_proceeds_per_share:
-                return DeSkewDecision(
-                    pathway=DeSkewPathway.SYNTHETIC_MERGE,
-                    urgency_level=urgency,
-                    target_token="NO",
-                    action_side="BUY",
-                    order_type="MARKET_TAKER",
-                    target_price=best_ask_no,
-                    target_size=abs_q,
-                    expected_cost_bps=(1.0 - synthetic_proceeds_per_share / mid_yes) * 10_000.0,
-                    synthetic_savings_cents=round(delta_advantage_cents, 3),
-                    reason=(
-                        f"Tier 2 Active Synthetic Merge: Buying {abs_q:.0f} NO @ ${best_ask_no:.3f} + Merge yields "
-                        f"+{delta_advantage_cents:.2f}c/sh superior to direct YES bid crossing."
-                    ),
-                )
-            else:
-                return DeSkewDecision(
-                    pathway=DeSkewPathway.DIRECT_CROSS,
-                    urgency_level=urgency,
-                    target_token="YES",
-                    action_side="SELL",
-                    order_type="MARKET_TAKER",
-                    target_price=best_bid_yes,
-                    target_size=abs_q,
-                    expected_cost_bps=(1.0 - direct_proceeds_per_share / mid_yes) * 10_000.0,
-                    synthetic_savings_cents=round(delta_advantage_cents, 3),
-                    reason=f"Tier 2 Active Direct Cross: Selling {abs_q:.0f} YES @ ${best_bid_yes:.3f} superior to synthetic merge.",
-                )
+            # Long YES: direct sells YES at the bid; synthetic buys NO at the
+            # ask and merges the set. The inventory being held is YES.
+            mid_side = mid_yes
+            direct_token, direct_price = "YES", best_bid_yes
+            synthetic_token, synthetic_price = "NO", best_ask_no
+            side_label = "YES"
         else:
-            # Long NO (Need to flatten NO)
-            # Option A: Direct Sell NO into best bid
-            mid_no = (best_bid_no + best_ask_no) / 2.0 if (best_bid_no and best_ask_no) else 0.50
-            direct_proceeds_per_share = best_bid_no * (1.0 - self.taker_fee)
+            # Long NO: direct sells NO at the bid; synthetic buys YES at the
+            # ask and merges the set.
+            mid_no = (best_bid_no + best_ask_no) / 2.0
+            mid_side = mid_no
+            direct_token, direct_price = "NO", best_bid_no
+            synthetic_token, synthetic_price = "YES", best_ask_yes
+            side_label = "NO"
 
-            # Option B: Synthetic Complete-Set Crossing -> Buy YES at best ask + Merge at $1.00
-            gas_per_share = self.gas_cost_usd / max(1.0, abs_q)
-            synthetic_proceeds_per_share = 1.00 - (best_ask_yes * (1.0 + self.taker_fee)) - gas_per_share
+        gas_per_share = self.gas_cost_usd / max(1.0, abs_q)
+        direct_cents = direct_price * (1.0 - self.taker_fee) * 100.0
+        synthetic_cents = (
+            1.00 - (synthetic_price * (1.0 + self.taker_fee)) - gas_per_share
+        ) * 100.0
+        hold_cents = mid_side * 100.0 - hold_cost_cents
+        best_exit_cents = max(direct_cents, synthetic_cents)
 
-            delta_advantage_cents = (synthetic_proceeds_per_share - direct_proceeds_per_share) * 100.0
+        if hold_cents >= best_exit_cents - 1e-12:
+            savings_cents = max(0.0, hold_cents - best_exit_cents)
+            return DeSkewDecision(
+                pathway=DeSkewPathway.HOLD_STABLE,
+                urgency_level="LOW",
+                target_token="NONE",
+                action_side="NONE",
+                order_type="NONE",
+                target_price=0.0,
+                target_size=0.0,
+                expected_cost_bps=0.0,
+                synthetic_savings_cents=round(savings_cents, 3),
+                reason=(
+                    f"Tier 2 hold: fitted holding cost {hold_cost_cents:.3f}c/sh over "
+                    f"the measured horizon leaves {hold_cents:.3f}c/sh, not worse than "
+                    f"the best exit {best_exit_cents:.3f}c/sh (direct {direct_cents:.3f}, "
+                    f"synthetic {synthetic_cents:.3f}); holding {abs_q:.0f} {side_label}"
+                ),
+            )
 
-            if synthetic_proceeds_per_share > direct_proceeds_per_share:
-                return DeSkewDecision(
-                    pathway=DeSkewPathway.SYNTHETIC_MERGE,
-                    urgency_level=urgency,
-                    target_token="YES",
-                    action_side="BUY",
-                    order_type="MARKET_TAKER",
-                    target_price=best_ask_yes,
-                    target_size=abs_q,
-                    expected_cost_bps=(1.0 - synthetic_proceeds_per_share / mid_no) * 10_000.0,
-                    synthetic_savings_cents=round(delta_advantage_cents, 3),
-                    reason=(
-                        f"Tier 2 Active Synthetic Merge: Buying {abs_q:.0f} YES @ ${best_ask_yes:.3f} + Merge yields "
-                        f"+{delta_advantage_cents:.2f}c/sh superior to direct NO bid crossing."
-                    ),
-                )
-            else:
-                return DeSkewDecision(
-                    pathway=DeSkewPathway.DIRECT_CROSS,
-                    urgency_level=urgency,
-                    target_token="NO",
-                    action_side="SELL",
-                    order_type="MARKET_TAKER",
-                    target_price=best_bid_no,
-                    target_size=abs_q,
-                    expected_cost_bps=(1.0 - direct_proceeds_per_share / mid_no) * 10_000.0,
-                    synthetic_savings_cents=round(delta_advantage_cents, 3),
-                    reason=f"Tier 2 Active Direct Cross: Selling {abs_q:.0f} NO @ ${best_bid_no:.3f} superior to synthetic merge.",
-                )
+        if synthetic_cents >= direct_cents:
+            savings_cents = synthetic_cents - direct_cents
+            return DeSkewDecision(
+                pathway=DeSkewPathway.SYNTHETIC_MERGE,
+                urgency_level=urgency,
+                target_token=synthetic_token,
+                action_side="BUY",
+                order_type="MARKET_TAKER",
+                target_price=synthetic_price,
+                target_size=abs_q,
+                expected_cost_bps=(1.0 - (synthetic_cents / 100.0) / mid_side) * 10_000.0,
+                synthetic_savings_cents=round(savings_cents, 3),
+                reason=(
+                    f"Tier 2 Active Synthetic Merge: buying {abs_q:.0f} {synthetic_token} "
+                    f"@ ${synthetic_price:.3f} + merge yields {synthetic_cents:.3f}c/sh, "
+                    f"{savings_cents:.2f}c/sh over the direct {side_label} bid and above "
+                    f"the fitted holding value {hold_cents:.3f}c/sh."
+                ),
+            )
+        savings_cents = direct_cents - synthetic_cents
+        return DeSkewDecision(
+            pathway=DeSkewPathway.DIRECT_CROSS,
+            urgency_level=urgency,
+            target_token=direct_token,
+            action_side="SELL",
+            order_type="MARKET_TAKER",
+            target_price=direct_price,
+            target_size=abs_q,
+            expected_cost_bps=(1.0 - (direct_cents / 100.0) / mid_side) * 10_000.0,
+            synthetic_savings_cents=round(savings_cents, 3),
+            reason=(
+                f"Tier 2 Active Direct Cross: selling {abs_q:.0f} {direct_token} "
+                f"@ ${direct_price:.3f} yields {direct_cents:.3f}c/sh, "
+                f"{savings_cents:.2f}c/sh over the synthetic merge and above the "
+                f"fitted holding value {hold_cents:.3f}c/sh."
+            ),
+        )
 

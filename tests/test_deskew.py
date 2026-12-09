@@ -413,7 +413,22 @@ class TestCalibrationArtifact:
         path = tmp_path / "deskew_calibration.json"
         payload = {field.name: getattr(CALIBRATION, field.name) for field in fields(CALIBRATION)}
         path.write_text(json.dumps(payload), encoding="utf-8")
-        assert load_deskew_calibration(path) == CALIBRATION
+        loaded = load_deskew_calibration(path)
+        assert loaded == CALIBRATION
+        # No diagnostics section means the fit published no holding model; the
+        # optimizer falls back to the fitted toxicity markout, never invents one.
+        assert loaded is not None and loaded.holding_model is None
+
+    def test_shipped_artifact_publishes_the_measured_holding_model(self):
+        calibration = load_deskew_calibration()
+        assert calibration is not None
+        model = calibration.holding_model
+        assert model is not None
+        assert model.horizon_seconds > 0.0
+        assert 0.0 <= model.mean_loss_per_share(204.0) < 1.0
+        # Inventory below the measured bands takes the smallest measured band,
+        # never a fabricated extrapolation.
+        assert model.mean_loss_per_share(20.0) == pytest.approx(model.bucket_losses[0][2])
 
     def test_artifact_with_a_missing_field_is_rejected(self, tmp_path):
         path = tmp_path / "deskew_calibration.json"
