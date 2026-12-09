@@ -25,12 +25,12 @@ that fire on live order-book conditions, regardless of payoff archetype:
 
 All three are *ratios against a measured baseline supplied by the caller*;
 this module performs no I/O and holds no thresholds of its own.  ``thresholds``
-carries the high-quantile ratio cut-offs measured on the historical tape by
-the calibration job (the same tape that produced ``data/derived/kyle_fit`` and
-``data/derived/risk_calibration.json``).  A breaker whose threshold (or whose
-live/baseline inputs) is unavailable is skipped, and the function returns
-``None`` rather than guessing a constant; the exit kernel then treats the
-override as silent, never as a fabricated trigger.
+carries the high-quantile ratio cut-offs measured for this exit model (the
+``data/derived/kyle_fit`` flow/impact rows and the exit calibration job); the
+legacy ``risk_calibration.json`` is not a source.  A breaker whose threshold
+(or whose live/baseline inputs) is unavailable is skipped, and the function
+returns ``None`` rather than guessing a constant; the exit kernel then treats
+the override as silent, never as a fabricated trigger.
 
 Deterministic evaluation order: kyle lambda, spread, pool share.  At most one
 reason is returned so an override cannot flicker between signals when two fire

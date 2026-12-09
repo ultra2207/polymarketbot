@@ -65,12 +65,11 @@ only the at-the-money contract is explosive as time runs out.
 
 Rate assumption
 ---------------
-``r`` is the annual risk-free rate.  This repository documents no rate artifact
-(``configs/`` states risk appetite, ``data/derived/risk_calibration.json`` is a
-microstructure fit, not a discount curve), so ``r = 0`` is used.  At horizons of
-hours to days the carry term is negligible against ``sigma sqrt(tau)`` (a 5%
-annual rate over one day is 0.014%, versus percent-level volatility), and
-inventing a rate would fabricate an input.
+``r`` is the annual risk-free rate.  This repository documents no current rate
+artifact (``configs/`` states risk appetite only), so ``r = 0`` is used.  At
+horizons of hours to days the carry term is negligible against
+``sigma sqrt(tau)`` (a 5% annual rate over one day is 0.014%, versus
+percent-level volatility), and inventing a rate would fabricate an input.
 
 Degenerate inputs ``(tau <= 0, S <= 0, K <= 0, sigma <= 0, mid outside (0, 1),
 non-finite values)`` return ``None`` rather than a fabricated estimate; the
