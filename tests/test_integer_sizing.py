@@ -11,6 +11,7 @@ minimum needs 5,000 shares. Every layer now uses the same integer floor::
 from __future__ import annotations
 
 import math
+import time
 
 import pytest
 
@@ -463,5 +464,183 @@ def test_streak_reduction_below_the_floor_suppresses_the_leg(monkeypatch, tmp_pa
         placed = {qid: size for qid, _price, size, _ts in engine.placed}
         assert "BUY_YES" not in placed
         assert placed["BUY_NO"] == 20.0
+    finally:
+        engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Solve-time property: every emitted slice is quotable at the venue's prices
+# ---------------------------------------------------------------------------
+
+
+def _quotable_candidate() -> dict:
+    # YES 0.47 / NO 0.50 at a 2c offset on a 0.485 mid: pair 0.97, so the
+    # 20-share lot is $19.40 and each leg clears the $5 exchange minimum.
+    cand = _candidate(leg_yes=0.47, leg_no=0.50, min_size=20.0)
+    cand["tick_size"] = 0.01
+    return cand
+
+
+def _assert_every_slice_is_quotable(result) -> None:
+    for allocation in result.allocations:
+        assert allocation.quote_size == float(int(allocation.quote_size))
+        assert allocation.quote_size >= math.ceil(20.0 - 1e-9)
+        # The resting pair at the modelled leg prices fits the granted slice.
+        assert allocation.quote_size * 0.97 <= allocation.allocated_capital + 1e-9
+        # Both legs clear the venue's per-order USDC minimum.
+        assert allocation.quote_size * 0.47 >= 5.0 - 1e-9
+        assert allocation.quote_size * 0.50 >= 5.0 - 1e-9
+
+
+def test_every_emitted_slice_is_quotable_at_the_venue_prices() -> None:
+    result = _solve([_quotable_candidate()], bankroll=20.50)
+    assert len(result.allocations) == 1
+    _assert_every_slice_is_quotable(result)
+
+
+def test_slice_below_the_integer_lot_is_excluded() -> None:
+    cand = _quotable_candidate()
+    assert _solve([cand], bankroll=19.00).allocations == []
+    funded = _solve([cand], bankroll=19.40).allocations
+    assert len(funded) == 1
+    assert funded[0].quote_size == 20.0
+    _assert_every_slice_is_quotable(_solve([cand], bankroll=19.40))
+
+
+def test_kkt_fallback_emits_the_same_quotable_count(monkeypatch) -> None:
+    from polymarketbot.strategy.reward import allocator as allocator_module
+
+    monkeypatch.setattr(allocator_module, "solve_milp", lambda *a, **k: None)
+    result = _solve([_quotable_candidate()], bankroll=20.50)
+    assert result.solver_name == "KKT_WATER_FILLING"
+    assert len(result.allocations) == 1
+    _assert_every_slice_is_quotable(result)
+
+
+# ---------------------------------------------------------------------------
+# Quote path: one refusal per market, then rotate
+# ---------------------------------------------------------------------------
+
+
+def test_cap_aware_quoting_sizes_against_the_slice_not_the_wallet(monkeypatch, tmp_path) -> None:
+    # The engine's wallet holds $1,000 but the slot's slice is $7: sizing on the
+    # wallet emitted a 20-share pair the placement cap could not fund, and the
+    # second leg was then refused. With the cap as the authority the slot is
+    # detected unfunded once and requests rotation.
+    engine = _engine(tmp_path, cash=1000.0)
+    monkeypatch.setattr(engine, "_micro_leg_decision", lambda *a, **k: (False, 0.0, 1.0))
+    engine._dynamic_budget_cap = 7.0
+    engine._dynamic_pnl_baseline = 0.0
+    try:
+        engine._execute_neutral_maker_quoting(0.50, 0.49, 0.51, 1000.0)
+        assert engine.placed == []
+        assert engine._min_size_suppressed is True
+        assert engine._min_size_rotation_pending is True
+        # A second tick must not retry: the supervisor is rescuing or rotating
+        # the slot, and a retry would refuse again every interval.
+        engine._execute_neutral_maker_quoting(0.50, 0.49, 0.51, 1001.0)
+        assert engine.placed == []
+    finally:
+        engine.close()
+
+
+def test_cap_aware_quoting_places_the_full_pair_inside_the_slice(monkeypatch, tmp_path) -> None:
+    engine = _engine(tmp_path, cash=1000.0)
+    monkeypatch.setattr(engine, "_micro_leg_decision", lambda *a, **k: (False, 0.0, 1.0))
+    engine._dynamic_budget_cap = 19.80
+    engine._dynamic_pnl_baseline = 0.0
+    try:
+        engine._execute_neutral_maker_quoting(0.50, 0.49, 0.51, 1000.0)
+        sizes = {qid: size for qid, _price, size, _ts in engine.placed}
+        assert sizes == {"BUY_YES": 20.0, "BUY_NO": 20.0}
+        assert getattr(engine, "_min_size_rotation_pending", False) is False
+    finally:
+        engine.close()
+
+
+def test_quote_refusal_fires_once_then_rotates(tmp_path) -> None:
+    from loguru import logger as loguru_logger
+    from polymarketbot.fees import schedule_for_market
+    from polymarketbot.live.engine import RealMoneyTradingEngine
+    from polymarketbot.live.paper_venue import PaperClobClient, PaperCtfClient, PaperVenueState
+
+    cid = "0xlots"
+    state = PaperVenueState(initial_cash=500.0, uses_relayer=True, _injected_rtt_ms=10.0)
+    state.register_market(
+        cid,
+        "20001",
+        "20002",
+        tick_size=0.01,
+        fee_schedule=schedule_for_market({"conditionId": cid, "feesEnabled": False}),
+        min_size=20.0,
+    )
+    clob = PaperClobClient(state)
+    ctf = PaperCtfClient(state, uses_relayer=True)
+    engine = RealMoneyTradingEngine(
+        condition_id=cid,
+        asset_id_yes="20001",
+        asset_id_no="20002",
+        clob_client=clob,
+        ctf_client=ctf,
+        initial_cash=500.0,
+        quote_size=20.0,
+        spread_offset_cents=1.0,
+        daily_reward_rate=50.0,
+        rewards_max_spread_cents=4.0,
+        rewards_min_size=20.0,
+        min_order_usd=5.0,
+        fee_schedule=schedule_for_market({"conditionId": cid, "feesEnabled": False}),
+        db_path=str(tmp_path / "lot_refusal.db"),
+        ledger_path=str(tmp_path / "lot_refusal.ledger.json"),
+        dry_run=False,
+    )
+    messages: list[str] = []
+    sink = loguru_logger.add(lambda m: messages.append(str(m)), level="WARNING")
+    try:
+        now = time.time()
+        state.on_book("20001", bids=[(0.48, 20.0)], asks=[(0.52, 100.0)], ts=now)
+        state.on_book("20002", bids=[(0.48, 20.0)], asks=[(0.52, 100.0)], ts=now)
+        engine.on_book_update("YES", [(0.48, 20.0)], [(0.52, 100.0)], timestamp=now)
+        engine.on_book_update("NO", [(0.48, 20.0)], [(0.52, 100.0)], timestamp=now)
+        engine.risk_manager.record_heartbeat(now)
+        engine.trading_enabled = True
+
+        # The KKT cap is one share short of the 20-share lot at this leg price.
+        engine._set_quote("YES", "BUY", 0.48, 19.0, now)
+        assert engine._min_size_rotation_pending is True
+        assert engine._min_size_suppressed is True
+        assert engine.active_quotes == {}
+        assert sum("cannot be quoted" in m for m in messages) == 1
+
+        # The partner leg (and any retry) is not quoted again: one refusal per
+        # market, then the slot is left flat for rescue/rotation.
+        engine._set_quote("NO", "BUY", 0.50, 19.0, now + 1.0)
+        assert engine.active_quotes == {}
+        assert sum("cannot be quoted" in m for m in messages) == 1
+    finally:
+        loguru_logger.remove(sink)
+        engine.close()
+
+
+def test_unfundable_slot_is_rotated_despite_accrued_rewards(monkeypatch, tmp_path) -> None:
+    from polymarketbot.live.supervisor.switch import _hostile_market_reason_for_engine
+
+    engine = _engine(tmp_path, cash=7.0)
+    engine._min_size_rotation_pending = True
+    # Rewards accrued before the refusal are not evidence the slot can still
+    # earn: it cannot place a quote, so the supervisor must rescue or rotate it
+    # rather than keeping it because its historical accrual is positive.
+    engine.actual_market_reward_usd = 1.234
+    market = {
+        "condition_id": "0xFLOOR",
+        "auto_selected": True,
+        "token_yes": "YES_TOKEN",
+        "token_no": "NO_TOKEN",
+    }
+    try:
+        assert (
+            _hostile_market_reason_for_engine(engine, market, 1000.0)
+            == "insufficient_lot_cash"
+        )
     finally:
         engine.close()

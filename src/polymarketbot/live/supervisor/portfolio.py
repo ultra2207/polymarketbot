@@ -275,6 +275,15 @@ class PortfolioCoordinator:
             engine._portfolio_coordinator = self
             if self.locked_already_in_balance is not None:
                 engine._locked_already_in_balance = self.locked_already_in_balance
+            # Anchor the quote-sizing cap at attach, not only after the first
+            # rebalance: the quoting layer and the placement check must price
+            # the pair against the same slice from the first tick, or the
+            # second leg is silently shrunk below the venue lot.
+            if getattr(engine, "_dynamic_budget_cap", None) is None:
+                engine._dynamic_budget_cap = float(slot.allocated_capital_usd)
+                engine._dynamic_pnl_baseline = float(
+                    getattr(engine, "realized_pnl", 0.0) or 0.0
+                )
             total_slot_caps = sum(float(s.allocated_capital_usd) for s in self.slots)
             self.effective_portfolio_cap = max(
                 float(self.budget_cap_usd),
@@ -1174,6 +1183,7 @@ def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
     enriched["real_mid"] = mid
     enriched["spread_offset_cents"] = spread_offset_c
     enriched["capital_per_share"] = pair_cost
+    enriched["tick_size"] = float(tick)
     enriched["score_per_usd"] = 1.0 / pair_cost
     if order_min is not None and order_min > 0.0:
         enriched["order_min_usd"] = order_min
@@ -1380,14 +1390,14 @@ def size_market_for_allocation(
         min_floor_size=min_floor_size,
         allow_resize=True,
     )
+    if pair_size <= 0.0:
+        # ``fit_pair_to_budget`` reports 0 when even the venue's integer lot
+        # cannot be funded inside this slice plus its slack. No quote emitted
+        # from this slot could clear the floor, so the caller must drop or
+        # drain it instead of quoting a sub-lot size.
+        return None
     if pair_cost > effective_cap + 1e-9:
         return None
-    # Guard minimum-size slices against 1-2 tick spread tightening (e.g. $0.97 -> $0.99 pair)
-    # when remaining wallet slack can fund the non-crossing pair headroom.
-    if min_sz > 0.0 and abs(pair_size - min_floor_size) <= 1e-6:
-        headroom_cap = round(min_floor_size * max(pair_cost / max(pair_size, 1e-9), 1.0 - max(tick_usd, 0.01)), 2)
-        if headroom_cap > effective_cap and max_wallet_for_slot + 1e-9 >= headroom_cap:
-            effective_cap = headroom_cap
     return pair_size, spread_off, effective_cap, spread_policy, (
         None if comp_score is None else float(comp_score)
     )

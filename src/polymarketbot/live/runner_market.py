@@ -476,6 +476,12 @@ def rebind_engine_to_market(
         engine._market_reprice_timestamps.clear()
     if hasattr(engine, "_market_suppress_timestamps"):
         engine._market_suppress_timestamps.clear()
+    # A lot refusal belongs to the old market's capital: the new market gets a
+    # fresh lot, so its refusal latch and rotation request start clear.
+    engine._min_size_suppressed = False
+    engine._quote_floor_unfunded = False
+    engine._min_size_rotation_pending = False
+    engine._min_size_refusal_logged = False
     engine._market_entry_ts = time.time()
     engine._trigger_instant_scan = False
     engine._deskew_order = None

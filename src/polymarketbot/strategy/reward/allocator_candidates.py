@@ -25,6 +25,28 @@ from polymarketbot.strategy.reward.marginal import (
 log = get_logger("rewards_allocator")
 
 
+def quotable_shares(m: dict[str, Any], cap: float) -> int:
+    """Whole-share leg count a funded slice can actually rest at the venue.
+
+    ``cap`` is the slice the solve granted (an increment for an active slot);
+    the slot's total is ``cap + existing_capital_usd``. The divisor is the
+    measured pair cost **plus one venue tick**: the engine rounds each leg to
+    the market tick independently, so the two resting legs can sum a tick above
+    the modelled pair, and a count sized on the bare pair is one share short on
+    the second leg at quote time - exactly the slice the quote path refuses.
+    Dividing by the tick-inclusive cost emits a count whose resting pair fits
+    the capital at the prices the engine will use.
+    """
+    pair_sum = float(m.get("pair_sum") or 0.0)
+    if not math.isfinite(pair_sum) or pair_sum <= 0.0:
+        pair_sum = float(m.get("capital_per_share") or 1.0)
+    if pair_sum <= 0.0:
+        return 0
+    existing = max(0.0, float(m.get("existing_capital_usd") or 0.0))
+    total = max(0.0, float(cap)) + existing
+    return int(math.floor(total / pair_sum + 1e-9))
+
+
 def candidate_pair_lot(cand: dict[str, Any]) -> tuple[int, float, bool] | None:
     """Smallest whole-share pair lot and the USD it commits, from actual legs.
 
@@ -88,13 +110,19 @@ def candidate_pair_lot(cand: dict[str, Any]) -> tuple[int, float, bool] | None:
             return None
         if not 0.0 < mid < 1.0 or offset < 0.0 or tick <= 0.0:
             return None
-        # The engine clamps a resting bid into [tick, 1 - tick]; price the lot
-        # at the same bounds so a mid pinned at the floor produces the true
-        # one-cent leg (and its 500-share exchange floor), not a negative price.
+        # The engine clamps a resting bid into [tick, 1 - tick] and rounds it
+        # to the tick grid before placing it, so price the lot at the same
+        # rounded prices: a mid/offset that lands off-grid would otherwise
+        # under-state the pair the engine actually rests by up to one tick.
         low, high = tick, 1.0 - tick
+
+        def _rest(price: float) -> float:
+            rounded = round(round(price / tick) * tick, 6)
+            return max(low, min(high, rounded))
+
         prices = [
-            max(low, min(high, mid - offset)),
-            max(low, min(high, 1.0 - mid - offset)),
+            _rest(mid - offset),
+            _rest(1.0 - mid - offset),
         ]
         estimated = True
     if not all(0.0 < price < 1.0 for price in prices):
@@ -276,11 +304,16 @@ def parse_candidates(
         lot = candidate_pair_lot({**cand, "min_size": min_sz})
         lot_shares = 0
         reward_floor = 0.0
+        pair_sum = capital_per_share
         estimated = False
         if lot is not None:
             lot_shares, reward_floor, estimated = lot
             if estimated:
                 floor_estimated += 1
+            if lot_shares > 0:
+                pair_sum = reward_floor / lot_shares
+        lot_capital = float(lot_shares) * float(pair_sum)
+        required_capital = lot_capital if lot_shares > 0 else reward_floor
         if already_active and existing_cap > 0.0:
             # Exact shifted marginal pool curve for incremental capital delta >= 0
             # above existing_cap: R(c0 + delta) - R(c0) == P_eff * alpha * delta / (D_eff + alpha * delta).
@@ -293,12 +326,12 @@ def parse_candidates(
             # cannot make it quotable: require the whole gap, so the solve
             # either funds it or drops the market and its capital returns to
             # the pool for the remaining candidates.
-            c_min = max(0.0, reward_floor - existing_cap)
+            c_min = max(0.0, lot_capital - existing_cap)
         else:
             p_eff = p
             d_eff = d
             c_floor = calculate_min_floor_capital(p, d, eff_alpha, floor_target=floor_target)
-            lot_capital = activation_lot_capital(
+            activation_capital = activation_lot_capital(
                 {
                     **cand,
                     "min_size": min_sz,
@@ -307,21 +340,21 @@ def parse_candidates(
                     "capital_per_share": capital_per_share,
                 }
             )
-            if lot_capital is None:
+            if activation_capital is None:
                 continue
-            c_min = max(lot_capital, c_floor, reward_floor)
+            c_min = max(activation_capital, c_floor, lot_capital)
         if not math.isfinite(c_min) or c_min > usable_capital:
-            if reward_floor > usable_capital + existing_cap:
+            if required_capital > usable_capital + existing_cap:
                 cid = str(cand.get("condition_id") or "")
                 if already_active and existing_cap > 0.0:
-                    reallocate_slots.append((cid, lot_shares, reward_floor, existing_cap))
+                    reallocate_slots.append((cid, lot_shares, required_capital, existing_cap))
                 else:
                     try:
                         order_min = float(cand.get("order_min_usd") or 0.0)
                     except (TypeError, ValueError):
                         order_min = 0.0
                     reward_floor_blocked.append(
-                        (cid, lot_shares, reward_floor, estimated, order_min)
+                        (cid, lot_shares, required_capital, estimated, order_min)
                     )
             continue
 
@@ -346,6 +379,10 @@ def parse_candidates(
             "min_size": min_sz,
             "mid": mid,
             "capital_per_share": capital_per_share,
+            "lot_shares": int(lot_shares),
+            "lot_notional": float(reward_floor),
+            "pair_sum": float(pair_sum),
+            "existing_capital_usd": float(existing_cap),
             "fill_side": fill_side(cand),
         })
     if not log_summary:
@@ -434,12 +471,13 @@ def parse_candidates(
             + (f", order_min=${order_mins[0]:.2f}" + (f"-${order_mins[-1]:.2f}" if len(order_mins) > 1 else "") if order_mins else "")
         )
         log.info(
-            f"allocator: refused {len(reward_floor_blocked)} candidate(s): the "
-            f"concrete integer pair lot ${floors[0]:.2f}"
+            f"allocator: refused {len(reward_floor_blocked)} candidate(s): a quotable "
+            f"integer pair lot requires ${floors[0]:.2f}"
             + (f"-${floors[-1]:.2f}" if len(floors) > 1 else "")
             + f" ({shares[0]}"
             + (f"-{shares[-1]}" if len(shares) > 1 else "")
-            + f" shares/leg; {basis}) exceeds ${usable_capital:.2f} usable capital; ids={ids}"
+            + f" shares/leg incl. one venue tick; {basis}) exceeds ${usable_capital:.2f} "
+            "usable capital; ids=" + ids
         )
     return parsed_candidates, unmeasured
 

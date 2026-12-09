@@ -25,6 +25,7 @@ from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.allocator_candidates import (
     parse_candidates,
     prune_dominated,
+    quotable_shares,
 )
 from polymarketbot.strategy.reward.governor import (
     ContinuousOptimizationGovernor,
@@ -32,6 +33,7 @@ from polymarketbot.strategy.reward.governor import (
 )
 from polymarketbot.strategy.reward.marginal import (
     PROTOCOL_MIN_DAILY_PAYOUT_USD,
+    _fill_side_of,
     allocation_for_capital,
     calculate_alpha,
     calculate_min_floor_capital,
@@ -296,7 +298,7 @@ class LiquidityRewardsAllocator:
         allocations: list[MarketAllocation] = []
         total_allocated = 0.0
         total_payout = 0.0
-        below_lot = 0
+        below_lot: list[tuple[str, int, int, float, float]] = []
 
         for m, cap in funded:
             if m["c_min"] > 0.0 and cap + 1e-9 < m["c_min"]:
@@ -304,33 +306,80 @@ class LiquidityRewardsAllocator:
                 # less has violated the lot constraint, and the slice cannot
                 # fund the venue's minimum pair. Refuse it rather than emit a
                 # quote the venue will suppress.
-                below_lot += 1
+                below_lot.append(
+                    (
+                        str(m["cand"].get("condition_id") or ""),
+                        0,
+                        int(m.get("lot_shares") or 0),
+                        float(m["c_min"]),
+                        max(0.0, usable_capital - total_allocated),
+                    )
+                )
                 continue
+            existing = float(m.get("existing_capital_usd") or 0.0)
+            pair_sum = float(m.get("pair_sum") or 0.0)
+            if not math.isfinite(pair_sum) or pair_sum <= 0.0:
+                pair_sum = float(m.get("capital_per_share") or 1.0)
+            lot_shares = int(m.get("lot_shares") or 0)
+            # The quotable integer count: whole shares whose resting pair at
+            # the tick-rounded leg prices fits the capital the solve granted.
+            shares = quotable_shares(m, cap)
+            if lot_shares > 0 and shares < lot_shares:
+                # The optimal slice cannot be quoted. Raise it to the measured
+                # integer lot when the marginal yield at that capital still
+                # clears the hurdle and the budget covers it; otherwise exclude
+                # the market with its economic reason and return the capital to
+                # the pool.
+                need_total = lot_shares * pair_sum
+                need_increment = max(0.0, need_total - existing)
+                extra = max(0.0, need_increment - float(cap))
+                stay, fill = _fill_side_of(m)
+                clears_hurdle = (
+                    marginal_total_yield(
+                        need_increment, m["P"], m["D"], m["alpha"], stay, fill
+                    )
+                    > 0.0
+                )
+                if (
+                    clears_hurdle
+                    and total_allocated + float(cap) + extra <= usable_capital + 1e-9
+                ):
+                    cap = need_increment
+                    shares = quotable_shares(m, cap)
+                if shares < lot_shares:
+                    below_lot.append(
+                        (
+                            str(m["cand"].get("condition_id") or ""),
+                            shares,
+                            lot_shares,
+                            need_increment,
+                            max(0.0, usable_capital - total_allocated),
+                        )
+                    )
+                    continue
             priced = allocation_for_capital(
                 m, cap, min_daily_payout=float(floor_target)
             )
             if priced is None:
                 continue
             allocation, payout = priced
-            # Shares are whole units at the venue; ``floor`` here is the only
-            # conversion from dollar capital to a share count. The old
-            # one-decimal round produced sizes like 19.68 that passed the
-            # optimizer and were then refused as sub-minimum at the venue.
-            shares = float(
-                math.floor(cap / float(m.get("capital_per_share") or 1.0) + 1e-9)
-            )
-            if m["c_min"] > 0.0 and shares < float(m.get("min_size") or 0.0) - 1e-9:
-                below_lot += 1
-                continue
-            allocation.quote_size = shares
+            # Shares are whole units at the venue; the count is the total the
+            # slot will rest (existing capital included for an active slot),
+            # never a sub-lot fraction the quote path would refuse.
+            allocation.quote_size = float(shares)
             allocations.append(allocation)
             total_allocated += cap
             total_payout += payout
 
         if below_lot:
+            ids = ",".join(cid or "?" for cid, *_ in below_lot[:12])
+            if len(below_lot) > 12:
+                ids += f",+{len(below_lot) - 12}"
             log.info(
-                f"allocator: refused {below_lot} funded slice(s) below the venue "
-                "minimum pair lot (integer shares < rewards_min_size)"
+                f"allocator: excluded {len(below_lot)} funded slice(s) that cannot "
+                "yield a quotable integer leg (slices below the venue reward "
+                "minimum or the per-leg exchange notional, incl. one tick of "
+                f"rounding); capital returned to the pool; ids={ids}"
             )
 
         if (

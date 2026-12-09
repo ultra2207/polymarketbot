@@ -12,6 +12,7 @@ import math
 from typing import Any
 
 from polymarketbot.logs import get_logger
+from polymarketbot.strategy.reward.allocator_candidates import quotable_shares
 from polymarketbot.strategy.reward.marginal import (
     PROTOCOL_MIN_DAILY_PAYOUT_USD,
     _fill_side_of,
@@ -155,15 +156,31 @@ def solve_water_filling(
     allocations: list[MarketAllocation] = []
     total_allocated = 0.0
     total_payout = 0.0
+    unquotable = 0
     for m, cap in funded:
         cap = max(0.0, min(cap, usable_capital))
+        lot_shares = int(m.get("lot_shares") or 0)
+        shares = quotable_shares(m, cap)
+        if lot_shares > 0 and shares < lot_shares:
+            # The KKT cap is at or above the tick-inclusive lot by construction;
+            # if a clamp left it below, emit nothing rather than a slice the
+            # quote path will refuse below the venue minimum.
+            unquotable += 1
+            continue
         priced = allocation_for_capital(m, cap, min_daily_payout=floor_target)
         if priced is None:
             continue
         allocation, payout = priced
+        allocation.quote_size = float(shares)
         allocations.append(allocation)
         total_allocated += cap
         total_payout += payout
+
+    if unquotable:
+        log.info(
+            f"allocator: excluded {unquotable} KKT slice(s) below a quotable "
+            "integer leg (venue reward minimum / per-leg exchange notional)"
+        )
 
     allocations.sort(key=lambda a: a.expected_total_yield_usd_per_day, reverse=True)
     daily_roi = (total_payout / total_allocated) * 100.0 if total_allocated > 0 else 0.0

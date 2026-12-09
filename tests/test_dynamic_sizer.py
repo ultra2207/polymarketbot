@@ -208,6 +208,7 @@ def _ctx(**overrides):
         market=market,
         deps=deps,
         trading_bankroll=150.0,
+        total_wallet=150.0,
         l2_session=None,
         comp_score=900.0,
         quote_sz=0.0,

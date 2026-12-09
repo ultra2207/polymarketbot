@@ -564,7 +564,13 @@ def _hostile_market_reason_for_engine(
     if float(getattr(engine, "_volatility_cooldown_until", 0.0) or 0.0) > now:
         return "volatility_cooldown"
 
-    if bool(getattr(engine, "_min_size_suppressed", False)):
+    if bool(getattr(engine, "_min_size_suppressed", False)) or bool(
+        getattr(engine, "_min_size_rotation_pending", False)
+    ):
+        # The slot's capital cannot fund the venue's integer lot: it places no
+        # quote, so the rewards it accrued before the refusal are not evidence
+        # that it can still earn. Checked before the accrued-rewards gate so a
+        # suppressed slot is always rescued or rotated.
         return "insufficient_lot_cash"
 
     accrued = float(getattr(engine, "actual_market_reward_usd", 0.0) or 0.0)
@@ -944,15 +950,33 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         if reason == "insufficient_lot_cash" and free_before_drain > 0.05:
             min_sz = float(getattr(slot.engine, "rewards_min_size", 0.0) or 0.0)
             tick_u = max(0.01, float(getattr(slot.engine, "tick_size", 0.01) or 0.01))
-            rescue_cap = round(max(float(slot.allocated_capital_usd) + 0.25, min_sz * (1.0 - tick_u)), 2)
+            # Rescue to the measured lot, not a guessed increment. The quoting
+            # layer publishes the pair prices and integer floor it last priced
+            # from the live book; that notional plus one tick of repricing is
+            # the capital the slot must hold to be quotable. Without a
+            # published lot, fall back to the rewards minimum at the cheaper
+            # leg (a matched pair costs at most that many dollars).
+            from polymarketbot.live.quoting import get_live_pair_lot
+
+            live = get_live_pair_lot(slot.condition_id)
+            if live is not None:
+                live_yes, live_no, live_floor = live
+                lot_capital = float(live_floor) * (
+                    float(live_yes) + float(live_no) + tick_u
+                )
+            else:
+                lot_capital = min_sz * max(tick_u, 1.0 - tick_u)
+            rescue_cap = round(max(float(slot.allocated_capital_usd), lot_capital), 2)
             need = max(0.0, rescue_cap - float(slot.allocated_capital_usd))
             if min_sz > 0.0 and need <= free_before_drain + 1e-6:
                 if apply_slot_capital_allocation(ctx, slot, rescue_cap, remaining_wallet_slack_usd=0.0, now=now):
                     slot.engine._min_size_suppressed = False
+                    slot.engine._min_size_rotation_pending = False
+                    slot.engine._quote_floor_unfunded = False
                     free_before_drain = max(0.0, free_before_drain - need)
                     log.info(
                         f"[PORTFOLIO] Topped up bricked slot {slot.condition_id[:12]} -> ${rescue_cap:.2f} "
-                        f"to clear min_size={min_sz:.0f}."
+                        f"to clear the ${lot_capital:.2f} measured integer lot."
                     )
                     continue
         pre_event_reason = evaluate_pre_event_exit(slot_cat_map.get(slot.condition_id), now_ts=now)
@@ -1336,17 +1360,21 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                 min_floor_size=min_floor_size,
                                 allow_resize=ctx.args.quote_size is None,
                             )
-                            if pair_cost > effective_cap + 1e-9 or not ctx.running:
-                                if pair_cost > effective_cap + 1e-9:
+                            if (
+                                pair_size <= 0.0
+                                or pair_cost > effective_cap + 1e-9
+                                or not ctx.running
+                            ):
+                                if pair_size <= 0.0 or pair_cost > effective_cap + 1e-9:
                                     ctx.switch_excluded_conditions.add(
                                         candidate.condition_id
                                     )
                                     log.warning(
                                         "[MARKET SWITCH] Candidate "
-                                        f"{candidate.condition_id[:12]} needs ${pair_cost:.2f} "
-                                        f"for one matched pair ({pair_size:.0f} shares), above "
-                                        f"the ${ctx.trading_bankroll:.2f} sizing cap; keeping "
-                                        "the current market."
+                                        f"{candidate.condition_id[:12]} cannot fund one "
+                                        f"quotable matched pair ({min_floor_size:.0f} shares "
+                                        f"minimum) inside the ${ctx.trading_bankroll:.2f} "
+                                        "sizing cap; keeping the current market."
                                     )
                                 return
                             new_quote_size = pair_size

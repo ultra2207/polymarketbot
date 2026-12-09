@@ -271,3 +271,41 @@ def test_paper_cancel_then_sync_resolves_order_without_false_orphan(tmp_path) ->
         assert not any("left the open list" in message for message in records)
     finally:
         eng.close()
+
+
+def test_paper_venue_crossing_trade_replay_fills_resting_bid() -> None:
+    """A public print through our resting bid fills it; accounting is gas-free.
+
+    This is the fill path the paper stack relies on: ``on_trade`` attributes a
+    print to the tracked order and releases exactly the filled shares' locked
+    collateral. The gas removal (5eda265) touched only merge/redeem, so a maker
+    fill must move shares and locks and leave free cash untouched.
+    """
+    state = PaperVenueState(initial_cash=100.0, _injected_rtt_ms=5.0)
+    state.register_market(
+        "0xreplay",
+        "3001",
+        "3002",
+        tick_size=0.01,
+        fee_schedule=_zero_fee(),
+        min_size=20.0,
+    )
+    clob = PaperClobClient(state)
+    state.on_book("3001", bids=[(0.46, 50.0)], asks=[(0.52, 50.0)], ts=100.0)
+
+    placed = clob.place_order("3001", "BUY", 0.47, 20.0, post_only=True, min_order_usd=5.0)
+    assert placed.success is True and placed.status == "LIVE"
+    cash_before = state.free_usdc
+    locked_before = state.locked_usdc
+    assert locked_before == pytest.approx(20.0 * 0.47)
+
+    # A print at a price below our bid (through it) is a taker sweeping down
+    # into resting bids: the tracked order fills.
+    assert state.on_trade("3001", 0.52, 20.0, "BUY", ts=100.5) == []
+    fills = state.on_trade("3001", 0.46, 20.0, "SELL", ts=101.0)
+    assert fills == [(placed.order_id, 20.0)]
+    assert state.erc1155_balances["3001"] == pytest.approx(20.0)
+    assert state.locked_usdc == pytest.approx(0.0)
+    # Maker fill: no gas, no fee on a zero-fee market, free cash unchanged.
+    assert state.free_usdc == pytest.approx(cash_before)
+    assert locked_before - state.locked_usdc == pytest.approx(20.0 * 0.47)

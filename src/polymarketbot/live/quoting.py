@@ -252,6 +252,12 @@ class QuotingMixin:
                 self.cancel_all_quotes()
             return
 
+        if bool(getattr(self, "_min_size_rotation_pending", False)):
+            # The venue's integer lot cannot be funded by this slot's capital.
+            # The quote was cancelled once and the supervisor is rotating the
+            # slot; retrying would repeat the refusal on every quote tick.
+            return
+
         b_yes, a_yes = self.get_best_bid_ask("YES")
         b_no, a_no = self.get_best_bid_ask("NO")
         if b_yes is None or a_yes is None or b_no is None or a_no is None:
@@ -557,8 +563,23 @@ class QuotingMixin:
         suppress_ask = False
 
         # Replacing a resting order releases its locked collateral, so sizing must use
-        # total trading cash (free + locked), never free cash alone.
-        cash_balance = self.get_cash() + self.get_locked_cash()
+        # total trading cash (free + locked), never free cash alone. When the
+        # slot carries an allocation cap, that cap is the authority: the quote
+        # path's placement check enforces it leg by leg, so sizing against the
+        # shared wallet would emit a pair the second leg cannot fund and the
+        # venue minimum refusal would fire every tick.
+        cap_override = getattr(self, "_dynamic_budget_cap", None)
+        if cap_override is not None:
+            pos = self.get_position(self.condition_id)
+            inventory_cost = max(0.0, float(pos.shares_yes)) * float(pos.avg_cost_yes) + max(
+                0.0, float(pos.shares_no)
+            ) * float(pos.avg_cost_no)
+            pnl_delta = float(
+                getattr(self, "realized_pnl", pos.realized_pnl) or 0.0
+            ) - float(getattr(self, "_dynamic_pnl_baseline", 0.0) or 0.0)
+            cash_balance = max(0.0, float(cap_override) + pnl_delta - inventory_cost)
+        else:
+            cash_balance = self.get_cash() + self.get_locked_cash()
         tick = self.quote_tick_size if self.quote_tick_size > 0 else 0.001
 
         if self.institutional_mode:
@@ -680,6 +701,10 @@ class QuotingMixin:
             if unfunded:
                 self._min_size_suppressed = True
                 self._quote_floor_unfunded = True
+                # One detection per market: the supervisor tops the slice up to
+                # the measured lot or rotates the slot, and no further quote
+                # attempt happens until it does.
+                self._min_size_rotation_pending = True
                 # Keyed on the live lot alone, quantized to the market tick:
                 # cash drift and float noise inside a tick do not re-arm, and
                 # the latch is module-level so an engine rebuild cannot reset
@@ -776,6 +801,7 @@ class QuotingMixin:
         # only the whole-share rewards minimum is available.
         if math.floor(float(self.quote_size) + 1e-9) < math.ceil(float(self.rewards_min_size) - 1e-9):
             self._min_size_suppressed = True
+            self._min_size_rotation_pending = True
             suppress_ts = getattr(self, "_market_suppress_timestamps", None)
             if suppress_ts is not None:
                 suppress_ts.append(float(ts))

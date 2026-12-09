@@ -755,10 +755,17 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
     slots = getattr(ctx, "slots", None)
     is_portfolio = getattr(ctx, "portfolio", None) is not None and bool(slots)
     has_draining_slot = bool(is_portfolio and any(getattr(s, "draining", False) for s in slots))
+    has_unfundable_slot = bool(
+        is_portfolio
+        and any(
+            bool(getattr(getattr(s, "engine", None), "_min_size_rotation_pending", False))
+            for s in slots
+        )
+    )
     rebalance_due = bool(getattr(ctx, "budget_rebalance_needed", False))
     due = (now - ctx.last_market_switch_scan) >= switch.MARKET_STATUS_INTERVAL
     if is_portfolio:
-        should_run = has_draining_slot or rebalance_due or due
+        should_run = has_draining_slot or has_unfundable_slot or rebalance_due or due
     else:
         should_run = ctx.switcher is not None and (due or rebalance_due)
     if should_run and ctx.running:

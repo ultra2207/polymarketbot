@@ -156,44 +156,48 @@ class QuoteMixin:
         )
         below_min_usd = floor_shares > 0 and requested_size + 1e-9 < floor_shares
         if below_min_usd:
+            reason_code = "REWARD_MIN_SIZE" if below_min_shares else "ORDER_MIN_NOTIONAL"
+            self._min_size_refusal_reason = reason_code
+            # A slice below the venue lot is a slot-capital failure, not a
+            # pricing wobble. On a flat slot: at most one detection per market,
+            # then rotate. With inventory still on the book, only this leg is
+            # cancelled - the de-skew path still needs to run and flatten.
+            flat = (
+                abs(float(getattr(self, "shares_yes", 0.0) or 0.0)) < 1e-6
+                and abs(float(getattr(self, "shares_no", 0.0) or 0.0)) < 1e-6
+            )
+            self._min_size_suppressed = True
+            self._quote_floor_unfunded = True
+            if flat:
+                self._min_size_rotation_pending = True
             suppress_ts = getattr(self, "_market_suppress_timestamps", None)
             if suppress_ts is not None:
                 suppress_ts.append(float(ts))
-            if (
-                side == "BUY"
-                and abs(float(getattr(self, "shares_yes", 0.0) or 0.0)) < 1e-6
-                and abs(float(getattr(self, "shares_no", 0.0) or 0.0)) < 1e-6
-            ):
-                self._min_size_suppressed = True
-            reason_code = "REWARD_MIN_SIZE" if below_min_shares else "ORDER_MIN_NOTIONAL"
-            self._min_size_refusal_reason = reason_code
-            # One reason code per quote per rescan: a repeated identical
-            # refusal on every tick buries the decision, so it is logged once
-            # until the cause changes (size or reason). Keyed by quote so the
-            # two legs do not overwrite each other's dedupe entry.
-            keys = getattr(self, "_min_size_refusal_keys", None)
-            if keys is None:
-                keys = {}
-                self._min_size_refusal_keys = keys
-            refusal_key = (reason_code, requested_size, floor_shares, min_order_usd)
-            if keys.get(qid) != refusal_key:
-                keys[qid] = refusal_key
-                if below_min_shares:
-                    logger.warning(
-                        f"Quote {qid} refused: integer size {requested_size:.0f} shares is below "
-                        f"the whole-share floor {floor_shares} "
-                        f"(rewards_min_size={self.rewards_min_size:.2f}, "
-                        f"min_order_usd=${min_order_usd:.2f}, leg price {price:.4f}; "
-                        f"reason={reason_code})"
-                    )
-                else:
-                    logger.warning(
-                        f"Quote {qid} refused: integer size {requested_size:.0f} shares is below "
-                        f"the whole-share floor {floor_shares} for this leg "
-                        f"(leg notional ${price * requested_size:.2f} < "
-                        f"min_order_usd=${min_order_usd:.2f}; reason={reason_code})"
-                    )
-            self._cancel_quote(qid)
+            self._emit_event(
+                "min_size_refusal",
+                {
+                    "asset_id": token_id,
+                    "side": side,
+                    "price": price,
+                    "requested_size": requested_size,
+                    "floor_shares": floor_shares,
+                    "reason": reason_code,
+                },
+            )
+            if not bool(getattr(self, "_min_size_refusal_logged", False)):
+                self._min_size_refusal_logged = True
+                logger.warning(
+                    f"Quote {qid} for {self.condition_id[:12]} cannot be quoted: "
+                    f"integer size {requested_size:.0f} shares is below the "
+                    f"whole-share floor {floor_shares} "
+                    f"(rewards_min_size={self.rewards_min_size:.2f}, "
+                    f"min_order_usd=${min_order_usd:.2f}, leg price {price:.4f}; "
+                    f"reason={reason_code}); cancelling the pair and rotating the slot"
+                )
+            # No quote from this slot can clear the floor, and a half pair is a
+            # directional bet: cancel every leg and wait for rescue/rotation.
+            for leg in ("BUY_YES", "BUY_NO", "SELL_YES", "SELL_NO"):
+                self._cancel_quote(leg)
             return
 
         existing = self.active_quotes.get(qid)

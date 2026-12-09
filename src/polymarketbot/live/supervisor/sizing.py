@@ -299,15 +299,26 @@ def fit_pair_to_budget(
     min_floor_size: float,
     allow_resize: bool,
 ) -> tuple[float, float, float]:
-    """Adjust symmetric whole-share pair size against ``budget_usd``.
+    """Fit a whole-share matched pair inside ``budget_usd`` at or above the lot.
 
-    Returns ``(pair_size, pair_cost, effective_budget_usd)``. When extra
-    wallet cash covers it, allows adding whole shares up to ``$0.49``
-    (strictly ``< $0.50``) above ``budget_usd``; when ``pair_cost`` exceeds
-    that by ``>= $0.50`` (or wallet cash cannot cover it) and
-    ``allow_resize`` is True, removes shares symmetrically down to what fits
-    inside ``budget_usd`` (respecting ``min_floor_size``).
+    Returns ``(pair_size, pair_cost, effective_budget_usd)``. The returned
+    count is always an integer at or above ``min_floor_size``: a count below
+    the venue's reward minimum / per-leg exchange notional cannot be quoted, so
+    the sizing layer refuses it here rather than emitting it and letting the
+    quote path refuse it on every tick.
+
+    Extra wallet cash may fund up to ``$0.49`` (strictly ``< $0.50``) above
+    ``budget_usd`` so a lot that lands a few cents over the slice still fits.
+    When even the whole-share lot cannot be funded inside that headroom the
+    function returns ``(0.0, 0.0, budget_usd)``; the caller must treat zero as
+    "this slice cannot be quoted" and drain or exclude the slot.
+
+    ``allow_resize=False`` (an operator-stated quote size) keeps the requested
+    count, but it is still clamped up to the venue floor: the floor is a venue
+    constraint, not a preference. The count is clamped down only when resizing
+    is allowed.
     """
+    floor_n = float(max(1, math.ceil(float(min_floor_size) - 1e-9)))
     if pair_size <= 0.0 or pair_cost <= 0.0 or budget_usd <= 0.0:
         return pair_size, pair_cost, budget_usd
     unit_cost = pair_cost / pair_size
@@ -319,23 +330,34 @@ def fit_pair_to_budget(
         float(total_wallet_usd),
         effective_budget + SMALL_OVERAGE_TOLERANCE_USD - 0.01,
     )
-    if allow_resize:
-        target_cap = max(effective_budget, max_with_slack)
-        affordable = float(math.floor(target_cap / unit_cost + 1e-9))
-        if affordable > pair_size:
-            pair_size = affordable
-            pair_cost = pair_size * unit_cost
+    affordable = float(math.floor(max_with_slack / unit_cost + 1e-9))
+    if affordable < floor_n:
+        # Not even one quotable integer lot fits the slice and its slack.
+        return 0.0, 0.0, effective_budget
 
-    if pair_cost > effective_budget + 1e-9:
-        overage = pair_cost - effective_budget
-        if overage < SMALL_OVERAGE_TOLERANCE_USD and total_wallet_usd + 1e-9 >= pair_cost:
-            effective_budget = max(effective_budget, round(pair_cost, 2))
-        elif allow_resize:
-            stepped = float(math.floor(effective_budget / unit_cost + 1e-9))
-            if stepped >= max(1.0, float(min_floor_size)):
-                pair_size = stepped
-                pair_cost = pair_size * unit_cost
-    return pair_size, pair_cost, effective_budget
+    if not allow_resize:
+        if pair_size > affordable + 1e-9:
+            return 0.0, 0.0, effective_budget
+        if pair_size + 1e-9 < floor_n:
+            return 0.0, 0.0, effective_budget
+        fitted = float(math.floor(pair_size + 1e-9))
+        fitted_cost = fitted * unit_cost
+        return fitted, fitted_cost, max(effective_budget, round(fitted_cost, 2))
+
+    # Never below the venue lot and never above what the slice plus its slack
+    # can fund. A count already inside the slack ceiling grows to it (the
+    # pre-existing whole-share top-up); a count above the ceiling is reduced to
+    # the budget, but the reduction stops at the venue lot.
+    if pair_size <= affordable + 1e-9:
+        fitted = float(affordable)
+    else:
+        budget_affordable = float(math.floor(effective_budget / unit_cost + 1e-9))
+        fitted = max(floor_n, min(pair_size, budget_affordable))
+    fitted = min(fitted, affordable)
+    fitted_cost = fitted * unit_cost
+    if fitted_cost > effective_budget + 1e-9:
+        effective_budget = round(fitted_cost, 2)
+    return fitted, fitted_cost, effective_budget
 
 
 def matched_pair_quote_size(
