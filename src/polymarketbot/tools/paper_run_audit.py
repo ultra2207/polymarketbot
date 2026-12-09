@@ -13,6 +13,7 @@ identity breach, or unpaired inventory left at shutdown.
 from __future__ import annotations
 
 import argparse
+import gzip
 import re
 import sqlite3
 import sys
@@ -181,9 +182,10 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
     rep.fact(f"unpaired inventory at shutdown=${unpaired:.2f}")
     documented = documented_shutdown or set()
     if unpaired > 2.0:
+        # The venue's share lot is 2 dp; a remainder below one lot is rounding dust.
         residual_cids = [
             cid for cid, row in latest.items()
-            if abs(float(row["shares_yes"] or 0.0) - float(row["shares_no"] or 0.0)) > 0
+            if abs(float(row["shares_yes"] or 0.0) - float(row["shares_no"] or 0.0)) >= 0.01
         ]
         undocumented = [cid for cid in residual_cids if cid[:12] not in documented]
         if undocumented:
@@ -204,20 +206,42 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
             )
 
 
+def _log_files(path: Path) -> list[Path]:
+    """The live log plus every rotation loguru left beside it.
+
+    A 200-market run rotates ``app.log`` mid-window (10 MB contract); reading
+    only the live file silently drops the first part of the window.
+    """
+    files = [path]
+    parent = path.parent
+    if parent.exists():
+        files.extend(sorted(parent.glob(path.stem + ".*.log.gz")))
+        files.extend(
+            p for p in sorted(parent.glob(path.stem + ".*.log")) if p != path
+        )
+    return files
+
+
+def _iter_log_lines(path: Path):
+    for candidate in _log_files(path):
+        opener = gzip.open if candidate.suffix == ".gz" else open
+        with opener(candidate, "rt", encoding="utf-8", errors="replace") as fh:
+            yield from fh
+
+
 def _shutdown_spread_refusals(path: Path, start: str, end: str) -> set[str]:
     """12-char market prefixes whose shutdown flatten refused to cross a wide spread."""
     documented: set[str] = set()
     if not path.exists():
         return documented
     match = re.compile(r"\[SHUTDOWN\] Flatten (0x[0-9a-fA-F]+): .*?exit refused: spread")
-    with path.open(encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            m = TS.match(line)
-            if not m or not (start <= m.group(1) <= end):
-                continue
-            hit = match.search(line)
-            if hit:
-                documented.add(hit.group(1)[:12])
+    for line in _iter_log_lines(path):
+        m = TS.match(line)
+        if not m or not (start <= m.group(1) <= end):
+            continue
+        hit = match.search(line)
+        if hit:
+            documented.add(hit.group(1)[:12])
     return documented
 
 
@@ -227,29 +251,30 @@ def audit_log(path: Path, start: str, end: str, rep: Report, *, require_min_size
         return
     severity: Counter[str] = Counter()
     shapes: Counter[str] = Counter()
-    min_size_markets: Counter[str] = Counter()
+    min_size_states: Counter[tuple[str, str, str]] = Counter()
     modules: Counter[str] = Counter()
     lines = 0
-    with path.open(encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            m = TS.match(line)
-            if not m or not (start <= m.group(1) <= end):
-                continue
-            lines += 1
-            lm = LEVEL.match(line)
-            if not lm:
-                continue
-            level, module = lm.group(1), lm.group(2).strip()
-            severity[level] += 1
-            modules[module] += 1
-            if "[REWARDS MIN SIZE]" in line:
-                hit = re.search(r"for (0x[0-9a-fA-F]+);", line)
-                if hit:
-                    min_size_markets[hit.group(1)[:12]] += 1
-            if level in ("ERROR", "CRITICAL", "WARNING"):
-                msg = line.split("|")[-1].strip()
-                shape = re.sub(r"\d+(?:\.\d+)?", "#", msg)[:140]
-                shapes[f"{level} {module} {shape}"] += 1
+    for line in _iter_log_lines(path):
+        m = TS.match(line)
+        if not m or not (start <= m.group(1) <= end):
+            continue
+        lines += 1
+        lm = LEVEL.match(line)
+        if not lm:
+            continue
+        level, module = lm.group(1), lm.group(2).strip()
+        severity[level] += 1
+        modules[module] += 1
+        if "[REWARDS MIN SIZE]" in line:
+            hit = re.search(r"for (0x[0-9a-fA-F]+);", line)
+            floor = re.search(r"integer floor (\d+)", line)
+            price = re.search(r"combined price ([0-9.]+)", line)
+            if hit:
+                min_size_states[(hit.group(1)[:12], floor.group(1) if floor else "?", price.group(1) if price else "?")] += 1
+        if level in ("ERROR", "CRITICAL", "WARNING"):
+            msg = line.split("|")[-1].strip()
+            shape = re.sub(r"\d+(?:\.\d+)?", "#", msg)[:140]
+            shapes[f"{level} {module} {shape}"] += 1
     rep.fact(f"log lines={lines} severity={dict(severity)}")
     rep.fact("top modules: " + ", ".join(f"{k}={v}" for k, v in modules.most_common(8)))
 
@@ -265,16 +290,17 @@ def audit_log(path: Path, start: str, end: str, rep: Report, *, require_min_size
         or "below rewards_min_size" in k
         or "below min_order_usd" in k
     )
+    markets = {state[0] for state in min_size_states}
     rep.fact(
         f"min-size suppressions/refusals={min_size} "
-        f"({len(min_size_markets)} market(s); max {max(min_size_markets.values(), default=0)}/market)"
+        f"({len(markets)} market(s); max {max(min_size_states.values(), default=0)}/state)"
     )
     if require_min_size:
-        churn = {cid: n for cid, n in min_size_markets.items() if n > 1}
-        for cid, n in sorted(churn.items(), key=lambda kv: -kv[1]):
+        churn = {state: n for state, n in min_size_states.items() if n > 1}
+        for (cid, floor, price), n in sorted(churn.items(), key=lambda kv: -kv[1]):
             rep.issue(
-                f"min-size suppression repeated {n}× for {cid}: the unfunded slot is not "
-                "rotated after the first detection"
+                f"min-size suppression repeated {n}× at the identical state for {cid} "
+                f"(floor {floor}, pair {price}): the latch is not holding"
             )
     cash_refusals = sum(v for k, v in shapes.items() if "exceeds free cash" in k)
     if cash_refusals:

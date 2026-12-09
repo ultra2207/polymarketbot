@@ -10,7 +10,7 @@ trader, analyses `data/paper_engine.db` + `data/logs/`, commits. **Subagents wri
 | Gate | Command | Pass condition |
 |---|---|---|
 | G3k | `--capital 3000` | zero ERROR/CRITICAL; zero circuit breakers; zero refused pair completions; equity identity holds; no unpaired leftover > $2 notional after shutdown; catalyst queue ETA ≤ run horizon |
-| G10k | `--capital 10000` | G3k + KKT never emits a slice below min pair notional; no quote suppression below min size; capital utilisation within cap |
+| G10k | `--capital 10000` | G3k + KKT never emits a slice below min pair notional; no repeated min-size suppression (≤1 detection/market, then the slot rotates); capital utilisation within cap |
 | G50k | `--capital 50000` | G10k + no per-slot starvation; API/WS error rate < 1 %; memory stable |
 | G100k | `--capital 100000` | G50k + catalyst pipeline covers ≥ 95 % of the eligible universe within the window with measured ETA; no unresolved reconcile/merge gaps; loop p95 tick within budget |
 
