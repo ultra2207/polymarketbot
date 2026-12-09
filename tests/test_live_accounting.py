@@ -1474,6 +1474,153 @@ def test_tier2_places_order_but_books_no_fill(tmp_path, monkeypatch):
     assert any(qid.startswith("DESKEW_YES_") for qid in engine.active_quotes)
 
 
+def _run2_aged_no_slot(tmp_path):
+    """The run-2 slot at 02:47: 1220 one-sided NO, cash $0.00, an hour held."""
+    from polymarketbot.strategy.reward.deskew import (
+        DynamicDeSkewOptimizer,
+        load_deskew_calibration,
+    )
+
+    calibration = load_deskew_calibration()
+    assert calibration is not None
+
+    engine, clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    # The slot spent its last dollar on the 1220-share NO fill.
+    engine.cash = 0.0
+    engine.shares_yes = 0.0
+    engine.shares_no = 1_220.0
+    engine.avg_cost_no = 0.57
+    # Held an hour: past every fitted holding bound.
+    engine._inventory_since = time.time() - 3_600.0
+    engine._last_clob_rtt_ms = 0.001
+    engine.deskew_optimizer = DynamicDeSkewOptimizer(
+        quote_size=46.75,
+        bankroll=92_740.74,
+        cash_reserve=0.0,
+        taker_fee_bps=41.0,
+        calibration=calibration,
+        mid_price=0.36,
+        time_to_resolution_days=7.0,
+        spread_cents=0.8,
+        trades_per_min=0.08,
+        rewards_min_size=200.0,
+    )
+    now = time.time()
+    # A 1-cent-tick book: YES 0.35/0.36, NO 0.64/0.65.
+    engine._best_bids = {"YES": 0.35, "NO": 0.64}
+    engine._best_asks = {"YES": 0.36, "NO": 0.65}
+    engine._book_ts = {"YES": now, "NO": now}
+    engine._book_depth = {
+        "NO": ([(0.64, 5_000.0)], []),
+        "YES": ([], [(0.36, 5_000.0)]),
+    }
+    return engine, clob, now
+
+
+def _assert_sold_the_one_sided_no(engine, clob, tmp_path):
+    """One marketable SELL of the whole leg, recorded before any shutdown."""
+    import sqlite3
+
+    assert len(clob.placed) == 1
+    placed = clob.placed[0]
+    assert placed["side"] == "SELL"
+    assert placed["token_id"] == "2222"
+    assert float(placed["size"]) == pytest.approx(1_220.0)
+    assert placed["post_only"] is False
+
+    conn = sqlite3.connect(tmp_path / "engine.db")
+    try:
+        rows = list(
+            conn.execute(
+                "SELECT pathway, target_token, action_side, price, size, reason "
+                "FROM deskew_events ORDER BY id"
+            )
+        )
+    finally:
+        conn.close()
+    assert rows, "the attempt must be recorded, not only the shutdown flatten"
+    pathway, token, side, price, size, reason = rows[-1]
+    assert (pathway, token, side) == ("DIRECT_CROSS", "NO", "SELL")
+    assert size == pytest.approx(1_220.0)
+    assert price == pytest.approx(0.64)
+    assert "cross approved" in reason
+
+
+def test_an_unfunded_slot_still_crosses_its_one_sided_inventory(tmp_path):
+    """Run 2 (2026-12-10): cash $0.00, 1220 NO one-sided, nothing exited for 56 min.
+
+    The slot set ``_min_size_rotation_pending`` three seconds after the fill
+    and ``evaluate_quotes`` returned at that latch on every later tick, so the
+    de-skew never ran. The latch is a *quote* gate; the exit must still go
+    through, and with no free cash it must be the cross that sells the leg.
+    """
+    engine, clob, now = _run2_aged_no_slot(tmp_path)
+    engine._min_size_rotation_pending = True
+
+    engine.evaluate_quotes(now)
+
+    _assert_sold_the_one_sided_no(engine, clob, tmp_path)
+
+
+def test_a_pair_completing_merge_is_still_funded_by_its_own_slice(tmp_path):
+    """The run-2 slot could fund the merge by pairing; only the routing was blind.
+
+    ``pair_completion_headroom`` credits the 1220 NO basis the YES leg pairs
+    off, so the $439 merge is affordable from a $492.94 slice even at $0 free
+    cash. Quoting plain slice cash as the spendable notional would have sent it
+    down the dearer direct exit.
+    """
+    engine, clob, now = _run2_aged_no_slot(tmp_path)
+    coord = PortfolioCoordinator(
+        budget_cap_usd=100_000.0,
+        total_wallet_usd=100_000.0,
+        venue_free_cash=100_000.0,
+        dry_run=False,
+    )
+    coord.attach_slot(
+        MarketSlot(
+            market={"condition_id": engine.condition_id, "question": "Run 2"},
+            engine=engine,
+            allocated_capital_usd=492.94,
+            quote_sz=46.75,
+            spread_off=1.0,
+        )
+    )
+    engine._portfolio_coordinator = coord
+
+    engine.evaluate_quotes(now)
+
+    assert engine.latest_deskew_decision.pathway == DeSkewPathway.SYNTHETIC_MERGE
+    assert len(clob.placed) == 1
+    placed = clob.placed[0]
+    assert (placed["side"], placed["token_id"]) == ("BUY", "1111")
+    assert float(placed["size"]) == pytest.approx(1_220.0)
+
+
+def test_a_drained_slot_still_crosses_its_one_sided_inventory(tmp_path):
+    """A drain halt stops new quotes; it must not strand the inventory.
+
+    Every ``halt_trading`` caller in the supervisor passes ``cancel=False``
+    (resting orders stay live), and the feed tick returned on
+    ``trading_enabled`` before ``evaluate_quotes``, so a halt for feed staleness
+    or a budget drawdown also stopped the only path that could exit.
+    """
+    engine, clob, now = _run2_aged_no_slot(tmp_path)
+    engine.halt_trading("budget drawdown", cancel=False)
+    assert engine.trading_enabled is False and engine.drain_halt is True
+
+    engine.evaluate_quotes(now)
+
+    # No maker quote is attempted while halted...
+    assert [p for p in clob.placed if p["post_only"]] == []
+    # ...but the one-sided inventory still exits.
+    _assert_sold_the_one_sided_no(engine, clob, tmp_path)
+
+    engine.resume_trading()
+    assert engine.drain_halt is False
+
+
 def test_tier2_does_not_stack_while_order_is_unresolved(tmp_path):
     engine, clob, _ = make_engine(tmp_path)
     go_live(engine)

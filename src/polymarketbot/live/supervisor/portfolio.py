@@ -78,6 +78,30 @@ def _engine_carried_pnl(engine: Any) -> float:
     return realized + unrealized
 
 
+def _slot_inventory_cost(slot: Any) -> float:
+    """Book cost of the inventory the slot already holds, in USD.
+
+    A reward-bound shrink is a limit on *new* risk, never a reason to mark
+    existing inventory unfunded: the 2026-12-10 01:54:56 resize cut the slice
+    to $492.94 while 1220 NO cost $695.40, so the quote path read cash $0,
+    latched unfunded, and the one-sided sleeve was held to the shutdown.
+    """
+    engine = getattr(slot, "engine", None)
+    if engine is None or not hasattr(engine, "get_position"):
+        return 0.0
+    try:
+        pos = engine.get_position(getattr(slot, "condition_id", None))
+    except (TypeError, ValueError):
+        return 0.0
+    if pos is None:
+        return 0.0
+    shares_yes = abs(float(getattr(pos, "shares_yes", 0.0) or 0.0))
+    shares_no = abs(float(getattr(pos, "shares_no", 0.0) or 0.0))
+    cost_yes = max(0.0, float(getattr(pos, "avg_cost_yes", 0.0) or 0.0))
+    cost_no = max(0.0, float(getattr(pos, "avg_cost_no", 0.0) or 0.0))
+    return shares_yes * cost_yes + shares_no * cost_no
+
+
 #: Largest residual a settled cash reconciliation can carry between two venue
 #: reads without being a booking error: the venue rounds collateral to 1e-6 and
 #: a share tick is a cent, so five cents is rounding, not drift.
@@ -1402,6 +1426,7 @@ def size_market_for_allocation(
     allocation_usd: float,
     remaining_wallet_slack_usd: float,
     http_session: requests.Session | None = None,
+    competing_score_override: float | None = None,
 ) -> tuple[float, float, float, dict[str, Any] | None, float | None] | None:
     """Measure spread offset and matched-pair size inside ``allocation_usd``.
 
@@ -1410,6 +1435,11 @@ def size_market_for_allocation(
     (:func:`sizing.reward_bounded_pair_size`) so a small daily pool cannot fund
     a slice-sized resting fill, then fitted inside the allocation.
 
+    ``competing_score_override`` is the freshest measured score the caller
+    holds (``MarketSlot.comp_score``, refreshed from the venue epoch every
+    reward interval). It wins over the copy cached on ``market`` so a resize
+    prices the same score the venue last reported.
+
     Returns ``(quote_sz, spread_off, effective_cap, spread_policy, comp_score)`` or ``None``.
     """
     mid = float(market["mid_price"])
@@ -1417,7 +1447,11 @@ def size_market_for_allocation(
     tick_c = float(market["tick_size_cents"])
     order_min = float(market.get("order_min_usd") or 0.0)
     min_sz = float(market["min_size"])
-    comp_score = market.get("competing_score_override")
+    comp_score = (
+        float(competing_score_override)
+        if competing_score_override is not None
+        else market.get("competing_score_override")
+    )
     spread_policy = market.get("live_spread_policy")
     measured_inputs: dict[str, float] | None = None
 
@@ -1505,9 +1539,9 @@ def size_market_for_allocation(
             return None
         if reward_cap + 1e-9 < raw_size:
             log.info(
-                f"[PORTFOLIO KKT] {cid_short} pair size {raw_size:.0f} -> {reward_cap:.0f} "
-                f"shares (allocation ${float(allocation_usd):.2f} is only the ceiling): "
-                f"{cap_reason}."
+                f"[PORTFOLIO KKT] {cid_short} allocation ceiling {raw_size:.0f} -> "
+                f"{reward_cap:.0f} reward-funded shares (allocation "
+                f"${float(allocation_usd):.2f} is only the ceiling): {cap_reason}."
             )
             raw_size = float(reward_cap)
             quote_capped = True
@@ -1972,10 +2006,42 @@ def apply_slot_capital_allocation(
         allocation_usd=float(target_cap_usd),
         remaining_wallet_slack_usd=remaining_wallet_slack_usd,
         http_session=getattr(ctx, "l2_session", None),
+        competing_score_override=getattr(slot, "comp_score", None),
     )
+    held_cost = _slot_inventory_cost(slot)
     if sized is None:
         slot.draining = True
         slot.drain_reason = "budget_drawdown"
+        if held_cost > 0.0:
+            # Keep enough budget for the inventory already on the book so the
+            # de-skew path can still price and flatten it; the reward bound is
+            # a limit on new risk, not a way to strand an existing position.
+            funded_cap = max(float(target_cap_usd), held_cost)
+            slot.allocated_capital_usd = funded_cap
+            eng = slot.engine
+            rm = getattr(eng, "risk_manager", None)
+            rm_state = getattr(rm, "portfolio_state", None) if rm is not None else None
+            if rm_state is not None:
+                eng._dynamic_budget_cap = funded_cap
+                carried_pnl = _engine_carried_pnl(eng)
+                slot_equity = funded_cap + carried_pnl
+                eng.initial_equity = funded_cap
+                rm_state.bankroll_usd = funded_cap
+                rm_state.day_start_equity_usd = slot_equity
+                rm_state.current_equity_usd = slot_equity
+            sync_engine_capital_limits(
+                eng,
+                allocated_cap_usd=funded_cap,
+                total_wallet_usd=float(ctx.total_wallet),
+                quote_size=float(slot.quote_sz),
+                spread_offset_cents=float(slot.spread_off),
+                now=ts,
+            )
+            log.info(
+                f"[PORTFOLIO BUDGET] {slot.condition_id[:12]} reward bound cannot fund "
+                f"a new pair at ${target_cap_usd:.2f}, but ${held_cost:.2f} of inventory "
+                f"is held; keeping the slice funded at ${funded_cap:.2f} for de-skew."
+            )
         if hasattr(slot.engine, "halt_trading"):
             slot.engine.halt_trading("budget drawdown", cancel=False)
         log.info(
@@ -1985,6 +2051,13 @@ def apply_slot_capital_allocation(
         return False
 
     quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
+    if held_cost > effective_cap:
+        log.info(
+            f"[PORTFOLIO BUDGET] {slot.condition_id[:12]} reward bound ${effective_cap:.2f} "
+            f"is below the ${held_cost:.2f} inventory already held; keeping the slice at "
+            "the held cost so the one-sided sleeve stays funded for de-skew."
+        )
+        effective_cap = held_cost
     old_cap = float(slot.allocated_capital_usd)
     old_sz = float(slot.quote_sz)
     slot.allocated_capital_usd = float(effective_cap)

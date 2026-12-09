@@ -796,6 +796,33 @@ def test_a_negative_savings_cross_never_reaches_the_venue():
     assert any("negative versus holding" in line for line in messages)
 
 
+def test_an_unfunded_slot_sells_its_one_sided_leg_instead_of_a_merge_buy():
+    """Run 2 (2026-12-10 01:54:56): cash $0.00, 1220 NO, nothing exited.
+
+    The merge BUY was 0.11c cheaper and needs ~$520 the slot no longer had, so
+    every cross was refused for free cash. Cash is a measured input: when the
+    only affordable exit is the one that sells the held leg, that is the route.
+    """
+    optimizer = _one_sided_11255_optimizer()
+    aged = optimizer.max_holding_seconds
+
+    funded = _one_sided_no_11255_decision(
+        optimizer, aged, spendable_cash_usd=92_740.74, shares_no=1_220.0
+    )
+    assert funded.pathway == DeSkewPathway.SYNTHETIC_MERGE
+
+    unfunded = _one_sided_no_11255_decision(
+        optimizer, aged, spendable_cash_usd=0.0, shares_no=1_220.0
+    )
+    assert unfunded.pathway == DeSkewPathway.DIRECT_CROSS
+    assert (unfunded.target_token, unfunded.action_side) == ("NO", "SELL")
+    assert unfunded.target_size == pytest.approx(1_220.0)
+    # The executor refuses a cross whose savings are negative; a forced exit
+    # carries no savings edge, it carries the fitted holding bound.
+    assert unfunded.synthetic_savings_cents >= 0.0
+    assert "needs $" in unfunded.reason and "spendable notional" in unfunded.reason
+
+
 class _OneSidedEngine(_ExecEngine, StoreMixin):
     """Live-path stub whose one-sided inventory is recorded to a real database.
 
@@ -852,18 +879,23 @@ def _one_sided_11255_optimizer() -> DynamicDeSkewOptimizer:
 
 
 def _one_sided_no_11255_decision(
-    optimizer: DynamicDeSkewOptimizer, holding_time_seconds: float
+    optimizer: DynamicDeSkewOptimizer,
+    holding_time_seconds: float,
+    *,
+    spendable_cash_usd: float | None = None,
+    shares_no: float = 11_255.0,
 ) -> DeSkewDecision:
-    """The decision the 2026-12-10 run needed for its one-sided 11255 NO."""
+    """The decision the 2026-12-10 run needed for its one-sided NO."""
     return optimizer.evaluate_skew(
         shares_yes=0.0,
-        shares_no=11_255.0,
+        shares_no=shares_no,
         best_bid_yes=0.356,
         best_ask_yes=0.364,
         best_bid_no=0.636,
         best_ask_no=0.644,
         holding_time_seconds=holding_time_seconds,
         micro_price_drift_cents=0.0,
+        spendable_cash_usd=spendable_cash_usd,
     )
 
 

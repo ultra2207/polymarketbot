@@ -139,6 +139,9 @@ class LifecycleMixin:
         """
         self.trading_enabled = False
         self.halt_reason = str(reason)
+        # A drain halt keeps resting orders live and only stops new quoting, so
+        # the inventory exit still has to be reachable from it.
+        self.drain_halt = not cancel
         if not cancel:
             # Routine lifecycle drain (cooldown, crowding rotation, budget rebalance);
             # reserve CRITICAL for permanent risk-breaker or reconnect halts.
@@ -159,6 +162,7 @@ class LifecycleMixin:
             return False
         self.trading_enabled = True
         self.halt_reason = None
+        self.drain_halt = False
         logger.info("Trading resumed")
         return True
 

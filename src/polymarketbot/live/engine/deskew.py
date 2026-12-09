@@ -633,14 +633,17 @@ class DeskewMixin:
             self._execute_tier2_dry_run(decision, ts)
             return True
 
-        if not self.trading_enabled or self.market_closed:
+        if self.market_closed or (
+            not self.trading_enabled and not getattr(self, "drain_halt", False)
+        ):
             # A silent skip here is what made the 2026-12-10 drain opaque: the
             # emergency exit returned without a line, so the only trace of the
             # one-sided inventory was the shutdown flatten. Say it once per
             # state change; the exit itself still waits for trading to return.
             state = (
                 f"trading_enabled={bool(self.trading_enabled)} "
-                f"market_closed={bool(self.market_closed)}"
+                f"market_closed={bool(self.market_closed)} "
+                f"drain_halt={bool(getattr(self, 'drain_halt', False))}"
                 f" ({getattr(self, 'halt_reason', None)})"
             )
             if getattr(self, "_tier2_disabled_state", None) != state:
@@ -909,7 +912,11 @@ class DeskewMixin:
             self._deskew_order = None
             return True
 
-        self._reserve_cash_for_buy(target_size, target_price)
+        if str(target_side).upper() == "BUY":
+            # A taker SELL delivers collateral, it does not spend it; reserving
+            # its notional would drive an unfunded slot's cash negative on the
+            # very exit that is meant to raise cash.
+            self._reserve_cash_for_buy(target_size, target_price)
 
         qid = f"DESKEW_{target_token}_{int(landing_ts * 1000)}"
         self.active_quotes[qid] = {

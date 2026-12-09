@@ -466,14 +466,16 @@ def test_a_measurement_error_never_raises_and_keeps_the_state(tmp_path):
     assert "tape unreadable" in (state.last_error or "")
 
 
-def test_a_pull_stays_pulled_while_the_window_is_quiet(tmp_path):
+def test_a_quiet_window_after_a_pull_is_not_sticky(tmp_path):
+    """A provisional window keeps quoting: only an explicit pull may cancel."""
     monitor = _monitor(tmp_path)
     monitor._publish(MonitorState(pull=True, last_error="refit failed"))
     _measure(monitor, _sketch(10))
 
     state = monitor.poll_once()
 
-    assert state.pull is True
+    assert state.pull is False
+    assert state.validated is False
 
 
 def test_live_ofi_consistency_accepts_overlapping_measured_intervals():
@@ -510,20 +512,32 @@ def test_a_degenerate_interval_is_inconclusive_by_standard_error():
     verdict = live_ofi_consistency(degenerate, 5.1, _artifact_payload())
 
     assert verdict.status == "inconclusive"
-    assert "standard t < 1" in verdict.detail
+    assert "not significant at 5 %" in verdict.detail
 
 
-def test_a_slope_not_larger_than_its_standard_error_is_inconclusive():
+def test_a_slope_not_significant_at_five_percent_is_inconclusive():
     live = {
         **_consistent_ofi(),
-        "coef_log_x": 0.01,
-        "coef_log_x_se": 0.5,
+        "coef_log_x": 0.0107,
+        "coef_log_x_se": 0.01,
     }
 
     verdict = live_ofi_consistency(live, 2.40, _artifact_payload())
 
     assert verdict.status == "inconclusive"
-    assert "standard t < 1" in verdict.detail
+    assert "not significant at 5 %" in verdict.detail
+
+
+def test_a_slope_significant_at_five_percent_is_consistent():
+    live = {
+        **_consistent_ofi(),
+        "coef_log_x": 0.05,
+        "coef_log_x_se": 0.02,
+    }
+
+    verdict = live_ofi_consistency(live, 2.40, _artifact_payload())
+
+    assert verdict.status == "consistent"
 
 
 def test_a_near_singular_logistic_fit_is_unidentified():
@@ -551,7 +565,7 @@ def test_a_near_singular_logistic_fit_is_unidentified():
     fit = fit_ofi(panel)
 
     assert fit["identified"] is False
-    assert "standard error" in fit["why_not_identified"]
+    assert "not significant at 5 %" in fit["why_not_identified"]
     assert "c_depth" not in fit
     assert live_ofi_consistency(fit, 2.4, _artifact_payload()).status == "inconclusive"
 

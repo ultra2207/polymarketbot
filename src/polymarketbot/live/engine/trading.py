@@ -306,6 +306,9 @@ class RealMoneyTradingEngine(
         self.trading_enabled: bool = False
         self.market_closed: bool = False
         self.halt_reason: str | None = None
+        # True when the halt is the routine drain (``halt_trading(cancel=False)``):
+        # quoting stops, but the emergency inventory exit must still run.
+        self.drain_halt: bool = False
         self._lock = threading.RLock()
 
         # Ground-truth Polymarket Reward State

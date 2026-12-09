@@ -430,3 +430,32 @@ def test_one_sided_no_ask_still_reaches_the_deskew(engine):
     assert decision is not None
     assert "refused" not in decision.reason
     assert decision.pathway is not DeSkewPathway.HOLD_STABLE
+
+
+def test_unfunded_latch_suppresses_quotes_not_the_deskew(engine):
+    # Run 2 set the lot latch three seconds after a 1220-share NO fill. The
+    # latch must gate only the *resting* quote: the de-skew optimizer still
+    # runs so a one-sided sleeve can be crossed, and no new neutral quote is
+    # attempted on the underfunded slice.
+    engine.position.shares_yes = 0.0
+    engine.position.shares_no = 500.0
+    engine.position.avg_cost_no = 0.50
+    engine._min_size_rotation_pending = True
+    _set_book(engine, "YES", 0.48, 0.50)
+    _set_book(engine, "NO", 0.47, 0.49)
+
+    seen: dict = {}
+    original = engine.deskew_optimizer.evaluate_skew
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return original(*args, **kwargs)
+
+    quoted: list[tuple] = []
+    engine.deskew_optimizer.evaluate_skew = spy
+    engine._execute_neutral_maker_quoting = lambda *a, **k: quoted.append((a, k))
+    engine.evaluate_quotes(timestamp=1000.0)
+
+    assert seen, "the unfunded latch must not skip the de-skew evaluation"
+    assert seen["best_bid_no"] == pytest.approx(0.47)
+    assert not quoted, "an unfunded slice must not place a new neutral quote"

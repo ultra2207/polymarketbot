@@ -252,11 +252,15 @@ class QuotingMixin:
                 self.cancel_all_quotes()
             return
 
-        if bool(getattr(self, "_min_size_rotation_pending", False)):
-            # The venue's integer lot cannot be funded by this slot's capital.
-            # The quote was cancelled once and the supervisor is rotating the
-            # slot; retrying would repeat the refusal on every quote tick.
-            return
+        # Quote eligibility, not de-skew eligibility. Two states stop the maker
+        # quoting and neither may strand inventory: the venue's integer lot
+        # cannot be funded by this slot's capital (run 2, 2026-12-10 01:54:56:
+        # the latch was set three seconds after a 1220-share NO fill), and a
+        # drain halt that keeps resting orders live while new quotes stop. The
+        # Tier-2 exit below runs in both; only the maker quoting is gated.
+        quotes_funded = bool(getattr(self, "trading_enabled", True)) and not bool(
+            getattr(self, "_min_size_rotation_pending", False)
+        )
 
         # ``get_best_bid_ask`` cross-infers a *complete* complementary book but
         # returns nothing when both tokens are one-sided. Read the raw touched
@@ -345,6 +349,20 @@ class QuotingMixin:
             self._execute_neutral_maker_quoting(mid_yes, b_yes, a_yes, ts)
             return
 
+        # What a pair-completing BUY could actually spend here. The engine's
+        # measured headroom credits the basis of the shares the cross pairs off
+        # (and the venue free cash), so quoting it as plain slice cash would
+        # reject a merge the slot can fund and route an exit that costs more.
+        spendable_cash_usd = max(0.0, float(cash_val))
+        read_headroom = getattr(self, "_taker_buy_headroom", None)
+        net_q = pos.shares_yes - pos.shares_no
+        if callable(read_headroom) and abs(net_q) > 0.0:
+            buy_token = "YES" if net_q < 0.0 else "NO"
+            buy_price = a_yes if buy_token == "YES" else a_no
+            spendable_cash_usd = max(
+                0.0, float(read_headroom(buy_token, abs(net_q), buy_price))
+            )
+
         decision = optimizer.evaluate_skew(
             shares_yes=pos.shares_yes,
             shares_no=pos.shares_no,
@@ -356,6 +374,9 @@ class QuotingMixin:
             rolling_ofi=rolling_ofi,
             micro_price_drift_cents=drift_cents,
             time_to_resolution_days=max(1.0 / 24.0, float(self.days_to_resolution)),
+            # An exit that spends cash cannot be taken by a slot that cannot
+            # fund it; the optimizer routes the one that can execute.
+            spendable_cash_usd=spendable_cash_usd,
         )
         self.latest_deskew_decision = decision
 
@@ -363,7 +384,12 @@ class QuotingMixin:
         if decision.pathway in (DeSkewPathway.SYNTHETIC_MERGE, DeSkewPathway.DIRECT_CROSS):
             if self._execute_tier2_taker_deskew(decision, ts):
                 return
-            self._execute_tier1_passive_fade(decision, mid_yes, b_yes, a_yes, ts)
+            if quotes_funded:
+                self._execute_tier1_passive_fade(decision, mid_yes, b_yes, a_yes, ts)
+            return
+
+        if not quotes_funded:
+            # Every pathway below this point places a resting quote.
             return
 
         # Tier 1: Passive Avellaneda-Stoikov Quote Fading

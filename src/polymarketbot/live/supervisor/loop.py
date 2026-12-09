@@ -152,7 +152,7 @@ def _restore_calibration_gate(ctx: RunContext, engines: list[Any]) -> None:
         install_risk_calibration(engine, calibration)
     ctx._micro_pulled = False
     log.info(
-        "[CALIBRATION] gate restored from the validated artifact "
+        "[CALIBRATION] gate restored from the artifact "
         f"(provisional={bool(calibration.stale)}, engines={len(engines)})"
     )
 
@@ -198,9 +198,12 @@ def apply_calibration_monitor(ctx: RunContext, *, reloaded_risk: bool = False) -
         )
         return
 
+    # Any non-pull verdict means the loaded gate quotes: a partial or quiet
+    # window, an inconclusive fit and a validated fit all keep (or restore)
+    # it.  Only the explicit pull state above may cancel resting quotes.
+    if bool(getattr(ctx, "_micro_pulled", False)):
+        _restore_calibration_gate(ctx, engines)
     if bool(getattr(state, "validated", False)):
-        if bool(getattr(ctx, "_micro_pulled", False)):
-            _restore_calibration_gate(ctx, engines)
         # Validated against the live tape: age alone no longer leaves the gate
         # provisional, even when the artifact's measured window is old.
         for engine in engines:

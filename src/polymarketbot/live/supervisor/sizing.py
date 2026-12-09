@@ -30,6 +30,12 @@ if TYPE_CHECKING:  # the run record only appears in annotations
 
 log = get_logger("real_money_trader")
 
+#: One-sided 95% normal quantile for the adverse-markout upper bound. The
+#: fill-rate bound is already the artifact's own 95% Wilson upper interval;
+#: both sides of the measured fill risk are priced at their upper confidence
+#: so a thin sample cannot justify a large resting order on its point estimate.
+FILL_RISK_Z = 1.645
+
 
 def measured_maker_fee_usd_per_share() -> float | None:
     """Maker fee per share from the venue's published fee table, or ``None``.
@@ -438,13 +444,17 @@ def reward_bounded_pair_size(
         pool*a*K / (a*s + K)**2 = c   ->   s* = (sqrt(pool*a*K/c) - K) / a
 
     with ``K`` the measured competing score and ``c`` the measured per-share
-    daily fill cost. ``s*`` is the largest size whose *marginal* reward still
-    covers its *marginal* fill risk; at ``s*`` total reward strictly exceeds
-    total fill risk, so this is a reward-funded risk budget rather than a
-    capital slice. A non-positive measured cost (favourite markout, or a tape
-    that never prints) leaves the allocation as the only bound. Refuses when
-    ``s*`` lies below the venue lot or earns less than the protocol's daily
-    payout floor: resting there takes fill risk for no payable reward.
+    daily fill cost. ``c`` is priced at the *upper confidence* of both measured
+    fill inputs: the artifact's 95% Wilson upper bound on P(fill) and
+    ``markout + 1.645 * stderr``, so a thin sample (two fills at one depth)
+    cannot justify a large resting order on its point estimate. ``s*`` is the
+    largest size whose *marginal* reward still covers its *marginal* fill risk;
+    at ``s*`` total reward strictly exceeds total fill risk, so this is a
+    reward-funded risk budget rather than a capital slice. A non-positive
+    measured cost (favourite markout, or a tape that never prints) leaves the
+    allocation as the only bound. Refuses when ``s*`` lies below the venue lot
+    or earns less than the protocol's daily payout floor: resting there takes
+    fill risk for no payable reward.
     """
     pool = float(daily_reward_pool)
     competing = float(competing_score)
@@ -490,9 +500,27 @@ def reward_bounded_pair_size(
             f"(max spread {band:g}c)"
         )
     prints_per_day = max(0.0, float(trades_per_min)) * MINUTES_PER_DAY
-    raw_fills = float(row.p_fill) * (SECONDS_PER_DAY / horizon)
+    # Price the fill incidence at the artifact's 95% Wilson upper bound, not
+    # its point estimate: with only a handful of fills the point estimate can
+    # be several times below the rate the same evidence still admits, and the
+    # 2026-12-10 01:54:53 run rested 1220 shares on a 2-fill row (p=4.26%,
+    # upper bound 14.25%) whose NO then moved 43c within the measured 30m
+    # holding window. The reward side keeps the point estimate; the risk side
+    # must not.
+    p_fill_point = max(0.0, float(row.p_fill))
+    p_fill_risk = max(
+        p_fill_point, float(getattr(row, "p_fill_ci_high", p_fill_point) or p_fill_point)
+    )
+    raw_fills = p_fill_risk * (SECONDS_PER_DAY / horizon)
     fills_per_day = min(raw_fills, prints_per_day) if prints_per_day > 0.0 else 0.0
-    markout_usd = float(row.adverse_markout_cents) / 100.0
+    markout_cents = float(row.adverse_markout_cents)
+    markout_stderr_cents = max(
+        0.0, float(getattr(row, "adverse_markout_stderr_cents", 0.0) or 0.0)
+    )
+    markout_ucb_cents = max(
+        0.0, markout_cents + FILL_RISK_Z * markout_stderr_cents
+    )
+    markout_usd = markout_ucb_cents / 100.0
     per_share_daily_cost = fills_per_day * (
         markout_usd + max(0.0, float(maker_fee_usd_per_share))
     )
@@ -505,8 +533,9 @@ def reward_bounded_pair_size(
     break_even = (math.sqrt(pool * a * competing / per_share_daily_cost) - competing) / a
     if break_even <= 0.0:
         return 0.0, (
-            f"expected marginal fill cost ${per_share_daily_cost:.6g}/share/day exceeds "
-            f"the ${pool:g}/day pool against score {competing:g}; no size pays"
+            f"expected marginal fill cost ${per_share_daily_cost:.6g}/share/day "
+            f"(P(fill)<={p_fill_risk:.4g} at 95%, markout<={markout_ucb_cents:.2f}c) "
+            f"exceeds the ${pool:g}/day pool against score {competing:g}; no size pays"
         )
     shares = float(math.floor(break_even + 1e-9))
     if shares + 1e-9 < float(min_floor_size):
@@ -524,7 +553,8 @@ def reward_bounded_pair_size(
         f"net-max {shares:.0f}sh at {s_cents:g}c: pool ${pool:g}/day x score "
         f"{a * shares:.0f}/{a * shares + competing:.0f} -> ${gross:.2f}/day against "
         f"${per_share_daily_cost * shares:.2f}/day fill risk "
-        f"(P(fill)={float(row.p_fill):.4g}, markout={float(row.adverse_markout_cents):.2f}c, "
+        f"(P(fill)={p_fill_point:.4g} point / {p_fill_risk:.4g} 95% UCB, "
+        f"markout={markout_cents:.2f}c point / {markout_ucb_cents:.2f}c 95% UCB, "
         f"{fills_per_day:.2f} fills/day)"
     )
 

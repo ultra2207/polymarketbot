@@ -35,9 +35,9 @@ def _fake_policy(horizon_s: float = 400.0, depths: int = 5) -> FillPolicyTable:
                 p_fill=0.004 / (k + 1),
                 p_fill_stderr=0.001,
                 p_fill_ci_low=0.0,
-                p_fill_ci_high=0.01,
+                p_fill_ci_high=0.004 / (k + 1),
                 adverse_markout_cents=0.5,
-                adverse_markout_stderr_cents=0.2,
+                adverse_markout_stderr_cents=0.0,
                 markout_fills=4,
                 trials=1_000,
             )

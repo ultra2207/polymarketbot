@@ -110,10 +110,15 @@ class FeedMixin:
             if self.active_quotes:
                 self.cancel_all_quotes()
             return
-        if not self.trading_enabled or self.market_closed:
+        if self.market_closed or (
+            not self.trading_enabled and not getattr(self, "drain_halt", False)
+        ):
             return
 
-        # Re-evaluate quotes
+        # Re-evaluate quotes. During a drain halt only the Tier-2 inventory
+        # exit inside this call can act (``evaluate_quotes`` gates the maker
+        # quoting on ``trading_enabled``), so a halted slot is never stranded
+        # with inventory it can no longer cross.
         self.evaluate_quotes(timestamp=ts)
 
     def _external_mid_excluding_own_quotes(self, token_side: str) -> float | None:

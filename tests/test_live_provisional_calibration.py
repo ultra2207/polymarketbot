@@ -226,6 +226,37 @@ def test_apply_sets_the_pull_gate_and_cancels_resting_quotes():
     assert engine.cancelled == 1
 
 
+def test_a_provisional_state_does_not_pull_any_quote(monkeypatch):
+    """A provisional/partial window must restore the loaded gate and quote."""
+    engine = _FakeEngine()
+    engine.micro_risk = PullAllMicrostructureGate("an earlier pull")
+    engine.micro_gate_active = False
+    engine.micro_gate_provisional = False
+    monitor = _FakeMonitor(
+        MonitorState(
+            pull=False,
+            validated=False,
+            live_n=500,
+            last_error=(
+                "live panel covers 10 min of the configured 60 min window; "
+                "ETA 50 min of tape before it is evaluated"
+            ),
+        )
+    )
+    ctx = _context(monitor, engine)
+    ctx._micro_pulled = True
+    monkeypatch.setattr(
+        loop_module, "load_risk_calibration", lambda **kwargs: _calibration()
+    )
+
+    apply_calibration_monitor(ctx)
+
+    assert isinstance(engine.micro_risk, UnifiedRiskEngine)
+    assert engine.micro_gate_active is True
+    assert engine.cancelled == 0
+    assert ctx._micro_pulled is False
+
+
 def test_apply_restores_the_gate_after_validation(monkeypatch):
     engine = _FakeEngine()
     monitor = _FakeMonitor(MonitorState(pull=True, last_error="refit failed"))

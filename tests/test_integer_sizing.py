@@ -746,9 +746,9 @@ def _run_fill_policy():
                 p_fill=_RUN_P_FILL,
                 p_fill_stderr=0.001,
                 p_fill_ci_low=0.0,
-                p_fill_ci_high=0.10,
+                p_fill_ci_high=_RUN_P_FILL,
                 adverse_markout_cents=_RUN_MARKOUT_CENTS,
-                adverse_markout_stderr_cents=0.5,
+                adverse_markout_stderr_cents=0.0,
                 markout_fills=10,
                 trials=1_000,
             )
@@ -873,6 +873,77 @@ def test_reward_bound_caps_the_pair_to_the_measured_break_even() -> None:
     assert "fill risk" in reason
 
 
+def _run2_fill_policy(*, p_fill: float, p_fill_ci_high: float):
+    from polymarketbot.strategy.sizing import FillPolicyRow, FillPolicyTable
+
+    # The actual 2026-12-10 01:54:53 artifact row: 2 fills in 47 trials at
+    # 1c, markout 2.5c, zero measured dispersion.
+    return FillPolicyTable(
+        horizon_s=400.0,
+        scope="tick=0.01|band=3.5",
+        rows=tuple(
+            FillPolicyRow(
+                ticks=k,
+                p_fill=p_fill,
+                p_fill_stderr=0.02944248536262399,
+                p_fill_ci_low=0.01174802937056972,
+                p_fill_ci_high=p_fill_ci_high,
+                adverse_markout_cents=2.5,
+                adverse_markout_stderr_cents=0.0,
+                markout_fills=2,
+                trials=47,
+            )
+            for k in range(4)
+        ),
+    )
+
+
+def test_thin_fill_sample_cannot_justify_the_run_pair() -> None:
+    from polymarketbot.live.supervisor.sizing import reward_bounded_pair_size
+
+    # Run 2 at 01:53:51: pool $1172/day, competing score 947, 2 fills in 47
+    # trials, mid 0.57 and a 1c quote. The point estimate justified 1,220
+    # shares ($695 NO notional); the same evidence's 95% upper fill rate does
+    # not pay for even the venue lot, so the thin sample must refuse.
+    cap, reason = reward_bounded_pair_size(
+        mid_price=0.57,
+        max_spread_cents=3.5,
+        spread_offset_cents=1.0,
+        tick_size_cents=1.0,
+        daily_reward_pool=1_172.0,
+        competing_score=947.0,
+        maker_fee_usd_per_share=0.0,
+        trades_per_min=2.0,
+        fill_rows=_run2_fill_policy(p_fill=0.0425531914893617, p_fill_ci_high=0.1424878719385944),
+        min_floor_size=200.0,
+    )
+    assert cap == 0.0
+    assert "no size pays" in reason
+    assert "95%" in reason
+
+
+def test_point_estimate_of_the_same_row_is_the_unjustified_1220() -> None:
+    from polymarketbot.live.supervisor.sizing import reward_bounded_pair_size
+
+    # The same measured inputs priced at the point estimate reproduce the
+    # resting pair the run actually carried; this pins what the confidence
+    # bound is correcting, not a size the code should emit.
+    cap, reason = reward_bounded_pair_size(
+        mid_price=0.57,
+        max_spread_cents=3.5,
+        spread_offset_cents=1.0,
+        tick_size_cents=1.0,
+        daily_reward_pool=1_172.0,
+        competing_score=947.0,
+        maker_fee_usd_per_share=0.0,
+        trades_per_min=2.0,
+        fill_rows=_run2_fill_policy(p_fill=0.0425531914893617, p_fill_ci_high=0.0425531914893617),
+        min_floor_size=200.0,
+    )
+    assert 1_200.0 <= cap <= 1_230.0
+    assert "fill risk" in reason
+
+
 def test_reward_bound_refuses_a_pool_that_cannot_pay_its_fills() -> None:
     from polymarketbot.live.supervisor.sizing import reward_bounded_pair_size
 
@@ -936,3 +1007,84 @@ def test_apply_quote_sizing_caps_the_engine_quote_too(monkeypatch) -> None:
     assert apply_quote_sizing(ctx) is None
     assert ctx.quote_sz <= 40.0
     assert ctx.quote_sz * 0.64 < 34.0
+
+
+def _resize_slot(*, no_shares: float = 1220.0, avg_cost_no: float = 0.57):
+    from types import SimpleNamespace
+
+    from polymarketbot.live.supervisor.portfolio import MarketSlot
+
+    class _Engine:
+        realized_pnl = 0.0
+
+        def __init__(self) -> None:
+            self.halted = False
+
+        def get_position(self, condition_id=None):
+            return SimpleNamespace(
+                shares_yes=0.0,
+                shares_no=no_shares,
+                avg_cost_yes=0.0,
+                avg_cost_no=avg_cost_no,
+            )
+
+        def _unrealized_pnl(self) -> float:
+            return 0.0
+
+        def halt_trading(self, reason, cancel=True) -> None:
+            self.halted = True
+
+    market = {
+        "condition_id": "0x46375e6b36",
+        "quote_size": 1220.0,
+        "spread_offset_cents": 1.0,
+    }
+    return MarketSlot(
+        market=market,
+        engine=_Engine(),
+        allocated_capital_usd=1195.60,
+        quote_sz=1220.0,
+        spread_off=1.0,
+        spread_policy=None,
+        comp_score=2056.55,
+    )
+
+
+def test_reward_shrink_never_marks_held_inventory_unfunded(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from polymarketbot.live.supervisor import portfolio as portfolio_mod
+
+    slot = _resize_slot()
+    ctx = SimpleNamespace(total_wallet=100_000.0, l2_session=None)
+    seen: dict = {}
+
+    def _size(*args, **kwargs):
+        seen.update(kwargs)
+        # The 01:54:56 resize: fresh epoch score 2056, bound $492.94 / 503sh.
+        return 503.0, 1.0, 492.94, {}, 2056.55
+
+    monkeypatch.setattr(portfolio_mod, "size_market_for_allocation", _size)
+    monkeypatch.setattr(portfolio_mod, "sync_engine_capital_limits", lambda *a, **k: None)
+
+    assert portfolio_mod.apply_slot_capital_allocation(ctx, slot, 492.94) is True
+    # 1220 NO at 0.57 cost $695.40; the slice may not fall below it or the
+    # quote path reads cash $0 and the de-skew cannot price the sleeve.
+    assert slot.allocated_capital_usd == pytest.approx(695.40, abs=0.01)
+    assert seen["competing_score_override"] == pytest.approx(2056.55)
+
+
+def test_zero_reward_bound_keeps_held_inventory_funded(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from polymarketbot.live.supervisor import portfolio as portfolio_mod
+
+    slot = _resize_slot()
+    ctx = SimpleNamespace(total_wallet=100_000.0, l2_session=None)
+    monkeypatch.setattr(portfolio_mod, "size_market_for_allocation", lambda *a, **k: None)
+    monkeypatch.setattr(portfolio_mod, "sync_engine_capital_limits", lambda *a, **k: None)
+
+    assert portfolio_mod.apply_slot_capital_allocation(ctx, slot, 200.0) is False
+    assert slot.draining is True
+    assert slot.allocated_capital_usd == pytest.approx(695.40, abs=0.01)
+    assert slot.engine.halted is True

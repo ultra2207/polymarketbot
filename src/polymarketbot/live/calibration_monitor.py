@@ -83,6 +83,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 STRUCTURAL_FEATURES: tuple[str, ...] = ("abs_ofi_sum", "n_events", "d_harm", "micro0")
 EXCLUDED_FEATURE = "mid0"
 
+#: Standard normal 97.5 % quantile: the two-sided 5 % significance level.
+STANDARD_95_Z = 1.96
+
 #: The published artifact's ``consecutive_fills_threshold`` was measured with
 #: this deepest markout horizon; the documented exact refit uses it.
 REFIT_STREAK_HORIZON_S = 225.0
@@ -413,11 +416,11 @@ def live_ofi_consistency(
         if (
             not math.isfinite(slope_se)
             or slope_se <= 0.0
-            or abs(slope) <= slope_se
+            or abs(slope) <= STANDARD_95_Z * slope_se
         ):
             return OfiVerdict(
                 "inconclusive",
-                "the OFI log-flow slope is not identified: standard t < 1 "
+                "the OFI log-flow slope is not significant at 5 % "
                 f"(|coef|={abs(slope):.6g}, se={slope_se:.6g}); "
                 f"c_depth live={live_c_depth} artifact={art_c_depth}, "
                 f"beta_vol live={live_beta} artifact={art_beta}",
@@ -425,11 +428,14 @@ def live_ofi_consistency(
     else:
         bounds = _interval_bounds(live_ofi.get("c_depth_ci"))
         if bounds is not None and live_c_depth is not None:
-            standard_error = (bounds[1] - bounds[0]) / (2.0 * 1.96)
-            if standard_error >= abs(live_c_depth):
+            # The interval is the fitter's normal-approximation CI, so its
+            # half-width is 1.96 standard errors.  The same 5 % significance
+            # test must hold for c_depth when the slope SE is not available.
+            standard_error = (bounds[1] - bounds[0]) / (2.0 * STANDARD_95_Z)
+            if standard_error * STANDARD_95_Z >= abs(live_c_depth):
                 return OfiVerdict(
                     "inconclusive",
-                    "the c_depth estimate is not identified: standard t < 1 "
+                    "the c_depth estimate is not significant at 5 % "
                     f"(|c_depth|={abs(live_c_depth):.6g}, "
                     f"se~{standard_error:.6g}); "
                     f"c_depth CI={live_ofi.get('c_depth_ci')}",
@@ -875,21 +881,9 @@ class CalibrationMonitor:
         budget is logged for the operator and never pulls.  Only a well-
         identified inconsistent OFI fit or a rejected refit may pull.
         """
-        previous = self.snapshot()
-        if previous.pull:
-            # Once pulling, only a validated artifact may restore the gate.
-            return MonitorState(
-                pull=True,
-                validated=False,
-                statistic=statistic,
-                threshold=threshold,
-                live_n=live_n,
-                last_error=error,
-                last_check_ts=now,
-            )
         if self._validated_once:
-            # A later quiet window is not evidence against an already validated
-            # calibration.
+            # A later quiet/inconclusive window is not evidence against an
+            # already validated calibration.
             return MonitorState(
                 pull=False,
                 validated=True,

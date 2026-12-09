@@ -705,8 +705,20 @@ class DynamicDeSkewOptimizer:
         rolling_ofi: float = 0.0,
         micro_price_drift_cents: float = 0.0,
         time_to_resolution_days: float | None = None,
+        spendable_cash_usd: float | None = None,
     ) -> DeSkewDecision:
-        """Evaluate inventory and return the optimal cost-minimizing de-skewing trajectory."""
+        """Evaluate inventory and return the optimal cost-minimizing de-skewing trajectory.
+
+        ``spendable_cash_usd`` is the notional this slot can actually spend on
+        a pair-completing BUY right now (the engine's measured headroom, or
+        ``None`` when the caller carries no reading). A synthetic merge buys
+        the opposite leg and is the only exit that spends cash; when the slot
+        cannot fund it the direct cross, which sells the held leg for cash, is
+        the only route that can execute. Run 2 (2026-12-10 01:54:56) spent the
+        slot's last dollar on a 1220-share NO fill, the optimizer kept choosing
+        the 0.11c-cheaper merge BUY, every cross was refused for free cash, and
+        the inventory went to the 02:51 shutdown.
+        """
         net_q = shares_yes - shares_no  # q > 0: Long YES; q < 0: Long NO
         abs_q = abs(net_q)
         if not (best_bid_yes and best_ask_yes and best_bid_no and best_ask_no):
@@ -961,7 +973,16 @@ class DynamicDeSkewOptimizer:
             1.00 - (synthetic_price * (1.0 + self.taker_fee))
         ) * 100.0
         hold_cents = mid_side * 100.0 - hold_cost_cents
-        best_exit_cents = max(direct_cents, synthetic_cents)
+        # A merge BUY is the only exit that spends cash. An unaffordable one is
+        # not an alternative at all - the capital gate refuses it on every
+        # attempt - so it cannot be the exit holding is measured against.
+        synthetic_affordable = (
+            spendable_cash_usd is None
+            or float(synthetic_price) * abs_q <= float(spendable_cash_usd) + 1e-9
+        )
+        best_exit_cents = max(
+            direct_cents, synthetic_cents if synthetic_affordable else direct_cents
+        )
 
         # Holding past the fitted maximum holding time is not a measured
         # alternative: ``max_holding_seconds`` is the fitted time by which the
@@ -1001,7 +1022,7 @@ class DynamicDeSkewOptimizer:
             if is_aged_inventory and hold_cents >= best_exit_cents - 1e-12
             else f"above the fitted holding value {hold_cents:.3f}c/sh"
         )
-        if synthetic_cents >= direct_cents:
+        if synthetic_cents >= direct_cents and synthetic_affordable:
             savings_cents = synthetic_cents - direct_cents
             return DeSkewDecision(
                 pathway=DeSkewPathway.SYNTHETIC_MERGE,
@@ -1020,7 +1041,22 @@ class DynamicDeSkewOptimizer:
                     f"{hold_basis}."
                 ),
             )
-        savings_cents = direct_cents - synthetic_cents
+        if synthetic_affordable:
+            savings_cents = direct_cents - synthetic_cents
+            savings_basis = "over the synthetic merge"
+            funding_note = ""
+        else:
+            # The next-best alternative the direct cross actually keeps is
+            # holding: the cheaper synthetic route cannot be funded, and a
+            # forced (aged) exit keeps nothing over holding - the fitted
+            # holding bound, not a savings edge, is what justifies it.
+            savings_cents = max(0.0, direct_cents - hold_cents)
+            savings_basis = "over holding"
+            funding_note = (
+                f" The synthetic merge ({synthetic_cents:.3f}c/sh) needs "
+                f"${float(synthetic_price) * abs_q:.2f} of spendable notional and "
+                f"this slot can raise ${float(spendable_cash_usd):.2f}."
+            )
         return DeSkewDecision(
             pathway=DeSkewPathway.DIRECT_CROSS,
             urgency_level=urgency,
@@ -1034,7 +1070,8 @@ class DynamicDeSkewOptimizer:
             reason=(
                 f"Tier 2 Active Direct Cross: selling {abs_q:.0f} {direct_token} "
                 f"@ ${direct_price:.3f} yields {direct_cents:.3f}c/sh, "
-                f"{savings_cents:.2f}c/sh over the synthetic merge and {hold_basis}."
+                f"{savings_cents:.2f}c/sh {savings_basis}, and {hold_basis}."
+                f"{funding_note}"
             ),
         )
 
