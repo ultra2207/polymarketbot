@@ -296,7 +296,7 @@ def test_slot_budget_is_derived_from_server_measurements(monkeypatch) -> None:
 
     payloads = {
         "props": json.dumps(
-            {"total_slots": 4, "default_generation_settings": {"n_ctx": 16384}}
+            {"total_slots": 4, "default_generation_settings": {"n_ctx": 130000}}
         ),
         "metrics": (
             "# HELP llamacpp:kv_cache_usage_ratio usage\n"
@@ -309,13 +309,15 @@ def test_slot_budget_is_derived_from_server_measurements(monkeypatch) -> None:
         guard, "_http_get_text", lambda url, timeout_s: payloads[url.rsplit("/", 1)[-1]]
     )
     slots, ctx, reason = guard.probe_server_slot_budget("http://127.0.0.1:2207")
-    assert (slots, ctx) == (4, 16384)
-    assert "measured_slots=4" in reason and "gen_tps=41.5" in reason
+    # /props n_ctx is the shared -c pool under --kv-unified, never a per-slot figure.
+    assert (slots, ctx) == (4, 130_000)
+    assert "measured_slots=4" in reason and "ctx_total=130000" in reason
+    assert "ctx_per_slot" not in reason and "gen_tps=41.5" in reason
 
     # KV cache nearly exhausted -> halve concurrency so each slot keeps usable context.
     payloads["metrics"] = "llamacpp:kv_cache_usage_ratio 0.99\nllamacpp:predicted_tokens_seconds 9.0\n"
     slots, ctx, reason = guard.probe_server_slot_budget("http://127.0.0.1:2207")
-    assert (slots, ctx) == (2, 16384)
+    assert (slots, ctx) == (2, 130_000)
     assert "kv_cache_saturated" in reason
 
     # Unreachable server -> None so the caller keeps the heuristic fallback.
@@ -520,3 +522,25 @@ def test_fresh_run_reuses_the_separate_research_cache(tmp_path) -> None:
     assert second_seen == []
     assert snap2["analysed"] == 0
     assert snap2["cache_hit_rate"] == 1.0
+
+
+def test_server_spawn_uses_one_unified_kv_pool(tmp_path) -> None:
+    """The spawn argv passes the 130k budget as one unified pool, never a per-slot slice."""
+    from polymarketbot.strategy.reward.catalyst_researcher import build_bonsai_server_command
+
+    cmd = build_bonsai_server_command(
+        server_bin="llama-server.exe",
+        model_path="bonsai.gguf",
+        host="127.0.0.1",
+        port="2207",
+        ctx_total=130_000,
+        slots=4,
+        reasoning_budget=1024,
+        slot_cache_dir=tmp_path / "slot_cache",
+    )
+    assert "--kv-unified" in cmd
+    assert "--kv-unified-per-slot" not in cmd
+    assert cmd[cmd.index("-c") + 1] == "130000"
+    assert cmd[cmd.index("--parallel") + 1] == "4"
+    # One slot may consume the whole pool, so no fixed per-slot context is passed.
+    assert not any(str(arg).startswith("--ctx-size") for arg in cmd)

@@ -605,7 +605,12 @@ def select_slots_from_gpu_state(
     temp_c: float = 0.0,
     compute_apps: list[str] | None = None,
 ) -> tuple[int, int, str]:
-    """Choose 4 slots (65K) when laptop GPU is clear, or 2 slots (49K) when shared/warm."""
+    """Choose 4 slots (130K unified total) when the laptop GPU is clear, or 2 slots (49K total).
+
+    The context value is the **shared** KV pool passed as ``-c`` to a ``--kv-unified``
+    server, not a per-slot allocation: the pool is split dynamically, so an idle slot's
+    context is available to the slots that are actually generating.
+    """
     apps = [str(a).strip() for a in (compute_apps or []) if str(a).strip()]
     llama_active = any("llama-server" in a.lower() for a in apps)
     other_apps = [a for a in apps if "llama-server" not in a.lower()]
@@ -618,7 +623,7 @@ def select_slots_from_gpu_state(
             return 2, 49152, f"vram_tight(used={mem_used_mb:.0f}MB,free={mem_free_mb:.0f}MB)"
         if float(gpu_util_pct) >= 20.0:
             return 2, 49152, f"gpu_busy(util={gpu_util_pct:.0f}%)"
-    return 4, 65536, "gpu_idle_clear"
+    return 4, 130_000, "gpu_idle_clear"
 
 
 def _http_get_text(url: str, timeout_s: float) -> str:
@@ -635,9 +640,11 @@ def probe_server_slot_budget(
     """Derive the parallel-slot budget from the running llama-server's own measurements.
 
     ``/props`` reports ``total_slots`` (the actual ``--parallel`` value the server is running
-    with) and ``n_ctx`` (the per-slot context it was compiled for); ``/metrics`` (when enabled)
-    reports the live KV-cache occupancy and observed prompt/generation tokens per second.  The
-    slot budget is therefore measured from the venue instead of guessed from the GPU name.
+    with) and ``n_ctx`` — the **unified total** KV pool under ``--kv-unified``, i.e. the value
+    the server was launched with as ``-c``; the pool is shared dynamically across the slots
+    rather than divided per slot. ``/metrics`` (when enabled) reports the live KV-cache
+    occupancy and observed prompt/generation tokens per second. The slot budget is therefore
+    measured from the venue instead of guessed from the GPU name.
     Returns ``None`` when the server cannot be probed so callers keep the heuristic fallback.
     """
     base = str(llm_url or "").strip().rstrip("/")
@@ -679,7 +686,7 @@ def probe_server_slot_budget(
     slots = total_slots
     reasons = [f"measured_slots={total_slots}"]
     if n_ctx > 0:
-        reasons.append(f"ctx_per_slot={n_ctx}")
+        reasons.append(f"ctx_total={n_ctx}")
     pred_tps = metrics.get("llamacpp:predicted_tokens_seconds")
     if pred_tps is not None:
         reasons.append(f"gen_tps={pred_tps:.1f}")
@@ -690,7 +697,8 @@ def probe_server_slot_budget(
     if kv_ratio is not None:
         reasons.append(f"kv_usage={kv_ratio:.2f}")
         if kv_ratio >= _KV_CACHE_SATURATION_RATIO and slots > 1:
-            # Unified KV cache is exhausted: halving concurrency doubles per-slot context.
+            # The unified KV pool is exhausted: halving concurrency gives the remaining
+            # slots more of the same shared pool, so each keeps usable context.
             slots = max(1, slots // 2)
             reasons.append("kv_cache_saturated")
     return slots, n_ctx, ",".join(reasons)

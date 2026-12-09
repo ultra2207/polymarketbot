@@ -464,10 +464,10 @@ def test_gpu_auto_slot_selector_drops_to_2_slots_when_gpu_shared(tmp_path, monke
 
     assert select_slots_from_gpu_state(
         mem_used_mb=0, mem_free_mb=11995, gpu_util_pct=0, temp_c=46, compute_apps=[]
-    ) == (4, 65536, "gpu_idle_clear")
+    ) == (4, 130_000, "gpu_idle_clear")
     assert select_slots_from_gpu_state(
         mem_used_mb=9548, mem_free_mb=2400, gpu_util_pct=90, temp_c=70, compute_apps=["llama-server.exe"]
-    ) == (4, 65536, "gpu_idle_clear")
+    ) == (4, 130_000, "gpu_idle_clear")
     assert select_slots_from_gpu_state(
         mem_used_mb=1553, mem_free_mb=10443, gpu_util_pct=25, temp_c=86, compute_apps=["Melvor2.exe"]
     )[0] == 2
@@ -481,7 +481,7 @@ def test_gpu_auto_slot_selector_drops_to_2_slots_when_gpu_shared(tmp_path, monke
     monkeypatch.delenv("POLYMARKET_CATALYST_SLOTS", raising=False)
     monkeypatch.setattr(
         "polymarketbot.strategy.reward.catalyst_researcher.detect_gpu_slot_budget",
-        lambda: (4, 65536, "gpu_idle_clear"),
+        lambda: (4, 130_000, "gpu_idle_clear"),
     )
     c4 = CatalystQueueCoordinator(db_path=tmp_path / "c4.db")
     assert c4.max_slots == 4

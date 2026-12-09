@@ -1100,6 +1100,62 @@ def _default_bonsai_model_path() -> Path | None:
     return None
 
 
+def build_bonsai_server_command(
+    *,
+    server_bin: str | Path,
+    model_path: str | Path,
+    host: str,
+    port: str,
+    ctx_total: int,
+    slots: int,
+    reasoning_budget: int,
+    slot_cache_dir: str | Path,
+) -> list[str]:
+    """Build the llama-server argv for one unified KV pool shared by ``slots`` agents.
+
+    ``-c`` is the total pool, not a per-slot context: ``--kv-unified`` lets a slot that is
+    actually generating take context the idle slots are not using.  ``--kv-unified-per-slot``
+    is deliberately never passed: a fixed per-slot slice would cap a busy slot at 1/``slots``
+    of a pool that is otherwise free.
+    """
+    cmd = [
+        str(server_bin),
+        "-m",
+        str(model_path),
+        "--host",
+        host,
+        "--port",
+        port,
+        "-ngl",
+        "99",
+        "-c",
+        str(int(ctx_total)),
+        "--parallel",
+        str(int(slots)),
+        "--jinja",
+        "-fa",
+        "on",
+        "-ctk",
+        "kvarn4",
+        "-ctv",
+        "kvarn4",
+        "--kv-tail-tokens",
+        "1024",
+        "--no-kv-flagrot",
+        "--spec-type",
+        "draft-mtp",
+        "--spec-draft-n-max",
+        "2",
+        "--no-warmup",
+        "--kv-unified",
+        "--reasoning-budget",
+        str(int(reasoning_budget)),
+    ]
+    if int(slots) > 1:
+        cmd.extend(["--slot-save-path", str(slot_cache_dir)])
+    return cmd
+
+
 class LocalBonsaiServer:
     """Manage or attach to the local Bonsai llama-server instance cleanly."""
 
@@ -1136,7 +1192,9 @@ class LocalBonsaiServer:
                 self.slots, self.ctx_size, self.slot_reason = detect_gpu_slot_budget()
             log.info(
                 f"[CATALYST] Attached to existing Bonsai server at {self.llm_url} "
-                f"(slot cap={self.slots}, {self.slot_reason})."
+                f"(slot cap={self.slots}, "
+                f"-c {int(self.ctx_size or 0)} (unified total, dynamic per slot), "
+                f"{self.slot_reason})."
             )
             return True
         if self._proc is not None and self._proc.poll() is None:
@@ -1156,44 +1214,20 @@ class LocalBonsaiServer:
         parsed = urlparse(self.llm_url)
         host = parsed.hostname or "127.0.0.1"
         port = str(parsed.port or 2207)
-
-        cmd = [
-            str(server_bin),
-            "-m",
-            str(model_path),
-            "--host",
-            host,
-            "--port",
-            port,
-            "-ngl",
-            "99",
-            "-c",
-            str(int(ctx_size)),
-            "--parallel",
-            str(int(slots)),
-            "--jinja",
-            "-fa",
-            "on",
-            "-ctk",
-            "kvarn4",
-            "-ctv",
-            "kvarn4",
-            "--kv-tail-tokens",
-            "1024",
-            "--no-kv-flagrot",
-            "--spec-type",
-            "draft-mtp",
-            "--spec-draft-n-max",
-            "2",
-            "--no-warmup",
-            "--kv-unified",
-            "--reasoning-budget",
-            str(self.reasoning_budget),
-        ]
+        slot_cache_dir = Path("data/catalyst_slot_cache")
         if int(slots) > 1:
-            slot_cache_dir = Path("data/catalyst_slot_cache")
             slot_cache_dir.mkdir(parents=True, exist_ok=True)
-            cmd.extend(["--slot-save-path", str(slot_cache_dir)])
+
+        cmd = build_bonsai_server_command(
+            server_bin=server_bin,
+            model_path=model_path,
+            host=host,
+            port=port,
+            ctx_total=int(ctx_size),
+            slots=int(slots),
+            reasoning_budget=int(self.reasoning_budget),
+            slot_cache_dir=slot_cache_dir,
+        )
         env = os.environ.copy()
         env["GGML_CUDA_GRAPH_OPT"] = "1"
         log_path = Path("data/logs/llama_server_bonsai.log")
@@ -1209,7 +1243,8 @@ class LocalBonsaiServer:
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         log.info(
             f"[CATALYST] Launching Bonsai llama-server on {self.llm_url} "
-            f"(slots={slots}, ctx={ctx_size}, reason={reason})."
+            f"(slots={slots}, -c {int(ctx_size)} (unified total, dynamic per slot), "
+            f"reason={reason})."
         )
         self._proc = subprocess.Popen(cmd, **popen_kwargs)
         deadline = time.monotonic() + self.startup_timeout_s
