@@ -1088,3 +1088,70 @@ def test_zero_reward_bound_keeps_held_inventory_funded(monkeypatch) -> None:
     assert slot.draining is True
     assert slot.allocated_capital_usd == pytest.approx(695.40, abs=0.01)
     assert slot.engine.halted is True
+
+
+def _nvidia_run3_fill_policy():
+    from polymarketbot.strategy.sizing import FillPolicyRow, FillPolicyTable
+
+    # 2026-12-10 04:14:38, tick=0.001 band=4.5, depth 1: mean adverse markout
+    # -0.2527c with 0.1376c dispersion over 37 fills. The 95% UCB is -0.026c.
+    row = FillPolicyRow(
+        ticks=1,
+        p_fill=0.29365079365079366,
+        p_fill_stderr=0.02,
+        p_fill_ci_low=0.24,
+        p_fill_ci_high=0.3783319096878027,
+        adverse_markout_cents=-0.2527027027027023,
+        adverse_markout_stderr_cents=0.13758516780559904,
+        markout_fills=37,
+        trials=126,
+    )
+    return FillPolicyTable(
+        horizon_s=400.0,
+        scope="tick=0.001|band=4.5",
+        rows=tuple(FillPolicyRow(**{**row.__dict__, "ticks": k}) for k in range(6)),
+    )
+
+
+def test_negative_markout_dispersion_still_bounds_the_run3_nvidia_pair() -> None:
+    from polymarketbot.live.supervisor.sizing import reward_bounded_pair_size
+
+    # Run 3: pool $64/day, score 1451, 0.15c quote at a 0.15 mid. The raw
+    # allocation-derived pair was 6,224 shares; the mean markout is negative
+    # but its dispersion is not zero, so the measured bound must remain finite.
+    cap, reason = reward_bounded_pair_size(
+        mid_price=0.15,
+        max_spread_cents=4.5,
+        spread_offset_cents=0.15,
+        tick_size_cents=0.1,
+        daily_reward_pool=64.0,
+        competing_score=1_451.0,
+        maker_fee_usd_per_share=0.0,
+        trades_per_min=2.0,
+        fill_rows=_nvidia_run3_fill_policy(),
+        min_floor_size=20.0,
+    )
+    assert cap == 0.0
+    assert "no size pays" in reason
+    assert "markout<=0.23c" in reason
+
+
+def test_negative_markout_bound_is_never_infinite() -> None:
+    from polymarketbot.live.supervisor.sizing import reward_bounded_pair_size
+
+    # Even against a thin measured competing book, the dispersion keeps the
+    # bound finite; it cannot fall back to "allocation is the only bound".
+    cap, reason = reward_bounded_pair_size(
+        mid_price=0.15,
+        max_spread_cents=4.5,
+        spread_offset_cents=0.15,
+        tick_size_cents=0.1,
+        daily_reward_pool=64.0,
+        competing_score=211.0,
+        maker_fee_usd_per_share=0.0,
+        trades_per_min=2.0,
+        fill_rows=_nvidia_run3_fill_policy(),
+        min_floor_size=20.0,
+    )
+    assert 20.0 <= cap < 100.0
+    assert "fill risk" in reason

@@ -446,8 +446,9 @@ def reward_bounded_pair_size(
     with ``K`` the measured competing score and ``c`` the measured per-share
     daily fill cost. ``c`` is priced at the *upper confidence* of both measured
     fill inputs: the artifact's 95% Wilson upper bound on P(fill) and
-    ``markout + 1.645 * stderr``, so a thin sample (two fills at one depth)
-    cannot justify a large resting order on its point estimate. ``s*`` is the
+    ``max(0, markout) + 1.645 * stderr`` (the mean is floored, never its
+    measured dispersion), so a thin sample (two fills at one depth) cannot
+    justify a large resting order on its point estimate. ``s*`` is the
     largest size whose *marginal* reward still covers its *marginal* fill risk;
     at ``s*`` total reward strictly exceeds total fill risk, so this is a
     reward-funded risk budget rather than a capital slice. A non-positive
@@ -517,8 +518,15 @@ def reward_bounded_pair_size(
     markout_stderr_cents = max(
         0.0, float(getattr(row, "adverse_markout_stderr_cents", 0.0) or 0.0)
     )
-    markout_ucb_cents = max(
-        0.0, markout_cents + FILL_RISK_Z * markout_stderr_cents
+    # The mean is floored at zero (a favourite markout is not a cost), but the
+    # *uncertainty* is added afterwards. Flooring the whole ``point + z*se``
+    # let a mean only 1.8 standard errors below zero become a zero-cost fill:
+    # the 2026-12-10 Nvidia row (-0.253c +/- 0.138c, 95% UCB -0.026c) returned
+    # an infinite reward bound and the allocator's $6,205.79 slice rested 6,224
+    # shares against a $64/day pool. Measured dispersion is risk even when the
+    # point estimate is favourable; it must not be cancelled by the floor.
+    markout_ucb_cents = max(0.0, markout_cents) + (
+        FILL_RISK_Z * markout_stderr_cents
     )
     markout_usd = markout_ucb_cents / 100.0
     per_share_daily_cost = fills_per_day * (
