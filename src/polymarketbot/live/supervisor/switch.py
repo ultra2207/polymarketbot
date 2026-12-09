@@ -673,11 +673,13 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
     cache, waitlist = await asyncio.to_thread(_solve_bg)
     coord = getattr(ctx, "catalyst_coordinator", None)
     if coord is not None:
+        book = cache.snapshot()
         targets = build_prioritized_catalyst_targets(
             active_slots,
             waitlist,
             waitlist_limit=DEFAULT_WAITLIST_CATALYST_LIMIT,
             coordinator=coord,
+            allocations_by_cid=getattr(book, "allocations_by_cid", None),
         )
         if targets:
             try:

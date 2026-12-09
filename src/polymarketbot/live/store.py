@@ -1218,7 +1218,15 @@ def catalyst_cache_stats(
     researcher can actually reuse, which is what the pre-run hit metric reports.
     """
     now_ts = float(now if now is not None else time.time())
-    out: dict[str, Any] = {"rows": 0, "valid": 0, "by_model": {}, "by_prompt_version": {}}
+    out: dict[str, Any] = {
+        "rows": 0,
+        "valid": 0,
+        # Unique condition ids behind ``valid`` so a caller can count a market once instead of
+        # counting every lookup of it (a lookup counter can exceed 100%).
+        "valid_ids": [],
+        "by_model": {},
+        "by_prompt_version": {},
+    }
     conn: sqlite3.Connection | None = None
     owns_conn = False
     try:
@@ -1233,10 +1241,16 @@ def catalyst_cache_stats(
             owns_conn = True
         _ensure_catalyst_table(conn)
         cur = conn.execute(
-            "SELECT model_name, prompt_version, next_event_ts, valid_until_ts "
+            "SELECT condition_id, model_name, prompt_version, next_event_ts, valid_until_ts "
             "FROM market_catalyst_analyses"
         )
-        for row_model_name, row_prompt_version, next_event_ts, valid_until_ts in cur.fetchall():
+        for (
+            row_condition_id,
+            row_model_name,
+            row_prompt_version,
+            next_event_ts,
+            valid_until_ts,
+        ) in cur.fetchall():
             if model_name is not None and str(row_model_name or "") != str(model_name):
                 continue
             if prompt_version is not None and str(row_prompt_version or "") != str(prompt_version):
@@ -1251,6 +1265,9 @@ def catalyst_cache_stats(
             )
             if not expired:
                 out["valid"] += 1
+                cid = str(row_condition_id or "").strip()
+                if cid:
+                    out["valid_ids"].append(cid)
         return out
     except (sqlite3.Error, ValueError, TypeError):
         return out

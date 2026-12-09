@@ -95,7 +95,15 @@ def resolve_waitlist_catalyst_limit(coordinator: Any | None = None) -> int:
     capacity: int | None = None
     measured: float | None = None
     if coordinator is not None:
-        slots = max(1, int(getattr(coordinator, "max_slots", 1) or 1))
+        # Usable concurrency follows the measured KV/slot budget, not the configured maximum.
+        slots = max(
+            1,
+            int(
+                getattr(coordinator, "active_slot_cap", None)
+                or getattr(coordinator, "max_slots", 1)
+                or 1
+            ),
+        )
         horizon_s = float(
             getattr(coordinator, "queue_horizon_seconds", None)
             or _DEFAULT_QUEUE_HORIZON_SECONDS
@@ -332,19 +340,37 @@ def build_prioritized_catalyst_targets(
     *,
     waitlist_limit: int | None = DEFAULT_WAITLIST_CATALYST_LIMIT,
     coordinator: Any | None = None,
-) -> list[tuple[str, str, float]]:
-    """Build strictly prioritized Bonsai LLM queue: Active slots first, then Top-K KKT waitlist.
+    allocations_by_cid: Mapping[str, Mapping[str, Any]] | None = None,
+) -> list[tuple[str, str, float, bool]]:
+    """Build the Bonsai LLM queue ordered by capital at risk: funded markets, then waitlist.
 
-    ``waitlist_limit`` is a capacity, not a filter on the tradable universe: the
-    ranked waitlist keeps every viable candidate, and only the queue depth is
-    sized. ``None`` (the module default, which the call sites pass straight
-    through) derives the depth with :func:`resolve_waitlist_catalyst_limit` from
-    the coordinator's slots x re-triage horizon / measured per-market seconds,
-    so the queue can clear every market it accepts rather than stopping at 60.
-    An explicit integer still pins the depth.
+    Ordering key is USD: the capital already allocated to a market for every market in
+    ``allocations_by_cid`` (the full KKT-selected set) and every active slot, then the
+    prospective lot capital of the ranked waitlist. The queue is therefore served
+    highest-capital first instead of in arrival order; the coordinator keeps the same
+    key and never evicts a funded market to make room for speculative work.
+
+    Every selected market is emitted: the compute capacity is applied at admission, not
+    here, so a large book is queued completely and only waitlist work is truncated.
+
+    ``waitlist_limit`` bounds only the speculative tail. ``None`` (the module default,
+    which the call sites pass straight through) derives it with
+    :func:`resolve_waitlist_catalyst_limit` from the coordinator's usable slots /
+    measured per-market seconds.
     """
     seen: set[str] = set()
-    targets: list[tuple[str, str, float]] = []
+    selected: list[tuple[str, str, float, bool]] = []
+
+    def _slot_capital(slot: Any, mkt: Mapping[str, Any]) -> float:
+        capital = getattr(slot, "allocated_capital_usd", None)
+        if capital is None:
+            capital = mkt.get("allocated_capital_usd")
+        if capital is None:
+            capital = mkt.get("expected_payout_usd")
+        try:
+            return max(0.0, float(capital or 0.0))
+        except (TypeError, ValueError):
+            return 0.0
 
     for slot in active_slots:
         mkt = getattr(slot, "market", None) or {}
@@ -353,32 +379,48 @@ def build_prioritized_catalyst_targets(
         if not cid or not q or cid in seen:
             continue
         seen.add(cid)
-        exp_payout = float(mkt.get("expected_payout_usd") or 0.0)
-        targets.append((cid, q, 10_000.0 + max(0.0, exp_payout)))
+        selected.append((cid, q, _slot_capital(slot, mkt), True))
+
+    # The rest of the KKT-selected book: capital is already allocated here, so these
+    # markets outrank any prospective waitlist entry regardless of their size.
+    for cid, plan in (allocations_by_cid or {}).items():
+        key = str(cid or "").strip()
+        if not key or key in seen:
+            continue
+        cand = plan.get("candidate") or {}
+        q = str(plan.get("question") or cand.get("question") or "").strip()
+        if not q:
+            continue
+        seen.add(key)
+        try:
+            capital = max(0.0, float(plan.get("allocated_capital_usd") or 0.0))
+        except (TypeError, ValueError):
+            capital = 0.0
+        selected.append((key, q, capital, True))
 
     limit = (
         resolve_waitlist_catalyst_limit(coordinator)
         if waitlist_limit is None
         else max(0, int(waitlist_limit))
     )
-    added_waitlist = 0
+    waitlist: list[tuple[str, str, float, bool]] = []
     for cand in waitlist_candidates:
-        if added_waitlist >= limit:
+        if len(waitlist) >= limit:
             break
         cid = str(cand.get("condition_id") or "").strip()
         q = str(cand.get("question") or "").strip()
         if not cid or not q or cid in seen:
             continue
         seen.add(cid)
-        mu = float(
-            cand.get("_cached_marginal_yield")
-            or cand.get("marginal_yield_per_dollar_day")
-            or cand.get("daily_roi_pct")
-            or 0.0
-        )
-        targets.append((cid, q, max(0.0, mu) * 1000.0 + float(limit - added_waitlist)))
-        added_waitlist += 1
-    return targets
+        try:
+            capital = max(0.0, float(cand.get("lot_capital_usd") or 0.0))
+        except (TypeError, ValueError):
+            capital = 0.0
+        waitlist.append((cid, q, capital, False))
+
+    selected.sort(key=lambda t: t[2], reverse=True)
+    waitlist.sort(key=lambda t: t[2], reverse=True)
+    return selected + waitlist
 
 
 def micro_validate_candidate(

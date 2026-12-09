@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+from itertools import pairwise
 import sqlite3
 import time
 from typing import Any
@@ -647,3 +648,295 @@ def test_existing_shared_cache_is_not_rewritten_by_migration(tmp_path) -> None:
         shared, ["0xkeep", "0xlegacy"], now=now, model_name=model, prompt_version=prompt
     )
     assert set(rows) == {"0xkeep"}
+
+
+def test_cache_hit_suppresses_reenqueue_and_counts_unique_markets(tmp_path) -> None:
+    """A cached market never re-enters the queue, and the hit rate is per unique market."""
+    n = 6
+    seen: list[str] = []
+    tick_hit_rates: list[float] = []
+
+    async def _run() -> dict[str, Any]:
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / "suppress.db",
+            max_slots=2,
+            analyzer_fn=_slow_analyzer(0.01, seen),
+            market_timeout_seconds=30.0,
+        )
+        targets = _markets(n)
+        assert coord.enqueue(targets) == n
+        while True:
+            snap = coord.stats_snapshot()
+            if not snap["pending"] and not snap["in_flight"]:
+                break
+            # Every quoting tick re-triages the identical set.
+            assert coord.enqueue(targets) == 0
+            tick_hit_rates.append(float(snap["cache_hit_rate"]))
+            await asyncio.sleep(0.002)
+        # A final stable tick after the drain must queue nothing.
+        assert coord.enqueue(targets) == 0
+        snap = coord.stats_snapshot()
+        assert coord.enqueue(targets) == 0
+        await coord.shutdown()
+        return snap
+
+    snap = asyncio.run(_run())
+    assert len(seen) == n, f"cached markets were re-analysed: {seen}"
+    assert snap["pending"] == 0 and snap["analysed"] == n
+    assert snap["cache_hits"] == n, "hits must be unique markets, not lookups"
+    assert snap["cache_misses"] == 0
+    assert snap["cache_hit_rate"] == 1.0
+    assert all(rate <= 1.0 for rate in tick_hit_rates), tick_hit_rates
+
+
+def test_queue_drains_monotonically_on_a_stable_selected_set(tmp_path) -> None:
+    """With a fixed selected set the outstanding depth never grows and reaches zero."""
+    n = 12
+    outstanding: list[int] = []
+
+    async def _run() -> dict[str, Any]:
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / "drain.db",
+            max_slots=4,
+            analyzer_fn=_slow_analyzer(0.02),
+            market_timeout_seconds=30.0,
+        )
+        targets = [
+            (f"0xd{i:03d}", f"Drain {i}?", float(1000 - i), True) for i in range(n)
+        ]
+        assert coord.enqueue(targets) == n
+        assert coord.stats_snapshot()["selected_pending"] == n
+        while True:
+            snap = coord.stats_snapshot()
+            total = int(snap["pending"]) + int(snap["in_flight"])
+            outstanding.append(total)
+            if total == 0:
+                break
+            assert coord.enqueue(targets) == 0, "a stable set must not add work"
+            await asyncio.sleep(0.002)
+        snap = coord.stats_snapshot()
+        await coord.shutdown()
+        return snap
+
+    snap = asyncio.run(_run())
+    assert snap["analysed"] == n
+    assert outstanding[0] == n
+    assert outstanding[-1] == 0
+    assert all(later <= earlier for earlier, later in pairwise(outstanding)), outstanding
+
+
+def test_priority_orders_by_capital_and_compute_budget_defers_only_the_tail(tmp_path) -> None:
+    """Service order is capital descending; an explicit budget defers the smallest capital."""
+    processed: list[str] = []
+
+    async def _run_order() -> None:
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / "capital.db",
+            max_slots=1,
+            analyzer_fn=_slow_analyzer(0.001, processed),
+            market_timeout_seconds=30.0,
+        )
+        targets = [
+            ("0xs090", "Selected 90?", 90.0, True),
+            ("0xs010", "Selected 10?", 10.0, True),
+            ("0xs050", "Selected 50?", 50.0, True),
+        ]
+        assert coord.enqueue(targets) == 3
+        await coord.wait_idle(timeout=10.0)
+        await coord.shutdown()
+
+    asyncio.run(_run_order())
+    # Queue value at risk: the largest exposure is analysed first, never FIFO.
+    assert processed == ["0xs090", "0xs050", "0xs010"]
+
+    async def _run_budget() -> tuple[dict[str, Any], list[str]]:
+        order: list[str] = []
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / "budget.db",
+            max_slots=1,
+            max_pending=2,
+            analyzer_fn=_slow_analyzer(0.001, order),
+            market_timeout_seconds=30.0,
+        )
+        targets = [
+            ("0xb090", "Budget 90?", 90.0, True),
+            ("0xb070", "Budget 70?", 70.0, True),
+            ("0xb050", "Budget 50?", 50.0, True),
+            ("0xb010", "Budget 10?", 10.0, True),
+        ]
+        coord.enqueue(targets)
+        snap = coord.stats_snapshot()
+        await coord.wait_idle(timeout=10.0)
+        await coord.shutdown()
+        return snap, order
+
+    snap, order = asyncio.run(_run_budget())
+    # A hard compute budget truncates even the selected book, smallest capital first, and the
+    # deferred value at risk + worst-case time bound are reported instead of silently dropped.
+    assert set(order) == {"0xb090", "0xb070"}
+    assert snap["deferred_markets"] == 2
+    assert snap["deferred_selected"] == 2
+    assert snap["deferred_capital_usd"] == pytest.approx(60.0)
+    assert snap["deferred_eta_bound_s"] == pytest.approx(math.ceil(2 / 1) * 75.0)
+
+
+def test_eta_uses_measured_latency_and_capital_weighting(tmp_path) -> None:
+    """ETA is derived from the measured mean and covers the capital-weighted queue."""
+    async def _run() -> tuple[dict[str, Any], dict[str, Any]]:
+        release = asyncio.Event()
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / "eta.db",
+            max_slots=2,
+            analyzer_fn=_blocked_analyzer(release),
+            market_timeout_seconds=30.0,
+            queue_horizon_seconds=3600.0,
+        )
+        coord.record_measured_latency(20.0)
+        targets = [
+            (f"0xe{i:03d}", f"Eta {i}?", float(1000 - 100 * i), True) for i in range(10)
+        ]
+        coord.enqueue(targets)
+        first = coord.stats_snapshot()
+        coord.record_measured_latency(40.0)  # mean becomes 30 s
+        second = coord.stats_snapshot()
+        release.set()
+        await coord.wait_idle(timeout=10.0)
+        await coord.shutdown()
+        return first, second
+
+    first, second = asyncio.run(_run())
+    # capacity = usable slots x horizon / measured latency: no fixed market count.
+    assert first["capacity_markets_per_horizon"] == pytest.approx(2 * 3600.0 / 20.0)
+    assert first["pending_cap"] == math.ceil(2 * 3600.0 / 20.0)
+    # ceil(10 / 2) waves x measured latency.
+    assert first["eta_seconds"] == pytest.approx(math.ceil(10 / 2) * 20.0)
+    assert first["eta_basis_s"] == pytest.approx(20.0)
+    # The whole capital-weighted set is covered, and the top half arrives sooner.
+    assert 0.0 < first["eta_capital_50_s"] <= first["eta_capital_90_s"]
+    assert first["eta_capital_90_s"] <= first["eta_seconds"]
+    # A slower measurement moves the ETA, proving it is not the 75 s pre-sample basis.
+    assert second["eta_basis_s"] == pytest.approx(30.0)
+    assert second["eta_seconds"] == pytest.approx(math.ceil(10 / 2) * 30.0)
+    assert second["eta_capital_50_s"] == pytest.approx(math.ceil(4 / 2) * 30.0)
+
+
+def test_selected_set_is_never_prefiltered_by_capacity(tmp_path) -> None:
+    """All capital-selected markets are admitted even when they exceed the measured capacity."""
+    async def _run() -> dict[str, Any]:
+        release = asyncio.Event()
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / "preselected.db",
+            max_slots=1,
+            analyzer_fn=_blocked_analyzer(release),
+            market_timeout_seconds=30.0,
+            queue_horizon_seconds=300.0,
+        )
+        coord.record_measured_latency(100.0)  # capacity = 1 x 300/100 = 3 markets
+        targets = [(f"0xp{i}", f"Selected {i}?", float(100 - i), True) for i in range(8)]
+        coord.enqueue(targets)
+        snap = coord.stats_snapshot()
+        release.set()
+        await coord.wait_idle(timeout=5.0)
+        await coord.shutdown()
+        return snap
+
+    snap = asyncio.run(_run())
+    assert snap["pending_cap"] == 3
+    assert snap["selected_pending"] == 8, "selected markets must not be dropped"
+    assert snap["admission_cap"] >= 8
+    # The horizon budget is exceeded by the selected set: that is reported, not hidden.
+    assert snap["capacity_shortfall_s"] > 0.0
+    assert snap["eta_seconds"] > 300.0
+
+
+def test_probe_measures_pool_admissible_concurrency(monkeypatch) -> None:
+    """The usable concurrency is n_ctx / observed per-request context, not the --parallel flag."""
+    import json
+
+    import polymarketbot.strategy.reward.catalyst_guard as guard
+
+    payloads = {
+        "props": json.dumps({"total_slots": 4, "default_generation_settings": {"n_ctx": 130_048}}),
+        "metrics": "llamacpp:kv_cache_usage_ratio 0.10\n",
+        "slots": json.dumps(
+            [{"id": 0, "n_past": 1600, "is_processing": True}, {"id": 1, "n_past": 1400}]
+        ),
+    }
+    monkeypatch.setattr(
+        guard, "_http_get_text", lambda url, timeout_s: payloads[url.rsplit("/", 1)[-1]]
+    )
+    slots, ctx, reason = guard.probe_server_slot_budget("http://127.0.0.1:2207")
+    assert (slots, ctx) == (4, 130_048)
+    assert "pool_slots=81" in reason  # 130048 / 1600 observed tokens per request
+    assert "pool_slot_ctx=32512" in reason  # 130048 / 4 usable slots
+
+    # A request that actually needs 40k tokens shrinks the pool-admissible count below --parallel.
+    payloads["slots"] = json.dumps([{"id": 0, "n_past": 40_000, "is_processing": True}])
+    slots, ctx, reason = guard.probe_server_slot_budget("http://127.0.0.1:2207")
+    assert (slots, ctx) == (3, 130_048)
+    assert "pool_slots=3" in reason and "pool_limited" in reason
+
+
+def test_launch_slot_plan_answers_six_and_eight_slot_feasibility() -> None:
+    """6/8-slot feasibility comes from the 130k pool and the researcher's context footprint."""
+    from polymarketbot.strategy.reward.catalyst_researcher import (
+        plan_slot_concurrency,
+        research_context_footprint_tokens,
+    )
+
+    footprint = research_context_footprint_tokens(reasoning_budget=1024, wrap_reasoning_budget=256)
+    slots8, share8, footprint8, pool_cap = plan_slot_concurrency(
+        130_048, hardware_slots=8, reasoning_budget=1024, wrap_reasoning_budget=256
+    )
+    assert footprint8 == footprint
+    assert slots8 == 8, "8 slots must fit the 130k pool at the measured footprint"
+    assert share8 == 130_048 // 8 == 16_256
+    assert pool_cap == 130_048 // footprint
+
+    slots6, share6, _fp, _cap = plan_slot_concurrency(
+        130_048, hardware_slots=6, reasoning_budget=1024, wrap_reasoning_budget=256
+    )
+    assert (slots6, share6) == (6, 130_048 // 6)
+    # The 4-slot configured budget is a GPU-state choice, not a hard pool limit.
+    slots4, share4, _fp, _cap = plan_slot_concurrency(
+        130_048, hardware_slots=4, reasoning_budget=1024, wrap_reasoning_budget=256
+    )
+    assert (slots4, share4) == (4, 130_048 // 4)
+
+
+def test_waitlist_does_not_refill_the_selected_queue(tmp_path) -> None:
+    """While selected work exists the queue carries only selected markets and drains."""
+    n_selected, n_waitlist = 4, 20
+    async def _run() -> tuple[dict[str, Any], int, dict[str, Any]]:
+        release = asyncio.Event()
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / "gate.db",
+            max_slots=2,
+            analyzer_fn=_blocked_analyzer(release),
+            market_timeout_seconds=30.0,
+        )
+        targets = [
+            (f"0xsel{i}", f"Selected {i}?", float(100 - i), True) for i in range(n_selected)
+        ] + [
+            (f"0xwl{i}", f"Waitlist {i}?", float(n_waitlist - i), False)
+            for i in range(n_waitlist)
+        ]
+        added_selected = coord.enqueue(targets)
+        during = coord.stats_snapshot()
+        release.set()
+        await coord.wait_idle(timeout=10.0)
+        after = coord.stats_snapshot()
+        # Only once nothing selected is queued/running may speculative work be admitted.
+        added_waitlist = coord.enqueue(targets)
+        admitted = coord.stats_snapshot()
+        await coord.wait_idle(timeout=10.0)
+        await coord.shutdown()
+        return during, added_selected, after, added_waitlist, admitted
+
+    during, added_selected, after, added_waitlist, admitted = asyncio.run(_run())
+    assert added_selected == n_selected, "waitlist must not be admitted alongside the book"
+    assert during["pending"] == n_selected
+    assert during["pending"] <= during["pending_cap"]
+    assert after["pending"] == 0 and after["selected_pending"] == 0
+    assert added_waitlist == n_waitlist
+    assert admitted["pending"] == n_waitlist

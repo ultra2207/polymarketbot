@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -56,6 +57,11 @@ _DEFAULT_MARKET_TIMEOUT_SECONDS = _MEASURED_MARKET_ANALYSIS_SECONDS * _HANG_GUAR
 # Research backlog horizon: how far ahead of the next full KKT re-triage (MARKET_STATUS_INTERVAL)
 # work is still worth queueing.  Used only to size the pending cap from measured latency.
 _DEFAULT_QUEUE_HORIZON_SECONDS = 3600.0
+# Character cap per compacted evidence block (see ``_compact_page_text``); the launch-time
+# context footprint is derived from it, never from a hardcoded slot count.
+_EVIDENCE_CHAR_CAP = 2200
+# Headroom for the strict-JSON reply on top of the reasoning budgets.
+_JSON_OUTPUT_HEADROOM_TOKENS = 1024
 _DEFAULT_STATS_INTERVAL_SECONDS = 60.0
 _LATENCY_SAMPLE_WINDOW = 256
 
@@ -132,7 +138,54 @@ def catalyst_prompt_version() -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
 
-def _compact_page_text(raw_text: str, max_chars: int = 2200) -> str:
+def research_context_footprint_tokens(
+    *,
+    reasoning_budget: int,
+    wrap_reasoning_budget: int,
+) -> int:
+    """Peak context tokens one market's analysis holds, from the researcher's own contract.
+
+    The system prompt, two searched evidence blocks plus two compacted primary pages (the
+    researcher's 2,200-char cap, hence ``3 x cap``), the reasoning budgets and the strict-JSON
+    reply headroom. ``4 chars/token`` is the documented approximation for this GGUF.
+    """
+    system_tokens = math.ceil(len(_SYSTEM_PROMPT) / 4)
+    evidence_tokens = math.ceil((_EVIDENCE_CHAR_CAP * 3) / 4)
+    return (
+        system_tokens
+        + evidence_tokens
+        + max(0, int(reasoning_budget))
+        + max(0, int(wrap_reasoning_budget))
+        + _JSON_OUTPUT_HEADROOM_TOKENS
+    )
+
+
+def plan_slot_concurrency(
+    ctx_total: int,
+    *,
+    hardware_slots: int,
+    reasoning_budget: int,
+    wrap_reasoning_budget: int,
+) -> tuple[int, int, int, int]:
+    """Concurrency the unified pool can host at the measured per-market context footprint.
+
+    ``ctx_total`` is the ``-c`` pool size shared by every slot under ``--kv-unified``; the
+    per-market footprint is :func:`research_context_footprint_tokens`. Nothing is hardcoded:
+    the pool admissible count is ``ctx_total // footprint`` and the chosen count is also bounded
+    by the GPU state measured by :func:`detect_gpu_slot_budget`. Returns
+    ``(slots, equal_share_ctx, footprint_tokens, pool_slots)``.
+    """
+    footprint = max(1, research_context_footprint_tokens(
+        reasoning_budget=reasoning_budget,
+        wrap_reasoning_budget=wrap_reasoning_budget,
+    ))
+    pool_slots = max(1, int(ctx_total) // footprint) if int(ctx_total) > 0 else max(1, int(hardware_slots))
+    slots = max(1, min(max(1, int(hardware_slots)), pool_slots))
+    equal_share_ctx = max(1, int(ctx_total) // slots) if int(ctx_total) > 0 else 0
+    return slots, equal_share_ctx, footprint, pool_slots
+
+
+def _compact_page_text(raw_text: str, max_chars: int = _EVIDENCE_CHAR_CAP) -> str:
     """Keep lead context and prioritize active-year date lines while trimming HTML noise."""
     cleaned = _WS_RE.sub(" ", _HTML_TAG_RE.sub("\n", raw_text or "")).strip()
     return compact_evidence_text(cleaned, max_chars=max_chars)
@@ -341,14 +394,21 @@ class CatalystQueueCoordinator:
         self._pending_cap_override = int(max_pending) if max_pending is not None else (
             int(env_pending) if env_pending else None
         )
+        self._active_slot_cap: int = self.max_slots
         self._pending_cap: int = self._derive_pending_cap()
+        self._admission_cap: int = self._pending_cap
         self.reasoning_budget = int(reasoning_budget)
         self.wrap_reasoning_budget = max(0, int(wrap_reasoning_budget))
         self.reasoning_effort = str(reasoning_effort or "medium")
         self.unscheduled_ttl_seconds = float(unscheduled_ttl_seconds)
         self._analyzer_fn = analyzer_fn
         self._on_complete = on_complete
-        self._pending: dict[str, tuple[float, int, str]] = {}
+        # (priority, seq, question, capital_selected). Priority is the USD capital the market
+        # carries: allocated capital for a market already funded, prospective lot capital for a
+        # waitlist market. Selected markets are never evicted by a waitlist entry.
+        self._pending: dict[str, tuple[float, int, str, bool]] = {}
+        self._in_flight_capital: dict[str, float] = {}
+        self._in_flight_selected: set[str] = set()
         self._seq: int = 0
         self._work_avail: asyncio.Event = asyncio.Event()
         self._idle_event: asyncio.Event = asyncio.Event()
@@ -362,11 +422,13 @@ class CatalystQueueCoordinator:
         self._last_health_check_ts: float = 0.0
         self._last_health_ok: bool = False
         self._last_gpu_check_ts: float = 0.0
-        self._active_slot_cap: int = self.max_slots
         self._last_slot_reason: str = ""
+        self._per_slot_ctx: int | None = None
         # --- measurement (all derived from observed work, nothing guessed) ---
-        self._cache_checked: int = 0
-        self._cache_hits: int = 0
+        # Cache reuse is measured over unique markets, never over lookups: a market counted once
+        # as seen, and once as a hit if its versioned cache row satisfied an enqueue.
+        self._seen_cids: set[str] = set()
+        self._cached_cids: set[str] = set()
         self._warm_cache_rows: int = 0
         self._warm_cache_seeded: bool = False
         self._known_cached_until: dict[str, tuple[float, str]] = {}
@@ -375,14 +437,44 @@ class CatalystQueueCoordinator:
         self._failed_total: int = 0
         self._timeout_total: int = 0
         self._dropped_total: int = 0
+        # Work the compute budget deferred, and the error bound those markets carry.
+        self._deferred_markets: int = 0
+        self._deferred_capital_usd: float = 0.0
+        self._deferred_selected: int = 0
+        self._deferred_eta_bound_s: float = 0.0
         self._last_stats_log_ts: float = 0.0
 
+    @property
+    def active_slot_cap(self) -> int:
+        """Concurrency the measure currently allows, never above the resolved slot budget."""
+        return max(1, int(self._active_slot_cap))
+
+    @property
+    def capacity_markets_per_horizon(self) -> float:
+        """Markets the usable slots can clear inside one re-triage horizon at measured latency."""
+        return (
+            float(self.queue_horizon_seconds) * float(self.active_slot_cap)
+            / float(self.basis_latency_seconds)
+        )
+
     def _derive_pending_cap(self) -> int:
-        """Size the pending backlog from the planning latency and the re-triage horizon."""
+        """Admission capacity from the measured per-market latency and the usable slots.
+
+        This is not a slot-count constant: ``active_slot_cap`` follows the server's measured
+        parallel budget (including a KV-pressure halving) and ``basis_latency_seconds`` is the
+        live mean once a sample exists. A capital-selected market is admitted on top of this
+        capacity by :meth:`enqueue`; only waitlist work is truncated here.
+        """
         if self._pending_cap_override is not None:
-            return max(1, int(self._pending_cap_override))
-        per_slot = max(1, round(self.queue_horizon_seconds / self.basis_latency_seconds))
-        return max(1, self.max_slots * per_slot)
+            return max(1, self._pending_cap_override)
+        return max(1, math.ceil(self.capacity_markets_per_horizon))
+
+    def _note_seen(self, cid: str) -> None:
+        self._seen_cids.add(cid)
+
+    def _note_cached(self, cid: str) -> None:
+        self._seen_cids.add(cid)
+        self._cached_cids.add(cid)
 
     @property
     def mean_latency_seconds(self) -> float | None:
@@ -411,21 +503,27 @@ class CatalystQueueCoordinator:
         """Feed one observed per-market analysis duration and re-derive the capacity.
 
         The backlog is trimmed to the new capacity immediately, so a run that turns out
-        slower than the pre-sample basis never keeps queueing work it cannot clear.
+        slower than the pre-sample basis never keeps queueing work it cannot clear. Capital-
+        selected markets are exempt from the trim: the capacity bounds speculative work, not
+        the markets that already carry capital.
         """
         value = float(seconds)
         if value <= 0.0:
             return
         self._latencies.append(value)
         self._pending_cap = self._derive_pending_cap()
-        dropped = self._trim_pending_to_cap()
-        if dropped:
-            log.info(
-                f"[CATALYST] Backlog trimmed to the measured capacity: {dropped} market(s) "
-                f"dropped (cap={self._pending_cap} = {self.max_slots} slot(s) x "
-                f"round({self.queue_horizon_seconds:.0f}s horizon / "
-                f"{self.basis_latency_seconds:.1f}s per market, {self.latency_basis_source}))."
+        self._admission_cap = (
+            max(1, self._pending_cap_override)
+            if self._pending_cap_override is not None
+            else max(self._pending_cap, self.selected_pending)
+        )
+        self._trim_pending_to_cap(
+            log_source=(
+                f"cap={self._pending_cap} = {self.active_slot_cap} usable slot(s) x "
+                f"{self.queue_horizon_seconds:.0f}s horizon / "
+                f"{self.basis_latency_seconds:.1f}s per market ({self.latency_basis_source})"
             )
+        )
         self._maybe_log_stats()
 
     def _percentile_latency(self, pct: float) -> float | None:
@@ -435,45 +533,102 @@ class CatalystQueueCoordinator:
         idx = min(len(ordered) - 1, max(0, round((pct / 100.0) * (len(ordered) - 1))))
         return ordered[idx]
 
+    def _eta_for_markets(self, count: int) -> float:
+        """Wall clock for ``count`` markets at the measured latency on the usable slots."""
+        if count <= 0:
+            return 0.0
+        return math.ceil(count / self.active_slot_cap) * self.basis_latency_seconds
+
     def eta_seconds(self) -> float:
         """Projected wall-clock time to clear every queued and in-flight market.
 
         Uses the live measured mean once a sample exists and the measured pre-sample
         basis before that, so the ETA is finite from the first tick instead of ``n/a``.
+        Because the workers serve descending capital, this same ordered queue time bounds
+        the completion of the last (smallest-capital) market too.
         """
-        outstanding = len(self._pending) + len(self._in_flight)
-        if outstanding == 0:
+        return self._eta_for_markets(len(self._pending) + len(self._in_flight))
+
+    def eta_for_capital_fraction(self, fraction: float) -> float:
+        """Time by which ``fraction`` of the queued capital has been analysed.
+
+        The queue is served highest-capital first, so the k-th market finishes after
+        ``ceil(k / usable_slots) * measured_latency`` seconds. This is the honest ETA for
+        "when is my money covered", which a plain depth/slots average hides behind the
+        long tail of small-capital markets.
+        """
+        outstanding = [entry[0] for entry in self._pending.values()]
+        outstanding.extend(self._in_flight_capital.values())
+        if not outstanding:
             return 0.0
-        return outstanding * self.basis_latency_seconds / max(1, self._active_slot_cap)
+        outstanding.sort(reverse=True)
+        target = max(0.0, min(1.0, float(fraction))) * sum(outstanding)
+        cumulative = 0.0
+        covered = 0
+        for capital in outstanding:
+            cumulative += float(capital)
+            covered += 1
+            if cumulative >= target:
+                break
+        return self._eta_for_markets(covered)
+
+    @property
+    def queue_capital_usd(self) -> float:
+        """Capital (USD) carried by queued plus in-flight work: the queue's value at risk."""
+        return sum(float(entry[0]) for entry in self._pending.values()) + sum(
+            self._in_flight_capital.values()
+        )
+
+    @property
+    def selected_pending(self) -> int:
+        return sum(1 for entry in self._pending.values() if entry[3])
 
     def stats_snapshot(self) -> dict[str, Any]:
         """Return the queue instrumentation shared with the dashboard and the periodic log line."""
         latency = self.mean_latency_seconds
-        checked = max(1, self._cache_checked)
+        eta = self.eta_seconds()
+        seen = len(self._seen_cids)
+        hits = len(self._cached_cids)
+        checked = max(1, seen)
         return {
             "model": self.model_name,
             "prompt_version": self.prompt_version,
             "pending": len(self._pending),
             "in_flight": len(self._in_flight),
             "pending_cap": self._pending_cap,
+            "admission_cap": self._admission_cap,
+            "capacity_markets_per_horizon": self.capacity_markets_per_horizon,
             "slots": self.max_slots,
-            "active_slot_cap": self._active_slot_cap,
+            "active_slot_cap": self.active_slot_cap,
+            "per_slot_ctx": self._per_slot_ctx,
             "slot_utilisation": (
-                min(1.0, len(self._in_flight) / max(1, self._active_slot_cap))
+                min(1.0, len(self._in_flight) / max(1, self.active_slot_cap))
             ),
             "mean_latency_s": latency,
             "p95_latency_s": self._percentile_latency(95.0),
-            "eta_seconds": self.eta_seconds(),
+            "eta_seconds": eta,
+            "eta_capital_50_s": self.eta_for_capital_fraction(0.5),
+            "eta_capital_90_s": self.eta_for_capital_fraction(0.9),
             "eta_basis_s": self.basis_latency_seconds,
             "eta_basis": self.latency_basis_source,
+            "queue_capital_usd": self.queue_capital_usd,
+            "selected_pending": self.selected_pending,
+            "selected_in_flight": len(self._in_flight_selected),
             "warm_cache_rows": self._warm_cache_rows,
-            "cache_hit_rate": self._cache_hits / checked,
-            "cache_hits": self._cache_hits,
-            "cache_misses": self._cache_checked - self._cache_hits,
+            "cache_hit_rate": hits / checked,
+            "cache_hits": hits,
+            "cache_misses": seen - hits,
             "analysed": self._analysed_total,
             "failed": self._failed_total,
             "timeouts": self._timeout_total,
             "dropped": self._dropped_total,
+            "deferred_markets": self._deferred_markets,
+            "deferred_capital_usd": self._deferred_capital_usd,
+            "deferred_selected": self._deferred_selected,
+            "deferred_eta_bound_s": self._deferred_eta_bound_s,
+            "capacity_shortfall_s": max(
+                0.0, eta - float(self.queue_horizon_seconds)
+            ),
             "market_timeout_s": self.market_timeout_seconds,
         }
 
@@ -486,17 +641,24 @@ class CatalystQueueCoordinator:
         snap = self.stats_snapshot()
         p95 = snap["p95_latency_s"]
         p95_str = "n/a" if p95 is None else f"{p95:.1f}s"
+        ctx_str = "n/a" if snap["per_slot_ctx"] is None else f"{int(snap['per_slot_ctx'])}"
         log.info(
             f"[CATALYST] queue depth={snap['pending']}/{snap['pending_cap']} "
+            f"(selected={snap['selected_pending']}, admitted<={snap['admission_cap']}) "
             f"in_flight={snap['in_flight']}/{snap['active_slot_cap']} "
+            f"usable_capacity={snap['capacity_markets_per_horizon']:.0f}mkts/horizon "
+            f"per_slot_ctx={ctx_str} "
             f"slot_util={snap['slot_utilisation']:.0%} "
             f"latency mean={self.mean_latency_seconds or 0.0:.1f}s p95={p95_str} "
-            f"eta={snap['eta_seconds']:.0f}s (basis {snap['eta_basis_s']:.0f}s "
-            f"{snap['eta_basis']}) cache_hit={snap['cache_hit_rate']:.0%} "
+            f"eta={snap['eta_seconds']:.0f}s eta90cap={snap['eta_capital_90_s']:.0f}s "
+            f"(basis {snap['eta_basis_s']:.0f}s {snap['eta_basis']}) "
+            f"queue_var=${snap['queue_capital_usd']:.0f} cache_hit={snap['cache_hit_rate']:.0%} "
             f"({snap['cache_hits']}/{snap['cache_hits'] + snap['cache_misses']}) "
             f"warm={snap['warm_cache_rows']} "
             f"analysed={snap['analysed']} failed={snap['failed']} "
             f"timeouts={snap['timeouts']} dropped={snap['dropped']} "
+            f"deferred={snap['deferred_markets']}(${snap['deferred_capital_usd']:.0f}) "
+            f"short={snap['capacity_shortfall_s']:.0f}s "
             f"model={snap['model']} prompt={snap['prompt_version']}"
         )
 
@@ -528,10 +690,11 @@ class CatalystQueueCoordinator:
         )
         valid = int(stats.get("valid") or 0)
         rows = int(stats.get("rows") or 0)
+        valid_ids = [str(cid) for cid in (stats.get("valid_ids") or []) if str(cid or "").strip()]
         if valid > 0:
             self._warm_cache_rows = valid
-            self._cache_hits += valid
-            self._cache_checked += valid
+            self._cached_cids.update(valid_ids)
+            self._seen_cids.update(valid_ids)
         if rows:
             log.info(
                 f"[CATALYST] Pre-run cache: {valid}/{rows} row(s) reusable for "
@@ -549,67 +712,43 @@ class CatalystQueueCoordinator:
         self._workers.clear()
         self._started = False
         self._in_flight.clear()
+        self._in_flight_capital.clear()
+        self._in_flight_selected.clear()
         self._close_db_conn()
 
-    def enqueue(
+    def _admit_entries(
         self,
-        markets: Sequence[tuple[str, str] | tuple[str, str, float]],
-        *,
-        replace_pending: bool = False,
-        now_ts: float | None = None,
+        entries: Sequence[tuple[str, str, float, bool]],
+        now: float,
     ) -> int:
-        """Queue/re-prioritize uncached markets in descending marginal-opportunity order.
-
-        Never awaits analysis: this is a bookkeeping update that returns immediately, so a quoting
-        tick that calls it can never be delayed by the model.  Markets whose cache row is valid for
-        the current (model, prompt version) are dropped here; the rest are admitted highest
-        priority first until the measured pending cap is full.
-        """
-        if not self._started:
-            self.start()
-        now = float(now_ts if now_ts is not None else time.time())
-        parsed: list[tuple[str, str, float]] = []
-        n_items = len(markets)
-        for idx, entry in enumerate(markets):
-            raw_cid = entry[0]
-            raw_q = entry[1]
-            prio = float(entry[2]) if len(entry) >= 3 and entry[2] is not None else float(n_items - idx)
-            cid = str(raw_cid or "").strip()
-            question = str(raw_q or "").strip()
-            if cid and question:
-                parsed.append((cid, question, prio))
-
-        if replace_pending:
-            fresh_cids = {cid for cid, _q, _p in parsed}
-            for stale_cid in [k for k in self._pending if k not in fresh_cids]:
-                self._pending.pop(stale_cid, None)
-
+        """Add/re-prioritise the uncached entries of one tier; return newly queued count."""
         # Fast path: rows already confirmed cached this run (unexpired) and markets already
         # queued or running are known-uncached, so a periodic re-triage tick performs no SQLite
         # round trip at all.  Only genuinely unseen markets hit the database.
-        to_check: list[tuple[str, str, float]] = []
-        for cid, question, prio in parsed:
+        to_check: list[tuple[str, str, float, bool]] = []
+        for cid, question, prio, selected in entries:
+            self._note_seen(cid)
             if cid in self._in_flight:
                 continue
             memo = self._known_cached_until.get(cid)
             if memo is not None:
                 cached_until, cached_question = memo
                 if cached_question == question and now < cached_until:
-                    self._cache_hits += 1
+                    self._note_cached(cid)
                     self._pending.pop(cid, None)
                     continue
                 # Expired, or the question was reworded/re-resolved: re-check the database.
                 self._known_cached_until.pop(cid, None)
             if cid in self._pending:
                 self._seq += 1
-                self._pending[cid] = (prio, self._seq, question)
+                self._pending[cid] = (prio, self._seq, question, selected)
                 continue
-            to_check.append((cid, question, prio))
+            to_check.append((cid, question, prio, selected))
 
         cached_map = (
             get_cached_catalyst_analyses_bulk(
                 self.db_path,
-                [cid for cid, _q, _p in to_check],
+                [cid for cid, _q, _p, _s in to_check],
                 now=now,
                 model_name=self.model_name,
                 prompt_version=self.prompt_version,
@@ -617,22 +756,90 @@ class CatalystQueueCoordinator:
             if to_check
             else {}
         )
-        self._cache_checked += len(to_check)
         added = 0
-        for cid, question, prio in to_check:
+        for cid, question, prio, selected in to_check:
             cached = cached_map.get(cid)
             # A reworded/re-resolved question invalidates the analysis even when unexpired.
             if cached is not None and str(cached.get("question") or "").strip() == question:
-                self._cache_hits += 1
+                self._note_cached(cid)
                 self._pending.pop(cid, None)
                 self._remember_cached(cid, cached, now=now, question=question)
                 continue
             is_new = cid not in self._pending
             self._seq += 1
-            self._pending[cid] = (prio, self._seq, question)
+            self._pending[cid] = (prio, self._seq, question, selected)
             if is_new:
                 added += 1
+        return added
 
+    def enqueue(
+        self,
+        markets: Sequence[
+            tuple[str, str]
+            | tuple[str, str, float]
+            | tuple[str, str, float, bool]
+        ],
+        *,
+        replace_pending: bool = False,
+        now_ts: float | None = None,
+    ) -> int:
+        """Queue/re-prioritize uncached markets in descending capital order.
+
+        Never awaits analysis: this is a bookkeeping update that returns immediately, so a quoting
+        tick that calls it can never be delayed by the model. Markets whose cache row is valid for
+        the current (model, prompt version) are dropped here. ``priority`` is the USD capital the
+        market carries (allocated capital for a funded market, prospective lot capital for a
+        waitlist market); the fourth element marks a *capital-selected* market, which the compute
+        capacity never evicts in favour of speculative waitlist work.
+
+        Speculative (unselected) entries are admitted only once no selected market is queued or
+        running: the selected book is the work the queue exists for, and refilling the queue from
+        the waitlist every re-triage tick is what pinned the backlog at the capacity instead of
+        letting it drain. Entries without the flag are ordinary work (legacy callers).
+        """
+        if not self._started:
+            self.start()
+        now = float(now_ts if now_ts is not None else time.time())
+        parsed: list[tuple[str, str, float, bool]] = []
+        n_items = len(markets)
+        for idx, entry in enumerate(markets):
+            raw_cid = entry[0]
+            raw_q = entry[1]
+            prio = float(entry[2]) if len(entry) >= 3 and entry[2] is not None else float(n_items - idx)
+            selected = bool(entry[3]) if len(entry) >= 4 else False
+            cid = str(raw_cid or "").strip()
+            question = str(raw_q or "").strip()
+            if cid and question:
+                parsed.append((cid, question, prio, selected))
+
+        selected_entries = [entry for entry in parsed if entry[3]]
+        legacy = not selected_entries
+        if legacy:
+            selected_entries = parsed
+            waitlist_entries: list[tuple[str, str, float, bool]] = []
+        else:
+            waitlist_entries = [entry for entry in parsed if not entry[3]]
+
+        added = self._admit_entries(selected_entries, now)
+        selected_active = self.selected_pending + len(self._in_flight_selected)
+        admit_waitlist = bool(waitlist_entries) and selected_active == 0
+        if admit_waitlist:
+            added += self._admit_entries(waitlist_entries, now)
+
+        if replace_pending:
+            fresh_cids = {cid for cid, _q, _p, _s in selected_entries}
+            if admit_waitlist:
+                fresh_cids.update(cid for cid, _q, _p, _s in waitlist_entries)
+            for stale_cid in [k for k in self._pending if k not in fresh_cids]:
+                self._pending.pop(stale_cid, None)
+
+        selected_count = sum(1 for entry in self._pending.values() if entry[3])
+        if self._pending_cap_override is not None:
+            self._admission_cap = max(1, self._pending_cap_override)
+        else:
+            # The selected set is admitted in full ("no pre-filtering"); the measured capacity
+            # only bounds how much speculative waitlist work rides along with it.
+            self._admission_cap = max(self._pending_cap, selected_count)
         dropped = self._trim_pending_to_cap()
         if self._pending:
             self._idle_event.clear()
@@ -640,12 +847,14 @@ class CatalystQueueCoordinator:
         elif not self._in_flight:
             self._idle_event.set()
         if added > 0 or dropped > 0:
-            hit_rate = self._cache_hits / max(1, self._cache_checked)
+            hit_rate = len(self._cached_cids) / max(1, len(self._seen_cids))
             log.info(
                 f"[CATALYST] Queued {added} uncached market(s) "
-                f"(pending={len(self._pending)}/{self._pending_cap}, replaced={replace_pending}, "
-                f"dropped={dropped}, cache_hit={hit_rate:.0%} "
-                f"({self._cache_hits}/{self._cache_checked}))."
+                f"(pending={len(self._pending)}/{self._admission_cap}, "
+                f"selected={selected_count}, capacity={self._pending_cap}, "
+                f"waitlist_admitted={admit_waitlist}, "
+                f"replaced={replace_pending}, dropped={dropped}, "
+                f"cache_hit={hit_rate:.0%} ({len(self._cached_cids)}/{len(self._seen_cids)} unique))."
             )
         self._maybe_log_stats()
         return added
@@ -697,21 +906,50 @@ class CatalystQueueCoordinator:
             str(question),
         )
 
-    def _trim_pending_to_cap(self) -> int:
-        """Keep only the highest-opportunity markets so the backlog stays bounded."""
-        overflow = len(self._pending) - max(1, self._pending_cap)
+    def _trim_pending_to_cap(self, *, log_source: str = "") -> int:
+        """Evict the lowest-capital work so queue depth tracks the measured compute capacity.
+
+        The order is deliberate: speculative waitlist entries are evicted before any
+        capital-selected market, and within each tier the smallest capital goes first. So the
+        selected set is only ever truncated by an explicit ``max_pending`` compute budget, and
+        every truncation is logged with the deferred capital and its error bound.
+        """
+        cap = max(1, int(self._admission_cap))
+        overflow = len(self._pending) - cap
+        self._deferred_markets = 0
+        self._deferred_capital_usd = 0.0
+        self._deferred_selected = 0
+        self._deferred_eta_bound_s = 0.0
         if overflow <= 0:
             return 0
         ordered = sorted(
             self._pending.items(),
-            key=lambda kv: (kv[1][0], -kv[1][1]),
+            key=lambda kv: (1 if kv[1][3] else 0, kv[1][0], -kv[1][1]),
         )
-        dropped = 0
-        for cid, _entry in ordered[:overflow]:
+        for cid, entry in ordered[:overflow]:
             self._pending.pop(cid, None)
-            dropped += 1
-        self._dropped_total += dropped
-        return dropped
+            self._deferred_markets += 1
+            self._deferred_capital_usd += float(entry[0])
+            if entry[3]:
+                self._deferred_selected += 1
+        self._dropped_total += self._deferred_markets
+        # Worst case: the deferred work is analysed in the next horizon, after the admitted set.
+        self._deferred_eta_bound_s = self._eta_for_markets(self._deferred_markets)
+        selected_note = (
+            f", {self._deferred_selected} of them capital-selected"
+            if self._deferred_selected
+            else ""
+        )
+        detail = f" ({log_source})" if log_source else ""
+        log.info(
+            f"[CATALYST] Compute budget caps the queue at {cap}{detail}: "
+            f"{self._deferred_markets} market(s) deferred{selected_note}, "
+            f"${self._deferred_capital_usd:.2f} queue value at risk left unanalysed; "
+            f"error bound +{self._deferred_eta_bound_s:.0f}s "
+            f"= ceil({self._deferred_markets}/{self.active_slot_cap}) x "
+            f"{self.basis_latency_seconds:.1f}s ({self.latency_basis_source})."
+        )
+        return self._deferred_markets
 
     async def wait_idle(self, timeout: float = 10.0) -> None:
         """Wait until queued items finish (useful in tests)."""
@@ -729,14 +967,22 @@ class CatalystQueueCoordinator:
             # GPU-name heuristic; fall back to nvidia-smi only when /props cannot be probed.
             measured = await asyncio.to_thread(probe_server_slot_budget, self.llm_url)
             if measured is not None:
-                measured_slots, _measured_ctx, why = measured
+                measured_slots, measured_ctx, why = measured
                 self._active_slot_cap = min(self.max_slots, max(1, int(measured_slots)))
+                if measured_ctx > 0:
+                    # The unified pool is shared dynamically: this is the equal-share figure at
+                    # the measured usable concurrency, not a hard per-slot slice.
+                    self._per_slot_ctx = max(1, int(measured_ctx) // self._active_slot_cap)
                 if why != self._last_slot_reason:
                     self._last_slot_reason = why
                     log.info(
-                        f"[CATALYST] Slot budget re-measured: cap={self._active_slot_cap} "
-                        f"of {self.max_slots} ({why})."
+                        f"[CATALYST] Slot budget re-measured: usable={self._active_slot_cap} "
+                        f"of {self.max_slots} configured, pool_ctx={measured_ctx}, "
+                        f"pool_share_ctx={self._per_slot_ctx} ({why})."
                     )
+                # A measured slot reduction (e.g. KV saturation) changes the capacity, so the
+                # admission bound and the ETA basis must follow it immediately.
+                self._pending_cap = self._derive_pending_cap()
             else:
                 rec_slots, _rec_ctx, why = await asyncio.to_thread(detect_gpu_slot_budget)
                 self._active_slot_cap = min(self.max_slots, max(1, int(rec_slots)))
@@ -770,25 +1016,29 @@ class CatalystQueueCoordinator:
                 while not self._pending:
                     self._work_avail.clear()
                     await self._work_avail.wait()
+                # Highest capital at risk first; among equals the oldest request wins.
                 cid = max(
                     self._pending,
                     key=lambda k: (self._pending[k][0], -self._pending[k][1]),
                 )
-                _prio, _seq, question = self._pending.pop(cid)
+                _prio, _seq, question, _selected = self._pending.pop(cid)
                 if not self._pending:
                     self._work_avail.clear()
                 self._in_flight.add(cid)
+                self._in_flight_capital[cid] = float(_prio)
+                if _selected:
+                    self._in_flight_selected.add(cid)
                 slot_id = await self._slot_queue.get()
                 # Only real analyses feed the latency/ETA measurement; gated retries do not.
                 attempt_started: float | None = None
                 try:
                     if not await self._is_llm_available(client):
-                        self._pending.setdefault(cid, (_prio, _seq, question))
+                        self._pending.setdefault(cid, (_prio, _seq, question, _selected))
                         self._work_avail.set()
                         await asyncio.sleep(30.0)
                         continue
                     if self._auto_gpu_slots and slot_id >= self._active_slot_cap:
-                        self._pending.setdefault(cid, (_prio, _seq, question))
+                        self._pending.setdefault(cid, (_prio, _seq, question, _selected))
                         self._work_avail.set()
                         await asyncio.sleep(10.0)
                         continue
@@ -867,6 +1117,8 @@ class CatalystQueueCoordinator:
                     await self._erase_slot(client, slot_id)
                     self._slot_queue.put_nowait(slot_id)
                     self._in_flight.discard(cid)
+                    self._in_flight_capital.pop(cid, None)
+                    self._in_flight_selected.discard(cid)
                     if not self._pending and not self._in_flight:
                         self._idle_event.set()
                     self._maybe_log_stats()
@@ -1190,10 +1442,18 @@ class LocalBonsaiServer:
                 self.slots, self.ctx_size, self.slot_reason = measured
             else:
                 self.slots, self.ctx_size, self.slot_reason = detect_gpu_slot_budget()
+            used_slots, equal_share_ctx, footprint, pool_cap = plan_slot_concurrency(
+                int(self.ctx_size or 0),
+                hardware_slots=int(self.slots or 1),
+                reasoning_budget=self.reasoning_budget,
+                wrap_reasoning_budget=0,
+            )
             log.info(
                 f"[CATALYST] Attached to existing Bonsai server at {self.llm_url} "
-                f"(slot cap={self.slots}, "
-                f"-c {int(self.ctx_size or 0)} (unified total, dynamic per slot), "
+                f"(slot cap={self.slots} of {pool_cap} pool-admissible, "
+                f"-c {int(self.ctx_size or 0)} (unified total), "
+                f"per-market ctx footprint≈{footprint} tokens, "
+                f"equal share at {used_slots} slot(s)≈{equal_share_ctx} tokens, "
                 f"{self.slot_reason})."
             )
             return True
@@ -1209,8 +1469,21 @@ class LocalBonsaiServer:
             )
             return False
 
-        slots, ctx_size, reason = detect_gpu_slot_budget()
-        self.slots, self.ctx_size, self.slot_reason = slots, ctx_size, reason
+        hardware_slots, ctx_size, reason = detect_gpu_slot_budget()
+        # Concurrency follows the unified pool and the researcher's own context footprint; the
+        # GPU-state count only bounds how many of the pool-admissible slots the hardware should
+        # run. Nothing here is a fixed slot constant.
+        slots, equal_share_ctx, footprint, pool_cap = plan_slot_concurrency(
+            int(ctx_size),
+            hardware_slots=int(hardware_slots),
+            reasoning_budget=self.reasoning_budget,
+            wrap_reasoning_budget=0,
+        )
+        self.slots, self.ctx_size = slots, ctx_size
+        self.slot_reason = (
+            f"{reason};pool_slots={pool_cap},per_market_ctx={footprint},"
+            f"equal_share_ctx={equal_share_ctx}"
+        )
         parsed = urlparse(self.llm_url)
         host = parsed.hostname or "127.0.0.1"
         port = str(parsed.port or 2207)
@@ -1243,8 +1516,10 @@ class LocalBonsaiServer:
             popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
         log.info(
             f"[CATALYST] Launching Bonsai llama-server on {self.llm_url} "
-            f"(slots={slots}, -c {int(ctx_size)} (unified total, dynamic per slot), "
-            f"reason={reason})."
+            f"(slots={slots} of {pool_cap} pool-admissible, "
+            f"-c {int(ctx_size)} (unified total, dynamic per slot), "
+            f"per-market ctx footprint≈{footprint} tokens, "
+            f"equal share≈{equal_share_ctx} tokens/slot, reason={self.slot_reason})."
         )
         self._proc = subprocess.Popen(cmd, **popen_kwargs)
         deadline = time.monotonic() + self.startup_timeout_s

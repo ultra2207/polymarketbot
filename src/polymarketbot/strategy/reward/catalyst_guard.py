@@ -605,11 +605,14 @@ def select_slots_from_gpu_state(
     temp_c: float = 0.0,
     compute_apps: list[str] | None = None,
 ) -> tuple[int, int, str]:
-    """Choose 4 slots (130K unified total) when the laptop GPU is clear, or 2 slots (49K total).
+    """Return the GPU-state concurrency class and the shared KV pool for it.
 
     The context value is the **shared** KV pool passed as ``-c`` to a ``--kv-unified``
     server, not a per-slot allocation: the pool is split dynamically, so an idle slot's
-    context is available to the slots that are actually generating.
+    context is available to the slots that are actually generating. The returned count is a
+    hardware-state class (clear GPU vs shared/warm GPU); the launch concurrency itself is
+    computed from that pool in
+    :func:`polymarketbot.strategy.reward.catalyst_researcher.plan_slot_concurrency`.
     """
     apps = [str(a).strip() for a in (compute_apps or []) if str(a).strip()]
     llama_active = any("llama-server" in a.lower() for a in apps)
@@ -637,14 +640,16 @@ def probe_server_slot_budget(
     *,
     timeout_s: float = 1.5,
 ) -> tuple[int, int, str] | None:
-    """Derive the parallel-slot budget from the running llama-server's own measurements.
+    """Derive the usable concurrency budget from the running llama-server's own measurements.
 
     ``/props`` reports ``total_slots`` (the actual ``--parallel`` value the server is running
     with) and ``n_ctx`` — the **unified total** KV pool under ``--kv-unified``, i.e. the value
     the server was launched with as ``-c``; the pool is shared dynamically across the slots
-    rather than divided per slot. ``/metrics`` (when enabled) reports the live KV-cache
-    occupancy and observed prompt/generation tokens per second. The slot budget is therefore
-    measured from the venue instead of guessed from the GPU name.
+    rather than divided per slot. ``/slots`` reports each slot's live ``n_past`` sequence length,
+    so the per-request context actually observed is measured, and the pool-admissible count is
+    ``n_ctx / observed_context`` (reported as ``pool_slots`` and ``pool_slot_ctx``). ``/metrics``
+    (when enabled) reports the live KV-cache occupancy and observed token rates. The budget is
+    therefore measured from the venue instead of guessed from the GPU name or a slot constant.
     Returns ``None`` when the server cannot be probed so callers keep the heuristic fallback.
     """
     base = str(llm_url or "").strip().rstrip("/")
@@ -683,10 +688,38 @@ def probe_server_slot_budget(
     except Exception:  # noqa: BLE001 - metrics are optional observability
         metrics = {}
 
+    # ``/slots`` reports each slot's live sequence length (``n_past``). Under ``--kv-unified``
+    # every slot may address the whole pool, so the per-request context actually observed is the
+    # only honest basis for how many analyses the pool can host concurrently. Nothing about the
+    # concurrency budget is hardcoded: it is n_ctx / observed per-request context.
+    pool_slots: int | None = None
+    try:
+        slot_rows = json.loads(_http_get_text(f"{base}/slots", timeout_s))
+    except Exception:  # noqa: BLE001 - /slots is optional observability
+        slot_rows = None
+    if isinstance(slot_rows, list):
+        observed = [
+            int(row.get("n_past") or 0)
+            for row in slot_rows
+            if isinstance(row, dict)
+        ]
+        max_ctx = max(observed, default=0)
+        if max_ctx > 0 and n_ctx > 0:
+            pool_slots = max(1, n_ctx // max_ctx)
+
     slots = total_slots
     reasons = [f"measured_slots={total_slots}"]
     if n_ctx > 0:
         reasons.append(f"ctx_total={n_ctx}")
+    if pool_slots is not None:
+        # Report the pool's own admissible concurrency and the equal-share context at the
+        # usable count, so 6/8-slot feasibility is a measurement, not a server flag.
+        usable = min(total_slots, pool_slots)
+        reasons.append(f"pool_slots={pool_slots}")
+        reasons.append(f"pool_slot_ctx={max(1, n_ctx // usable)}")
+        if pool_slots < slots:
+            slots = max(1, pool_slots)
+            reasons.append("pool_limited")
     pred_tps = metrics.get("llamacpp:predicted_tokens_seconds")
     if pred_tps is not None:
         reasons.append(f"gen_tps={pred_tps:.1f}")

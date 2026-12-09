@@ -577,9 +577,13 @@ def _build_rich_status(
     if cat:
         cat_eta = cat.get("eta_seconds")
         cat_eta_str = "n/a" if cat_eta is None else f"{float(cat_eta):.0f}s"
+        cat_eta90 = cat.get("eta_capital_90_s")
+        cat_eta90_str = "n/a" if cat_eta90 is None else f"{float(cat_eta90):.0f}s"
         body.append(
             f"| CAT {int(cat.get('pending') or 0)}/{int(cat.get('pending_cap') or 0)} "
-            f"eta {cat_eta_str} hit {float(cat.get('cache_hit_rate') or 0.0):.0%} ",
+            f"eta {cat_eta_str} cap90 {cat_eta90_str} "
+            f"hit {float(cat.get('cache_hit_rate') or 0.0):.0%} "
+            f"deferred {int(cat.get('deferred_markets') or 0)} ",
             style="dim white",
         )
     body.append(f"| {pathway}", style="bold white")
@@ -708,10 +712,13 @@ async def render_tick(ctx: RunContext, now: float) -> None:
             if cat:
                 cat_eta = cat.get("eta_seconds")
                 cat_eta_str = "n/a" if cat_eta is None else f"{float(cat_eta):.0f}s"
+                cat_eta90 = cat.get("eta_capital_90_s")
+                cat_eta90_str = "n/a" if cat_eta90 is None else f"{float(cat_eta90):.0f}s"
                 cat_str = (
                     f" | CAT q={int(cat.get('pending') or 0)}/{int(cat.get('pending_cap') or 0)}"
-                    f" eta={cat_eta_str}"
+                    f" eta={cat_eta_str} cap90={cat_eta90_str}"
                     f" hit={float(cat.get('cache_hit_rate') or 0.0):.0%}"
+                    f" def={int(cat.get('deferred_markets') or 0)}"
                 )
             line = (
                 f"[STATUS] {mkt} | Eq=${float(telemetry.get('equity', 0.0)):.2f} "
@@ -1227,11 +1234,13 @@ async def run_loop(ctx: RunContext) -> int:
                     if kkt_cache is not None
                     else list(getattr(ctx, "_prefetched_scan_candidates", None) or [])
                 )
+                book = kkt_cache.snapshot() if kkt_cache is not None else None
                 prioritized_targets = build_prioritized_catalyst_targets(
                     slots_now,
                     waitlist,
                     waitlist_limit=DEFAULT_WAITLIST_CATALYST_LIMIT,
                     coordinator=coord,
+                    allocations_by_cid=getattr(book, "allocations_by_cid", None),
                 )
                 if not prioritized_targets and getattr(ctx, "market", None):
                     prioritized_targets = [
