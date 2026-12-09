@@ -102,6 +102,27 @@ RESERVE_CALIBRATION_PATH = DERIVED_DIR / "reserve_calibration.json"
 #: this guard exists to stop.
 RISK_CALIBRATION_STALENESS_SPANS = 2.0
 
+#: One warning per (state, artifact, mtime) so every engine rebuild does not
+#: repeat the same missing/stale/unreadable line. A refit changes the mtime and
+#: is reported again; the state stays visible in the first line and the gate
+#: remains disabled.
+_LOGGED_CALIBRATION_STATES: set[tuple[str, str, int]] = set()
+
+
+def _calibration_stamp(target: Path) -> int:
+    try:
+        return target.stat().st_mtime_ns
+    except OSError:
+        return -1
+
+
+def _log_calibration_once(state: str, target: Path, message: str) -> None:
+    key = (state, str(target), _calibration_stamp(target))
+    if key in _LOGGED_CALIBRATION_STATES:
+        return
+    _LOGGED_CALIBRATION_STATES.add(key)
+    logger.warning(message)
+
 
 def load_queue_model(
     path: str | Path | None = None,
@@ -261,28 +282,37 @@ def load_risk_calibration(path: str | Path | None = None) -> RiskCalibration | N
     try:
         payload = json.loads(target.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        logger.warning(
-            f"No risk calibration at {target}; the microstructure gate is disabled"
+        _log_calibration_once(
+            "missing", target,
+            f"No risk calibration at {target}; the microstructure gate is disabled",
         )
         return None
     except (OSError, ValueError) as exc:
-        logger.warning(f"Risk calibration {target} unreadable ({exc}); the microstructure gate is disabled")
+        _log_calibration_once(
+            "unreadable", target,
+            f"Risk calibration {target} unreadable ({exc}); the microstructure gate is disabled",
+        )
         return None
     if not isinstance(payload, dict):
-        logger.warning(f"Risk calibration {target} is not an object; the microstructure gate is disabled")
+        _log_calibration_once(
+            "not-object", target,
+            f"Risk calibration {target} is not an object; the microstructure gate is disabled",
+        )
         return None
 
     freshness = risk_calibration_freshness(payload)
     if freshness is None:
-        logger.warning(
+        _log_calibration_once(
+            "no-window", target,
             f"Risk calibration {target} has no readable measured window; its age "
-            "cannot be established, so the microstructure gate is disabled"
+            "cannot be established, so the microstructure gate is disabled",
         )
         return None
     if freshness.stale:
         span_s = (freshness.window_end - freshness.window_start).total_seconds()
         generated = _utc_timestamp(payload.get("generated_at"))
-        logger.warning(
+        _log_calibration_once(
+            "stale", target,
             f"Risk calibration {target} is STALE: measured window ended "
             f"{freshness.window_end.isoformat()} ({freshness.age_s / 3600.0:.1f} h ago, "
             f"generated_at {generated.isoformat() if generated else 'unknown'}), "
@@ -728,9 +758,10 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             # RiskManager is deliberately *not* wired to a decision source.
             self.micro_risk = DisabledMicrostructureGate()
             self.micro_gate_active = False
-            logger.warning(
+            _log_calibration_once(
+                "degraded", Path(RISK_CALIBRATION_PATH),
                 "DEGRADED: microstructure gate disabled (no fitted "
-                f"{RISK_CALIBRATION_PATH}); hard risk breakers remain active"
+                f"{RISK_CALIBRATION_PATH}); hard risk breakers remain active",
             )
 
         # Price jump rolling buffer

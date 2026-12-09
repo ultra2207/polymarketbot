@@ -71,7 +71,38 @@ move, no unmeasured parameter introduced, and every deferral recorded here with 
   caching, backpressure + ETA metrics, never block quoting. Files: `strategy/reward/catalyst_researcher.py`,
   `strategy/reward/catalyst_guard.py`, `live/supervisor/loop.py`, `live/store.py`, `live/supervisor/startup.py`. [E]
 
+### Final remaining-issue fixes (2026-12-09, agents + orchestrator)
+
+- [x] **Risk calibration** — refit from the newest tape with provenance; added a measured staleness guard
+  (`2 ×` the artifact's own window span). A stale fit is rejected, the gate disables, live startup refuses,
+  and paper/dry-run continue on the hard breakers. The artifact is currently stale because the newest
+  `data/tape/clob_events` ends 2026-12-07; refit command is in `live/base.py` and
+  `tools/fit_risk_calibration.py`. Warnings are now once per (state, artifact, mtime).
+- [x] **Kyle breaker** — live and fitter share a 5-minute regression window (486 ratios, 76 markets, p95
+  4.8406); baseline is the mean of completed windows; two windows activate it inside a 10-minute run.
+- [x] **Calibration depth** — per-category toxicity curves with pooled fallback; thin buckets excluded;
+  every measured rate winsorized at the mathematical bound `rate × tau <= 1` (no component can exceed
+  notional); earnings/other buckets widened to 98 markets. Sports/politics no longer price above notional.
+- [x] **Model A coverage** — measured Yahoo 1h realized-vol feeds for indices, single stocks, FX and major
+  commodities; economic-data markets (CPI/GDP/payrolls) stay non-diffusive; enrichment only on measured
+  snapshots, never fabricated.
+- [x] **Fill-path proof** — end-to-end harness exercises variance drain (1711 shares), maker-rebate
+  classification (reward income vs one CRITICAL for unexplained cash), three-sweep flatten to zero and
+  closed-store flush; 62 tests pass.
+- [x] **`test_clients`** — session stub gained `mount`; 20/20 pass.
+- [ ] **Live-money validation** — requires explicit user authorization; not executed. The live path still
+  refuses while the risk calibration is stale. Restoring it needs fresh book tape (the recorder currently
+  writes orders/account/latency, not `clob_events`); code-side refit is ready.
+
 ### Run log
+- **#17, $100k, 2026-12-09 20:54:26-21:07:47 IST** (600 s duration, 803 s wall): 99 -> 96 markets;
+  191-198 quotes; **1 maker fill** NO 5.03 @ $0.80 ($4.02, rebate $0.00201, markouts +1.0c/30 s,
+  +0.5c/5 m); equity $100000.00 -> $100000.03; max utilisation 84.92%; identity $0.0028;
+  unexplained $0.0051; no ERROR/CRITICAL; **paper_run_audit GATE PASSED**. Residual $4.02 NO is below
+  the $5 venue minimum (documented, held to resolution). Microstructure gate degraded on 12 slots
+  (stale risk calibration; live refuses, paper hard breakers); Kyle 5-minute tracker active but below
+  threshold; 9 real mid-price jump cooldowns. This run exercised a real maker fill, rebate booking and
+  the sub-minimum flatten refusal end to end.
 - **#16, $100k, 2026-12-09 15:06:21-15:22:54 IST** (600 s, 998 s wall): 358 -> 316 markets; 0 fills, equity flat $100000.00; shutdown clean. **paper_run_audit GATE PASSED**: max utilisation 84.90% <= 85%, no ERROR/CRITICAL, no residual, snapshot == shutdown. CAT q 33 -> 0, hit 96% -> 99%, warm 785/818, deferred 0, zero min-size refusals. **Verdict: G100k PASSED.** All four gates (3k/10k/50k/100k) pass. Zero fills is the favourable case for a reward harvester: LR accrued $14.63 with no adverse fills.
 - **#15, $50k, 2026-12-09 14:49:21-15:05:49 IST** (600 s, 993 s wall): 365 -> 315 markets; 0 fills, equity flat $50000.00; shutdown clean. **paper_run_audit GATE PASSED**: max utilisation 84.81% <= 85%, no ERROR/CRITICAL, no residual, snapshot == shutdown. CAT q 38 -> 0, hit 95% -> 99%, zero min-size refusals. **Verdict: G50k PASSED.** Next: $100k 10-minute gate with the warm-universe cache plan.
 - **#14, $50k, 2026-12-09 14:27:24-14:41:28 IST** (600 s, 849 s wall): 364 -> 311 markets; 0 fills, equity flat $50000.00; shutdown clean. **Catalyst PASSED hard**: q 57 -> 0, hit 92% -> 99%, no errors, no DB locks, no residual, snapshot == shutdown. **Only gate failure: capital utilisation 87.02% > 85% cap** (locked $43508 vs cap $42500) from whole-share lot rounding summing above the global cap. **Verdict: G50k FAIL on cap overrun only.**

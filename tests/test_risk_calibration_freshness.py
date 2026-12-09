@@ -100,6 +100,28 @@ def test_a_missing_artifact_disables_the_gate(tmp_path):
     assert load_risk_calibration(tmp_path / "absent.json") is None
 
 
+def test_a_stale_artifact_warns_once_per_artifact(tmp_path):
+    from loguru import logger
+
+    now = datetime.now(UTC)
+    bound = SPAN * RISK_CALIBRATION_STALENESS_SPANS
+    path = _write_artifact(tmp_path, window_end=now - bound - timedelta(hours=1.0))
+
+    messages: list[str] = []
+    sink = logger.add(
+        lambda message: messages.append(str(message)),
+        level="WARNING",
+        format="{message}",
+    )
+    try:
+        assert load_risk_calibration(path) is None
+        assert load_risk_calibration(path) is None
+    finally:
+        logger.remove(sink)
+
+    assert sum("is STALE" in message for message in messages) == 1
+
+
 def test_an_artifact_without_a_measured_window_is_rejected(tmp_path):
     path = tmp_path / "risk_calibration.json"
     path.write_text(
