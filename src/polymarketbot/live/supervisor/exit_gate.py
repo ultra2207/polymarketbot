@@ -1,0 +1,935 @@
+"""Integration layer for the deterministic reward-exit gate.
+
+The gate replaces the language-model catalyst exit: a reward market is kept
+(or a slot is drained) only when the measured hourly adverse-selection loss of
+its inventory is below the hourly liquidity-reward yield, after live
+microstructure circuit breakers.  No language model is consulted on this path.
+
+This module owns the *sourcing* of :class:`MarketExitInputs` from what the live
+loop already has:
+
+* ``resolution_ts`` - the deterministic event timestamp the scanner wrote onto
+  the candidate when it came from the question parser, else
+  :func:`polymarketbot.strategy.reward.market_end.resolve_market_end` over the
+  question plus the Gamma row (the API ``endDate`` is only an outer bound and
+  is known to be late).  A missing timestamp stays missing and the kernel exits
+  conservatively.
+* ``hourly_lr_yield_usd`` - the live engine's measured reward payout for the
+  current quotes (``get_current_daily_yield`` / the last reward epoch), else the
+  candidate/allocator measured reward yield (``daily_reward_payout``,
+  ``net_yield_per_dollar``, or the modelled pool share from the measured pool,
+  competing score and quote distance) divided by 24.
+* ``position_notional_usd`` - gross held inventory marked at each leg's own
+  mid, or (never less than) the planned quote notional while flat.
+* ``time_to_flatten_s`` - the measured fill-rate telemetry: expected wait for
+  one fill is ``-fill_horizon_s / ln(1 - p_fill)`` under the exponential
+  arrival implied by ``data/derived/ctf_quote_fill_horizon.json``
+  (``p_fill`` is P(fill within ``fill_horizon_s``)); multiply by the number of
+  fills needed to clear the inventory, then add the persisted measured CLOB
+  round trip (``data/derived/clob_rtt.json``) when it exists.  The
+  print-conditional ``fill_model.json`` has no arrival rate and is therefore
+  not used as a clock: a missing ``p_fill``/horizon stays ``None`` and the
+  kernel exits conservatively.
+* ``class_cutoff_hours`` - the per-category empirical scheduled-catalyst
+  cutoff from ``artifact["categories"][category]["cutoff_hours"]`` (crypto/macro
+  168h, politics 24h, sports 4h; earnings/other null).  A null or unknown
+  category means the schedule bucket has no measured cutoff and the kernel
+  fails safe; the pooled curve is never substituted for a category.
+
+Every threshold is measured or derived; this module never substitutes a
+default for a missing measurement.  Microstructure breakers need calibrated
+ratio thresholds; when ``data/derived/exit_calibration.json`` carries none the
+breakers are logged once as disabled rather than invented.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import replace
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+from polymarketbot.live.engine.deskew import persisted_clob_rtt_s
+from polymarketbot.logs import get_logger
+from polymarketbot.strategy.reward.exit_model import (
+    ExitDecision,
+    MarketExitInputs,
+    classify_payoff,
+    decide,
+)
+from polymarketbot.strategy.reward.exit_model import binary, deadline, schedule
+from polymarketbot.strategy.reward.exit_model.microstructure import (
+    MicrostructureThresholds,
+    override_reason,
+)
+from polymarketbot.strategy.reward.marginal import (
+    calculate_alpha,
+    evaluate_market_payout,
+)
+from polymarketbot.strategy.reward.scanner.candidates import infer_market_category
+
+log = get_logger("exit_gate")
+
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_CALIBRATION_PATH = _REPO_ROOT / "data" / "derived" / "exit_calibration.json"
+_SECONDS_PER_HOUR = 3600.0
+_NAN = float("nan")
+
+_MICRO_WARNED = False
+_RESOLUTION_LOGGED: set[str] = set()
+
+
+# ---------------------------------------------------------------------------
+# small measured-input readers
+# ---------------------------------------------------------------------------
+def _num(value: Any) -> float | None:
+    """Finite float or ``None``; never coerces a missing value into zero."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _first_num(mapping: Any, keys: tuple[str, ...]) -> float | None:
+    if not isinstance(mapping, dict):
+        return None
+    for key in keys:
+        number = _num(mapping.get(key))
+        if number is not None:
+            return number
+    return None
+
+
+_OBJECT_MARKET_FIELDS = (
+    "condition_id",
+    "question",
+    "category",
+    "mid_price",
+    "real_mid",
+    "mid_yes",
+    "daily_reward",
+    "rate_per_day",
+    "rewards_min_size",
+    "min_size",
+    "rewards_max_spread",
+    "max_spread",
+    "competing_score",
+    "conservative_competing_score",
+    "net_expected_yield",
+    "net_yield_per_dollar",
+    "daily_reward_payout",
+    "gross_reward_payout",
+    "allocated_capital_usd",
+    "quote_horizon_s",
+    "tick_size",
+    "quote_size",
+    "p_fill",
+    "stay_fraction",
+    "fill_yield_usd_per_usd_per_day",
+    "fill_horizon_s",
+    "explicit_event_ts",
+    "explicit_event_utc",
+    "explicit_event_source",
+    "days_left",
+    "raw_market",
+    "tags",
+)
+
+
+def _market_of(source: Any) -> dict[str, Any]:
+    """A dict view of a candidate dict, a MarketSlot, or a MarketOpportunity."""
+    if isinstance(source, dict):
+        return source
+    market = getattr(source, "market", None)
+    if isinstance(market, dict):
+        return market
+    cached = getattr(source, "_exit_gate_market", None)
+    if isinstance(cached, dict):
+        return cached
+    view: dict[str, Any] = {}
+    for field_name in _OBJECT_MARKET_FIELDS:
+        value = getattr(source, field_name, None)
+        if value is not None:
+            view[field_name] = value
+    measured = getattr(source, "measured_inputs", None)
+    if isinstance(measured, dict):
+        for key in (
+            "p_fill",
+            "stay_fraction",
+            "fill_yield_usd_per_usd_per_day",
+            "fill_horizon_s",
+            "expected_fills_per_day",
+        ):
+            if key not in view and measured.get(key) is not None:
+                view[key] = measured[key]
+    try:
+        setattr(source, "_exit_gate_market", view)
+    except (AttributeError, TypeError):
+        pass
+    return view
+
+
+def _engine_of(source: Any, engine: Any) -> Any:
+    return engine if engine is not None else getattr(source, "engine", None)
+
+
+def _stored(source: Any, name: str) -> Any:
+    if isinstance(source, dict):
+        return source.get(name)
+    return getattr(source, name, None)
+
+
+def _store(source: Any, name: str, value: Any) -> None:
+    if isinstance(source, dict):
+        source[name] = value
+        return
+    try:
+        setattr(source, name, value)
+    except (AttributeError, TypeError):
+        pass
+
+
+def _parse_ts(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        number = _num(value)
+        return number if number and number > 0.0 else None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        from datetime import UTC, datetime
+
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _tags(market: dict[str, Any]) -> tuple[str, ...]:
+    raw = market.get("tags")
+    if raw is None:
+        raw_market = market.get("raw_market")
+        raw = raw_market.get("tags") if isinstance(raw_market, dict) else None
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        return (raw,)
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, dict):
+            label = item.get("label") or item.get("slug") or item.get("name")
+        else:
+            label = item
+        if label:
+            out.append(str(label))
+    return tuple(out)
+
+
+def _category(market: dict[str, Any], question: str) -> str:
+    category = str(market.get("category") or "").strip()
+    return category or infer_market_category(question)
+
+
+def _log_resolution(
+    condition_id: str,
+    question: str,
+    ts: float,
+    source: str,
+    confidence: float,
+) -> None:
+    """Log a resolution source/confidence once per market (late/conflicted visible)."""
+    key = condition_id or question
+    if key in _RESOLUTION_LOGGED:
+        return
+    _RESOLUTION_LOGGED.add(key)
+    if source.endswith("_conflict") or source.endswith("_later") or confidence <= 0.80:
+        log.warning(
+            f"[EXIT GATE] resolution for {key[:12]} from {source} "
+            f"(confidence={confidence:.2f}, ts={ts:.0f}): question and venue date "
+            "disagree or the venue bound is late; using the earlier deterministic date."
+        )
+    else:
+        log.debug(
+            f"[EXIT GATE] resolution for {key[:12]} from {source} "
+            f"(confidence={confidence:.2f}, ts={ts:.0f})"
+        )
+
+
+def _resolution_ts(
+    market: dict[str, Any],
+    question: str,
+    now: float,
+    condition_id: str = "",
+) -> float:
+    """Deterministic resolution timestamp; ``nan`` when no usable date exists.
+
+    Precedence:
+    1. the candidate's deterministic ``explicit_event_ts`` / ``explicit_event_utc``
+       (the scanner's question parser, already min(question date, venue end));
+    2. :func:`market_end.resolve_market_end` on the question + Gamma row, which
+       prefers a usable question date and treats the API end date only as an
+       outer bound;
+    3. no raw ``end_date`` parsing - a missing date stays missing and the kernel
+       fails safe.
+    """
+    explicit_source = str(market.get("explicit_event_source") or "")
+    ts = _first_num(market, ("explicit_event_ts",))
+    if ts is not None and ts > 0.0 and explicit_source != "market_end_date":
+        _log_resolution(condition_id, question, ts, explicit_source or "candidate_explicit_event", 1.0)
+        return ts
+    from_utc = _parse_ts(market.get("explicit_event_utc"))
+    if from_utc is not None and explicit_source != "market_end_date":
+        _log_resolution(condition_id, question, from_utc, explicit_source or "candidate_explicit_event", 1.0)
+        return from_utc
+
+    from polymarketbot.strategy.reward.market_end import resolve_market_end
+
+    gamma_row = market.get("raw_market")
+    if not isinstance(gamma_row, dict):
+        gamma_row = market if any(
+            key in market for key in ("endDate", "end_date", "endDateIso", "end_date_iso")
+        ) else None
+    try:
+        estimate = resolve_market_end(question, gamma_row, now)
+    except (TypeError, ValueError):
+        estimate = None
+    if estimate is not None and estimate.ts is not None and float(estimate.ts) > 0.0:
+        ts = float(estimate.ts)
+        _log_resolution(condition_id, question, ts, estimate.source, float(estimate.confidence))
+        return ts
+    return _NAN
+
+
+def _mid_of(market: dict[str, Any]) -> float:
+    mid = _first_num(market, ("real_mid", "mid_yes", "mid_price", "mid"))
+    return mid if mid is not None and 0.0 < mid < 1.0 else _NAN
+
+
+def _held_notional(engine: Any, mid: float) -> tuple[float, float] | None:
+    """``(gross held notional, gross shares)`` from the engine's inventory."""
+    if engine is None or not math.isfinite(mid):
+        return None
+    yes = _num(getattr(engine, "shares_yes", None))
+    no = _num(getattr(engine, "shares_no", None))
+    if yes is None or no is None:
+        getter = getattr(engine, "get_position", None)
+        if getter is None:
+            return None
+        try:
+            position = getter()
+        except Exception:  # noqa: BLE001 - an unread position is missing data
+            return None
+        yes = _num(getattr(position, "shares_yes", None))
+        no = _num(getattr(position, "shares_no", None))
+    if yes is None or no is None:
+        return None
+    yes = max(0.0, yes)
+    no = max(0.0, no)
+    return yes * mid + no * (1.0 - mid), yes + no
+
+
+def _planned_notional(source: Any, market: dict[str, Any], mid: float) -> float | None:
+    if not math.isfinite(mid):
+        return None
+    quote_size = _first_num(market, ("quote_size",))
+    if quote_size is None:
+        quote_size = _num(getattr(source, "quote_sz", None))
+    if quote_size is not None and quote_size > 0.0:
+        return quote_size * mid
+    allocated = _first_num(market, ("allocated_capital_usd",))
+    if allocated is None:
+        allocated = _num(getattr(source, "allocated_capital_usd", None))
+    if allocated is not None and allocated > 0.0:
+        return allocated / 2.0
+    capital_required = _first_num(market, ("capital_required",))
+    if capital_required is not None and capital_required > 0.0:
+        return capital_required / 2.0
+    # A candidate that publishes only its venue minimum still has a measured
+    # planned position: the smallest quotable leg at the mark.
+    min_size = _first_num(market, ("min_size", "rewards_min_size"))
+    if min_size is not None and min_size > 0.0:
+        return min_size * mid
+    return None
+
+
+def _share_count(held_shares: float, notional: float, mid: float) -> float:
+    shares = max(0.0, held_shares)
+    if math.isfinite(mid) and mid > 0.0 and math.isfinite(notional):
+        shares = max(shares, max(0.0, notional) / mid)
+    return shares
+
+
+@lru_cache(maxsize=1)
+def _measured_clob_rtt_s() -> float | None:
+    return persisted_clob_rtt_s()
+
+
+def _expected_fill_wait_s(horizon_s: float, p_fill: float) -> float | None:
+    """Exponential expected wait from a measured horizon fill probability."""
+    if not (math.isfinite(horizon_s) and horizon_s > 0.0):
+        return None
+    if not (math.isfinite(p_fill) and 0.0 < p_fill < 1.0):
+        return None
+    return -horizon_s / math.log1p(-p_fill)
+
+
+@lru_cache(maxsize=1)
+def _quote_fill_table() -> Any:
+    from polymarketbot.strategy.reward.measurement import load_quote_fill_horizon
+
+    return load_quote_fill_horizon()
+
+
+def _measured_fill_rate(
+    market: dict[str, Any],
+) -> tuple[float, float] | None:
+    """``(p_fill, horizon_s)`` from candidate telemetry, else the tape table."""
+    p_fill = _first_num(market, ("p_fill",))
+    horizon_s = _first_num(market, ("fill_horizon_s",))
+    if p_fill is not None and horizon_s is not None:
+        return p_fill, horizon_s
+    tick = _first_num(market, ("tick_size",))
+    flow = _first_num(market, ("min_size", "rewards_min_size"))
+    if tick is None or tick <= 0.0 or flow is None or flow <= 0.0:
+        return None
+    try:
+        table = _quote_fill_table()
+    except (OSError, ValueError, TypeError):
+        return None
+    bound = table.horizon_bound(tick, flow)
+    if bound is None:
+        return None
+    measured = table.p_fill(bound, tick, flow)
+    if measured is None:
+        return None
+    return measured, bound
+
+
+def _time_to_flatten_s(
+    source: Any,
+    market: dict[str, Any],
+    shares: float,
+    mid: float,
+    *,
+    held_shares: float = 0.0,
+) -> float | None:
+    """Measured time to clear ``shares``, or ``None`` when the telemetry is absent."""
+    if shares <= 0.0:
+        return 0.0
+    quote_size = _first_num(market, ("quote_size",))
+    if quote_size is None:
+        quote_size = _num(getattr(source, "quote_sz", None))
+    if quote_size is None:
+        quote_size = _first_num(market, ("min_size", "rewards_min_size"))
+    rate = _measured_fill_rate(market)
+    if quote_size is None or quote_size <= 0.0 or rate is None:
+        return None
+    p_fill, horizon_s = rate
+    if p_fill <= 0.0:
+        # A measured zero fill probability means a resting quote never builds
+        # inventory; there is nothing to flatten.  With held inventory it means
+        # the position cannot be unwound by the measured flow, so fail safe.
+        return 0.0 if held_shares <= 0.0 else None
+    wait_s = _expected_fill_wait_s(horizon_s, p_fill)
+    if wait_s is None:
+        return None
+    fills_needed = max(1, math.ceil(shares / quote_size - 1e-9))
+    total_s = fills_needed * wait_s
+    rtt_s = _measured_clob_rtt_s()
+    if rtt_s is not None and math.isfinite(rtt_s) and rtt_s > 0.0:
+        total_s += rtt_s
+    return total_s
+
+
+def _modelled_share(
+    market: dict[str, Any],
+    notional: float,
+    mid: float,
+) -> tuple[float | None, float | None]:
+    """``(pool share at ``notional``, model-implied daily reward)``."""
+    pool = _first_num(
+        market, ("daily_pool", "daily_reward", "rewards_daily_rate", "rate_per_day", "daily_reward_rate")
+    )
+    competing = _first_num(
+        market, ("conservative_competing_score", "competing_score", "competing_depth")
+    )
+    max_spread = _first_num(market, ("max_spread", "rewards_max_spread", "max_spread_cents"))
+    offset = _first_num(market, ("spread_offset_cents",))
+    tick = _first_num(market, ("tick_size",))
+    if offset is None and tick is not None:
+        offset = tick * 100.0 / 2.0
+    if pool is None or competing is None or max_spread is None or offset is None:
+        return None, None
+    score_per_usd = _first_num(market, ("score_per_usd",))
+    if score_per_usd is None:
+        pair_cost = _first_num(market, ("capital_per_share", "pair_cost"))
+        if pair_cost is None or pair_cost <= 0.0:
+            pair_cost = 1.0
+        score_per_usd = 1.0 / pair_cost
+    alpha = calculate_alpha(max_spread, offset) * score_per_usd
+    if alpha <= 0.0 or competing <= 0.0 or pool <= 0.0:
+        return None, None
+    user_score = alpha * max(0.0, notional)
+    denom = competing + user_score
+    if denom <= 0.0:
+        return None, None
+    share = user_score / denom
+    payout = evaluate_market_payout(max(0.0, notional), pool, competing, alpha)
+    return share, payout
+
+
+def _hourly_lr_yield_usd(
+    source: Any,
+    market: dict[str, Any],
+    engine: Any,
+    mid: float,
+    notional: float,
+) -> float:
+    """Measured hourly reward payout, else ``nan`` (kernel must fail safe)."""
+    if engine is not None:
+        last = getattr(engine, "_last_reward_epoch", None)
+        if isinstance(last, dict):
+            daily = _num(last.get("projected_daily_usd"))
+            if daily is not None:
+                return daily / 24.0
+        getter = getattr(engine, "get_current_daily_yield", None)
+        if getter is not None:
+            try:
+                daily = _num(getter())
+            except Exception:  # noqa: BLE001 - unmeasured yield stays missing
+                daily = None
+            if daily is not None:
+                return daily / 24.0
+
+    for key in (
+        "daily_reward_payout",
+        "raw_daily_payout",
+        "opt_reward_daily",
+        "conservative_net_daily",
+        "net_expected_yield",
+    ):
+        daily = _first_num(market, (key,))
+        if daily is not None and daily > 0.0:
+            return daily / 24.0
+
+    per_dollar = _first_num(market, ("net_yield_per_dollar",))
+    if per_dollar is not None and per_dollar > 0.0 and notional > 0.0:
+        return per_dollar * notional / 24.0
+
+    if math.isfinite(mid):
+        share, payout = _modelled_share(market, notional, mid)
+        stay = _first_num(market, ("stay_fraction",))
+        if payout is not None and stay is not None and stay >= 0.0:
+            return payout * stay / 24.0
+        # The allocator's own next-dollar derivative is the last measured
+        # fallback; it is marginal, so it intentionally overstates the average
+        # yield the breakeven is tested against (a conservative keep).
+        marginal = _first_num(market, ("marginal_yield_per_dollar_day",))
+        if marginal is not None and marginal > 0.0 and notional > 0.0:
+            return marginal * notional / 24.0
+    return _NAN
+
+
+def _live_spread_cents(engine: Any, market: dict[str, Any]) -> float | None:
+    if engine is not None:
+        getter = getattr(engine, "get_best_bid_ask", None)
+        if getter is not None:
+            try:
+                bid, ask = getter("YES")
+            except Exception:  # noqa: BLE001 - an unread book is missing data
+                bid = ask = None
+            if bid is not None and ask is not None:
+                spread = (float(ask) - float(bid)) * 100.0
+                return spread if math.isfinite(spread) and spread >= 0.0 else None
+    return _first_num(market, ("touch_spread_cents", "spread_cents"))
+
+
+def _live_pool_share(engine: Any) -> float | None:
+    if engine is None:
+        return None
+    last = getattr(engine, "_last_reward_epoch", None)
+    if not isinstance(last, dict):
+        return None
+    pct = _num(last.get("pool_share_pct"))
+    if pct is None:
+        return None
+    return pct / 100.0
+
+
+def _live_kyle_lambda(engine: Any, market: dict[str, Any]) -> float | None:
+    # The live engine does not publish a tape-fitted Kyle lambda yet; a missing
+    # measurement stays missing and the breaker is skipped.
+    value = _first_num(market, ("kyle_lambda",))
+    if value is not None:
+        return value
+    return None
+
+
+def build_inputs(
+    candidate_or_slot: Any,
+    now: float,
+    *,
+    engine: Any = None,
+) -> MarketExitInputs:
+    """Assemble one :class:`MarketExitInputs` from a candidate, slot or market."""
+    market = _market_of(candidate_or_slot)
+    engine = _engine_of(candidate_or_slot, engine)
+    question = str(market.get("question") or "")
+    condition_id = str(market.get("condition_id") or "")
+    tags = _tags(market)
+    category = _category(market, question)
+    classification = classify_payoff(question=question, tags=tags)
+    class_cutoff = _class_cutoff_hours(classification, category, question, tags)
+    resolution_ts = _resolution_ts(market, question, now, condition_id)
+    mid = _mid_of(market)
+
+    held = _held_notional(engine, mid) if engine is not None else None
+    held_notional, held_shares = held if held is not None else (None, 0.0)
+    planned = _planned_notional(candidate_or_slot, market, mid)
+    if held_notional is not None and planned is not None:
+        position_notional = max(held_notional, planned)
+    else:
+        position_notional = held_notional if held_notional is not None else planned
+    if position_notional is None:
+        position_notional = _NAN
+
+    shares = _share_count(held_shares, position_notional, mid)
+    time_to_flatten = _time_to_flatten_s(
+        candidate_or_slot, market, shares, mid, held_shares=held_shares
+    )
+
+    spread_cents = _live_spread_cents(engine, market)
+    spread_baseline = _num(_stored(candidate_or_slot, "_exit_spread_baseline_cents"))
+    if spread_baseline is None and spread_cents is not None:
+        _store(candidate_or_slot, "_exit_spread_baseline_cents", spread_cents)
+        spread_baseline = spread_cents
+
+    pool_share = _live_pool_share(engine)
+    pool_baseline = _num(_stored(candidate_or_slot, "_exit_pool_share_baseline"))
+    if pool_baseline is None and math.isfinite(mid) and position_notional > 0.0:
+        modelled, _payout = _modelled_share(market, position_notional, mid)
+        if modelled is not None:
+            _store(candidate_or_slot, "_exit_pool_share_baseline", modelled)
+            pool_baseline = modelled
+
+    kyle_lambda = _live_kyle_lambda(engine, market)
+    kyle_baseline = _num(_stored(candidate_or_slot, "_exit_kyle_lambda_baseline"))
+    if kyle_baseline is None and kyle_lambda is not None:
+        _store(candidate_or_slot, "_exit_kyle_lambda_baseline", kyle_lambda)
+        kyle_baseline = kyle_lambda
+
+    return MarketExitInputs(
+        condition_id=condition_id,
+        question=question,
+        resolution_ts=resolution_ts,
+        now_ts=float(now),
+        mid=mid,
+        hourly_lr_yield_usd=_hourly_lr_yield_usd(
+            candidate_or_slot, market, engine, mid, position_notional
+        ),
+        position_notional_usd=position_notional,
+        time_to_flatten_s=time_to_flatten,
+        tags=tags,
+        category=category,
+        class_cutoff_hours=(
+            _num(market.get("class_cutoff_hours"))
+            if market.get("class_cutoff_hours") is not None
+            else class_cutoff
+        ),
+        underlying_spot=_first_num(market, ("underlying_spot", "spot", "index_price")),
+        underlying_strike=_first_num(market, ("underlying_strike", "strike", "threshold")),
+        underlying_iv=_first_num(market, ("underlying_iv", "iv", "implied_volatility")),
+        kyle_lambda=kyle_lambda,
+        kyle_lambda_baseline=kyle_baseline,
+        spread_cents=spread_cents,
+        spread_baseline_cents=spread_baseline,
+        pool_share=pool_share,
+        pool_share_baseline=pool_baseline,
+    )
+
+
+# ---------------------------------------------------------------------------
+# calibration loaders (read once per process; artifacts are run-scoped)
+# ---------------------------------------------------------------------------
+@lru_cache(maxsize=1)
+def _calibration_payload() -> dict[str, Any] | None:
+    try:
+        payload = json.loads(_CALIBRATION_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+@lru_cache(maxsize=1)
+def _micro_thresholds() -> MicrostructureThresholds | None:
+    global _MICRO_WARNED
+    payload = _calibration_payload()
+    raw = None
+    if payload is not None:
+        raw = payload.get("microstructure_thresholds") or payload.get("microstructure")
+    thresholds = None
+    if isinstance(raw, dict):
+        thresholds = MicrostructureThresholds(
+            kyle_lambda_ratio=_num(raw.get("kyle_lambda_ratio")),
+            spread_expansion_ratio=_num(raw.get("spread_expansion_ratio")),
+            pool_share_ratio=_num(raw.get("pool_share_ratio")),
+        )
+        if all(
+            getattr(thresholds, field) is None
+            for field in (
+                "kyle_lambda_ratio",
+                "spread_expansion_ratio",
+                "pool_share_ratio",
+            )
+        ):
+            thresholds = None
+    if thresholds is None and not _MICRO_WARNED:
+        _MICRO_WARNED = True
+        log.info(
+            "exit gate microstructure breakers disabled: no calibrated ratio "
+            f"thresholds in {_CALIBRATION_PATH}"
+        )
+    return thresholds
+
+
+def _cutoff_value(raw: Any) -> float | None:
+    if isinstance(raw, dict):
+        for key in ("class_cutoff_hours", "cutoff_hours", "tau_base_hours", "cutoff"):
+            value = _num(raw.get(key))
+            if value is not None and value > 0.0:
+                return value
+        return None
+    value = _num(raw)
+    return value if value is not None and value > 0.0 else None
+
+
+def _schedule_category(category: str, question: str, tags: tuple[str, ...]) -> str:
+    text = f"{question} {' '.join(tags)}".lower()
+    if any(word in text for word in ("earnings", "eps", "guidance", "revenue", "box office")):
+        return "earnings"
+    if any(
+        word in text
+        for word in ("fomc", "fed", "cpi", "inflation", "payroll", "gdp", "pce", "rate decision", "auction")
+    ):
+        return "macro"
+    if any(word in text for word in ("election", "primary", "runoff", "referendum", "president", "senate", "vote")):
+        return "politics"
+    if any(
+        word in text
+        for word in ("nba", "nfl", "mlb", "nhl", "ufc", "game", "match", "playoff", "championship", "cup", "sports")
+    ):
+        return "sports"
+    if any(word in text for word in ("btc", "bitcoin", "eth", "ethereum", "crypto", "solana")):
+        return "crypto"
+    known = {"earnings", "macro", "politics", "sports", "crypto", "other"}
+    return category if category in known else "other"
+
+
+@lru_cache(maxsize=1)
+def _class_cutoffs() -> dict[str, float]:
+    """Per-category measured cutoffs from the calibration artifact, if present."""
+    payload = _calibration_payload()
+    if payload is None:
+        return {}
+    out: dict[str, float] = {}
+    block = (
+        payload.get("category_cutoffs")
+        or payload.get("class_cutoffs")
+        or payload.get("cutoffs")
+    )
+    if isinstance(block, dict):
+        for key, value in block.items():
+            cutoff = _cutoff_value(value)
+            if cutoff is not None and cutoff > 0.0:
+                out[str(key)] = cutoff
+    # The calibration writer groups the measured buckets under ``categories``;
+    # ``cutoff_hours`` is the measured crossing (``None`` = insufficient data).
+    categories = payload.get("categories")
+    if isinstance(categories, dict):
+        for key, value in categories.items():
+            cutoff = _cutoff_value(value)
+            if cutoff is not None and cutoff > 0.0:
+                out[str(key)] = cutoff
+    return out
+
+
+def _class_cutoff_hours(
+    classification: str,
+    category: str,
+    question: str,
+    tags: tuple[str, ...],
+) -> float | None:
+    if classification != "scheduled":
+        return None
+    schedule_category = _schedule_category(category, question, tags)
+    cutoffs = _class_cutoffs()
+    for key in (schedule_category, category, "other"):
+        value = cutoffs.get(key)
+        if value is not None:
+            return value
+    # Forward-compatible with a loader that exposes a per-category helper.
+    helper = getattr(schedule, "class_cutoff_hours", None)
+    if callable(helper):
+        try:
+            return _num(helper(category=schedule_category))
+        except TypeError:
+            try:
+                return _num(helper(schedule_category))
+            except Exception:  # noqa: BLE001 - an unusable loader is missing data
+                return None
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+# ---------------------------------------------------------------------------
+# components / overrides
+# ---------------------------------------------------------------------------
+def _deadline_component(inputs: MarketExitInputs) -> float | None:
+    return deadline.expected_hourly_adverse_usd(
+        mid=inputs.mid,
+        tau_hours=inputs.tau_hours,
+        position_notional_usd=inputs.position_notional_usd,
+    )
+
+
+def _binary_component(inputs: MarketExitInputs) -> float | None:
+    return binary.expected_hourly_adverse_usd(
+        mid=inputs.mid,
+        tau_hours=inputs.tau_hours,
+        spot=inputs.underlying_spot,
+        strike=inputs.underlying_strike,
+        iv=inputs.underlying_iv,
+        position_notional_usd=inputs.position_notional_usd,
+    )
+
+
+def _schedule_component(inputs: MarketExitInputs) -> float | None:
+    cutoff = inputs.class_cutoff_hours
+    # The empirical curve is quoted at the measured cutoff (the far edge of the
+    # toxic pre-resolution window).  Outside that window the measured loss rate
+    # is not the market's current hazard; holding the nearest bucket would price
+    # a distant market as if it were inside the event window.
+    if cutoff is not None and math.isfinite(inputs.tau_hours) and inputs.tau_hours > cutoff:
+        return 0.0
+    return schedule.expected_hourly_adverse_usd(
+        mid=inputs.mid,
+        tau_hours=inputs.tau_hours,
+        class_cutoff_hours=cutoff,
+        position_notional_usd=inputs.position_notional_usd,
+    )
+
+
+# Static component/override tuples: the hot path allocates only the decision.
+_DIFFUSIVE_COMPONENTS = (_binary_component,)
+_SCHEDULED_COMPONENTS = (_schedule_component,)
+_DEADLINE_COMPONENTS = (_deadline_component,)
+
+
+def _components_for(classification: str) -> tuple[Any, ...]:
+    if classification == "diffusive":
+        return _DIFFUSIVE_COMPONENTS
+    if classification == "scheduled":
+        return _SCHEDULED_COMPONENTS
+    # deadline and open-ended both use the first-passage hazard against the
+    # deterministic resolution boundary; open-ended never has an invented date.
+    return _DEADLINE_COMPONENTS
+
+
+def _live_override(inputs: MarketExitInputs) -> str | None:
+    return override_reason(
+        kyle_lambda=inputs.kyle_lambda,
+        kyle_baseline=inputs.kyle_lambda_baseline,
+        spread_cents=inputs.spread_cents,
+        spread_baseline_cents=inputs.spread_baseline_cents,
+        pool_share=inputs.pool_share,
+        pool_share_baseline=inputs.pool_share_baseline,
+        thresholds=_micro_thresholds(),
+    )
+
+
+_OVERRIDES = (_live_override,)
+
+
+def _lead_seconds(inputs: MarketExitInputs) -> float:
+    flatten = inputs.time_to_flatten_s
+    if flatten is not None and math.isfinite(float(flatten)) and float(flatten) >= 0.0:
+        return float(flatten)
+    tau_s = inputs.tau_hours * _SECONDS_PER_HOUR
+    return tau_s if math.isfinite(tau_s) else _NAN
+
+
+def gate_decision(
+    inputs: MarketExitInputs,
+    *,
+    class_cutoff_hours: float | None = None,
+) -> ExitDecision:
+    """Classify the payoff, assemble its bucket + overrides, and decide."""
+    classification = classify_payoff(question=inputs.question, tags=inputs.tags)
+    cutoff = class_cutoff_hours if class_cutoff_hours is not None else inputs.class_cutoff_hours
+    if cutoff is None:
+        cutoff = _class_cutoff_hours(
+            classification, inputs.category, inputs.question, inputs.tags
+        )
+    if cutoff is not None and cutoff != inputs.class_cutoff_hours:
+        inputs = replace(inputs, class_cutoff_hours=cutoff)
+
+    # Overrides take precedence over every missing-input failure, exactly as
+    # the kernel orders them.
+    for override in _OVERRIDES:
+        reason = override(inputs)
+        if reason:
+            return ExitDecision(
+                True,
+                "override:" + str(reason),
+                _lead_seconds(inputs),
+                {"tau_hours": inputs.tau_hours, "lead_seconds": _lead_seconds(inputs)},
+            )
+
+    hourly_yield = inputs.hourly_lr_yield_usd
+    if not (math.isfinite(hourly_yield) and hourly_yield > 0.0):
+        return ExitDecision(
+            True,
+            "missing_hourly_lr_yield",
+            _lead_seconds(inputs),
+            {
+                "tau_hours": inputs.tau_hours,
+                "lead_seconds": _lead_seconds(inputs),
+                "hourly_lr_yield_usd": hourly_yield,
+            },
+        )
+
+    return decide(
+        inputs,
+        components=_components_for(classification),
+        overrides=(),
+        flatten_buffer_s=0.0,
+    )
+
+
+def exit_reason(
+    candidate_or_slot: Any,
+    now: float,
+    *,
+    engine: Any = None,
+) -> str | None:
+    """Return the gate's exit reason, or ``None`` when the market may quote."""
+    inputs = build_inputs(candidate_or_slot, now, engine=engine)
+    decision = gate_decision(inputs)
+    return decision.reason if decision.exit else None
+
+
+__all__ = [
+    "build_inputs",
+    "exit_reason",
+    "gate_decision",
+]

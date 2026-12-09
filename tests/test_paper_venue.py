@@ -184,7 +184,8 @@ def test_paper_main_delegates_to_unified_live_runner(monkeypatch, tmp_path) -> N
     assert ns.duration == pytest.approx(1800.0)
     assert ns.poll_interval == pytest.approx(10.0)
     assert ns.multi_market is True
-    assert ns.start_bonsai_server is True
+    assert ns.llm_catalyst is False
+    assert ns.start_bonsai_server is False
     assert ns.no_catalyst is False
 
 

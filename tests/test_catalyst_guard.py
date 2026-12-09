@@ -219,13 +219,13 @@ def test_timezone_check_resolves_central_time_winter_cst():
 
 
 def test_optimistic_entry_filters_imminent_cached_and_backfills_uncached_in_4_slots(tmp_path):
-    """Cached pre-event candidates are excluded; uncached enter optimistically and backfill async."""
+    """The deterministic gate excludes imminent markets; far markets are kept/backfilled."""
     import asyncio
     from types import SimpleNamespace
 
     from polymarketbot.live.store import get_cached_catalyst_analysis, save_catalyst_analysis_to_db
+    from polymarketbot.live.supervisor.exit_gate import exit_reason
     from polymarketbot.live.supervisor.switch import (
-        _active_catalyst_exit_reason,
         _enqueue_missing_catalysts,
         filter_candidates_optimistic_catalyst,
     )
@@ -234,9 +234,9 @@ def test_optimistic_entry_filters_imminent_cached_and_backfills_uncached_in_4_sl
     db_path = tmp_path / "live_catalyst.db"
     now = 1796750000.0  # reference epoch
     imminent_iso = datetime.fromtimestamp(now + 15 * 60, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    distant_iso = datetime.fromtimestamp(now + 48 * 3600, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    distant_iso = datetime.fromtimestamp(now + 30 * 86400, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    # 1. Pre-seed SQLite: imminent event (exit_mins=30, 15m left -> EXCLUDE) and safe event (48h left -> KEEP)
+    # Pre-seed SQLite: the cache remains research input, never the exit decision.
     save_catalyst_analysis_to_db(
         db_path,
         "0ximminent",
@@ -285,36 +285,42 @@ def test_optimistic_entry_filters_imminent_cached_and_backfills_uncached_in_4_sl
         )
         ctx.catalyst_coordinator = coord
 
-        candidates = [
-            {"condition_id": "0ximminent", "question": "Fed decision in 15 minutes?"},
-            {"condition_id": "0xsafe", "question": "Distant scheduled decision?"},
-            {"condition_id": "0xuncached_trap", "question": "Cold market actually inside 15m window?"},
-            {"condition_id": "0xuncached_ok", "question": "Cold safe market?"},
-        ]
-        kept, missing = filter_candidates_optimistic_catalyst(ctx, candidates, now=now)
-        # Imminent cached filtered out; safe cached + uncached (optimistic entry) kept
+        def _measured(cid: str, question: str, ts: float) -> dict:
+            return {
+                "condition_id": cid,
+                "question": question,
+                "explicit_event_ts": ts,
+                "mid_yes": 0.90,
+                "quote_size": 50.0,
+                "p_fill": 0.5,
+                "fill_horizon_s": 60.0,
+                "net_yield_per_dollar": 0.04,
+            }
+
+        near = _measured("0ximminent", "Fed decision in 15 minutes?", now + 15 * 60)
+        near.update(mid_yes=0.50, net_yield_per_dollar=0.01)
+        far = _measured("0xsafe", "Distant scheduled decision?", now + 30 * 86400)
+        trap = _measured("0xuncached_trap", "Cold market actually inside 15m window?", now + 15 * 60)
+        trap.update(mid_yes=0.50, net_yield_per_dollar=0.01)
+        ok = _measured("0xuncached_ok", "Cold safe market?", now + 30 * 86400)
+
+        kept, missing = filter_candidates_optimistic_catalyst(ctx, [near, far, trap, ok], now=now)
         kept_ids = [c["condition_id"] for c in kept]
-        assert kept_ids == ["0xsafe", "0xuncached_trap", "0xuncached_ok"]
+        assert kept_ids == ["0xsafe", "0xuncached_ok"]
         assert dict(missing) == {
-            "0xuncached_trap": "Cold market actually inside 15m window?",
             "0xuncached_ok": "Cold safe market?",
         }
-        # Optimistic active check catches imminent active slot immediately
-        assert _active_catalyst_exit_reason(ctx, "0ximminent", now) is not None
-        assert _active_catalyst_exit_reason(ctx, "0xsafe", now) is None
+        assert exit_reason(near, now) is not None
+        assert exit_reason(far, now) is None
 
         _enqueue_missing_catalysts(ctx, missing, now)
         await coord.wait_idle(timeout=3.0)
         await coord.shutdown()
-        assert set(completed) == {"0xuncached_trap", "0xuncached_ok"}
-        # Backfilled entries now live in SQLite cache and trigger active pre-event exit
-        assert get_cached_catalyst_analysis(db_path, "0xuncached_trap", now=now) is not None
-        assert _active_catalyst_exit_reason(ctx, "0xuncached_trap", now) is not None
-        assert _active_catalyst_exit_reason(ctx, "0xuncached_ok", now) is None
-        assert len({cid for cid, _sid in seen_slots}) == 2
+        assert set(completed) == {"0xuncached_ok"}
+        assert get_cached_catalyst_analysis(db_path, "0xuncached_ok", now=now) is not None
+        assert len({cid for cid, _sid in seen_slots}) == 1
 
     asyncio.run(_run())
-
 
 def test_compact_evidence_prioritizes_current_and_next_year_and_imminent_swing_skip() -> None:
     from polymarketbot.strategy.reward.catalyst_guard import (
@@ -384,50 +390,25 @@ def test_dynamic_marginal_opportunity_queue_orders_and_reprioritizes(tmp_path) -
             draining=False,
             market_halt_done=False,
         )
-        ctx = SimpleNamespace(
-            catalyst_db_path=str(db_path),
-            slots=[slot_a],
-            switcher=None,
-            switch_excluded_conditions=set(),
-            marginal_opportunities=[],
-            last_marginal_list_ts=0.0,
-        )
-        cand_a = {
-            "condition_id": "0xoptA",
-            "question": "Option A already funded?",
-            "daily_pool": 100.0,
-            "competing_score": 20.0,
-            "max_spread": 4.0,
-            "spread_offset_cents": 1.0,
-        }
-        cand_b = {
-            "condition_id": "0xoptB",
-            "question": "Option B zero invested?",
-            "daily_pool": 100.0,
-            "competing_score": 25.0,
-            "max_spread": 4.0,
-            "spread_offset_cents": 1.0,
-        }
-        cand_c = {
-            "condition_id": "0xoptC",
-            "question": "Option C lower pool?",
-            "daily_pool": 20.0,
-            "competing_score": 50.0,
-            "max_spread": 4.0,
-            "spread_offset_cents": 1.0,
-        }
-        kept, missing = filter_candidates_optimistic_catalyst(
-            ctx, [cand_a, cand_b, cand_c], now=now
-        )
-        # Option B (uninvested) must outrank Option A ($60 invested) on marginal yield!
-        assert [c["condition_id"] for c in kept] == ["0xoptB", "0xoptA", "0xoptC"]
-        assert [row["condition_id"] for row in ctx.marginal_opportunities] == [
-            "0xoptB",
-            "0xoptA",
-            "0xoptC",
-        ]
-        assert ctx.marginal_opportunities[1]["current_invested_usd"] == 60.0
-        assert missing[0][0] == "0xoptB"
+        def _measured(cid: str, question: str, pool: float, competing: float) -> dict:
+            return {
+                "condition_id": cid,
+                "question": question,
+                "explicit_event_ts": now + 30 * 86400,
+                "mid_yes": 0.50,
+                "daily_pool": pool,
+                "competing_score": competing,
+                "max_spread": 4.0,
+                "spread_offset_cents": 1.0,
+                "quote_size": 50.0,
+                "p_fill": 0.5,
+                "fill_horizon_s": 60.0,
+                "net_yield_per_dollar": 0.05,
+            }
+
+        cand_a = _measured("0xoptA", "Option A already funded?", 100.0, 20.0)
+        cand_b = _measured("0xoptB", "Option B zero invested?", 100.0, 25.0)
+        cand_c = _measured("0xoptC", "Option C lower pool?", 20.0, 50.0)
 
         async def _fake_analyzer(cid: str, _q: str, _slot: int) -> dict[str, Any]:
             processed_order.append(cid)
@@ -449,7 +430,28 @@ def test_dynamic_marginal_opportunity_queue_orders_and_reprioritizes(tmp_path) -
             max_slots=1,
             analyzer_fn=_fake_analyzer,
         )
-        ctx.catalyst_coordinator = coord
+        ctx = SimpleNamespace(
+            catalyst_db_path=str(db_path),
+            catalyst_coordinator=coord,
+            slots=[slot_a],
+            switcher=None,
+            switch_excluded_conditions=set(),
+            marginal_opportunities=[],
+            last_marginal_list_ts=0.0,
+        )
+        kept, missing = filter_candidates_optimistic_catalyst(
+            ctx, [cand_a, cand_b, cand_c], now=now
+        )
+        # Option B (uninvested) must outrank Option A ($60 invested) on marginal yield!
+        assert [c["condition_id"] for c in kept] == ["0xoptB", "0xoptA", "0xoptC"]
+        assert [row["condition_id"] for row in ctx.marginal_opportunities] == [
+            "0xoptB",
+            "0xoptA",
+            "0xoptC",
+        ]
+        assert ctx.marginal_opportunities[1]["current_invested_usd"] == 60.0
+        assert missing[0][0] == "0xoptB"
+
         _enqueue_missing_catalysts(ctx, missing, now, replace_pending=True)
         await coord.wait_idle(timeout=3.0)
         await coord.shutdown()

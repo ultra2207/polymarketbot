@@ -256,9 +256,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Run the full live strategy/supervisor pipeline against the local PaperClobClient/PaperCtfClient simulator.",
     )
     parser.add_argument(
+        "--llm-catalyst",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt in to the Bonsai LLM catalyst research coordinator. Off by default: "
+            "exit timing is the deterministic exit gate, never a model call."
+        ),
+    )
+    parser.add_argument(
         "--no-catalyst",
         action="store_true",
-        help="Disable Bonsai LLM catalyst research coordinator / llama-server startup.",
+        help="Disable the opt-in Bonsai LLM catalyst research coordinator / llama-server startup.",
     )
     parser.add_argument(
         "--rpc-url",

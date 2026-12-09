@@ -23,7 +23,6 @@ from polymarketbot.live.runner_market import (
 )
 from polymarketbot.live.store import (
     get_cached_catalyst_analyses_bulk,
-    get_cached_catalyst_analysis,
     measured_switch_costs,
     resolve_catalyst_db_path,
 )
@@ -51,7 +50,7 @@ from polymarketbot.live.supervisor.sizing import (
 )
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
-from polymarketbot.strategy.reward.catalyst_researcher import evaluate_pre_event_exit
+from polymarketbot.live.supervisor.exit_gate import exit_reason as gate_exit_reason
 from polymarketbot.strategy.reward.marginal import calculate_alpha, marginal_total_yield
 from polymarketbot.strategy.reward.switching import SwitchDecision, SwitchEvent
 from polymarketbot.strategy.sizing import resolve_min_k_ticks
@@ -104,6 +103,26 @@ def _candidate_to_opportunity(c: dict[str, Any]) -> Any:
     opp = market_opportunity(opp_details, net_expected_yield=net_est)
     if raw_mkt.get("event_id") is not None:
         opp.event_id = str(raw_mkt.get("event_id"))
+    # Preserve every measured exit-gate input through the conversion; dropping
+    # them made the gate refuse a candidate the scanner had already measured.
+    for key in (
+        "explicit_event_ts",
+        "explicit_event_utc",
+        "explicit_event_source",
+        "days_left",
+        "tick_size",
+        "quote_size",
+        "p_fill",
+        "stay_fraction",
+        "fill_yield_usd_per_usd_per_day",
+        "fill_horizon_s",
+        "net_yield_per_dollar",
+        "conservative_net_daily",
+        "allocated_capital_usd",
+        "raw_market",
+    ):
+        if c.get(key) is not None:
+            setattr(opp, key, c.get(key))
     return opp
 
 
@@ -137,12 +156,17 @@ def _resolve_catalyst_db_path(ctx: RunContext) -> str:
 
 
 def _active_catalyst_exit_reason(ctx: RunContext, cid: str, now: float) -> str | None:
-    """Return pre-event exit reason if ``cid`` has a cached event within exit lead time."""
-    db_path = _resolve_catalyst_db_path(ctx)
-    if not db_path or not cid:
+    """Return the deterministic exit-gate reason for the active ``cid`` slot."""
+    cid = str(cid or "")
+    if not cid:
         return None
-    cached = get_cached_catalyst_analysis(db_path, str(cid), now=now)
-    return evaluate_pre_event_exit(cached, now_ts=now)
+    for slot in getattr(ctx, "slots", None) or []:
+        if str(getattr(slot, "condition_id", "") or "") == cid:
+            return gate_exit_reason(slot, now)
+    market = getattr(ctx, "market", None)
+    if isinstance(market, dict) and str(market.get("condition_id") or "") == cid:
+        return gate_exit_reason(market, now, engine=getattr(ctx, "engine", None))
+    return None
 
 
 def _active_invested_by_cid(ctx: RunContext) -> dict[str, float]:
@@ -297,21 +321,36 @@ def filter_candidates_optimistic_catalyst(
     *,
     now: float,
 ) -> tuple[list[Any], list[tuple[str, str]]]:
-    """Screen candidates against SQLite catalyst cache in one bulk query without blocking.
+    """Screen candidates with the deterministic exit gate.
 
-    - Cached + inside ``recommended_pre_event_exit_minutes`` -> excluded immediately.
-    - Cached + safe -> kept immediately.
-    - Cache miss -> **Optimistic Entry**: kept eligible now, returned in ``missing``
-      ordered by real-time next-dollar marginal yield (with full priority tuples cached
-      on ``ctx._pending_catalyst_targets``) for async 4-slot background verification.
+    Every candidate is priced from measured inputs only: a deterministic event
+    timestamp, a measured reward yield, and measured fill/flatten telemetry.  A
+    candidate the gate cannot price is excluded (the ``$40 super safe`` mode),
+    never quoted on a guess.  The returned ``missing`` list is populated only
+    when an LLM catalyst coordinator was explicitly opted into; it is research
+    input and never part of the exit decision.
     """
     if not items:
         ctx._pending_catalyst_targets = []
         return [], []
     ordered_items, _targets = refresh_marginal_opportunities(ctx, items, now=now)
+    coord = getattr(ctx, "catalyst_coordinator", None)
     db_path = _resolve_catalyst_db_path(ctx)
-    parsed_ids: list[tuple[Any, str, str, float]] = []
-    all_cids: list[str] = []
+    cached_map: dict[str, Any] = {}
+    if coord is not None and db_path:
+        cids = [
+            str(item.get("condition_id") or "")
+            if isinstance(item, dict)
+            else str(getattr(item, "condition_id", "") or "")
+            for item in ordered_items
+        ]
+        cids = [cid for cid in cids if cid]
+        if cids:
+            cached_map = get_cached_catalyst_analyses_bulk(db_path, cids, now=now)
+
+    kept: list[Any] = []
+    missing: list[tuple[str, str]] = []
+    targets: list[tuple[str, str, float]] = []
     for item in ordered_items:
         if isinstance(item, dict):
             cid = str(item.get("condition_id") or "")
@@ -321,40 +360,23 @@ def filter_candidates_optimistic_catalyst(
             cid = str(getattr(item, "condition_id", "") or "")
             question = str(getattr(item, "question", "") or "")
             prio = compute_marginal_opportunity_score(item)
-        parsed_ids.append((item, cid, question, prio))
-        if cid:
-            all_cids.append(cid)
-
-    cached_map = get_cached_catalyst_analyses_bulk(db_path, all_cids, now=now) if (db_path and all_cids) else {}
-    kept: list[Any] = []
-    missing: list[tuple[str, str]] = []
-    targets: list[tuple[str, str, float]] = []
-    for item, cid, question, prio in parsed_ids:
         if not cid:
             kept.append(item)
             continue
-        cached = cached_map.get(cid)
-        if cached is not None:
-            exit_reason = evaluate_pre_event_exit(cached, now_ts=now)
-            if exit_reason is not None:
-                log.info(f"[CATALYST] Excluding {cid[:12]} from switch candidates: {exit_reason}")
-                continue
-            if isinstance(item, dict):
+        reason = gate_exit_reason(item, now)
+        if reason is not None:
+            log.info(f"[EXIT GATE] Excluding {cid[:12]} from switch candidates: {reason}")
+            continue
+        if coord is not None and question:
+            cached = cached_map.get(cid)
+            if cached is None:
+                missing.append((cid, question))
+                targets.append((cid, question, prio))
+            elif isinstance(item, dict):
                 item["catalyst_analysis"] = cached
-        elif question:
-            if isinstance(item, dict) and item.get("explicit_event_utc") and not item.get("_explicit_seed_logged"):
-                item["_explicit_seed_logged"] = True
-                log.debug(
-                    f"[CATALYST] Optimistic entry for {cid[:12]} with deterministic date seed "
-                    f"{item.get('explicit_event_utc')} ({item.get('explicit_event_source')}); "
-                    "awaiting AI confirmation."
-                )
-            missing.append((cid, question))
-            targets.append((cid, question, prio))
         kept.append(item)
     ctx._pending_catalyst_targets = targets
     return kept, missing
-
 
 def _enqueue_missing_catalysts(
     ctx: RunContext,
@@ -945,13 +967,6 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         return
 
     # 2. Rescue bricked minimum-size flat slots when free budget exists; drain unrescuable ones & cooldown/hostile slots.
-    cat_db_path = _resolve_catalyst_db_path(ctx)
-    live_slot_cids = [s.condition_id for s in ctx.slots if not s.draining and not s.market_halt_done and s.condition_id]
-    slot_cat_map = (
-        get_cached_catalyst_analyses_bulk(cat_db_path, live_slot_cids, now=now)
-        if (cat_db_path and live_slot_cids)
-        else {}
-    )
     free_before_drain = max(
         0.0,
         float(ctx.trading_bankroll or 0.0)
@@ -1000,7 +1015,7 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
                         f"to clear the ${lot_capital:.2f} measured integer lot."
                     )
                     continue
-        pre_event_reason = evaluate_pre_event_exit(slot_cat_map.get(slot.condition_id), now_ts=now)
+        pre_event_reason = gate_exit_reason(slot, now)
         drain_why = reason or pre_event_reason
         if drain_why is not None:
             slot.draining = True

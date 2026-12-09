@@ -24,9 +24,9 @@ from polymarketbot.live.runner_market import (
     neg_risk_settlement_available,
     resolve_candidate_market_details,
 )
-from polymarketbot.live.store import get_cached_catalyst_analyses_bulk
 from polymarketbot.live.supervisor import sizing as _sizing_mod
 from polymarketbot.live.supervisor.helpers import _close_engine_quietly
+from polymarketbot.live.supervisor.exit_gate import exit_reason as gate_exit_reason
 from polymarketbot.live.supervisor.kkt_cache import create_pooled_http_session
 from polymarketbot.live.supervisor.sizing import (
     SMALL_OVERAGE_TOLERANCE_USD,
@@ -38,7 +38,6 @@ from polymarketbot.risk.manager import RiskManager
 from polymarketbot.risk.models import RiskConfig, RiskStatus
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
-from polymarketbot.strategy.reward.catalyst_researcher import evaluate_pre_event_exit
 from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
 from polymarketbot.strategy.reward.switching import (
     calculate_switching_cost,
@@ -1470,23 +1469,10 @@ def plan_live_portfolio(
     candidates = _profiling.timed("plan_portfolio/scan", lambda: scanner(**scan_kwargs) or [])
     ctx._prefetched_scan_candidates = list(candidates)
 
-    cat_db = (
-        getattr(ctx, "catalyst_db_path", None)
-        or getattr(getattr(ctx, "args", None), "db_path", None)
-    )
-    all_cids = [str(c.get("condition_id") or "") for c in candidates if c.get("condition_id")]
-    cat_map = (
-        _profiling.timed(
-            "plan_portfolio/catalyst_cache",
-            lambda: get_cached_catalyst_analyses_bulk(str(cat_db), all_cids, now=now),
-        )
-        if (cat_db and all_cids)
-        else {}
-    )
     startup_pool: list[dict[str, Any]] = []
     for c in candidates:
         cid = str(c.get("condition_id") or "")
-        if cid and evaluate_pre_event_exit(cat_map.get(cid), now_ts=now) is not None:
+        if cid and gate_exit_reason(c, now) is not None:
             continue
         startup_pool.append(c)
 

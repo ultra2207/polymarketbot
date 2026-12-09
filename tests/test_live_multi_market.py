@@ -554,7 +554,7 @@ class _SlotRecordingEngine:
         self.cancelled = True
         return True
 
-    def flush_ledger(self) -> None:
+    def flush_ledger(self, *, write_snapshot: bool = True) -> None:
         pass
 
     def close(self) -> None:
@@ -568,7 +568,7 @@ def test_run_live_runner_async_multi_market_end_to_end(monkeypatch, tmp_path):
     cands = [
         {
             "condition_id": "0xmulti_1",
-            "question": "Multi Market 1",
+            "question": "Multi Market 1 by January 1, 2030",
             "daily_pool": 40.0,
             "competing_score": 1200.0,
             "max_spread": 4.0,
@@ -586,7 +586,7 @@ def test_run_live_runner_async_multi_market_end_to_end(monkeypatch, tmp_path):
         },
         {
             "condition_id": "0xmulti_2",
-            "question": "Multi Market 2",
+            "question": "Multi Market 2 by January 1, 2030",
             "daily_pool": 38.0,
             "competing_score": 1150.0,
             "max_spread": 4.0,
@@ -608,7 +608,7 @@ def test_run_live_runner_async_multi_market_end_to_end(monkeypatch, tmp_path):
         if cid == "0xmulti_1":
             return {
                 "condition_id": "0xmulti_1",
-                "question": "Multi Market 1",
+                "question": "Multi Market 1 by January 1, 2030",
                 "token_yes": "111",
                 "token_no": "112",
                 "auto_selected": True,
@@ -630,7 +630,7 @@ def test_run_live_runner_async_multi_market_end_to_end(monkeypatch, tmp_path):
             }
         return {
             "condition_id": "0xmulti_2",
-            "question": "Multi Market 2",
+            "question": "Multi Market 2 by January 1, 2030",
             "token_yes": "211",
             "token_no": "212",
             "auto_selected": True,
@@ -879,7 +879,9 @@ def test_rescan_merges_full_universe_soft_pool_beyond_top_50(monkeypatch):
         "min_size": 20.0,
         "real_mid": 0.50,
         "conservative_net_daily": 12.50,
-        "raw_market": {"neg_risk": False, "category": "culture"},
+        "p_fill": 0.5,
+        "fill_horizon_s": 60.0,
+        "raw_market": {"neg_risk": False, "category": "culture", "end_date_iso": END_DATE},
     }
     switcher = OpportunisticSwitchingEngine(
         scanner=_Head50Scanner(),
@@ -1219,7 +1221,9 @@ def test_plain_opportunity_scanner_skips_redundant_50_market_scan(monkeypatch):
         "min_size": 20.0,
         "real_mid": 0.50,
         "conservative_net_daily": 15.0,
-        "raw_market": {"neg_risk": False, "category": "culture"},
+        "p_fill": 0.5,
+        "fill_horizon_s": 60.0,
+        "raw_market": {"neg_risk": False, "category": "culture", "end_date_iso": END_DATE},
     }
     switcher = OpportunisticSwitchingEngine(
         scanner=OpportunityScanner(),
@@ -1546,6 +1550,9 @@ def test_plan_live_portfolio_and_rescan_resolve_markets_beyond_top20_rewards_pag
             "range_1h_cents": 0.0,
             "range_24h_cents": 0.5,
             "days_left": 30.0,
+            "p_fill": 0.5,
+            "fill_horizon_s": 60.0,
+            "conservative_net_daily": 10.0,
             "event_id": "evt-offpage-1",
             "yes_token": "9001",
             "no_token": "9002",
@@ -1564,6 +1571,9 @@ def test_plan_live_portfolio_and_rescan_resolve_markets_beyond_top20_rewards_pag
             "range_1h_cents": 0.0,
             "range_24h_cents": 0.5,
             "days_left": 30.0,
+            "p_fill": 0.5,
+            "fill_horizon_s": 60.0,
+            "conservative_net_daily": 10.0,
             "event_id": "evt-offpage-2",
             "yes_token": "9011",
             "no_token": "9012",
@@ -1793,7 +1803,7 @@ def test_plan_live_portfolio_iteratively_reallocates_and_propagates_fill_side(mo
             "fill_horizon_s": 60.0,
             "range_1h_cents": 0.0,
             "range_24h_cents": 0.5,
-            "raw_market": {"neg_risk": False},
+            "raw_market": {"neg_risk": False, "end_date_iso": END_DATE},
         }
 
     cands = [
@@ -2003,17 +2013,22 @@ def test_explicit_15m_and_catalyst_markets_enter_optimistically_until_ai_confirm
     db_path = tmp_path / "live_multi.db"
     now_ts = now_utc.timestamp()
 
-    # Uncached 15M enters optimistically and gets queued for AI confirmation.
-    cand_15m["competing_score"] = 500.0
-    cand_15m["spread_offset_cents"] = 1.0
-    cand_speech["competing_score"] = 500.0
-    cand_speech["spread_offset_cents"] = 1.0
+    # Measured fill telemetry + yield let the deterministic gate price both markets.
+    for cand in (cand_15m, cand_speech):
+        cand["competing_score"] = 500.0
+        cand["spread_offset_cents"] = 1.0
+        cand["p_fill"] = 0.5
+        cand["fill_horizon_s"] = 60.0
+        cand["quote_size"] = 50.0
+        cand["net_yield_per_dollar"] = 0.04
+    now_ts = now_utc.timestamp()
     ctx = SimpleNamespace(
-        catalyst_db_path=str(db_path),
-        engine=SimpleNamespace(db_path=str(db_path)),
-        args=SimpleNamespace(db_path=str(db_path)),
+        catalyst_db_path=str(tmp_path / "cat.db"),
+        engine=SimpleNamespace(db_path=str(tmp_path / "cat.db")),
+        args=SimpleNamespace(db_path=str(tmp_path / "cat.db")),
         slots=[],
         switcher=None,
+        catalyst_coordinator=None,
         switch_excluded_conditions=set(),
         condition_cooldowns={},
         marginal_opportunities=[],
@@ -2021,33 +2036,10 @@ def test_explicit_15m_and_catalyst_markets_enter_optimistically_until_ai_confirm
         _pending_catalyst_targets=[],
     )
     kept, missing = filter_candidates_optimistic_catalyst(ctx, [cand_15m, cand_speech], now=now_ts)
-    assert {c["condition_id"] for c in kept} == {"0xbtc15m", "0xspeech"}
-    assert {cid for cid, _q in missing} == {"0xbtc15m", "0xspeech"}
-
-    # Once AI confirms 0xbtc15m with a 45m exit lead time at 21:30Z (now=21:00Z), it is excluded cleanly.
-    save_catalyst_analysis_to_db(
-        db_path,
-        "0xbtc15m",
-        question=cand_15m["question"],
-        regime="scheduled_event",
-        next_event_utc="2026-12-08T21:30:00Z",
-        summary={
-            "regime": "scheduled_event",
-            "event_status": "confirmed",
-            "next_event_utc": "2026-12-08T21:30:00Z",
-            "next_event_quote": "December 8, 4:15PM-4:30PM ET",
-            "next_event_url": "https://polymarket.com/event/btc-15m",
-            "intermediate_swing_risks": [],
-            "recommended_pre_event_exit_minutes": 45,
-            "confidence": 0.99,
-            "evidence_sources": ["https://polymarket.com/event/btc-15m"],
-        },
-        analyzed_ts=now_ts,
-        valid_until_ts=now_ts + 3600.0,
-    )
-    kept2, _ = filter_candidates_optimistic_catalyst(ctx, [cand_15m, cand_speech], now=now_ts)
-    assert [c["condition_id"] for c in kept2] == ["0xspeech"]
-
+    # The explicit 15M window is inside the measured flatten lead: excluded.
+    # The distant speech market is safe: kept.  No coordinator -> no backfill list.
+    assert {c["condition_id"] for c in kept} == {"0xspeech"}
+    assert missing == []
 
 def test_sub_dollar_pool_and_bricked_slot_fixes(tmp_path) -> None:
     """Verify sub-$1 pool acceptance, non-critical drain logs, and bricked-slot cleanup."""

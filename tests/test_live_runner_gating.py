@@ -395,7 +395,7 @@ class LoopEngine(NotReadyEngine):
         self.cancel_attempts += 1
         return False
 
-    def flush_ledger(self) -> None:
+    def flush_ledger(self, *, write_snapshot: bool = True) -> None:
         pass
 
 

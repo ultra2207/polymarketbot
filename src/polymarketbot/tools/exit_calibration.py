@@ -1,0 +1,1057 @@
+"""Build the empirical pre-resolution toxicity term structure (bucket B).
+
+The exit gate's scheduled-catalyst model needs the hours before resolution at
+which adverse-selection cost overtakes liquidity-reward yield.  This script
+measures that crossing from public market history:
+
+1. **discover** - Gamma's closed-market list, filtered to markets that ended
+   inside the sampling window, classified into the six catalyst categories.
+2. **pull** - for each sampled market: the resolution timestamp and outcome
+   tokens (Data API), the 7-day price series at 300 s plus the final 4 h at
+   60 s, and the taker prints over the same window.  One raw JSON per market;
+   reruns skip a file that already exists.
+3. **analyze** - bucket the prints and returns into 7d/48h/24h/12h/4h/1h
+   before resolution, measure realized variance and the adverse markout per
+   dollar of resting capital per hour, and write one partial per category.
+   Reruns skip a category whose partial is newer than every raw file.
+4. **build** - merge the category partials into
+   ``data/derived/exit_calibration.json`` (cutoff per category plus the pooled
+   curve the loader evaluates).
+
+No bucket is filled with a guess.  A category whose measured loss never
+crosses the reward yield is persisted with ``cutoff_hours: null`` and
+``insufficient_data: true``; a bucket the API cannot resolve at the needed
+granularity is marked in ``granularity`` and its rows are omitted.
+
+Usage::
+
+    uv run python -m polymarketbot.tools.exit_calibration all --pages 12 --per-category 4
+    uv run python -m polymarketbot.tools.exit_calibration pull --limit 24
+    uv run python -m polymarketbot.tools.exit_calibration analyze
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import statistics
+import sys
+import time
+from collections import defaultdict
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+_ROOT = Path(__file__).resolve().parents[3]
+if str(_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(_ROOT / "src"))
+
+from polymarketbot.dataapi import DataAPIClient  # noqa: E402
+from polymarketbot.gamma import GammaClient  # noqa: E402
+
+RAW_DIR = _ROOT / "data" / "raw" / "polymarket_history"
+PARTIAL_DIR = RAW_DIR / "_analysis"
+CANDIDATES = RAW_DIR / "_candidates.json"
+ARTIFACT = _ROOT / "data" / "derived" / "exit_calibration.json"
+QUEUE_FIT = _ROOT / "data" / "derived" / "queue_fit.json"
+
+# Buckets are (label, tau_high_hours, tau_low_hours): a bucket covers
+# (tau_low, tau_high].  The far edge is the quoted time-to-resolution.
+BUCKETS: tuple[tuple[str, float, float], ...] = (
+    ("7d", 168.0, 48.0),
+    ("48h", 48.0, 24.0),
+    ("24h", 24.0, 12.0),
+    ("12h", 12.0, 4.0),
+    ("4h", 4.0, 1.0),
+    ("1h", 1.0, 0.0),
+)
+
+# Data API price-history bucket: 300 s is the finest grain that returns the
+# whole 7-day window without hitting the ~2500-row response cap (measured on
+# the CASY earnings market: 300 s -> 2017 rows over 6.99 d; 60 s -> capped at
+# 2500 rows after ~2 d).  The final 4 h is pulled separately at 60 s, where the
+# row count is 240 and no cap applies.
+PRICE_BUCKET_S = 300
+FINAL_PRICE_BUCKET_S = 60
+FINAL_WINDOW_H = 4.0
+MARKOUT_HORIZON_S = 300.0
+MARKOUT_TOLERANCE_S = 180.0
+# The Data API serves 60 s price buckets only for recently resolved markets;
+# older history bottoms out at 300 s.  Markets resolved before this horizon are
+# still measured at 300 s, never with a fabricated fine grain.
+FINE_GRAIN_DAYS = 3
+MAX_HISTORY_DAYS = 120
+# Reward harvester venues live inside the tradable probability band.  Prices
+# at the tails are distressed claims whose markout per dollar is dominated by
+# the 1c tick (a 0.001 market loses 100% of capital on one tick) and are not
+# representative of a rewarded quote; they are excluded from the term
+# structure and counted in ``n_excluded_price``.
+PRICE_FLOOR = 0.05
+PRICE_CEIL = 0.95
+# A bucket's rate is a cohort median; with fewer than three measured markets it
+# is one market's print, not a category property, so it cannot set a cutoff.
+MIN_RATES_PER_BUCKET = 3
+
+CATEGORIES = ("earnings", "macro", "politics", "sports", "crypto", "other")
+
+_CATEGORY_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("earnings", ("earnings", "eps", "guidance", "quarterly")),
+    (
+        "macro",
+        (
+            "fomc",
+            "fed ",
+            "federal reserve",
+            "rate decision",
+            "rate hike",
+            "rate cut",
+            " cpi",
+            "inflation",
+            "nonfarm",
+            "non-farm",
+            "payroll",
+            "unemployment",
+            " gdp",
+            " pce",
+            "retail sales",
+            "jobless",
+        ),
+    ),
+    (
+        "politics",
+        (
+            "election",
+            "senate",
+            "house",
+            "president",
+            "congress",
+            "governor",
+            "mayor",
+            "primary",
+            "referendum",
+            "parliament",
+            "prime minister",
+            "government",
+            "midterm",
+        ),
+    ),
+    (
+        "sports",
+        (
+            "nba",
+            "nfl",
+            "mlb",
+            "nhl",
+            "ufc",
+            "f1",
+            "premier league",
+            "champions league",
+            "championship",
+            "super bowl",
+            "world cup",
+            "playoff",
+            " game",
+            " match",
+            " vs",
+            "win the",
+        ),
+    ),
+    (
+        "crypto",
+        (
+            "bitcoin",
+            "btc",
+            "ethereum",
+            " eth ",
+            "solana price",
+            "solana reach",
+            " xrp",
+            "doge",
+            "crypto",
+        ),
+    ),
+)
+
+
+_CRYPTO_RE = (
+    "bitcoin",
+    "btc",
+    "ethereum",
+    " eth ",
+    "solana",
+    " xrp",
+    "doge",
+    "crypto",
+)
+_PRICE_CONTEXT_RE = ("reach", "above", "below", "price", " up or down", "etf", "$")
+
+
+def classify_category(question: str) -> str:
+    text = " " + str(question or "").lower()
+    # A crypto strike must carry a price level; "Solana Sierra" is a tennis
+    # player, not a token, so the bare name is not enough.
+    if any(needle in text for needle in _CRYPTO_RE) and any(
+        needle in text for needle in _PRICE_CONTEXT_RE
+    ):
+        return "crypto"
+    for category, needles in _CATEGORY_PATTERNS:
+        if any(needle in text for needle in needles):
+            return category
+    return "other"
+
+
+def _now_ts() -> float:
+    return time.time()
+
+
+def _iso(ts: float | None) -> str | None:
+    if ts is None:
+        return None
+    return datetime.fromtimestamp(float(ts), UTC).isoformat()
+
+
+def _write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=1), encoding="utf-8")
+    tmp.replace(path)
+
+
+def _load_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# --------------------------------------------------------------------- discover
+def discover(*, pages: int, per_category: int, days: int) -> list[dict[str, Any]]:
+    """Closed markets inside the window, sampled evenly across categories.
+
+    Gamma's closed listing is ordered by its own relevance, not chronology, and
+    a single 90-day window is dominated by politics and sports.  Five narrow
+    end-date windows are scanned instead, and the census snapshot (113k open
+    markets) supplies crypto strikes whose end date has passed.  Unresolved
+    candidates are dropped later by :func:`pull_market` (no resolution time).
+    """
+    if CANDIDATES.exists():
+        cached = _load_json(CANDIDATES)
+        if (
+            cached.get("per_category") == per_category
+            and cached.get("days") == days
+            and cached.get("pages") == pages
+        ):
+            print(f"discover: reuse {len(cached['markets'])} candidates")
+            return cached["markets"]
+    gamma = GammaClient()
+    now = _now_ts()
+    seen: dict[str, dict[str, Any]] = {}
+    t0 = time.time()
+    windows = (
+        (now - 9 * 86_400, now),
+        (now - 30 * 86_400, now - 9 * 86_400),
+        (now - 60 * 86_400, now - 30 * 86_400),
+        (now - 90 * 86_400, now - 60 * 86_400),
+        (now - max(days, 120) * 86_400, now - 90 * 86_400),
+    )
+    for window_index, (start_ts, end_ts) in enumerate(windows):
+        for page in range(max(1, pages)):
+            rows = gamma.get(
+                "/markets",
+                {
+                    "closed": "true",
+                    "limit": "100",
+                    "offset": str(page * 100),
+                    "end_date_min": datetime.fromtimestamp(start_ts, UTC).date().isoformat(),
+                    "end_date_max": datetime.fromtimestamp(end_ts, UTC).date().isoformat(),
+                },
+            )
+            if not isinstance(rows, list) or not rows:
+                break
+            for row in rows:
+                cid = str(row.get("conditionId") or "").lower()
+                if not cid or cid in seen:
+                    continue
+                seen[cid] = {
+                    "condition_id": cid,
+                    "question": row.get("question") or "",
+                    "end_date": row.get("endDate"),
+                    "closed_time": row.get("closedTime"),
+                    "category": classify_category(row.get("question") or ""),
+                    "volume": row.get("volume"),
+                    "source": "gamma_closed",
+                }
+        print(
+            f"discover: window {window_index + 1}/{len(windows)} total={len(seen)} "
+            f"t={time.time() - t0:.1f}s"
+        )
+
+    census = _ROOT / "data" / "derived" / "ctf_census" / "universe.jsonl"
+    if census.exists():
+        added = 0
+        for line in census.read_text(encoding="utf-8").splitlines():
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            question = row.get("question") or ""
+            if "up or down" in question.lower():
+                continue
+            if classify_category(question) != "crypto":
+                continue
+            end_date = row.get("endDate")
+            if not end_date:
+                continue
+            try:
+                end_ts = datetime.fromisoformat(end_date.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+            if not (now - 60 * 86_400 < end_ts <= now):
+                continue
+            cid = str(row.get("conditionId") or "").lower()
+            if not cid or cid in seen:
+                continue
+            seen[cid] = {
+                "condition_id": cid,
+                "question": question,
+                "end_date": end_date,
+                "closed_time": None,
+                "category": "crypto",
+                "volume": row.get("volume"),
+                "source": "ctf_census",
+            }
+            added += 1
+        print(f"discover: census crypto candidates added={added} total={len(seen)}")
+
+    by_category: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for row in seen.values():
+        by_category[row["category"]].append(row)
+    chosen: list[dict[str, Any]] = []
+    for category in CATEGORIES:
+        pool = by_category.get(category, [])
+        # Top cumulative volume first: a random draw from the closed list is
+        # dominated by 0.001 long-shot races that never trade inside the
+        # reward band.  Volume is the venue's own activity measure and is the
+        # cheapest available proxy for a market that could be farmed.
+        pool = sorted(
+            pool,
+            key=lambda row: (-float(row.get("volume") or 0.0), row["condition_id"]),
+        )
+        chosen.extend(pool[:per_category])
+    _write_json(
+        CANDIDATES,
+        {
+            "generated_ts": _iso(now),
+            "days": days,
+            "pages": pages,
+            "per_category": per_category,
+            "scanned": len(seen),
+            "counts": {category: len(by_category.get(category, [])) for category in CATEGORIES},
+            "markets": chosen,
+        },
+    )
+    print(
+        f"discover: scanned={len(seen)} selected={len(chosen)} "
+        f"counts={ {c: len(by_category.get(c, [])) for c in CATEGORIES} }"
+    )
+    return chosen
+
+
+# ------------------------------------------------------------------------- pull
+def _parse_ts(value: Any) -> float | None:
+    """Epoch seconds from an int/float/ISO-8601 string; ``None`` when absent."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _resolution_ts(client: DataAPIClient, condition_id: str) -> tuple[float | None, dict]:
+    rows = client.resolutions(condition_id)
+    if not rows:
+        return None, {}
+    row = max(rows, key=lambda item: _parse_ts(item.get("last_update_timestamp")) or 0.0)
+    ts = _parse_ts(row.get("last_update_timestamp"))
+    if ts is None:
+        return None, row
+    return ts, row
+
+
+def _yes_token(tokens: list[dict]) -> dict | None:
+    for token in tokens:
+        if int(token.get("outcome_index", -1)) == 0:
+            return token
+    return tokens[0] if tokens else None
+
+
+def pull_market(
+    client: DataAPIClient,
+    market: dict[str, Any],
+    *,
+    force: bool = False,
+) -> dict[str, Any] | None:
+    """Fetch and persist one market's history.  Skips an existing raw file."""
+    cid = market["condition_id"]
+    if "up or down" in str(market.get("question") or "").lower():
+        print(f"pull: skip {cid[:12]} (5-minute up/down, not a scheduled catalyst)")
+        return None
+    target = RAW_DIR / f"{cid}.json"
+    if target.exists() and not force:
+        print(f"pull: skip {cid[:12]} (cached)")
+        return _load_json(target)
+
+    t0 = time.time()
+    resolution_ts, resolution_row = _resolution_ts(client, cid)
+    if resolution_ts is None or resolution_row.get("status") != "resolved":
+        print(f"pull: skip {cid[:12]} (no resolved timestamp)")
+        return None
+    if resolution_ts < _now_ts() - MAX_HISTORY_DAYS * 86_400:
+        print(f"pull: skip {cid[:12]} (resolved {MAX_HISTORY_DAYS}d+ ago)")
+        return None
+    tokens = client.tokens(cid)
+    yes = _yes_token(tokens)
+    if yes is None or not yes.get("token_id"):
+        print(f"pull: skip {cid[:12]} (no tokens)")
+        return None
+    token_id = yes["token_id"]
+    counterpart = yes.get("opposite_token_id")
+
+    start = int(resolution_ts - 7 * 86_400)
+    end = int(resolution_ts)
+    prices = client.prices_history(
+        token_id,
+        start=start,
+        end=end,
+        bucket_seconds=PRICE_BUCKET_S,
+        max_pages=5,
+    )
+    # 60 s buckets are only served inside the API's fine-grain window
+    # (measured: a market resolved the previous day returned 240 rows; one
+    # resolved three weeks earlier returned 0).  Outside it the 300 s series is
+    # the finest available and is used for every bucket.
+    final_prices: list[dict] = []
+    if resolution_ts >= _now_ts() - FINE_GRAIN_DAYS * 86_400:
+        final_start = int(resolution_ts - FINAL_WINDOW_H * 3600)
+        final_prices = client.prices_history(
+            token_id,
+            start=final_start,
+            end=end,
+            bucket_seconds=FINAL_PRICE_BUCKET_S,
+            max_pages=5,
+        )
+    trades = client.trades(condition=cid, start=start, end=end, max_pages=4)
+    # Keep one print per (timestamp, token, size, price) when the condition
+    # filter returned both legs for the same fill.
+    dedup: dict[tuple, dict] = {}
+    for row in trades:
+        key = (
+            row.get("timestamp"),
+            row.get("token_id"),
+            row.get("size"),
+            row.get("price"),
+            row.get("side"),
+        )
+        dedup[key] = row
+    trades = sorted(dedup.values(), key=lambda row: int(row.get("timestamp") or 0))
+
+    payload = {
+        "fetched_at": _iso(_now_ts()),
+        "fetched_ts": _now_ts(),
+        "condition_id": cid,
+        "question": market.get("question") or yes.get("title"),
+        "category": market.get("category"),
+        "end_date": market.get("end_date"),
+        "resolution_ts": resolution_ts,
+        "resolution_row": resolution_row,
+        "token_id": token_id,
+        "opposite_token_id": counterpart,
+        "tokens": tokens,
+        "params": {
+            "price_bucket_s": PRICE_BUCKET_S,
+            "final_price_bucket_s": FINAL_PRICE_BUCKET_S,
+            "window_s": 7 * 86_400,
+            "final_window_s": int(FINAL_WINDOW_H * 3600),
+            "trades_max_pages": 4,
+        },
+        "counts": {
+            "prices": len(prices),
+            "final_prices": len(final_prices),
+            "trades": len(trades),
+        },
+        "prices": prices,
+        "final_prices": final_prices,
+        "trades": trades,
+    }
+    _write_json(target, payload)
+    print(
+        f"pull: {cid[:12]} {market.get('category')} prices={len(prices)} "
+        f"final={len(final_prices)} trades={len(trades)} t={time.time() - t0:.1f}s"
+    )
+    return payload
+
+
+def pull_all(*, limit: int | None) -> list[dict[str, Any]]:
+    if not CANDIDATES.exists():
+        raise SystemExit("no candidates: run discover first")
+    candidates = _load_json(CANDIDATES)["markets"]
+    client = DataAPIClient()
+    pulled: list[dict[str, Any]] = []
+    t0 = time.time()
+    for market in candidates:
+        if limit is not None and len(pulled) >= limit:
+            break
+        payload = pull_market(client, market)
+        if payload is not None:
+            pulled.append(payload)
+        print(f"pull: progress {len(pulled)}/{len(candidates)} t={time.time() - t0:.1f}s")
+    print(f"pull: {len(pulled)} markets in {time.time() - t0:.1f}s")
+    return pulled
+
+
+# ---------------------------------------------------------------------- analyze
+def _series(raw: dict[str, Any]) -> list[tuple[float, float]]:
+    """Merged (timestamp_s, price) series: 300 s window plus 60 s final window."""
+    points: dict[int, float] = {}
+    for row in raw.get("prices") or []:
+        try:
+            points[int(row["timestamp"])] = float(row["price"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    for row in raw.get("final_prices") or []:
+        try:
+            points[int(row["timestamp"])] = float(row["price"])
+        except (KeyError, TypeError, ValueError):
+            continue
+    return sorted(points.items())
+
+
+def _forward_price(
+    series: list[tuple[float, float]], target_ts: float
+) -> float | None:
+    """Price at ``target_ts``: nearest point inside the tolerance, else None."""
+    if not series:
+        return None
+    lo, hi = 0, len(series) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        if series[mid][0] < target_ts:
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    candidates = []
+    if lo < len(series):
+        candidates.append(series[lo])
+    if lo > 0:
+        candidates.append(series[lo - 1])
+    best = min(candidates, key=lambda point: abs(point[0] - target_ts))
+    if abs(best[0] - target_ts) > MARKOUT_TOLERANCE_S:
+        return None
+    return best[1]
+
+
+def _yes_equivalent(trade: dict[str, Any], yes_token: str) -> tuple[float, int] | None:
+    """(yes-equivalent price, yes-equivalent taker sign) for one print."""
+    token = str(trade.get("token_id") or "")
+    try:
+        price = float(trade["price"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    side = str(trade.get("side") or "").upper()
+    if side not in ("BUY", "SELL"):
+        return None
+    sign = 1.0 if side == "BUY" else -1.0
+    if token == yes_token:
+        return price, int(sign)
+    # The opposite leg is the complementary claim: its price is 1 - p and its
+    # taker side is the mirror of the YES side.
+    return 1.0 - price, int(-sign)
+
+
+def measure_market(raw: dict[str, Any], *, markout_s: float = MARKOUT_HORIZON_S) -> dict[str, Any]:
+    """Per-market bucket statistics: variance rate and toxic markout cost."""
+    resolution_ts = float(raw["resolution_ts"])
+    series = _series(raw)
+    yes_token = str(raw["token_id"])
+    trades = raw.get("trades") or []
+    out: dict[str, Any] = {"condition_id": raw["condition_id"], "buckets": {}, "trades_used": 0}
+    if not series:
+        return out
+    prices_in_window: list[float] = []
+    for label, high, low in BUCKETS:
+        window_start = resolution_ts - high * 3600.0
+        window_end = resolution_ts - low * 3600.0
+        points = [
+            (ts, price)
+            for ts, price in series
+            if window_start < ts <= window_end and PRICE_FLOOR <= price <= PRICE_CEIL
+        ]
+        if len(points) < 2:
+            continue
+        # Realised variance rate: sum of squared price changes per hour.
+        sum_sq = 0.0
+        sum_dt_h = 0.0
+        for (ts0, p0), (ts1, p1) in zip(points, points[1:]):
+            dt_h = (ts1 - ts0) / 3600.0
+            if dt_h <= 0.0:
+                continue
+            sum_sq += (p1 - p0) ** 2
+            sum_dt_h += dt_h
+        if sum_dt_h <= 0.0:
+            continue
+        var_per_hour = sum_sq / sum_dt_h
+        mean_price = statistics.fmean(price for _, price in points)
+        bucket_trades: list[float] = []
+        for trade in trades:
+            try:
+                ts = float(trade["timestamp"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (window_start < ts <= window_end):
+                continue
+            implied = _yes_equivalent(trade, yes_token)
+            if implied is None:
+                continue
+            price, sign = implied
+            if not (PRICE_FLOOR <= price <= PRICE_CEIL):
+                out["n_excluded_price"] = out.get("n_excluded_price", 0) + 1
+                continue
+            forward = _forward_price(series, ts + markout_s)
+            if forward is None:
+                continue
+            markout = sign * (forward - price)
+            bucket_trades.append(max(0.0, markout))
+        n_trades = len(bucket_trades)
+        active_hours = (points[-1][0] - points[0][0]) / 3600.0
+        active_hours = min(high - low, max(active_hours, 1.0 / 60.0))
+        mean_adverse = statistics.fmean(bucket_trades) if bucket_trades else None
+        loss_rate = None
+        if mean_adverse is not None and 0.0 < mean_price < 1.0:
+            prints_per_hour = n_trades / active_hours
+            loss_rate = prints_per_hour * mean_adverse / mean_price
+        out["buckets"][label] = {
+            "tau_high_hours": high,
+            "n_trades": n_trades,
+            "active_hours": active_hours,
+            "mean_price": mean_price,
+            "mean_adverse_usd_per_share": mean_adverse,
+            "prints_per_hour": (n_trades / active_hours) if active_hours > 0 else None,
+            "loss_rate_per_usd_hour": loss_rate,
+            "realized_var_per_hour": var_per_hour,
+            "n_price_points": len(points),
+        }
+        out["trades_used"] += n_trades
+        prices_in_window.append(mean_price)
+    if prices_in_window:
+        out["mean_price"] = statistics.fmean(prices_in_window)
+    return out
+
+
+def _aggregate(per_market: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Per-bucket representative statistics across markets.
+
+    The representative loss rate is the **median across markets** of each
+    market's rate, not a dollar-weighted sum: one long-shot market with a
+    0.05 price can carry a rate an order of magnitude above the cohort and
+    would set the cutoff for every market in the category.  The mean and the
+    exposure-weighted rate are stored beside it for audit.
+    """
+    pooled: dict[str, dict[str, Any]] = {}
+    for label, high, low in BUCKETS:
+        rates: list[float] = []
+        mean_rates: list[float] = []
+        var_rates: list[float] = []
+        n_trades = 0
+        prices: list[float] = []
+        markets = 0
+        exposure = 0.0
+        for market in per_market:
+            bucket = market["buckets"].get(label)
+            if not bucket:
+                continue
+            markets += 1
+            n_trades += int(bucket["n_trades"])
+            exposure += float(bucket["active_hours"])
+            if bucket["loss_rate_per_usd_hour"] is not None:
+                rates.append(float(bucket["loss_rate_per_usd_hour"]))
+                prices.append(float(bucket["mean_price"]))
+            if bucket["realized_var_per_hour"] is not None:
+                var_rates.append(float(bucket["realized_var_per_hour"]))
+        pooled[label] = {
+            "label": label,
+            "tau_high_hours": high,
+            "tau_low_hours": low,
+            "n_markets": markets,
+            "n_rates": len(rates),
+            "n_trades": n_trades,
+            "exposure_hours": exposure,
+            "loss_rate_per_usd_hour": (
+                statistics.median(rates) if rates else None
+            ),
+            "mean_loss_rate_per_usd_hour": (
+                statistics.fmean(rates) if rates else None
+            ),
+            "realized_var_per_hour": (
+                statistics.median(var_rates) if var_rates else None
+            ),
+            "mean_price": statistics.fmean(prices) if prices else None,
+        }
+    return pooled
+
+
+def analyze_one(raw: dict[str, Any]) -> dict[str, Any]:
+    return measure_market(raw)
+
+
+def analyze(*, refresh: bool = False) -> dict[str, Any]:
+    """Measure every cached market, write category partials, build artifact."""
+    raw_files = sorted(RAW_DIR.glob("0x*.json"))
+    if not raw_files:
+        raise SystemExit(f"no raw pulls under {RAW_DIR}")
+    by_category: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    t0 = time.time()
+    for path in raw_files:
+        try:
+            raw = _load_json(path)
+        except (OSError, ValueError):
+            continue
+        if "up or down" in str(raw.get("question") or "").lower():
+            continue
+        if float(raw.get("resolution_ts") or 0.0) < _now_ts() - MAX_HISTORY_DAYS * 86_400:
+            continue
+        by_category[str(raw.get("category") or "other")].append(raw)
+    print(
+        "analyze: raw markets="
+        + str(sum(len(rows) for rows in by_category.values()))
+        + " categories="
+        + str({category: len(rows) for category, rows in by_category.items()})
+    )
+    PARTIAL_DIR.mkdir(parents=True, exist_ok=True)
+    partials: dict[str, dict[str, Any]] = {}
+    for category, raws in sorted(by_category.items()):
+        partial_path = PARTIAL_DIR / f"{category}.json"
+        newest_raw = max(path.stat().st_mtime for path in raw_files if _cid_of(path) in {
+            raw["condition_id"] for raw in raws
+        })
+        if (
+            partial_path.exists()
+            and not refresh
+            and partial_path.stat().st_mtime >= newest_raw
+        ):
+            partial = _load_json(partial_path)
+            print(f"analyze: {category} cached n_markets={partial.get('n_markets')}")
+        else:
+            measured: list[dict[str, Any]] = []
+            for raw in raws:
+                try:
+                    measured.append(analyze_one(raw))
+                except (KeyError, TypeError, ValueError) as exc:
+                    print(f"analyze: skip {raw.get('condition_id', '?')[:12]}: {exc}")
+            buckets = _aggregate(measured)
+            measured = [row for row in measured if row.get("buckets")]
+            measured_ids = {str(row["condition_id"]) for row in measured}
+            resolutions = [
+                float(raw["resolution_ts"])
+                for raw in raws
+                if raw.get("resolution_ts") and raw["condition_id"] in measured_ids
+            ]
+            months = sorted(
+                {datetime.fromtimestamp(ts, UTC).strftime("%Y-%m") for ts in resolutions}
+            )
+            partial = {
+                "category": category,
+                "n_markets": len(measured),
+                "months_covered": months,
+                "resolution_ts_min": min(resolutions) if resolutions else None,
+                "resolution_ts_max": max(resolutions) if resolutions else None,
+                "condition_ids": [raw["condition_id"] for raw in raws],
+                "measured_condition_ids": sorted(measured_ids),
+                "n_raw": len(raws),
+                "coverage": {
+                    "price_rows": sum(len(raw.get("prices") or []) for raw in raws),
+                    "final_price_rows": sum(len(raw.get("final_prices") or []) for raw in raws),
+                    "trade_rows": sum(len(raw.get("trades") or []) for raw in raws),
+                    "markets_with_prices": sum(
+                        1 for raw in raws if raw.get("prices")
+                    ),
+                    "markets_with_trades": sum(
+                        1 for raw in raws if raw.get("trades")
+                    ),
+                    "fine_grain_markets": sum(
+                        1 for raw in raws if raw.get("final_prices")
+                    ),
+                },
+                "buckets": [buckets[label] for label, _, _ in BUCKETS if label in buckets],
+                "market_rates": {
+                    label: [
+                        float(market["buckets"][label]["loss_rate_per_usd_hour"])
+                        for market in measured
+                        if market["buckets"].get(label)
+                        and market["buckets"][label]["loss_rate_per_usd_hour"] is not None
+                    ]
+                    for label, _, _ in BUCKETS
+                },
+                "built_ts": _now_ts(),
+            }
+            _write_json(partial_path, partial)
+            print(
+                f"analyze: {category} measured={len(measured)} "
+                f"months={months} loss_rates="
+                + str({
+                    row["label"]: (
+                        round(row["loss_rate_per_usd_hour"], 8)
+                        if row["loss_rate_per_usd_hour"] is not None
+                        else None
+                    )
+                    for row in partial["buckets"]
+                })
+            )
+        partials[category] = partial
+    print(f"analyze: {len(partials)} categories in {time.time() - t0:.1f}s")
+    return partials
+
+
+def _cid_of(path: Path) -> str:
+    return path.stem
+
+
+# ------------------------------------------------------------------------ build
+def _hourly_yield() -> dict[str, Any] | None:
+    """Measured alternative capital yield (the system's own queue-fit hurdle).
+
+    ``annual_capital_hurdle_rate`` is the 90th percentile of net annualised
+    reward-pool yield at one common deployable notional, net of measured
+    markouts and fills (``data/derived/queue_fit.json``).  Dividing by 8760
+    converts the annual fraction to USD per USD per hour - the same unit as
+    the measured toxic loss.
+    """
+    if not QUEUE_FIT.exists():
+        return None
+    payload = _load_json(QUEUE_FIT)
+    field = (payload.get("fields") or {}).get("annual_capital_hurdle_rate") or {}
+    value = field.get("value", payload.get("annual_capital_hurdle_rate"))
+    if value is None:
+        return None
+    value = float(value)
+    if not math.isfinite(value) or value <= 0.0:
+        return None
+    return {
+        "source": "data/derived/queue_fit.json:fields.annual_capital_hurdle_rate.value",
+        "definition": field.get("definition"),
+        "annual_fraction": value,
+        "hourly_per_usd": value / 8760.0,
+        "measured_ts": payload.get("generated_at"),
+        "window": field.get("window"),
+    }
+
+
+def _cutoff(buckets: list[dict[str, Any]], hourly_yield: float | None) -> tuple[float | None, str]:
+    if hourly_yield is None:
+        return None, "no measured reward yield"
+    crossing = [
+        row for row in buckets
+        if row.get("loss_rate_per_usd_hour") is not None
+        and int(row.get("n_rates") or 0) >= MIN_RATES_PER_BUCKET
+        and row["loss_rate_per_usd_hour"] > hourly_yield
+    ]
+    if not crossing:
+        return None, (
+            "no bucket with at least "
+            f"{MIN_RATES_PER_BUCKET} measured markets exceeds the reward yield"
+        )
+    return max(float(row["tau_high_hours"]) for row in crossing), "measured crossing"
+
+
+def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    hourly = _hourly_yield()
+    hourly_rate = hourly["hourly_per_usd"] if hourly else None
+    categories: dict[str, dict[str, Any]] = {}
+    for category, partial in sorted(partials.items()):
+        cutoff, basis = _cutoff(partial["buckets"], hourly_rate)
+        categories[category] = {
+            "cutoff_hours": cutoff,
+            "cutoff_basis": basis,
+            "insufficient_data": cutoff is None,
+            "insufficient_reason": (
+                None
+                if cutoff is not None
+                else (
+                    "fewer than 3 measured markets"
+                    if partial["n_markets"] < 3
+                    else basis
+                )
+            ),
+            "n_markets": partial["n_markets"],
+            "n_raw": partial.get("n_raw"),
+            "months_covered": partial["months_covered"],
+            "resolution_ts_min": partial.get("resolution_ts_min"),
+            "resolution_ts_max": partial.get("resolution_ts_max"),
+            "buckets": partial["buckets"],
+        }
+    # Pooled curve used by schedule.expected_hourly_adverse_usd: median of the
+    # per-market rates over every measured market, the same representative
+    # statistic as the category curves (not an average of category medians).
+    all_ids: set[str] = set()
+    all_months: set[str] = set()
+    raw_count = 0
+    for partial in partials.values():
+        all_ids.update(partial.get("measured_condition_ids") or [])
+        all_months.update(partial.get("months_covered") or [])
+        raw_count += int(partial.get("n_raw") or 0)
+    pooled_buckets: list[dict[str, Any]] = []
+    for label, high, low in BUCKETS:
+        rates: list[float] = []
+        n_trades = 0
+        markets = 0
+        for partial in partials.values():
+            rates.extend(
+                float(value)
+                for value in (partial.get("market_rates") or {}).get(label, [])
+            )
+            row = next(
+                (candidate for candidate in partial["buckets"] if candidate["label"] == label),
+                None,
+            )
+            if row is not None:
+                markets += int(row["n_markets"])
+                n_trades += int(row["n_trades"])
+        pooled_buckets.append(
+            {
+                "label": label,
+                "tau_high_hours": high,
+                "tau_low_hours": low,
+                "n_markets": markets,
+                "n_rates": len(rates),
+                "n_trades": n_trades,
+                "loss_rate_per_usd_hour": (
+                    statistics.median(rates) if rates else None
+                ),
+                "mean_loss_rate_per_usd_hour": (
+                    statistics.fmean(rates) if rates else None
+                ),
+            }
+        )
+    artifact = {
+        "schema_version": 1,
+        "measured_ts": _iso(_now_ts()),
+        "n_markets": len(all_ids),
+        "n_raw_markets": raw_count,
+        "months_covered": sorted(all_months),
+        "lr_yield": hourly,
+        "granularity": {
+            "price_bucket_s": PRICE_BUCKET_S,
+            "final_price_bucket_s": FINAL_PRICE_BUCKET_S,
+            "final_window_hours": FINAL_WINDOW_H,
+            "fine_grain_window_days": FINE_GRAIN_DAYS,
+            "markout_horizon_s": MARKOUT_HORIZON_S,
+            "markout_tolerance_s": MARKOUT_TOLERANCE_S,
+            "price_series": "Data API /v2/prices-history last-trade price (mid proxy)",
+            "price_band": [PRICE_FLOOR, PRICE_CEIL],
+            "buckets": [
+                {"label": label, "tau_high_hours": high, "tau_low_hours": low}
+                for label, high, low in BUCKETS
+            ],
+        },
+        "definition": {
+            "category_cutoff": (
+                "farthest bucket (largest tau) whose measured toxic loss per USD "
+                "per hour exceeds the measured hourly reward yield"
+            ),
+            "loss_rate_per_usd_hour": (
+                "median across markets of print_rate_per_hour * "
+                "mean_adverse_markout_usd_per_share / mean_price; each print is "
+                "assumed to fill a resting quote of any size at the touch (size "
+                "cancels against inventory priced at the mark)"
+            ),
+            "markout": (
+                "taker-side signed drift: sign(side) * (price(t+300s) - trade_price) "
+                "on the YES-equivalent claim, positive part only"
+            ),
+            "realized_variance": (
+                "median across markets of sum of squared price changes / elapsed hours "
+                "on the merged series (300 s, refined to 60 s inside the final 4 h "
+                "where the API still serves that grain)"
+            ),
+            "bernoulli_scaling": "4 * P * (1 - P) applied by the loader",
+            "reward_yield": "data/derived/queue_fit.json annual capital hurdle / 8760",
+            "minimum_cohort_markets": MIN_RATES_PER_BUCKET,
+            "monotonicity": (
+                "the term structure is measured, not smoothed; with sparse cohorts a "
+                "nearer bucket can print below a farther one, and the loader "
+                "log-interpolates the measured edges rather than forcing a shape"
+            ),
+        },
+        "categories": categories,
+        "toxicity_curve": pooled_buckets,
+        "coverage": {
+            "price_rows": sum(
+                int((partial.get("coverage") or {}).get("price_rows") or 0)
+                for partial in partials.values()
+            ),
+            "final_price_rows": sum(
+                int((partial.get("coverage") or {}).get("final_price_rows") or 0)
+                for partial in partials.values()
+            ),
+            "trade_rows": sum(
+                int((partial.get("coverage") or {}).get("trade_rows") or 0)
+                for partial in partials.values()
+            ),
+            "markets_with_prices": sum(
+                int((partial.get("coverage") or {}).get("markets_with_prices") or 0)
+                for partial in partials.values()
+            ),
+            "markets_with_trades": sum(
+                int((partial.get("coverage") or {}).get("markets_with_trades") or 0)
+                for partial in partials.values()
+            ),
+            "fine_grain_markets": sum(
+                int((partial.get("coverage") or {}).get("fine_grain_markets") or 0)
+                for partial in partials.values()
+            ),
+        },
+        "sample": {
+            "categories": {category: partial["n_markets"] for category, partial in partials.items()},
+            "condition_ids": sorted(all_ids),
+        },
+    }
+    _write_json(ARTIFACT, artifact)
+    print(
+        f"build: artifact={ARTIFACT} n_markets={artifact['n_markets']} "
+        f"months={artifact['months_covered']} "
+        f"cutoffs={ {c: row['cutoff_hours'] for c, row in categories.items()} }"
+    )
+    return artifact
+
+
+# ------------------------------------------------------------------------- main
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "phase", choices=("discover", "pull", "analyze", "build", "all"), nargs="?", default="all"
+    )
+    parser.add_argument("--pages", type=int, default=12, help="Gamma pages of 100 closed markets")
+    parser.add_argument("--per-category", type=int, default=4)
+    parser.add_argument("--days", type=int, default=90, help="market end-date window")
+    parser.add_argument("--limit", type=int, default=None, help="max markets to pull this run")
+    parser.add_argument("--refresh", action="store_true", help="redo analysis partials")
+    args = parser.parse_args()
+    if args.phase in ("discover", "all"):
+        discover(pages=args.pages, per_category=args.per_category, days=args.days)
+    if args.phase in ("pull", "all"):
+        pull_all(limit=args.limit)
+    if args.phase in ("analyze", "build", "all"):
+        partials = analyze(refresh=args.refresh)
+        if args.phase in ("build", "all"):
+            build(partials)
+
+
+if __name__ == "__main__":
+    main()

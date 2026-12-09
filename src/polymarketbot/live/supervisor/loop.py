@@ -37,10 +37,7 @@ from polymarketbot.live.supervisor.markets import (
     _format_open_order_ids,
 )
 from polymarketbot.logs import get_logger, set_console_quiet_loggers
-from polymarketbot.strategy.reward.catalyst_researcher import (
-    CatalystQueueCoordinator,
-    evaluate_pre_event_exit,
-)
+from polymarketbot.strategy.reward.catalyst_researcher import CatalystQueueCoordinator
 
 if TYPE_CHECKING:  # the run record only appears in annotations
     from polymarketbot.live.supervisor.context import RunContext
@@ -1248,9 +1245,12 @@ async def run_loop(ctx: RunContext) -> int:
             with suppress(AttributeError):
                 ctx.engine._active_reward_session_id = ctx._market_session_id
         _sess_phase.__exit__(None, None, None)
-        if getattr(ctx, "catalyst_coordinator", None) is None and not getattr(
-            ctx.args, "no_catalyst", False
-        ):
+        # The exit gate is deterministic; the language-model catalyst
+        # coordinator is research-only and off unless explicitly opted in.
+        llm_opt_in = bool(getattr(ctx.args, "llm_catalyst", False)) and not bool(
+            getattr(ctx.args, "no_catalyst", False)
+        )
+        if getattr(ctx, "catalyst_coordinator", None) is None and llm_opt_in:
             cat_db = resolve_catalyst_db_path(getattr(ctx, "catalyst_db_path", None))
             if cat_db:
                 if getattr(ctx.args, "start_bonsai_server", False) or getattr(
@@ -1267,24 +1267,7 @@ async def run_loop(ctx: RunContext) -> int:
                         name="bonsai-server-start",
                     )
 
-                def _on_catalyst_done(cid: str, analysis: dict[str, Any]) -> None:
-                    now_cb = time.time()
-                    if evaluate_pre_event_exit(analysis, now_ts=now_cb) is not None:
-                        active_match = any(
-                            str(getattr(s, "condition_id", "")) == str(cid)
-                            for s in (getattr(ctx, "slots", None) or [])
-                        ) or str((getattr(ctx, "market", None) or {}).get("condition_id") or "") == str(cid)
-                        if active_match:
-                            ctx.budget_rebalance_needed = True
-                            log.info(
-                                f"[CATALYST] Active market {cid[:12]} entered pre-event exit window; "
-                                "waking rebalancer immediately."
-                            )
-
-                coord = CatalystQueueCoordinator(
-                    db_path=str(cat_db),
-                    on_complete=_on_catalyst_done,
-                )
+                coord = CatalystQueueCoordinator(db_path=str(cat_db))
                 ctx.catalyst_coordinator = coord
                 slots_now = list(getattr(ctx, "slots", None) or [])
                 kkt_cache = getattr(ctx, "kkt_cache", None)
