@@ -25,7 +25,7 @@ import json
 import sqlite3
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -91,6 +91,16 @@ QUEUE_FIT_PATH = DERIVED_DIR / "queue_fit.json"
 RISK_CALIBRATION_PATH = DERIVED_DIR / "risk_calibration.json"
 DESKEW_CALIBRATION_PATH = DERIVED_DIR / "deskew_calibration.json"
 RESERVE_CALIBRATION_PATH = DERIVED_DIR / "reserve_calibration.json"
+
+#: How many of a fit's own measured window spans it may stand past the tape it
+#: measured.  The artifact carries no validity interval, and a fixed wall-clock
+#: bound cannot fit both a six-hour and a thirty-hour tape window, so the bound
+#: is measured from the artifact: ``RISK_CALIBRATION_STALENESS_SPANS x
+#: (window.end - window.start)``.  Two spans let one scheduled refit be missed;
+#: a third would extrapolate the coefficients further beyond the tape they were
+#: fitted on than the tape itself covers, which is the stale-artifact failure
+#: this guard exists to stop.
+RISK_CALIBRATION_STALENESS_SPANS = 2.0
 
 
 def load_queue_model(
@@ -167,12 +177,85 @@ class RiskCalibration:
         )
 
 
+@dataclass(frozen=True)
+class CalibrationFreshness:
+    """Measured age of a risk fit against its own tape window."""
+
+    window_start: datetime
+    window_end: datetime
+    age_s: float
+    max_age_s: float
+
+    @property
+    def stale(self) -> bool:
+        return self.age_s > self.max_age_s
+
+
+def _utc_timestamp(value: Any) -> datetime | None:
+    """Parse an ISO-8601 artifact timestamp as an aware UTC datetime."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def risk_calibration_freshness(
+    payload: Any, *, now: datetime | None = None
+) -> CalibrationFreshness | None:
+    """``CalibrationFreshness`` from the artifact's measured window, or ``None``.
+
+    The window end is the measured quantity: the fitter stamps the last panel
+    timestamp plus its horizon, so re-running it over old tape cannot move the
+    window forward and masquerade as a fresh measurement.  ``generated_at`` is
+    deliberately not the reference for that reason; it is only the time the
+    file was written.
+    """
+    window = payload.get("window") if isinstance(payload, Mapping) else None
+    if not isinstance(window, Mapping):
+        return None
+    start = _utc_timestamp(window.get("start") or window.get("start_utc"))
+    end = _utc_timestamp(window.get("end") or window.get("end_utc"))
+    if start is None or end is None or end <= start:
+        return None
+    if now is None:
+        now = datetime.now(UTC)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
+    return CalibrationFreshness(
+        window_start=start,
+        window_end=end,
+        age_s=(now - end).total_seconds(),
+        max_age_s=(end - start).total_seconds() * RISK_CALIBRATION_STALENESS_SPANS,
+    )
+
+
 def load_risk_calibration(path: str | Path | None = None) -> RiskCalibration | None:
-    """The OFI/pull/widen fit, or ``None`` when no artifact exists.
+    """The OFI/pull/widen fit, or ``None`` when it is absent or stale.
 
     ``consecutive_fills_threshold`` is part of the artifact on purpose: the
     adverse-fill streak is a strategy calibration, so it has to come from the
     same measured fit rather than from a constant in the engine.
+
+    A fit whose measured ``window.end`` is older than
+    ``RISK_CALIBRATION_STALENESS_SPANS`` times its own window span disables the
+    gate with a logged refusal; it is never silently used.  Refit from the
+    latest complete hourly tape partitions, for example::
+
+        python -m polymarketbot.tools.fit_risk_calibration \\
+            --hours 2026-12-06T20 2026-12-06T21 2026-12-06T22 \\
+                    2026-12-06T23 2026-12-07T04 2026-12-07T05 \\
+            --streak-horizon 225 --max-seconds 300
+
+    It writes ``data/derived/risk_calibration.json`` with ``generated_at``,
+    ``window`` and ``sample_size`` provenance.
     """
     target = Path(path or RISK_CALIBRATION_PATH)
     try:
@@ -187,6 +270,26 @@ def load_risk_calibration(path: str | Path | None = None) -> RiskCalibration | N
         return None
     if not isinstance(payload, dict):
         logger.warning(f"Risk calibration {target} is not an object; the microstructure gate is disabled")
+        return None
+
+    freshness = risk_calibration_freshness(payload)
+    if freshness is None:
+        logger.warning(
+            f"Risk calibration {target} has no readable measured window; its age "
+            "cannot be established, so the microstructure gate is disabled"
+        )
+        return None
+    if freshness.stale:
+        span_s = (freshness.window_end - freshness.window_start).total_seconds()
+        generated = _utc_timestamp(payload.get("generated_at"))
+        logger.warning(
+            f"Risk calibration {target} is STALE: measured window ended "
+            f"{freshness.window_end.isoformat()} ({freshness.age_s / 3600.0:.1f} h ago, "
+            f"generated_at {generated.isoformat() if generated else 'unknown'}), "
+            f"past the {freshness.max_age_s / 3600.0:.1f} h bound "
+            f"({RISK_CALIBRATION_STALENESS_SPANS:g} x its {span_s / 3600.0:.1f} h "
+            "window); the microstructure gate is disabled until it is refit"
+        )
         return None
     ofi = payload.get("ofi") if isinstance(payload.get("ofi"), dict) else payload
     keys = (

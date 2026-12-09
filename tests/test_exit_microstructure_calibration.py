@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 
 import numpy as np
 import pyarrow as pa
@@ -236,3 +237,56 @@ def test_fit_kyle_ratio_reports_measured_quantile(tmp_path) -> None:
     assert result["n"] == len(ratios)
     assert result["markets"] == 3
     assert result["value"] == pytest.approx(expected)
+
+
+def test_fit_pool_share_ratio_falls_back_to_paper_db(tmp_path) -> None:
+    """With no live-tape parquet, the paper engine's SQLite epochs are used."""
+    db = tmp_path / "paper_engine.db"
+    values = [1.0 + 0.05 * epoch for epoch in range(20)]
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE reward_market_sessions "
+            "(id INTEGER, condition_id TEXT, started_ts REAL, ended_ts REAL)"
+        )
+        conn.execute(
+            "CREATE TABLE reward_epochs "
+            "(epoch_index INTEGER, timestamp REAL, condition_id TEXT, "
+            "pool_share_pct REAL)"
+        )
+        for market in range(3):
+            condition_id = f"0x{market}"
+            conn.execute(
+                "INSERT INTO reward_market_sessions VALUES (?, ?, ?, ?)",
+                (market + 1, condition_id, 0.0, 100.0),
+            )
+            for epoch, value in enumerate(values):
+                conn.execute(
+                    "INSERT INTO reward_epochs VALUES (?, ?, ?, ?)",
+                    (epoch, 50.0, condition_id, value),
+                )
+
+    result = fit_exit_microstructure.fit_pool_share_ratio([], db_path=db)
+
+    median = float(np.median(values))
+    ratios = [value / median for value in values for _ in range(3)]
+    assert result["source"].startswith("sqlite:")
+    assert result["n"] == 60
+    assert result["markets"] == 3
+    assert result["sessions"] == 3
+    assert result["value"] == pytest.approx(float(np.quantile(ratios, 0.95)))
+
+
+def test_live_inputs_pool_available_tracks_measured_ratio() -> None:
+    """A null pool-share threshold is not reported as a live input."""
+    assert (
+        fit_exit_microstructure.measure_live_inputs(
+            {"pool_share_ratio": 1.25}
+        )["pool_share_available"]
+        is True
+    )
+    assert (
+        fit_exit_microstructure.measure_live_inputs(
+            {"pool_share_ratio": None}
+        )["pool_share_available"]
+        is False
+    )

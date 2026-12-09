@@ -190,6 +190,30 @@ def test_scheduled_bucket_uses_measured_category_cutoff(monkeypatch) -> None:
     assert decision.components["_schedule_component"] > decision.components["threshold_usd_per_hour"]
 
 
+def test_schedule_component_passes_the_resolved_schedule_category(monkeypatch) -> None:
+    captured: dict = {}
+
+    def fake(**kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr(exit_gate, "_class_cutoffs", lambda: {"sports": 4.0})
+    monkeypatch.setattr(exit_gate.schedule, "expected_hourly_adverse_usd", fake)
+    candidate = _candidate(
+        condition_id="0xsports",
+        question="Will the NBA game 7 match end today?",
+        explicit_event_ts=NOW + 2 * HOUR,
+        mid_yes=0.50,
+    )
+    inputs = build_inputs(candidate, NOW)
+    assert inputs.class_cutoff_hours == pytest.approx(4.0)
+    assert exit_gate._schedule_component(inputs) is None
+    # The gate must price the market's own measured category curve, not the
+    # pooled curve the loader used before per-category curves existed.
+    assert captured["category"] == "sports"
+    assert captured["class_cutoff_hours"] == pytest.approx(4.0)
+
+
 def test_scheduled_without_measured_cutoff_is_excluded(monkeypatch) -> None:
     monkeypatch.setattr(exit_gate, "_class_cutoffs", lambda: {})
     candidate = _candidate(

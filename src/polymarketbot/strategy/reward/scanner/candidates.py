@@ -15,9 +15,12 @@ from polymarketbot.market import MarketConfig, TokenConfig
 from polymarketbot.strategy.reward.allocator import PROTOCOL_MIN_DAILY_PAYOUT_USD
 from polymarketbot.strategy.reward.exit_model.underlying import (
     DEFAULT_VOL_WINDOW_HOURS,
+    YAHOO_CHART_INTERVAL,
+    YAHOO_CHART_RANGE,
     UnderlyingSnapshot,
     parse_underlying_target,
     snapshot_from_klines,
+    snapshot_from_yahoo_chart,
 )
 from polymarketbot.strategy.reward.scoring import quadratic_order_score
 
@@ -143,9 +146,21 @@ def infer_market_category(question: str) -> str:
 # Underlying spot / realized-vol enrichment for the bucket-A exit model
 # ---------------------------------------------------------------------------
 UNDERLYING_CACHE_TTL_S: float = 300.0
-"""How long one ticker's kline snapshot serves every market quoting it."""
+"""How long one symbol's snapshot serves every market quoting it."""
 
 UNDERLYING_KLINE_INTERVAL: str = "1h"
+
+YAHOO_CHART_URL: str = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+"""Public Yahoo Finance chart endpoint for indices/stocks/FX/commodities."""
+
+_YAHOO_HEADERS: dict[str, str] = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0 Safari/537.36"
+    ),
+    "Accept": "application/json",
+}
 
 
 def _fetch_binance_klines(
@@ -162,59 +177,121 @@ def _fetch_binance_klines(
     return fetch_klines(symbol, interval, start_ms, end_ms, fresh=True)
 
 
-class UnderlyingFeed:
-    """Cached Binance spot/vol snapshots, one fetch per ticker per TTL.
+def _fetch_yahoo_chart(symbol: str, interval: str, range_: str) -> dict[str, Any]:
+    """Public Yahoo v8 chart payload for one symbol (1h bars, ``range_`` days).
 
-    The cache (and its lock) is per instance so tests can inject a fake
-    ``fetch`` and assert reuse.  A failed fetch is cached for the TTL too: an
-    outage must not make every candidate in the same scan retry the network.
-    A missing snapshot stays missing; nothing here invents spot or vol.
+    ``urllib`` is imported lazily so the module stays cheap to import in tests
+    and offline runs; a network/HTTP/JSON failure propagates to the caller,
+    which caches it as missing data for the TTL rather than inventing a price.
+    """
+    import json
+    import urllib.parse
+    import urllib.request
+
+    query = urllib.parse.urlencode(
+        {"interval": interval, "range": range_, "includePrePost": "false"}
+    )
+    encoded = urllib.parse.quote(symbol, safe="")
+    request = urllib.request.Request(
+        f"{YAHOO_CHART_URL.format(symbol=encoded)}?{query}",
+        headers=_YAHOO_HEADERS,
+    )
+    with urllib.request.urlopen(request, timeout=10.0) as response:
+        payload = json.loads(response.read().decode("utf-8"))
+    return payload if isinstance(payload, dict) else {}
+
+
+class UnderlyingFeed:
+    """Cached spot/vol snapshots, one fetch per symbol per TTL.
+
+    Crypto targets are measured from public Binance USDT klines; indices,
+    single stocks, FX pairs and commodities are measured from Yahoo Finance's
+    public v8 chart (1h bars).  The cache (and its lock) is per instance so
+    tests can inject fake fetchers and assert reuse.  A failed fetch is cached
+    for the TTL too: an outage must not make every candidate in the same scan
+    retry the network.  A missing snapshot stays missing; nothing here invents
+    spot or vol.
     """
 
     def __init__(
         self,
         fetch: Callable[[str, str, int, int], list[list]] | None = None,
         *,
+        yahoo_fetch: Callable[[str, str, str], Any] | None = None,
         cache_ttl_s: float = UNDERLYING_CACHE_TTL_S,
         window_hours: float = DEFAULT_VOL_WINDOW_HOURS,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._fetch = fetch or _fetch_binance_klines
+        self._yahoo_fetch = yahoo_fetch or _fetch_yahoo_chart
         self._cache_ttl_s = float(cache_ttl_s)
         self._window_hours = float(window_hours)
         self._clock = clock
-        self._cache: dict[str, tuple[float, UnderlyingSnapshot | None]] = {}
+        self._cache: dict[
+            tuple[str, str], tuple[float, UnderlyingSnapshot | None]
+        ] = {}
         self._lock = threading.Lock()
 
     def snapshot(
-        self, binance_symbol: str, now_ts: float | None = None
+        self,
+        feed_symbol: str,
+        now_ts: float | None = None,
+        *,
+        provider: str = "binance",
     ) -> UnderlyingSnapshot | None:
         now = self._clock() if now_ts is None else float(now_ts)
+        key = (provider, feed_symbol)
         with self._lock:
-            cached = self._cache.get(binance_symbol)
+            cached = self._cache.get(key)
             if cached is not None and now < cached[0]:
                 return cached[1]
-            snapshot = self._measure(binance_symbol, now)
-            self._cache[binance_symbol] = (now + self._cache_ttl_s, snapshot)
+            snapshot = self._measure(feed_symbol, now, provider)
+            self._cache[key] = (now + self._cache_ttl_s, snapshot)
             return snapshot
 
     def _measure(
-        self, binance_symbol: str, now_ts: float
+        self, feed_symbol: str, now_ts: float, provider: str
+    ) -> UnderlyingSnapshot | None:
+        if provider == "yahoo":
+            return self._measure_yahoo(feed_symbol, now_ts)
+        return self._measure_binance(feed_symbol, now_ts)
+
+    def _measure_binance(
+        self, feed_symbol: str, now_ts: float
     ) -> UnderlyingSnapshot | None:
         end_ms = int(now_ts * 1000.0)
         start_ms = end_ms - int(self._window_hours * 3_600_000.0)
         try:
             klines = self._fetch(
-                binance_symbol, UNDERLYING_KLINE_INTERVAL, start_ms, end_ms
+                feed_symbol, UNDERLYING_KLINE_INTERVAL, start_ms, end_ms
             )
         except Exception as exc:  # noqa: BLE001 - a feed outage is missing data
             logger.warning(
-                f"underlying feed unavailable for {binance_symbol}: {exc}"
+                f"underlying feed unavailable for {feed_symbol}: {exc}"
             )
             return None
         return snapshot_from_klines(
-            binance_symbol,
+            feed_symbol,
             klines,
+            now_ts=now_ts,
+            window_hours=self._window_hours,
+        )
+
+    def _measure_yahoo(
+        self, feed_symbol: str, now_ts: float
+    ) -> UnderlyingSnapshot | None:
+        try:
+            payload = self._yahoo_fetch(
+                feed_symbol, YAHOO_CHART_INTERVAL, YAHOO_CHART_RANGE
+            )
+        except Exception as exc:  # noqa: BLE001 - a feed outage is missing data
+            logger.warning(
+                f"underlying feed unavailable for {feed_symbol}: {exc}"
+            )
+            return None
+        return snapshot_from_yahoo_chart(
+            feed_symbol,
+            payload,
             now_ts=now_ts,
             window_hours=self._window_hours,
         )
@@ -243,11 +320,17 @@ def enrich_underlying_market(
 ) -> dict[str, Any]:
     """Add ``underlying_spot``/``underlying_strike``/``underlying_iv`` in place.
 
-    Only a clean single-strike crypto digital whose kline snapshot measured
-    successfully is enriched.  A ``between`` range, an equity/index/FX
-    question, an unparseable question or a failed feed leaves the dict
-    untouched, so ``exit_gate.build_inputs`` keeps the bucket-A inputs missing
-    and the kernel exits conservatively instead of pricing a fabricated spot.
+    A clean single-strike digital is enriched only when its public feed
+    measured successfully: Binance USDT klines for crypto, Yahoo Finance's v8
+    chart for indices, single stocks, FX pairs and commodities.  A ``between``
+    range, an unknown residual (including economic data such as CPI/GDP),
+    an unparseable question or a failed feed leaves the dict untouched, so
+    ``exit_gate.build_inputs`` keeps the bucket-A inputs missing and the kernel
+    exits conservatively instead of pricing a fabricated spot.
+
+    ``underlying_provider``/``underlying_asset_class``/``underlying_feed_symbol``
+    are carried alongside the values so the provenance of a live decision is
+    auditable without re-parsing the question.
     """
     if not isinstance(market, dict):
         return market
@@ -257,10 +340,15 @@ def enrich_underlying_market(
     )
     if target is None or not target.single_strike:
         return market
-    snapshot = (feed or _UNDERLYING_FEED).snapshot(target.binance_symbol, now_ts)
+    snapshot = (feed or _UNDERLYING_FEED).snapshot(
+        target.feed_symbol, now_ts, provider=target.provider
+    )
     if snapshot is None:
         return market
     market["underlying_symbol"] = target.symbol
+    market["underlying_feed_symbol"] = target.feed_symbol
+    market["underlying_provider"] = target.provider
+    market["underlying_asset_class"] = target.asset_class
     market["underlying_spot"] = snapshot.spot
     market["underlying_strike"] = target.strike
     market["underlying_iv"] = snapshot.annualized_volatility
@@ -567,8 +655,10 @@ def _screen_lp_candidate(
         "accepting_orders": metadata["accepting_orders"],
         "raw_market": raw_market,
     }
-    # Bucket-A inputs: only a clean crypto strike plus a successful public
-    # kline measurement adds spot/strike/vol.  Everything else stays missing so
-    # the exit kernel exits conservatively instead of pricing a guess.
+    # Bucket-A inputs: only a clean parsed strike plus a successful public
+    # measurement adds spot/strike/vol.  Crypto uses Binance klines; indices,
+    # stocks, FX and commodities use the Yahoo chart.  Everything else stays
+    # missing so the exit kernel exits conservatively instead of pricing a
+    # guess.
     enrich_underlying_market(candidate, now_utc.timestamp())
     return candidate, ""

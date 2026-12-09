@@ -1,10 +1,9 @@
 """Rolling live Kyle lambda measured from the engine's own book and trade tape.
 
 The exit gate's ``kyle_lambda_spike`` breaker compares a market's current Kyle
-lambda with that market's measured baseline lambda.  ``data/derived/kyle_fit``
-and ``fit_exit_microstructure.fit_kyle_ratio`` define lambda as the
-through-origin OLS slope of the mid move on signed flow, per market-hour
-window::
+lambda with that market's measured baseline lambda.
+``fit_exit_microstructure.fit_kyle_live_ratio`` defines lambda as the
+through-origin OLS slope of the mid move on signed flow, per market window::
 
     lambda = sum(flow * dmid) / sum(flow * flow)
 
@@ -14,14 +13,20 @@ consumes:
 * one observation per 60 s bucket of a token: ``flow`` is the signed notional
   traded in the bucket (USD) and ``dmid`` is the token mid at the bucket's last
   observed book state minus the mid at its first;
-* the regression window is the clock hour, the same partition the fitter writes
-  (``kyle_fit/date=*/hour=*.parquet``), so a window's lambda is that slope over
-  its 60 buckets;
+* the regression window is 5 minutes (:data:`REGRESSION_SECONDS`), the shortest
+  clock partition the tape supports: on the measured tape a 1-minute window
+  holds a single 60 s bucket, so it cannot identify a slope, while the 5-minute
+  window measured 486 window/baseline ratios over 76 markets (see
+  ``fit_exit_microstructure``).  A window's lambda is that slope over its five
+  buckets, and the fitter measures the same 300 s partition;
 * the baseline is the mean of the market's completed window lambdas, including
   the current one -- the fitter's
   ``windows.groupby("asset")["lambda"].transform("mean")`` -- and, like the
   fitter, a market needs two completed windows before it has one;
 * the live reading is the most recently completed window's lambda.
+
+The 5-minute window is what lets a 10-minute paper run complete two windows and
+activate the breaker; the previous clock-hour window needed two hours of tape.
 
 Sign convention: the venue's public trade ``side`` is the taker/aggressor side
 (``MarketTrade.side``), so a BUY print (aggressor lifting the offer) adds
@@ -50,11 +55,13 @@ from dataclasses import dataclass
 
 #: The fitter's dmid/flow horizon: one signed-flow observation per 60 s.
 WINDOW_SECONDS = 60.0
-#: The fitter's regression partition: ``kyle_fit/date=*/hour=*.parquet``.
-REGRESSION_SECONDS = 3600.0
+#: The fitter's regression partition: 5 minutes, the shortest window the tape
+#: supports with more than one 60 s observation per window (measured: 486
+#: ratios over 76 markets; a 1-minute window holds a single bucket).
+REGRESSION_SECONDS = 300.0
 #: ``fit_exit_microstructure.fit_kyle_ratio`` requires two windows per market.
 MIN_WINDOWS = 2
-#: Minute-at-a-time buckets inside one regression window (1 hour / 60 s).
+#: Minute-at-a-time buckets inside one regression window (5 min / 60 s).
 _BUCKETS_PER_WINDOW = int(REGRESSION_SECONDS // WINDOW_SECONDS)
 
 
@@ -82,7 +89,7 @@ def _finite(value: object) -> float | None:
 
 
 class _TokenTape:
-    """One token's in-progress 60 s bucket and hour-window aggregates."""
+    """One token's in-progress 60 s bucket and regression-window aggregates."""
 
     __slots__ = (
         "bucket",

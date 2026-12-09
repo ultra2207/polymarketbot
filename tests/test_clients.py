@@ -43,6 +43,10 @@ class FakeSession:
             raise item
         return item
 
+    def mount(self, prefix, adapter):
+        """Match requests.Session's adapter hook used by configure_http_pool."""
+        return None
+
 
 def _client(responses, **kwargs) -> GammaClient:
     return GammaClient(

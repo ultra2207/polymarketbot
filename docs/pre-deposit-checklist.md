@@ -123,8 +123,9 @@ rows[rows.kind == "micro_risk_decision"].sort_values("recv_ts_ns")
   bid on each outcome leg at the same share count, prices the pair's venue `Q_min`
   once, and replays tape fills on both legs. The service default runs it.
 
-- **Startup refuses live without a fitted microstructure calibration.** If
-  `data/derived/risk_calibration.json` is absent the engine reports
+- **Startup refuses live without a current fitted microstructure calibration.** If
+  `data/derived/risk_calibration.json` is absent, or its measured window is older
+  than twice its own span, the engine reports
   `micro_gate_active=False` and the runner aborts (exit 1) rather than trading with
   the toxic-flow/queue veto silently off. See `docs/real-money-blockers-2026-11-12.md` (B2).
 

@@ -96,8 +96,11 @@ PRICE_CEIL = 0.95
 # is one market's print, not a category property, so it cannot set a cutoff.
 MIN_RATES_PER_BUCKET = 3
 # Bumped whenever the classifier or measurement changes; a cached partial from
-# an older build would otherwise keep a market in the wrong category.
-ANALYSIS_VERSION = 2
+# an older build would otherwise keep a market in the wrong category.  v3 added
+# the per-bucket ``thin`` marker; v4 caps each market's hourly loss at the
+# economic bound ``1 / tau_high`` because a binary position cannot lose more
+# than its notional over the bucket window.
+ANALYSIS_VERSION = 4
 
 CATEGORIES = ("earnings", "macro", "politics", "sports", "crypto", "other")
 
@@ -848,6 +851,16 @@ def measure_market(raw: dict[str, Any], *, markout_s: float = MARKOUT_HORIZON_S)
         if mean_adverse is not None and 0.0 < mean_price < 1.0:
             prints_per_hour = n_trades / active_hours
             loss_rate = prints_per_hour * mean_adverse / mean_price
+        # Economic bound: a binary position held from ``tau_high`` cannot lose
+        # more than its whole notional before resolution, so the hourly rate is
+        # at most ``1 / tau_high`` ($ per $ notional per hour).  The measured
+        # product above can exceed it because successive fills' 5-minute
+        # markouts overlap the same price move; the rate is winsorized, not
+        # rejected, and the clip is flagged for audit.
+        rate_cap = 1.0 / high
+        winsorized = loss_rate is not None and loss_rate > rate_cap
+        if winsorized:
+            loss_rate = rate_cap
         out["buckets"][label] = {
             "tau_high_hours": high,
             "n_trades": n_trades,
@@ -856,6 +869,8 @@ def measure_market(raw: dict[str, Any], *, markout_s: float = MARKOUT_HORIZON_S)
             "mean_adverse_usd_per_share": mean_adverse,
             "prints_per_hour": (n_trades / active_hours) if active_hours > 0 else None,
             "loss_rate_per_usd_hour": loss_rate,
+            "loss_rate_cap_per_usd_hour": rate_cap,
+            "winsorized": winsorized,
             "realized_var_per_hour": var_per_hour,
             "n_price_points": len(points),
         }
@@ -878,9 +893,9 @@ def _aggregate(per_market: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     pooled: dict[str, dict[str, Any]] = {}
     for label, high, low in BUCKETS:
         rates: list[float] = []
-        mean_rates: list[float] = []
         var_rates: list[float] = []
         n_trades = 0
+        n_winsorized = 0
         prices: list[float] = []
         markets = 0
         exposure = 0.0
@@ -890,6 +905,7 @@ def _aggregate(per_market: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 continue
             markets += 1
             n_trades += int(bucket["n_trades"])
+            n_winsorized += int(bool(bucket.get("winsorized")))
             exposure += float(bucket["active_hours"])
             if bucket["loss_rate_per_usd_hour"] is not None:
                 rates.append(float(bucket["loss_rate_per_usd_hour"]))
@@ -902,7 +918,12 @@ def _aggregate(per_market: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             "tau_low_hours": low,
             "n_markets": markets,
             "n_rates": len(rates),
+            # A thin bucket is measured but its median is one or two markets'
+            # prints, not a cohort property.  It is kept for the term structure
+            # (and marked) but cannot set a category cutoff.
+            "thin": len(rates) < MIN_RATES_PER_BUCKET,
             "n_trades": n_trades,
+            "n_winsorized": n_winsorized,
             "exposure_hours": exposure,
             "loss_rate_per_usd_hour": (
                 statistics.median(rates) if rates else None
@@ -1130,6 +1151,7 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
     for label, high, low in BUCKETS:
         rates: list[float] = []
         n_trades = 0
+        n_winsorized = 0
         markets = 0
         for partial in partials.values():
             rates.extend(
@@ -1143,6 +1165,7 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
             if row is not None:
                 markets += int(row["n_markets"])
                 n_trades += int(row["n_trades"])
+                n_winsorized += int(row.get("n_winsorized") or 0)
         pooled_buckets.append(
             {
                 "label": label,
@@ -1150,7 +1173,9 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
                 "tau_low_hours": low,
                 "n_markets": markets,
                 "n_rates": len(rates),
+                "thin": len(rates) < MIN_RATES_PER_BUCKET,
                 "n_trades": n_trades,
+                "n_winsorized": n_winsorized,
                 "loss_rate_per_usd_hour": (
                     statistics.median(rates) if rates else None
                 ),
@@ -1202,7 +1227,19 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
             ),
             "bernoulli_scaling": "4 * P * (1 - P) applied by the loader",
             "reward_yield": "data/derived/queue_fit.json annual capital hurdle / 8760",
+            "winsorization": (
+                "each market's hourly rate is capped at 1 / tau_high_hours: a "
+                "binary position held from the bucket's quoted time to resolution "
+                "cannot lose more than its notional, so rate * tau_high <= 1. "
+                "Measured sums of overlapping 5-minute markouts can exceed this "
+                "bound; the per-market clip is counted in n_winsorized"
+            ),
             "minimum_cohort_markets": MIN_RATES_PER_BUCKET,
+            "thin_bucket": (
+                "n_rates < minimum_cohort_markets; the bucket is measured and "
+                "kept for interpolation, but its median is not a cohort property "
+                "and it cannot set the category cutoff"
+            ),
             "monotonicity": (
                 "the term structure is measured, not smoothed; with sparse cohorts a "
                 "nearer bucket can print below a farther one, and the loader "

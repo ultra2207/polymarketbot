@@ -102,6 +102,20 @@ drift against the thresholds that fired.
 position is an inferred quantity, and is labelled as such in the decision
 record.
 
+The loader refuses a fit whose measured `window.end` is older than
+`RISK_CALIBRATION_STALENESS_SPANS` (2) times its own `window.end - window.start`
+span, and logs the age and bound. A stale fit is treated exactly like a missing
+one: `micro_gate_active=False`, live startup refuses, dry-run continues on the
+hard breakers. A fresh `generated_at` over old tape cannot reactivate the gate,
+because the window end is the measured reference. Refit the current tape with:
+
+```bash
+python -m polymarketbot.tools.fit_risk_calibration \
+    --hours 2026-12-06T20 2026-12-06T21 2026-12-06T22 \
+            2026-12-06T23 2026-12-07T04 2026-12-07T05 \
+    --streak-horizon 225 --max-seconds 300
+```
+
 ## Verification
 
 ```bash

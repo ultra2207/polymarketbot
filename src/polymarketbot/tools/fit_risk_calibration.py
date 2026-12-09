@@ -58,6 +58,23 @@ Every stage prints the rows it read and wrote, so a run can be costed before it
 is started.  The panel of OFI windows is cached at
 ``data/derived/risk_calibration_panel.parquet``; ``--rebuild`` re-reads the
 tape.
+
+The loader refuses a fit whose measured ``window.end`` is more than
+``live.base.RISK_CALIBRATION_STALENESS_SPANS`` (2) times its own window span
+old, so rewriting ``generated_at`` without new tape cannot reactivate the live
+gate.  The exact refit from the current tape is::
+
+    python -m polymarketbot.tools.fit_risk_calibration \
+        --hours 2026-12-06T20 2026-12-06T21 2026-12-06T22 \
+                2026-12-06T23 2026-12-07T04 2026-12-07T05 \
+        --streak-horizon 225 --max-seconds 300
+
+``--streak-horizon 225`` uses the deepest measured markout horizon for the
+adverse-fill streak, which is the definition the published
+``consecutive_fills_threshold`` was measured under; the default 5 s grid is too
+thin for a run-length distribution (483 fills versus 13,068 over these hours).
+The first cold invocation is capped at 300 s and resumes from the per-hour
+caches under ``data/derived/risk_panel`` and ``data/derived/risk_streak``.
 """
 
 from __future__ import annotations
@@ -1952,6 +1969,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "markout_horizon_s": markout_horizon,
             "action_horizon_s": action_horizon,
             "streak_grid_s": streak_grid,
+            "streak_horizon_s": streak_horizon,
             "ofi_window_events": OFI_WINDOW_EVENTS,
             "trigger_budget": TRIGGER_BUDGET,
             "min_flow_shares": min_flow,

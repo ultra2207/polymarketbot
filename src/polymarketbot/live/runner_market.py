@@ -978,8 +978,10 @@ def resolve_market_details(
         "settlement_meta": raw_market.pop("_settlement_meta", None),
         "raw_market": validated_payload,
     }
-    # Bucket-A inputs for the exit gate: a clean crypto strike (from the
-    # question/tags) plus one cached public kline measurement per ticker.
+    # Bucket-A inputs for the exit gate: a clean price target (from the
+    # question/tags) plus one cached public measurement per underlying.
+    # Crypto uses Binance USDT klines; indices/stocks/FX/commodities use the
+    # Yahoo v8 chart.  A failed feed leaves the inputs absent, never faked.
     enrich_underlying_market(market, now_utc.timestamp())
     return market
 

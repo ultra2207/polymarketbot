@@ -31,10 +31,12 @@ loop already has:
   not used as a clock: a missing ``p_fill``/horizon stays ``None`` and the
   kernel exits conservatively.
 * ``class_cutoff_hours`` - the per-category empirical scheduled-catalyst
-  cutoff from ``artifact["categories"][category]["cutoff_hours"]`` (crypto/macro
-  168h, politics 24h, sports 4h; earnings/other null).  A null or unknown
-  category means the schedule bucket has no measured cutoff and the kernel
-  fails safe; the pooled curve is never substituted for a category.
+  cutoff from ``artifact["categories"][category]["cutoff_hours"]`` (null when
+  no bucket with a measured cohort crossed the reward yield).  A null or
+  unknown category means the schedule bucket has no measured cutoff and the
+  kernel fails safe.  The schedule component prices the market's own measured
+  category curve; the pooled curve is used only when the artifact does not
+  carry that category at all.
 * ``inventory_shares`` - the engine's *net* held shares (``abs(yes - no)``),
   not the planned quote: an equal YES/NO pair carries no midpoint variance, so
   only the directional residual enters the variance term. Flat inventory
@@ -1246,6 +1248,7 @@ def _schedule_component(inputs: MarketExitInputs) -> float | None:
         tau_hours=inputs.tau_hours,
         class_cutoff_hours=cutoff,
         position_notional_usd=inputs.position_notional_usd,
+        category=_schedule_category(inputs.category, inputs.question, inputs.tags),
     )
 
 

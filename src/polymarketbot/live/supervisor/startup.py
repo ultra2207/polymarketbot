@@ -391,14 +391,26 @@ async def run_startup_check(ctx: RunContext) -> int | None:
         for eng in engines:
             await _close_engine_quietly(eng)
 
-    if not ctx.dry_run and any(not bool(getattr(eng, "micro_gate_active", True)) for eng in engines):
-        log.critical(
-            "Microstructure risk gate is disabled (no fitted risk calibration); "
-            "refusing to trade live. Fit data/derived/risk_calibration.json or "
-            "run dry-run explicitly."
-        )
-        await _abort_all()
-        return 1
+    degraded = [eng for eng in engines if not bool(getattr(eng, "micro_gate_active", True))]
+    if degraded and not ctx.dry_run:
+        if bool(getattr(ctx.args, "paper", False)):
+            # Paper mode simulates the venue; a stale fit must not block the
+            # exit-system validation, but it must be explicit in the log. Real
+            # money still refuses below. Hard breakers remain active.
+            log.warning(
+                f"PAPER: microstructure gate disabled on {len(degraded)} slot(s) "
+                "(no fresh measured risk calibration); continuing with the hard "
+                "risk breakers. The exit system is unaffected. Refit "
+                "data/derived/risk_calibration.json from fresh tape to restore it."
+            )
+        else:
+            log.critical(
+                "Microstructure risk gate is disabled (no fitted risk calibration); "
+                "refusing to trade live. Fit data/derived/risk_calibration.json or "
+                "run dry-run explicitly."
+            )
+            await _abort_all()
+            return 1
 
     # -- Startup reconciliation (venue truth) -------------------------------
     reconcile_sem = asyncio.Semaphore(16)

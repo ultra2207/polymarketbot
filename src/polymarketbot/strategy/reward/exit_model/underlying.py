@@ -7,16 +7,24 @@ module supplies the missing physical inputs deterministically:
 
 * :func:`parse_underlying_target` reads the underlying ticker, the strike and
   the direction from the question / tags (and, when present, explicit Gamma
-  metadata).  It never guesses: an ambiguous number, a non-crypto underlying or
+  metadata).  It never guesses: an ambiguous number, an unknown underlying or
   a range with no single strike returns ``None``.
 * :func:`hourly_log_returns`, :func:`realized_hourly_variance` and
   :func:`annualized_volatility` are the measured volatility estimator.
 * :func:`snapshot_from_klines` turns public Binance 1h klines into a frozen
   :class:`UnderlyingSnapshot` (spot + annualized realized vol + provenance).
+* :func:`snapshot_from_yahoo_chart` turns Yahoo Finance's public v8 chart
+  response (1h bars) into the same snapshot shape for indices, single stocks,
+  FX pairs and commodities.
 
 Everything in this module is pure (no network, no clock, no file I/O).  The
-cached kline fetch that feeds :func:`snapshot_from_klines` lives with the
-enrichment wiring in :mod:`polymarketbot.strategy.reward.scanner.candidates`.
+cached fetches that feed the snapshot builders live with the enrichment wiring
+in :mod:`polymarketbot.strategy.reward.scanner.candidates`.
+
+Only underlyings with a real, public price series are registered.  Economic
+data (CPI, GDP, payrolls) is not a tradable spot and is deliberately absent,
+so a market on the datum cannot be parsed as a price target; the payoff
+classifier keeps it scheduled/deadline instead of pricing a fabricated spot.
 
 Volatility basis
 ----------------
@@ -29,11 +37,12 @@ drift).  It is annualized by the number of *hours* in a year:
     sigma_annual = sqrt(mean(r**2) * 8760)
 
 which is the same dilution ``binary.py`` inverts with
-``HOURS_PER_YEAR = 8760``.  Binance hourly closes are the measured input; an
-options surface (e.g. Deribit) would be an implied rather than realized
-volatility and is not wired here because no repository code already consumes a
-reliable public implied-vol endpoint.  ``snapshot.source`` records the origin so
-a future implied-vol feed can be substituted without changing the gate.
+``HOURS_PER_YEAR = 8760``.  Binance hourly closes (crypto) and Yahoo 1h closes
+(indices/stocks/FX/commodities) are the measured inputs; an options surface
+(e.g. Deribit) would be an implied rather than realized volatility and is not
+wired here because no repository code already consumes a reliable public
+implied-vol endpoint.  ``snapshot.source`` records the origin so a future
+implied-vol feed can be substituted without changing the gate.
 """
 
 from __future__ import annotations
@@ -56,11 +65,17 @@ MIN_VOL_SAMPLES: int = 24
 VOL_SOURCE_KLINES: str = "binance_1h_klines_realized"
 """Provenance tag for a realized-vol snapshot measured from Binance klines."""
 
-# Crypto underlyings with a public Binance USDT spot pair.  Equities, indices,
-# FX and commodities have no feed wired in this repository; they stay absent on
-# purpose so the exit gate treats them as missing data (conservative exit)
-# rather than fabricating a spot or a vol.
-_ALIAS_TO_SYMBOL: dict[str, str] = {
+VOL_SOURCE_YAHOO: str = "yahoo_v8_chart_1h_realized"
+"""Provenance tag for a realized-vol snapshot measured from Yahoo Finance."""
+
+YAHOO_CHART_INTERVAL: str = "1h"
+"""Yahoo v8 chart bar interval used for every non-crypto feed."""
+
+YAHOO_CHART_RANGE: str = "7d"
+"""Yahoo v8 chart lookback range used for every non-crypto feed."""
+
+# Crypto underlyings with a public Binance USDT spot pair.
+_CRYPTO_ALIASES: dict[str, str] = {
     "btc": "BTC", "bitcoin": "BTC",
     "eth": "ETH", "ethereum": "ETH",
     "sol": "SOL", "solana": "SOL",
@@ -75,13 +90,152 @@ _ALIAS_TO_SYMBOL: dict[str, str] = {
     "trx": "TRX", "tron": "TRX",
 }
 
-_SYMBOL_TO_BINANCE: dict[str, str] = {
-    symbol: f"{symbol}USDT" for symbol in set(_ALIAS_TO_SYMBOL.values())
+# Non-crypto underlyings with a real public price series on Yahoo Finance.
+# ``alias -> (canonical symbol, Yahoo symbol, asset class)``.  Covered
+# categories: equity indices, single stocks, FX pairs and major commodities.
+# Economic data (CPI/GDP/payrolls) has no spot and is absent on purpose.
+_NON_CRYPTO_ASSETS: dict[str, tuple[str, str, str]] = {
+    # --- equity indices -------------------------------------------------
+    "s&p 500": ("SPX", "^GSPC", "index"),
+    "s&p500": ("SPX", "^GSPC", "index"),
+    "s&p": ("SPX", "^GSPC", "index"),
+    "spx": ("SPX", "^GSPC", "index"),
+    "sp500": ("SPX", "^GSPC", "index"),
+    "spy": ("SPY", "SPY", "index"),
+    "nasdaq 100": ("NDX", "^NDX", "index"),
+    "nasdaq-100": ("NDX", "^NDX", "index"),
+    "ndx": ("NDX", "^NDX", "index"),
+    "nasdaq": ("IXIC", "^IXIC", "index"),
+    "qqq": ("QQQ", "QQQ", "index"),
+    "dow jones": ("DJI", "^DJI", "index"),
+    "dow": ("DJI", "^DJI", "index"),
+    "djia": ("DJI", "^DJI", "index"),
+    "dia": ("DIA", "DIA", "index"),
+    "russell 2000": ("RUT", "^RUT", "index"),
+    "russell": ("RUT", "^RUT", "index"),
+    "rut": ("RUT", "^RUT", "index"),
+    "iwm": ("IWM", "IWM", "index"),
+    "nikkei": ("N225", "^N225", "index"),
+    "hsi": ("HSI", "^HSI", "index"),
+    "hang seng": ("HSI", "^HSI", "index"),
+    "ftse": ("FTSE", "^FTSE", "index"),
+    "dax": ("DAX", "^GDAXI", "index"),
+    # --- single stocks --------------------------------------------------
+    "aapl": ("AAPL", "AAPL", "stock"),
+    "apple": ("AAPL", "AAPL", "stock"),
+    "msft": ("MSFT", "MSFT", "stock"),
+    "microsoft": ("MSFT", "MSFT", "stock"),
+    "nvda": ("NVDA", "NVDA", "stock"),
+    "nvidia": ("NVDA", "NVDA", "stock"),
+    "tsla": ("TSLA", "TSLA", "stock"),
+    "tesla": ("TSLA", "TSLA", "stock"),
+    "amzn": ("AMZN", "AMZN", "stock"),
+    "amazon": ("AMZN", "AMZN", "stock"),
+    "googl": ("GOOGL", "GOOGL", "stock"),
+    "goog": ("GOOGL", "GOOGL", "stock"),
+    "google": ("GOOGL", "GOOGL", "stock"),
+    "alphabet": ("GOOGL", "GOOGL", "stock"),
+    "meta": ("META", "META", "stock"),
+    "amd": ("AMD", "AMD", "stock"),
+    "intc": ("INTC", "INTC", "stock"),
+    "nflx": ("NFLX", "NFLX", "stock"),
+    "coin": ("COIN", "COIN", "stock"),
+    "mstr": ("MSTR", "MSTR", "stock"),
+    "jpm": ("JPM", "JPM", "stock"),
+    "gs": ("GS", "GS", "stock"),
+    "wmt": ("WMT", "WMT", "stock"),
+    "xom": ("XOM", "XOM", "stock"),
+    # --- FX pairs -------------------------------------------------------
+    "eur/usd": ("EURUSD", "EURUSD=X", "fx"),
+    "eurusd": ("EURUSD", "EURUSD=X", "fx"),
+    "gbp/usd": ("GBPUSD", "GBPUSD=X", "fx"),
+    "gbpusd": ("GBPUSD", "GBPUSD=X", "fx"),
+    "usd/jpy": ("USDJPY", "JPY=X", "fx"),
+    "usdjpy": ("USDJPY", "JPY=X", "fx"),
+    "usd/chf": ("USDCHF", "CHF=X", "fx"),
+    "usdchf": ("USDCHF", "CHF=X", "fx"),
+    "aud/usd": ("AUDUSD", "AUDUSD=X", "fx"),
+    "audusd": ("AUDUSD", "AUDUSD=X", "fx"),
+    "usd/cad": ("USDCAD", "CAD=X", "fx"),
+    "usdcad": ("USDCAD", "CAD=X", "fx"),
+    "nzd/usd": ("NZDUSD", "NZDUSD=X", "fx"),
+    "nzdusd": ("NZDUSD", "NZDUSD=X", "fx"),
+    "usd/cny": ("USDCNY", "CNY=X", "fx"),
+    "usdcny": ("USDCNY", "CNY=X", "fx"),
+    "dxy": ("DXY", "DX-Y.NYB", "index"),
+    "dollar index": ("DXY", "DX-Y.NYB", "index"),
+    # --- commodities ----------------------------------------------------
+    "gold": ("XAU", "GC=F", "commodity"),
+    "xau": ("XAU", "GC=F", "commodity"),
+    "silver": ("XAG", "SI=F", "commodity"),
+    "xag": ("XAG", "SI=F", "commodity"),
+    "wti": ("WTI", "CL=F", "commodity"),
+    "crude oil": ("WTI", "CL=F", "commodity"),
+    "crude": ("WTI", "CL=F", "commodity"),
+    "oil": ("WTI", "CL=F", "commodity"),
+    "brent": ("BRENT", "BZ=F", "commodity"),
+    "copper": ("COPPER", "HG=F", "commodity"),
+    "natural gas": ("NG", "NG=F", "commodity"),
+    "nat gas": ("NG", "NG=F", "commodity"),
+    "platinum": ("PLATINUM", "PL=F", "commodity"),
+    "palladium": ("PALLADIUM", "PA=F", "commodity"),
+    "corn": ("CORN", "ZC=F", "commodity"),
+    "wheat": ("WHEAT", "ZW=F", "commodity"),
+    "soybeans": ("SOYBEAN", "ZS=F", "commodity"),
+    "soybean": ("SOYBEAN", "ZS=F", "commodity"),
+}
+
+
+@dataclass(frozen=True)
+class _AssetSpec:
+    """One tradable underlying and the public series that prices it."""
+
+    symbol: str
+    provider: Literal["binance", "yahoo"]
+    feed_symbol: str
+    asset_class: Literal["crypto", "index", "stock", "fx", "commodity"]
+
+
+def _build_registry() -> dict[str, _AssetSpec]:
+    registry: dict[str, _AssetSpec] = {}
+    for alias, symbol in _CRYPTO_ALIASES.items():
+        registry[alias] = _AssetSpec(
+            symbol=symbol,
+            provider="binance",
+            feed_symbol=f"{symbol}USDT",
+            asset_class="crypto",
+        )
+    for alias, (symbol, feed_symbol, asset_class) in _NON_CRYPTO_ASSETS.items():
+        registry[alias] = _AssetSpec(
+            symbol=symbol,
+            provider="yahoo",
+            feed_symbol=feed_symbol,
+            asset_class=asset_class,  # type: ignore[arg-type]
+        )
+    return registry
+
+
+_ALIAS_TO_ASSET: dict[str, _AssetSpec] = _build_registry()
+
+# Lookup tables for Gamma metadata, which may state an alias, a canonical
+# symbol ("AAPL", "SPX"), or the provider's own symbol ("^GSPC", "GC=F").
+_NORMALIZED_ALIAS: dict[str, _AssetSpec] = {
+    re.sub(r"[^a-z0-9&^=]", "", alias.lower()): spec
+    for alias, spec in _ALIAS_TO_ASSET.items()
+}
+_SYMBOL_TO_ASSET: dict[str, _AssetSpec] = {
+    spec.symbol.lower(): spec for spec in _ALIAS_TO_ASSET.values()
+}
+_FEED_SYMBOL_TO_ASSET: dict[str, _AssetSpec] = {
+    spec.feed_symbol.lower(): spec for spec in _ALIAS_TO_ASSET.values()
 }
 
 _ALIAS_RE = re.compile(
     r"(?<![a-z0-9])("
-    + "|".join(re.escape(alias) for alias in sorted(_ALIAS_TO_SYMBOL, key=len, reverse=True))
+    + "|".join(
+        re.escape(alias)
+        for alias in sorted(_ALIAS_TO_ASSET, key=len, reverse=True)
+    )
     + r")(?![a-z0-9])",
     re.IGNORECASE,
 )
@@ -151,10 +305,17 @@ class UnderlyingTarget:
     strike; it carries ``strike_low``/``strike_high`` instead and
     :attr:`single_strike` is false, so callers that need one strike (the binary
     model) leave it unset rather than inventing the midpoint.
+
+    ``feed_symbol`` and ``provider`` identify the public series the snapshot
+    must come from: Binance USDT spot for crypto, Yahoo Finance for indices,
+    stocks, FX and commodities.  A provider symbol is never guessed downstream;
+    it is resolved here from the registry.
     """
 
     symbol: str
-    binance_symbol: str
+    feed_symbol: str
+    provider: Literal["binance", "yahoo"]
+    asset_class: Literal["crypto", "index", "stock", "fx", "commodity"]
     direction: Literal["above", "below", "between"]
     strike: float | None = None
     strike_low: float | None = None
@@ -164,18 +325,28 @@ class UnderlyingTarget:
     def single_strike(self) -> bool:
         return self.strike is not None
 
+    @property
+    def binance_symbol(self) -> str | None:
+        """Backward-compatible view: the Binance pair for a crypto target."""
+        return self.feed_symbol if self.provider == "binance" else None
+
 
 @dataclass(frozen=True)
 class UnderlyingSnapshot:
     """Measured spot and realized volatility for one underlying at one time."""
 
-    binance_symbol: str
+    feed_symbol: str
     spot: float
     annualized_volatility: float
     window_hours: float
     samples: int
     as_of_ts: float
     source: str = VOL_SOURCE_KLINES
+
+    @property
+    def binance_symbol(self) -> str | None:
+        """Backward-compatible view: the Binance pair for a Binance snapshot."""
+        return self.feed_symbol if self.source == VOL_SOURCE_KLINES else None
 
 
 # ---------------------------------------------------------------------------
@@ -211,8 +382,8 @@ def _parse_number(text: str) -> float | None:
     return value if math.isfinite(value) and value > 0.0 else None
 
 
-def _symbols_in(text: str) -> set[str]:
-    return {_ALIAS_TO_SYMBOL[m.group(1).lower()] for m in _ALIAS_RE.finditer(text)}
+def _specs_in(text: str) -> set[_AssetSpec]:
+    return {_ALIAS_TO_ASSET[m.group(1).lower()] for m in _ALIAS_RE.finditer(text)}
 
 
 def _direction_in(text: str) -> str | None:
@@ -259,7 +430,36 @@ def _range_from_text(text: str) -> tuple[float, float] | None:
     return low, high
 
 
-def _metadata_symbol(metadata: Mapping[str, Any] | None) -> str | None:
+def _lookup_asset(text: str) -> _AssetSpec | None:
+    """Resolve one metadata token to its registered underlying, or ``None``."""
+    key = text.strip().lower()
+    if not key:
+        return None
+    spec = _ALIAS_TO_ASSET.get(key)
+    if spec is not None:
+        return spec
+    normalized = re.sub(r"[^a-z0-9&^=]", "", key)
+    if not normalized:
+        return None
+    spec = (
+        _NORMALIZED_ALIAS.get(normalized)
+        or _SYMBOL_TO_ASSET.get(normalized)
+        or _FEED_SYMBOL_TO_ASSET.get(key)
+        or _FEED_SYMBOL_TO_ASSET.get(normalized)
+    )
+    if spec is not None:
+        return spec
+    # Crypto metadata often carries the quote asset ("BTCUSDT", "BTC-USD").
+    for suffix in ("usdt", "usd"):
+        if normalized.endswith(suffix):
+            base = normalized[: -len(suffix)]
+            spec = _NORMALIZED_ALIAS.get(base) or _SYMBOL_TO_ASSET.get(base)
+            if spec is not None:
+                return spec
+    return None
+
+
+def _metadata_asset(metadata: Mapping[str, Any] | None) -> _AssetSpec | None:
     if not isinstance(metadata, Mapping):
         return None
     for key in _METADATA_SYMBOL_KEYS:
@@ -269,17 +469,10 @@ def _metadata_symbol(metadata: Mapping[str, Any] | None) -> str | None:
         text = str(raw).strip()
         if not text:
             continue
-        normalized = (
-            text.lower().replace("/", "").replace("-", "").replace("_", "").replace(" ", "")
-        )
-        if normalized.endswith("usdt"):
-            normalized = normalized[:-4]
-        elif normalized.endswith("usd"):
-            normalized = normalized[:-3]
-        symbol = _ALIAS_TO_SYMBOL.get(normalized) or _ALIAS_TO_SYMBOL.get(text.lower())
-        if symbol is not None:
-            return symbol
-        matches = _symbols_in(text)
+        spec = _lookup_asset(text)
+        if spec is not None:
+            return spec
+        matches = _specs_in(text)
         return matches.pop() if len(matches) == 1 else None
     return None
 
@@ -326,28 +519,28 @@ def parse_underlying_target(
     tags: Sequence[Any] | str = (),
     metadata: Mapping[str, Any] | None = None,
 ) -> UnderlyingTarget | None:
-    """Parse a crypto price-target digital from a market question and metadata.
+    """Parse a price-target digital from a market question and metadata.
 
     The underlying may be named in the question or in the tags (Gamma publishes
     tag labels).  The strike comes from an explicit metadata field when present,
     otherwise from the question.  Returns ``None`` for anything that is not a
-    clean crypto price target: no ticker, two different tickers, no strike, two
-    different strikes, no direction, or an equity/index/FX underlying with no
-    wired feed.
+    clean price target: no ticker, two different tickers, no strike, two
+    different strikes, no direction, or an underlying with no registered public
+    feed (for example an economic datum such as CPI or GDP).
     """
     text = str(question or "")
-    metadata_symbol = _metadata_symbol(metadata)
-    text_symbols = _symbols_in(text)
-    if not text_symbols:
-        text_symbols = _symbols_in(" ".join(_tag_labels(tags)))
-    if metadata_symbol is not None:
-        if len(text_symbols) > 1:
+    metadata_asset = _metadata_asset(metadata)
+    text_specs = _specs_in(text)
+    if not text_specs:
+        text_specs = _specs_in(" ".join(_tag_labels(tags)))
+    if metadata_asset is not None:
+        if len(text_specs) > 1:
             return None
-        if text_symbols and metadata_symbol not in text_symbols:
+        if text_specs and metadata_asset not in text_specs:
             return None
-        symbol = metadata_symbol
-    elif len(text_symbols) == 1:
-        symbol = next(iter(text_symbols))
+        spec = metadata_asset
+    elif len(text_specs) == 1:
+        spec = next(iter(text_specs))
     else:
         return None
 
@@ -363,8 +556,10 @@ def parse_underlying_target(
     if metadata_strike is not None:
         if direction in ("above", "below"):
             return UnderlyingTarget(
-                symbol=symbol,
-                binance_symbol=_SYMBOL_TO_BINANCE[symbol],
+                symbol=spec.symbol,
+                feed_symbol=spec.feed_symbol,
+                provider=spec.provider,
+                asset_class=spec.asset_class,
                 direction=direction,
                 strike=metadata_strike,
             )
@@ -375,8 +570,10 @@ def parse_underlying_target(
     bounds = _range_from_text(text)
     if bounds is not None:
         return UnderlyingTarget(
-            symbol=symbol,
-            binance_symbol=_SYMBOL_TO_BINANCE[symbol],
+            symbol=spec.symbol,
+            feed_symbol=spec.feed_symbol,
+            provider=spec.provider,
+            asset_class=spec.asset_class,
             direction="between",
             strike_low=bounds[0],
             strike_high=bounds[1],
@@ -386,8 +583,10 @@ def parse_underlying_target(
     if strike is None or direction not in ("above", "below"):
         return None
     return UnderlyingTarget(
-        symbol=symbol,
-        binance_symbol=_SYMBOL_TO_BINANCE[symbol],
+        symbol=spec.symbol,
+        feed_symbol=spec.feed_symbol,
+        provider=spec.provider,
+        asset_class=spec.asset_class,
         direction=direction,
         strike=strike,
     )
@@ -434,7 +633,7 @@ def annualized_volatility(returns: Sequence[float]) -> float | None:
 
 
 def snapshot_from_klines(
-    binance_symbol: str,
+    feed_symbol: str,
     klines: Sequence[Sequence[Any]],
     *,
     now_ts: float,
@@ -482,11 +681,104 @@ def snapshot_from_klines(
     if vol is None:
         return None
     return UnderlyingSnapshot(
-        binance_symbol=binance_symbol,
+        feed_symbol=feed_symbol,
         spot=spot,
         annualized_volatility=vol,
         window_hours=float(len(returns)),
         samples=len(returns),
         as_of_ts=known[-1][0] / 1000.0,
+        source=source,
+    )
+
+
+def yahoo_chart_series(payload: Any) -> list[tuple[float, float]]:
+    """Extract ``(bar_start_ts, close)`` rows from a Yahoo v8 chart payload.
+
+    The endpoint returns ``chart.result[0].timestamp`` (UTC seconds) plus
+    ``indicators.quote[0].close``; either may carry ``null`` holes for closed
+    markets.  Invalid rows are dropped rather than filled, and a provider error
+    payload yields no rows so the caller leaves the market unenriched.
+    """
+    if not isinstance(payload, Mapping):
+        return []
+    chart = payload.get("chart")
+    if not isinstance(chart, Mapping) or chart.get("error"):
+        return []
+    results = chart.get("result")
+    if not isinstance(results, Sequence) or isinstance(results, str) or not results:
+        return []
+    result = results[0]
+    if not isinstance(result, Mapping):
+        return []
+    timestamps = result.get("timestamp")
+    indicators = result.get("indicators")
+    if not isinstance(indicators, Mapping):
+        return []
+    quotes = indicators.get("quote")
+    if not isinstance(quotes, Sequence) or isinstance(quotes, str) or not quotes:
+        return []
+    quote = quotes[0]
+    if not isinstance(quote, Mapping):
+        return []
+    closes = quote.get("close")
+    if not isinstance(timestamps, Sequence) or not isinstance(closes, Sequence):
+        return []
+    rows: list[tuple[float, float]] = []
+    for raw_ts, raw_close in zip(timestamps, closes):
+        try:
+            ts = float(raw_ts)
+            close = float(raw_close)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(ts) and math.isfinite(close)) or close <= 0.0:
+            continue
+        rows.append((ts, close))
+    return rows
+
+
+def snapshot_from_yahoo_chart(
+    feed_symbol: str,
+    payload: Any,
+    *,
+    now_ts: float,
+    window_hours: float = DEFAULT_VOL_WINDOW_HOURS,
+    source: str = VOL_SOURCE_YAHOO,
+) -> UnderlyingSnapshot | None:
+    """Measure spot and annualized realized vol from a Yahoo 1h chart payload.
+
+    Yahoo timestamps label the *start* of each hourly bar, so a bar is closed
+    when ``start + 3600s <= now``.  Spot is the latest known close (which may be
+    the forming bar, i.e. the live price) and volatility is the same zero-mean
+    hourly realized variance annualized by ``sqrt(8760)`` used for crypto.
+    Returns ``None`` when fewer than :data:`MIN_VOL_SAMPLES` closed returns
+    exist, matching the Binance path, so a thin or failed feed never fabricates
+    a snapshot.
+    """
+    rows = yahoo_chart_series(payload)
+    if not rows:
+        return None
+    rows.sort(key=lambda item: item[0])
+    now = float(now_ts)
+    known = [row for row in rows if row[0] <= now]
+    if not known:
+        return None
+    spot = known[-1][1]
+    closed = [close for ts, close in known if ts + 3600.0 <= now]
+    if len(closed) < MIN_VOL_SAMPLES + 1:
+        return None
+    closes = closed[-(int(window_hours) + 1):]
+    returns = hourly_log_returns(closes)
+    if len(returns) < MIN_VOL_SAMPLES:
+        return None
+    vol = annualized_volatility(returns)
+    if vol is None:
+        return None
+    return UnderlyingSnapshot(
+        feed_symbol=feed_symbol,
+        spot=spot,
+        annualized_volatility=vol,
+        window_hours=float(len(returns)),
+        samples=len(returns),
+        as_of_ts=known[-1][0],
         source=source,
     )

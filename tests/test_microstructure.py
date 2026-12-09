@@ -633,14 +633,19 @@ def test_streak_threshold_refuses_a_thin_sample():
 
 def test_risk_calibration_artifact_loads_through_the_live_loader(tmp_path):
     import json
+    from datetime import UTC, datetime, timedelta
 
     from polymarketbot.live.base import load_risk_calibration
 
+    now = datetime.now(UTC)
     path = tmp_path / "risk_calibration.json"
     path.write_text(
         json.dumps(
             {
-                "window": {"start": "2026-11-06T05:00:00Z", "end": "2026-11-06T06:00:00Z"},
+                "window": {
+                    "start": (now - timedelta(hours=9)).isoformat(),
+                    "end": (now - timedelta(hours=1)).isoformat(),
+                },
                 "sample_size": {"windows": 10},
                 "ofi": {
                     "c_depth": 0.4,

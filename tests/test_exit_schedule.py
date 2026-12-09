@@ -14,8 +14,11 @@ import pytest
 from polymarketbot.strategy.reward.exit_model import schedule
 
 
-def _artifact(points: list[tuple[float, float]]) -> dict:
-    return {
+def _artifact(
+    points: list[tuple[float, float]],
+    categories: dict | None = None,
+) -> dict:
+    payload = {
         "schema_version": 1,
         "measured_ts": "2026-12-09T00:00:00+00:00",
         "n_markets": 42,
@@ -24,6 +27,9 @@ def _artifact(points: list[tuple[float, float]]) -> dict:
             {"tau_high_hours": tau, "loss_rate_per_usd_hour": rate} for tau, rate in points
         ],
     }
+    if categories is not None:
+        payload["categories"] = categories
+    return payload
 
 
 def _write(tmp_path, payload: dict):
@@ -46,6 +52,18 @@ def curve() -> schedule.ExitCalibration:
         measured_ts="2026-12-09T00:00:00+00:00",
         n_markets=42,
         months_covered=("2026-11", "2026-12"),
+        category_curves={
+            # 10x the pooled rate at both edges: a selected category must move
+            # the loss, not merely re-weight the pooled curve.
+            "earnings": (
+                schedule.ToxicityPoint(24.0, 0.040),
+                schedule.ToxicityPoint(12.0, 0.080),
+            ),
+            # One measured bucket: clamping is the only defined behaviour.
+            "sports": (schedule.ToxicityPoint(4.0, 0.5),),
+            # The artifact knows the category but measured no rate in it.
+            "other": (),
+        },
     )
 
 
@@ -162,3 +180,137 @@ def test_flat_position_costs_zero(with_curve):
         )
         == 0.0
     )
+
+
+def test_loader_reads_per_category_curves_and_drops_thin_buckets(tmp_path):
+    payload = _artifact(
+        [(24.0, 0.004)],
+        categories={
+            "earnings": {
+                "buckets": [
+                    {"tau_high_hours": 24.0, "tau_low_hours": 12.0,
+                     "loss_rate_per_usd_hour": 0.9, "n_rates": 5, "thin": False,
+                     "realized_var_per_hour": 0.01},
+                    # Thin bucket: a one-market print must not enter the curve.
+                    {"tau_high_hours": 12.0, "tau_low_hours": 4.0,
+                     "loss_rate_per_usd_hour": 9.0, "n_rates": 1, "thin": True},
+                    # No measured rate at all.
+                    {"tau_high_hours": 4.0, "tau_low_hours": 1.0,
+                     "loss_rate_per_usd_hour": None, "n_rates": 0, "thin": True},
+                ]
+            },
+            "other": {
+                "buckets": [
+                    {"tau_high_hours": 4.0, "tau_low_hours": 1.0,
+                     "loss_rate_per_usd_hour": 5.0, "n_rates": 1, "thin": True},
+                ]
+            },
+        },
+    )
+    calibration = schedule.load_exit_calibration(_write(tmp_path, payload))
+    assert calibration is not None
+    assert [
+        (point.tau_high_hours, point.loss_rate_per_usd_hour)
+        for point in calibration.category_curves["earnings"]
+    ] == [(24.0, 0.9)]
+    # The thin point is gone: the query clamps to the measured edge, it does
+    # not pick up the one-market 9.0 print.
+    assert calibration.rate_at(12.0, category="earnings") == pytest.approx(0.9)
+    # An all-thin category is keyed but falls back to the pooled curve.
+    assert calibration.category_curves["other"] == ()
+    assert calibration.rate_at(4.0, category="other") == pytest.approx(0.004)
+    # Unknown category keeps the backward-compatible pooled fallback.
+    assert calibration.rate_at(24.0, category="weather") == pytest.approx(0.004)
+
+
+def test_category_curve_differs_from_pooled_and_is_used(with_curve):
+    # Geometric midpoint of 12h/24h: both curves interpolate at weight 0.5.
+    cutoff = math.sqrt(24.0 * 12.0)
+    tau, notional = 16.0, 1_000.0
+    pooled = with_curve.rate_at(cutoff)
+    categorised = with_curve.rate_at(cutoff, category="earnings")
+    assert pooled == pytest.approx(0.006)  # midpoint of 0.008 and 0.004
+    assert categorised == pytest.approx(0.060)  # midpoint of 0.08 and 0.04
+    assert categorised != pytest.approx(pooled)
+
+    kwargs = dict(
+        mid=0.5,
+        tau_hours=tau,
+        class_cutoff_hours=cutoff,
+        position_notional_usd=notional,
+    )
+    pooled_loss = schedule.expected_hourly_adverse_usd(**kwargs)
+    category_loss = schedule.expected_hourly_adverse_usd(**kwargs, category="earnings")
+    assert pooled_loss == pytest.approx(notional * 0.006)
+    assert category_loss == pytest.approx(notional * 0.060)
+    assert category_loss > pooled_loss
+
+
+def test_missing_category_falls_back_to_pooled(with_curve):
+    kwargs = dict(
+        mid=0.5, tau_hours=20.0, class_cutoff_hours=24.0, position_notional_usd=1000.0
+    )
+    pooled = schedule.expected_hourly_adverse_usd(**kwargs)
+    assert schedule.expected_hourly_adverse_usd(**kwargs, category=None) == pooled
+    assert schedule.expected_hourly_adverse_usd(**kwargs, category="weather") == pooled
+    assert pooled == pytest.approx(1000.0 * 0.004)
+
+
+def test_category_interpolation_and_edge_clamp(with_curve):
+    geometric_mid = math.sqrt(24.0 * 12.0)
+    assert with_curve.rate_at(geometric_mid, category="earnings") == pytest.approx(0.060)
+    # Clamp at the category's own edges, never at the pooled curve's.
+    assert with_curve.rate_at(500.0, category="earnings") == pytest.approx(0.040)
+    assert with_curve.rate_at(0.2, category="earnings") == pytest.approx(0.080)
+    # A single measured bucket clamps to itself across the whole axis.
+    assert with_curve.rate_at(168.0, category="sports") == pytest.approx(0.5)
+    assert with_curve.rate_at(0.1, category="sports") == pytest.approx(0.5)
+
+
+def test_all_thin_category_falls_back_to_pooled(monkeypatch, with_curve):
+    monkeypatch.setattr(schedule, "_THIN_FALLBACK_LOGGED", set())
+    assert with_curve.rate_at(24.0, category="other") == pytest.approx(0.004)
+    assert (
+        schedule.expected_hourly_adverse_usd(
+            mid=0.5,
+            tau_hours=20.0,
+            class_cutoff_hours=24.0,
+            position_notional_usd=1000.0,
+            category="other",
+        )
+        == pytest.approx(1000.0 * 0.004)
+    )
+
+
+def test_economic_bound_holds_over_the_remaining_window(monkeypatch):
+    # A category curve at the mathematical cap: rate = 1/tau.  The component
+    # is then exactly the notional over the remaining window, never above it.
+    calibration = schedule.ExitCalibration(
+        points=(schedule.ToxicityPoint(4.0, 0.25),),
+        measured_ts=None,
+        n_markets=1,
+        months_covered=(),
+        category_curves={"sports": (schedule.ToxicityPoint(4.0, 0.25),)},
+    )
+    monkeypatch.setattr(schedule, "load_exit_calibration", lambda path=None: calibration)
+    for mid in (0.5, 0.1, 0.9):
+        loss = schedule.expected_hourly_adverse_usd(
+            mid=mid,
+            tau_hours=4.0,
+            class_cutoff_hours=4.0,
+            position_notional_usd=1_000.0,
+            category="sports",
+        )
+        assert loss is not None
+        assert loss * 4.0 <= 1_000.0 + 1e-9
+    # A farther query clamps to the 4h category edge; the ``1/tau`` identity
+    # still bounds the loss over the actual 168h remaining window.
+    deep = schedule.expected_hourly_adverse_usd(
+        mid=0.5,
+        tau_hours=168.0,
+        class_cutoff_hours=168.0,
+        position_notional_usd=1_000.0,
+        category="sports",
+    )
+    assert deep is not None
+    assert deep * 168.0 == pytest.approx(1_000.0)

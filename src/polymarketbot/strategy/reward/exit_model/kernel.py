@@ -32,13 +32,20 @@ PayoffClass = Literal["diffusive", "deadline", "scheduled", "open_ended"]
 
 # Underlying assets whose contract is a strike on a diffusive price.  Matched
 # against the question and the tags; the strike phrase must also be present.
+# The same assets (plus provider symbols) are registered with a measured feed
+# in ``exit_model.underlying``; an asset only classifies diffusive when that
+# feed can supply a spot/vol snapshot.
 _UNDERLYING_RE = re.compile(
     r"\b(?:btc|bitcoin|eth|ethereum|sol|solana|xrp|doge|dogecoin|ada|cardano|"
-    r"spy|spx|s&p\s*500|nasdaq|ndx|qqq|dow|djia|"
-    r"aapl|apple|msft|microsoft|nvda|nvidia|tsla|tesla|amzn|amazon|googl|alphabet|meta|"
-    r"gold|xau|silver|wti|brent|copper|crude|natural gas|"
-    r"eur/usd|gbp/usd|usd/jpy|dxy|"
-    r"nikkei|hsi|ftse|dax)\b",
+    r"spy|spx|s&p\s*500|s&p|sp500|nasdaq(?:\s*100|-100)?|ndx|qqq|"
+    r"dow(?:\s*jones)?|djia|dia|russell(?:\s*2000)?|rut|iwm|"
+    r"aapl|apple|msft|microsoft|nvda|nvidia|tsla|tesla|amzn|amazon|googl|goog|"
+    r"alphabet|meta|amd|intc|nflx|coin|mstr|jpm|wmt|xom|"
+    r"gold|xau|silver|xag|wti|brent|copper|crude(?:\s*oil)?|oil|"
+    r"natural gas|nat gas|platinum|palladium|corn|wheat|soybeans?|"
+    r"eur/?usd|gbp/?usd|usd/?jpy|usd/?chf|aud/?usd|usd/?cad|nzd/?usd|usd/?cny|"
+    r"dxy|dollar index|"
+    r"nikkei|hsi|hang seng|ftse|dax)\b",
     re.IGNORECASE,
 )
 
@@ -100,6 +107,17 @@ _SCHEDULED_RE = re.compile(
 )
 
 
+# Economic data is not a tradable spot: a numeric threshold in these questions
+# is the datum itself ("CPI above 3%"), so the market must stay on the
+# scheduled/deadline path instead of being priced as a price-target digital.
+_ECONOMIC_DATA_RE = re.compile(
+    r"\b(?:cpi|consumer price(?: index)?|inflation (?:print|rate|reading)|"
+    r"gdp|gross domestic product|payrolls?|non-?farm|unemployment|"
+    r"jobless claims|pce|retail sales|producer price|ppi)\b",
+    re.IGNORECASE,
+)
+
+
 def _has_deadline_phrase(text: str) -> bool:
     """True when a portal word is followed by a date-like token."""
     for match in _DEADLINE_LEAD_RE.finditer(text):
@@ -112,6 +130,7 @@ def classify_payoff(
     *,
     question: str,
     tags: tuple[str, ...] = (),
+    underlying_measured: bool | None = None,
 ) -> PayoffClass:
     """Classify the payoff archetype using deterministic wording rules.
 
@@ -135,14 +154,35 @@ def classify_payoff(
     4. ``open_ended`` - everything else: no strike, no deadline, no known
        catalyst date.  Bucket D uses live microstructure and volatility
        alone; neither this function nor the bucket model invents a date.
+
+    ``underlying_measured`` is the strict switch for callers that have run the
+    enrichment: ``True`` means a parsed underlying, a numeric strike and a
+    public feed snapshot all exist, so the market is diffusive; ``False`` means
+    at least one is missing, so wording alone can never claim diffusive and the
+    market falls through to deadline/scheduled/open-ended.  ``None`` keeps the
+    legacy wording-only rule for offline callers with no feed, with one hard
+    guard: economic-data questions (CPI, GDP, payrolls, ...) are never
+    diffusive because the datum is not a tradable spot.
     """
     text = str(question or "").lower()
     tag_text = " ".join(tags or ()).lower()
-    if (_UNDERLYING_RE.search(text) or _UNDERLYING_RE.search(tag_text)) and _STRIKE_RE.search(text):
+    if underlying_measured is True:
+        return "diffusive"
+    economic_data = _ECONOMIC_DATA_RE.search(text) is not None
+    if (
+        underlying_measured is None
+        and not economic_data
+        and (_UNDERLYING_RE.search(text) or _UNDERLYING_RE.search(tag_text))
+        and _STRIKE_RE.search(text)
+    ):
         return "diffusive"
     if _has_deadline_phrase(text):
         return "deadline"
-    if _SCHEDULED_RE.search(text) or _SCHEDULED_RE.search(tag_text):
+    if (
+        economic_data
+        or _SCHEDULED_RE.search(text)
+        or _SCHEDULED_RE.search(tag_text)
+    ):
         return "scheduled"
     return "open_ended"
 
