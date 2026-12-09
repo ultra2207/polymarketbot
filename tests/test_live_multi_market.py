@@ -92,7 +92,8 @@ def test_utc_day_reward_summary_and_net_projection_across_restart(tmp_path):
         )
         eng.close_reward_market_session(sid_a, ended_ts=now_ts - 600.0, end_reason="shutdown")
 
-        # Earlier fill fee (-$0.05) + merge gain (+$0.15) before the restarted session started.
+        # Earlier fill cost (-$0.05, booked net in realized_pnl) + merge gain
+        # (+$0.15) before the restarted session started.
         eng._insert_yield_fill_row(
             {
                 "fill_key": "f-prior",
@@ -106,7 +107,7 @@ def test_utc_day_reward_summary_and_net_projection_across_restart(tmp_path):
                 "order_id": "o1",
                 "fee_usd": 0.05,
                 "maker_rebate_usd": 0.0,
-                "realized_pnl": 0.0,
+                "realized_pnl": -0.05,
                 "mode": "LIVE",
                 "note": "test",
             }

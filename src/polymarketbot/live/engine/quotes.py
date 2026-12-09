@@ -88,18 +88,13 @@ class QuoteMixin:
             other_locked = max(0.0, self.get_locked_cash() - replaceable_lock)
             cap_override = getattr(self, "_dynamic_budget_cap", None)
             if cap_override is not None:
-                pnl_delta = (
-                    float(self.realized_pnl)
-                    - float(self.fees_paid_usd)
-                    - float(getattr(self, "_dynamic_pnl_baseline", 0.0) or 0.0)
+                # realized_pnl is already net of fees.
+                pnl_delta = float(self.realized_pnl) - float(
+                    getattr(self, "_dynamic_pnl_baseline", 0.0) or 0.0
                 )
                 cap_base = float(cap_override) + pnl_delta
             else:
-                cap_base = (
-                    float(self.initial_cash)
-                    + float(self.realized_pnl)
-                    - float(self.fees_paid_usd)
-                )
+                cap_base = float(self.initial_cash) + float(self.realized_pnl)
             cap_headroom = max(0.0, cap_base - inv_cost - other_locked)
             available_cash = min(available_cash, cap_headroom)
 

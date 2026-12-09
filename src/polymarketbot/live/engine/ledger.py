@@ -76,8 +76,8 @@ class LedgerMixin:
                 """
                 INSERT INTO portfolio_snapshots (
                     timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
-                    total_pnl, total_rewards, total_gas_fees, total_merges, total_splits, total_volume
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    total_pnl, total_rewards, total_gas_fees, fees_paid, total_merges, total_splits, total_volume
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     time.time(),
@@ -89,6 +89,8 @@ class LedgerMixin:
                     total_pnl_val,
                     self.total_rewards_credited,
                     self.total_gas_fees,
+                    # Total paid: taker fees plus merge gas.
+                    self.fees_paid_usd + self.total_gas_fees,
                     self.total_merges,
                     self.total_splits,
                     self.total_volume_traded_usd,

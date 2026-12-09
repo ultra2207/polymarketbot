@@ -175,10 +175,11 @@ class AccountingMixin:
         return self._inventory_value() - basis
 
     def _ledger_cash(self) -> float:
-        """Position-ledger cash: anchor + realized − fees − inventory basis.
+        """Position-ledger cash: anchor + realized − inventory basis.
 
-        This is what the collateral balance must be if every fill and fee was
-        booked and no capital entered or left the account.
+        ``realized_pnl`` is already net of fees and gas, so this is what the
+        collateral balance must be if every fill was booked and no capital
+        entered or left the account.
         """
         anchor = float(getattr(self, "initial_equity", 0.0) or 0.0)
         basis = float(self.shares_yes) * float(self.avg_cost_yes) + float(
@@ -187,7 +188,6 @@ class AccountingMixin:
         return (
             anchor
             + float(getattr(self, "realized_pnl", 0.0) or 0.0)
-            - float(getattr(self, "fees_paid_usd", 0.0) or 0.0)
             - basis
         )
 
@@ -257,13 +257,15 @@ class AccountingMixin:
     def _ledger_equity(self) -> float:
         """Equity from the position ledger, never from the reservation ledger.
 
-        ``equity = capital_baseline + external_flows + realized − fees + mark``
-        is an identity on the position ledger: cash moves by a fill's notional,
-        which is exactly what ``realized_pnl``/``avg_cost`` book, so reservation
-        state cannot appear in it. Summing ``get_cash() + get_locked_cash()``
-        instead mixed the venue's free-collateral reservation state into equity:
-        a resting BUY moving between those two fields moved equity by its
-        notional, which showed up as tens of dollars of phantom PnL per snapshot.
+        ``equity = capital_baseline + external_flows + realized + unrealized``.
+
+        ``realized_pnl`` is net of taker fees and merge gas (fees are costs of
+        the trades whose gains it already books), so equity − capital equals
+        ``realized_pnl + unrealized_pnl`` exactly. Summing
+        ``get_cash() + get_locked_cash()`` instead mixed the venue's
+        free-collateral reservation state into equity: a resting BUY moving
+        between those two fields moved equity by its notional, which showed up
+        as tens of dollars of phantom PnL per snapshot.
 
         ``initial_equity`` is the wallet anchor. The supervisor re-bases it on
         attach/resize to the slot's allocated capital, so the anchor always
@@ -274,12 +276,11 @@ class AccountingMixin:
             anchor
             + self._external_capital_flow()
             + float(getattr(self, "realized_pnl", 0.0) or 0.0)
-            - float(getattr(self, "fees_paid_usd", 0.0) or 0.0)
             + self._unrealized_pnl()
         )
 
     def get_equity(self, prices: dict[str, tuple[float, float]] | None = None) -> float:
-        """Ledger equity: anchor + realized − fees + inventory marked to the mid.
+        """Ledger equity: anchor + realized (net of fees) + inventory marked to the mid.
 
         ``prices`` is accepted for interface compatibility; the marks come from
         this engine's own fresh-book state.

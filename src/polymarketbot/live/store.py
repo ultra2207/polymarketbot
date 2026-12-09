@@ -62,11 +62,22 @@ class StoreMixin:
                 total_pnl REAL NOT NULL,
                 total_rewards REAL NOT NULL,
                 total_gas_fees REAL NOT NULL,
+                fees_paid REAL NOT NULL DEFAULT 0,
                 total_merges INTEGER NOT NULL,
                 total_splits INTEGER NOT NULL,
                 total_volume REAL NOT NULL
             );
         """)
+
+        # Older databases predate the fee column: ``realized_pnl`` now carries
+        # fees net, so the snapshots must also expose what was actually paid
+        # (taker fees + merge gas) instead of reporting zero.
+        cur.execute("PRAGMA table_info(portfolio_snapshots);")
+        snapshot_columns = {str(row[1]) for row in cur.fetchall()}
+        if "fees_paid" not in snapshot_columns:
+            cur.execute(
+                "ALTER TABLE portfolio_snapshots ADD COLUMN fees_paid REAL NOT NULL DEFAULT 0;"
+            )
 
         cur.execute("""
             CREATE TABLE IF NOT EXISTS positions (
@@ -672,7 +683,7 @@ class StoreMixin:
                 if fill_mode is not None:
                     cur.execute(
                         """
-                        SELECT COALESCE(SUM(COALESCE(realized_pnl, 0.0) - COALESCE(fee_usd, 0.0)), 0.0)
+                        SELECT COALESCE(SUM(COALESCE(realized_pnl, 0.0)), 0.0)
                           FROM fills
                          WHERE ts >= ? AND ts < ? AND mode = ?
                         """,
@@ -681,7 +692,7 @@ class StoreMixin:
                 else:
                     cur.execute(
                         """
-                        SELECT COALESCE(SUM(COALESCE(realized_pnl, 0.0) - COALESCE(fee_usd, 0.0)), 0.0)
+                        SELECT COALESCE(SUM(COALESCE(realized_pnl, 0.0)), 0.0)
                           FROM fills
                          WHERE ts >= ? AND ts < ?
                         """,

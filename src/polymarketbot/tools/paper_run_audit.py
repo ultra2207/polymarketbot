@@ -25,6 +25,9 @@ from polymarketbot.logs import get_logger
 
 log = get_logger(__name__)
 
+# Telemetry publishes three 2-dp fields; their rounding can sum to ~$0.06.
+IDENTITY_TOLERANCE = 0.10
+
 TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
 LEVEL = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \w+ \| (\w+)\s*\| ([^|]+)\|")
 
@@ -76,7 +79,9 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
     )
 
     # Ledger identity must hold for every snapshot: equity =
-    # capital + realized + unrealized. (Fees are already in realized/equity.)
+    # capital + realized + unrealized. Fees and gas are already netted into
+    # ``realized_pnl`` by the fill and merge paths, so no separate fee term
+    # belongs in the identity.
     identity = 0.0
     identity_at = None
     for row in snaps:
@@ -84,14 +89,57 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
         delta = abs(float(row["equity"]) - expected)
         if delta > identity:
             identity, identity_at = delta, row["id"]
-    rep.fact(f"max equity-identity delta=${identity:.4f} (snapshot {identity_at})")
-    if identity > 0.10:
-        rep.issue(
-            f"equity identity breach ${identity:.4f} > $0.05 at snapshot {identity_at}; "
-            "reservation ledger is leaking into equity"
-        )
 
-    # Every equity step must be explained by realized/unrealized/fee changes.
+    fills = list(conn.execute("select * from fills order by id"))
+    maker = sum(1 for r in fills if int(r["is_maker"] or 0))
+    fees = sum(float(r["fee_usd"] or 0.0) for r in fills)
+    rebates = sum(float(r["maker_rebate_usd"] or 0.0) for r in fills)
+    gas = float(last["total_gas_fees"] or 0.0)
+    rep.fact(
+        f"fills={len(fills)} maker={maker} taker={len(fills) - maker} "
+        f"fees=${fees:.4f} rebates=${rebates:.4f} gas=${gas:.4f}"
+    )
+
+    snapshot_fees = (
+        # sqlite3.Row membership tests values, not keys, so keys() is required.
+        float(last["fees_paid"] or 0.0)
+        if "fees_paid" in last.keys()  # noqa: SIM118
+        else None
+    )
+    if snapshot_fees is None:
+        rep.fact(
+            "portfolio_snapshots has no fees_paid column (pre-fix recording); "
+            f"fees actually paid per fills+gas = ${fees + gas:.4f}"
+        )
+    else:
+        rep.fact(
+            f"fees paid (snapshot)=${snapshot_fees:.4f} "
+            f"(taker ${fees:.4f} + gas ${gas:.4f})"
+        )
+        if abs(snapshot_fees - (fees + gas)) > 0.01:
+            rep.issue(
+                f"snapshot fees_paid ${snapshot_fees:.4f} != fills+gas "
+                f"${fees + gas:.4f}"
+            )
+
+    rep.fact(f"max equity-identity delta=${identity:.4f} (snapshot {identity_at})")
+    if identity > IDENTITY_TOLERANCE:
+        # A pre-fix recording booked fees into cash only, so its gross
+        # realized series is short by exactly the fees paid. Name that case
+        # instead of only reporting the leak.
+        if fees + gas > 0.0 and abs(identity - (fees + gas)) <= IDENTITY_TOLERANCE:
+            rep.issue(
+                f"equity identity breach ${identity:.4f} at snapshot {identity_at}: "
+                f"gross realized excludes ${fees + gas:.4f} of fees/gas "
+                "(pre-fix recording of the reported run)"
+            )
+        else:
+            rep.issue(
+                f"equity identity breach ${identity:.4f} at snapshot {identity_at}; "
+                "reservation ledger is leaking into equity"
+            )
+
+    # Every equity step must be explained by realized/unrealized changes.
     unexplained = 0.0
     unexplained_at = None
     for prev, cur in pairwise(snaps):
@@ -103,19 +151,11 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
         if resid > unexplained:
             unexplained, unexplained_at = resid, cur["id"]
     rep.fact(f"max unexplained equity step=${unexplained:.4f} (snapshot {unexplained_at})")
-    if unexplained > 0.10:
+    if unexplained > IDENTITY_TOLERANCE:
         rep.issue(
-            f"unexplained equity step ${unexplained:.4f} > $0.05 at snapshot {unexplained_at}"
+            f"unexplained equity step ${unexplained:.4f} > ${IDENTITY_TOLERANCE:.2f} at snapshot {unexplained_at}"
         )
 
-    fills = list(conn.execute("select * from fills order by id"))
-    maker = sum(1 for r in fills if int(r["is_maker"] or 0))
-    fees = sum(float(r["fee_usd"] or 0.0) for r in fills)
-    rebates = sum(float(r["maker_rebate_usd"] or 0.0) for r in fills)
-    rep.fact(
-        f"fills={len(fills)} maker={maker} taker={len(fills) - maker} "
-        f"fees=${fees:.4f} rebates=${rebates:.4f}"
-    )
     deskew = list(conn.execute("select pathway, urgency, savings_cents from deskew_events"))
     for row in deskew:
         rep.fact(

@@ -31,6 +31,12 @@ class FillMixin:
         A resting maker BUY already reserved its collateral at placement when
         the endpoint reports free cash, so its fill only moves the reserve.
         Maker fills on fee-charging markets earn a positive volume share rebate.
+
+        Fees and rebates are both netted into ``realized_pnl``: the taker fee is
+        the cost of the trade and the rebate is its credit, so the published
+        identity is ``equity − capital == realized_pnl + unrealized_pnl``.
+        ``fees_paid_usd`` and ``actual_rebates_usd`` remain the breakdown, and
+        cash is charged exactly once (never fee-netted twice).
         """
         tok = str(tok).upper()
         side = str(side).upper()
@@ -118,6 +124,9 @@ class FillMixin:
             setattr(self, shares_attr, new_shares)
             setattr(self, avg_attr, round(float(avg), 10))
             self._track_inventory_age(ts)
+            # The fee is the cost of this fill and the rebate its credit; both
+            # live in realized PnL so equity − capital == realized + unrealized.
+            realized -= fee
             self.realized_pnl += realized
             self.fees_paid_usd += fee
             self.total_volume_traded_usd += size * price

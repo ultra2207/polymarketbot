@@ -54,14 +54,15 @@ log = get_logger("real_money_trader")
 
 
 def _engine_carried_pnl(engine: Any) -> float:
-    """The slot's own ledger PnL: ``realized − fees + unrealized``.
+    """The slot's own ledger PnL: ``realized + unrealized``.
 
-    Read from the engine's *position* ledger only. The coordinator's shared free
-    cash and locked collateral are reservation state: they move when an order
-    rests or cancels, so they must never define PnL or a risk baseline.
+    ``realized_pnl`` is net of taker fees and merge gas (see ``_apply_fill``),
+    so no separate fee subtraction belongs here. Read from the engine's
+    *position* ledger only: the coordinator's shared free cash and locked
+    collateral are reservation state, so they must never define PnL or a risk
+    baseline.
     """
     realized = float(getattr(engine, "realized_pnl", 0.0) or 0.0)
-    fees = float(getattr(engine, "fees_paid_usd", 0.0) or 0.0)
     unrealized = 0.0
     unrealized_fn = getattr(engine, "_unrealized_pnl", None)
     if callable(unrealized_fn):
@@ -69,7 +70,7 @@ def _engine_carried_pnl(engine: Any) -> float:
             unrealized = float(unrealized_fn() or 0.0)
         except (TypeError, ValueError):
             unrealized = 0.0
-    return realized - fees + unrealized
+    return realized + unrealized
 
 
 #: Largest equity move between snapshots that a ledger-consistent book can
@@ -160,9 +161,7 @@ class PortfolioCoordinator:
             self._sync_account_risk_bankroll()
             for s in self.slots:
                 eng = s.engine
-                pnl_now = float(getattr(eng, "realized_pnl", 0.0) or 0.0) - float(
-                    getattr(eng, "fees_paid_usd", 0.0) or 0.0
-                )
+                pnl_now = float(getattr(eng, "realized_pnl", 0.0) or 0.0)
                 s.pnl_baseline = pnl_now
                 eng._dynamic_budget_cap = float(s.allocated_capital_usd)
                 eng._dynamic_pnl_baseline = pnl_now
@@ -353,7 +352,6 @@ class PortfolioCoordinator:
             slot_locked = float(engine._compute_locked_cash())
             net_pnl_since_base = (
                 float(getattr(engine, "realized_pnl", 0.0) or 0.0)
-                - float(getattr(engine, "fees_paid_usd", 0.0) or 0.0)
                 - float(getattr(slot, "pnl_baseline", 0.0) or 0.0)
             )
             # Paired shares are now a complete set, not unhedged inventory.
@@ -393,7 +391,6 @@ class PortfolioCoordinator:
             slot_inv_cost = self._inventory_cost(engine)
             net_pnl_since_base = (
                 float(getattr(engine, "realized_pnl", 0.0) or 0.0)
-                - float(getattr(engine, "fees_paid_usd", 0.0) or 0.0)
                 - float(getattr(slot, "pnl_baseline", 0.0) or 0.0)
             )
             slot_remaining = max(
@@ -500,9 +497,7 @@ class PortfolioCoordinator:
                 getattr(eng, "avg_cost_no", 0.0) or 0.0
             )
             total += (
-                float(getattr(eng, "realized_pnl", 0.0) or 0.0)
-                - float(getattr(eng, "fees_paid_usd", 0.0) or 0.0)
-                - basis
+                float(getattr(eng, "realized_pnl", 0.0) or 0.0) - basis
             )
         return total
 
@@ -642,14 +637,15 @@ class PortfolioCoordinator:
 
             # Equity is an identity on the position ledger, never on reservation
             # state:
-            #   equity = initial_wallet + Σ(realized − fees + unrealized)
+            #   equity = initial_wallet + Σ(realized + unrealized)
+            # ``realized_pnl`` is net of taker fees and merge gas, so
+            # ``equity − initial_wallet == Σ(realized + unrealized)`` exactly —
+            # the identity ``portfolio_snapshots`` and the run audit assert.
             # ``free_cash``/``locked_cash``/``market_value`` below stay display
             # fields. Summing them was the phantom-PnL source: a resting BUY
             # moving between free and locked collateral moved equity by its
             # notional with no fill and no mark change.
-            ledger_pnl = self.carried_pnl_usd + (
-                total_realized - total_fees + total_unrealized
-            )
+            ledger_pnl = self.carried_pnl_usd + (total_realized + total_unrealized)
             reservation_equity = free_cash + total_locked + total_inventory_val
             if self.initial_equity_usd is None:
                 # The baseline is the wallet's marked value at the anchor
@@ -675,7 +671,7 @@ class PortfolioCoordinator:
             # Daily loss is measured against the account wallet and only here.
             self.evaluate_account_risk(
                 equity,
-                total_realized - total_fees,
+                total_realized,
                 total_unrealized,
                 timestamp=time.time(),
             )
@@ -774,8 +770,8 @@ class PortfolioCoordinator:
                         """
                         INSERT INTO portfolio_snapshots (
                             timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
-                            total_pnl, total_rewards, total_gas_fees, total_merges, total_splits, total_volume
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            total_pnl, total_rewards, total_gas_fees, fees_paid, total_merges, total_splits, total_volume
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             time.time(),
@@ -787,6 +783,9 @@ class PortfolioCoordinator:
                             float(t.get("total_pnl") or 0.0),
                             float(t.get("modelled_rewards") or 0.0),
                             float(t.get("total_gas_fees") or 0.0),
+                            # Total paid: taker fees plus merge gas.
+                            float(t.get("fees_paid") or 0.0)
+                            + float(t.get("total_gas_fees") or 0.0),
                             int(t.get("total_merges") or 0),
                             int(t.get("total_splits") or 0),
                             float(t.get("total_volume_usd") or 0.0),
@@ -1582,9 +1581,8 @@ def sync_engine_capital_limits(
 ) -> None:
     """Propagate updated dynamic budget & symmetric pair size into ``eng`` and risk limits."""
     ts = now if now is not None else time.time()
-    pnl_now = float(getattr(eng, "realized_pnl", 0.0) or 0.0) - float(
-        getattr(eng, "fees_paid_usd", 0.0) or 0.0
-    )
+    # realized_pnl is already net of fees.
+    pnl_now = float(getattr(eng, "realized_pnl", 0.0) or 0.0)
     eng.total_wallet_balance = float(total_wallet_usd)
     eng._dynamic_budget_cap = float(allocated_cap_usd)
     eng._dynamic_pnl_baseline = pnl_now
@@ -1669,17 +1667,15 @@ def apply_slot_capital_allocation(
     slot.market["spread_offset_cents"] = float(spread_off)
 
     eng = slot.engine
-    slot.pnl_baseline = float(getattr(eng, "realized_pnl", 0.0) or 0.0) - float(
-        getattr(eng, "fees_paid_usd", 0.0) or 0.0
-    )
+    slot.pnl_baseline = float(getattr(eng, "realized_pnl", 0.0) or 0.0)
     rm = getattr(eng, "risk_manager", None)
     rm_state = getattr(rm, "portfolio_state", None) if rm is not None else None
     if rm_state is not None:
         # Capital reallocation changes the slot budget, not its trading PnL.
         # The anchor becomes the new slice; the risk baseline is the slice plus
-        # the PnL the slot carries in (realized − fees + mark), never a
-        # transient equity read, so a resize cannot restart the daily-loss
-        # window at a number the shared cash happened to show.
+        # the PnL the slot carries in (realized + mark, fees already netted),
+        # never a transient equity read, so a resize cannot restart the
+        # daily-loss window at a number the shared cash happened to show.
         prior_dd = max(0.0, float(rm_state.peak_equity_usd) - float(rm_state.current_equity_usd))
         eng._dynamic_budget_cap = float(effective_cap)
         carried_pnl = _engine_carried_pnl(eng)

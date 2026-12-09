@@ -609,10 +609,12 @@ TA_TS = 1_700_000_000.0
 
 
 def _ledger_identity(engine: RealMoneyTradingEngine) -> float:
-    """anchor + realized − fees + inventory marked to the mid."""
-    return float(engine.initial_equity) + float(engine.realized_pnl) - float(
-        engine.fees_paid_usd
-    ) + engine._unrealized_pnl()
+    """anchor + realized + inventory marked to the mid (fees are inside realized)."""
+    return (
+        float(engine.initial_equity)
+        + float(engine.realized_pnl)
+        + engine._unrealized_pnl()
+    )
 
 
 def _coordinator_for(tmp_path, engine: RealMoneyTradingEngine) -> PortfolioCoordinator:
@@ -1072,6 +1074,77 @@ def test_oversell_is_clamped_and_never_creates_a_short(tmp_path):
     assert engine.cash == pytest.approx(103.0)
     assert engine.total_volume_traded_usd == pytest.approx(3.0)
     assert engine.realized_pnl == pytest.approx(1.0)
+
+
+def test_taker_fee_is_netted_into_realized_and_the_snapshot_identity(tmp_path):
+    """The reported run's exact round trip: 62 @0.33 maker in, 62 @0.321613
+    taker out with a $0.13527 fee. Equity must move by the fee too, once."""
+    import sqlite3
+
+    engine, _clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    engine._locked_already_in_balance = True  # reported balance includes the reserve
+    engine.cash = 100.0
+    engine.initial_equity = 100.0
+
+    engine._apply_fill("YES", "BUY", 62.0, 0.33, ts=time.time(), is_taker=False)
+    engine._apply_fill(
+        "YES", "SELL", 62.0, 0.321613, fee_usd=0.13527, ts=time.time(), is_taker=True
+    )
+
+    # Gross (0.321613 - 0.33) x 62 = -0.519994, net of the fee -> -0.655264.
+    assert engine.realized_pnl == pytest.approx(-0.65527, abs=1e-5)
+    assert engine.fees_paid_usd == pytest.approx(0.13527)
+    assert engine.shares_yes == pytest.approx(0.0)
+    assert engine.get_equity() == pytest.approx(100.0 - 0.65527, abs=1e-5)
+    assert engine.cash == pytest.approx(engine.get_equity(), abs=1e-5)
+
+    engine.flush_ledger()
+    conn = sqlite3.connect(tmp_path / "engine.db")
+    row = conn.execute(
+        "select equity, realized_pnl, unrealized_pnl, fees_paid "
+        "from portfolio_snapshots order by id desc limit 1"
+    ).fetchone()
+    conn.close()
+
+    capital = 100.0
+    identity_delta = abs(row[0] - (capital + row[1] + row[2]))
+    assert identity_delta <= 0.01
+    # The snapshot publishes the fee actually paid, not zero.
+    assert row[3] == pytest.approx(0.13527)
+
+
+def test_maker_rebate_stays_net_and_positive(tmp_path):
+    import sqlite3
+
+    engine, _clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    engine._locked_already_in_balance = True
+    engine.cash = 100.0
+    engine.initial_equity = 100.0
+
+    # Maker rebate credits PnL, the later taker fee debits it: both netted.
+    engine._apply_fill(
+        "YES", "BUY", 62.0, 0.33, ts=time.time(), is_taker=False, maker_rebate_usd=0.05
+    )
+    engine._apply_fill(
+        "YES", "SELL", 62.0, 0.34, fee_usd=0.02, ts=time.time(), is_taker=True
+    )
+
+    expected = 0.05 + (0.34 - 0.33) * 62.0 - 0.02
+    assert engine.realized_pnl == pytest.approx(expected)
+    assert engine.realized_pnl > 0.0
+    assert engine.get_equity() == pytest.approx(100.0 + expected)
+
+    engine.flush_ledger()
+    conn = sqlite3.connect(tmp_path / "engine.db")
+    row = conn.execute(
+        "select equity, realized_pnl, unrealized_pnl, fees_paid "
+        "from portfolio_snapshots order by id desc limit 1"
+    ).fetchone()
+    conn.close()
+    assert abs(row[0] - (100.0 + row[1] + row[2])) <= 0.01
+    assert row[3] == pytest.approx(0.02)
 
 
 # ---------------------------------------------------------------------------
