@@ -25,45 +25,85 @@ from polymarketbot.strategy.reward.marginal import (
 log = get_logger("rewards_allocator")
 
 
-def candidate_min_pair_notional(cand: dict[str, Any]) -> tuple[float, bool]:
-    """USD needed to post ``min_size`` shares on **each** leg of a matched pair.
+def candidate_pair_lot(cand: dict[str, Any]) -> tuple[int, float, bool] | None:
+    """Smallest whole-share pair lot and the USD it commits, from actual legs.
 
-    The venue qualifies a two-sided quote per share count, so the slice that
-    funds it is ``min_size`` shares times the pair's combined price, not
-    ``min_size`` times one leg. The combined price is measured on the live
-    book: the two best asks bound the resting bids from above (a bid is
-    ``min(best_bid + tick, best_ask - tick)``), so ``ask_yes + ask_no`` is the
-    largest combined cost the pair can pay after a one-tick adverse move and
-    is therefore the capital below which a slice cannot be quoted.
+    The venue qualifies a two-sided quote per share count, so a funded slice
+    must cover the *integer* count that clears both the rewards minimum and
+    the per-leg ``orderMinSize`` notional at each leg's own resting price
+    (:func:`polymarketbot.strategy.sizing.minimum_pair_shares`)::
 
-    A binary pair's two mids sum to exactly ``$1.00``, which is also the
-    pair's redemption value; when either side's live ask is missing the
-    mid-based combined cost falls back to that definitional dollar and the
-    second return value is ``True`` so the caller logs the fallback once per
-    scan instead of pricing a missing measurement as zero.
+        n = max(ceil(min_size), max_legs ceil(order_min_usd / leg_price))
+        notional = n * (leg_yes_price + leg_no_price)
 
-    Units: ``min_size`` is shares, asks are USDC per share, the result is USDC.
+    Leg prices are the candidate's own measured legs when it carries them
+    (the strategy candidate builder does); otherwise they are derived from the
+    measured mid and quote distance, which is the same construction the live
+    KKT enrichment prices with. The second return value is that provenance:
+    ``False`` = per-leg measured prices, ``True`` = mid/offset-derived, so the
+    caller logs which basis its drops were computed on.
+
+    Returns ``None`` when the leg prices or the reward minimum are not
+    measurable: a missing lot is missing data, never a zero-share floor.
     """
+    # Imported lazily: ``strategy.sizing`` imports the reward package, so a
+    # module-level import here would close a cycle through ``reward.__init__``.
+    from polymarketbot.strategy.sizing import minimum_pair_shares
     try:
         min_sz = float(cand.get("min_size", 0.0))
     except (TypeError, ValueError):
-        return 0.0, False
+        return None
     if not math.isfinite(min_sz) or min_sz <= 0.0:
-        return 0.0, False
-    asks: list[float] = []
-    for key in ("best_ask_yes", "best_ask_no"):
-        raw = cand.get(key)
+        return None
+    try:
+        order_min = float(cand.get("order_min_usd") or 0.0)
+    except (TypeError, ValueError):
+        order_min = 0.0
+    if not math.isfinite(order_min) or order_min < 0.0:
+        return None
+
+    prices: list[float] = []
+    estimated = False
+    legs = cand.get("legs")
+    if isinstance(legs, (list, tuple)) and len(legs) == 2:
         try:
-            ask = float(raw) if raw is not None else float("nan")
+            prices = [float(leg["price"]) for leg in legs]
+        except (KeyError, TypeError, ValueError):
+            prices = []
+    if len(prices) != 2 or not all(0.0 < price < 1.0 for price in prices):
+        try:
+            mid = float(cand.get("real_mid", cand.get("mid_yes", 0.0)))
+            offset = float(cand.get("spread_offset_cents") or 0.0) / 100.0
         except (TypeError, ValueError):
-            ask = float("nan")
-        if not math.isfinite(ask) or not 0.0 < ask < 1.0:
-            break
-        asks.append(ask)
-    if len(asks) != 2:
-        # Definitional fallback: a binary pair costs exactly $1.00 to redeem.
-        return min_sz, True
-    return min_sz * (asks[0] + asks[1]), False
+            return None
+        if not 0.0 < mid < 1.0 or offset < 0.0:
+            return None
+        prices = [mid - offset, 1.0 - mid - offset]
+        estimated = True
+    if not all(0.0 < price < 1.0 for price in prices):
+        return None
+
+    shares = minimum_pair_shares(
+        rewards_min_size=min_sz,
+        min_order_usd=order_min,
+        leg_prices=prices,
+    )
+    if shares <= 0:
+        return None
+    return shares, shares * (prices[0] + prices[1]), estimated
+
+
+def candidate_min_pair_notional(cand: dict[str, Any]) -> tuple[float, bool]:
+    """``(concrete minimum pair notional, prices_estimated)`` for ``cand``.
+
+    ``(0.0, False)`` when the lot cannot be measured; callers keep their
+    other bounds rather than funding a slice against an invented minimum.
+    """
+    lot = candidate_pair_lot(cand)
+    if lot is None:
+        return 0.0, False
+    _shares, notional, estimated = lot
+    return notional, estimated
 
 
 def activation_lot_capital(cand: dict[str, Any]) -> float | None:
@@ -129,7 +169,9 @@ def parse_candidates(
     parsed_candidates: list[dict[str, Any]] = []
     unmeasured = 0
     floor_estimated = 0
-    reward_floor_blocked: list[tuple[str, float]] = []
+    reward_floor_blocked: list[
+        tuple[str, int, float, bool, float]
+    ] = []
     for cand in candidates:
         # The pool and the competing score are measurements: a missing one
         # is missing data, not zero. Reading a missing competing score as
@@ -190,6 +232,7 @@ def parse_candidates(
         already_active = bool(cand.get("already_active"))
         existing_cap = max(0.0, float(cand.get("existing_capital_usd") or 0.0)) if already_active else 0.0
         reward_floor = 0.0
+        estimated = False
         if already_active and existing_cap > 0.0:
             # Exact shifted marginal pool curve for incremental capital delta >= 0
             # above existing_cap: R(c0 + delta) - R(c0) == P_eff * alpha * delta / (D_eff + alpha * delta).
@@ -213,22 +256,30 @@ def parse_candidates(
             )
             if lot_capital is None:
                 continue
-            # A slice below ``min_size`` shares on each leg cannot be quoted:
-            # the venue refuses sub-minimum orders, so the constraint belongs
-            # in the optimizer rather than in a post-hoc rejection. The
-            # measured live asks (or the definitional $1.00 binary pair) bound
-            # the combined pair cost, so no funded slice can later turn out
-            # unplaceable after the book ticks against the resting bids.
-            reward_floor, estimated = candidate_min_pair_notional(
-                {**cand, "min_size": min_sz}
-            )
-            if estimated:
-                floor_estimated += 1
+            # A slice below the concrete integer pair lot cannot be quoted:
+            # the venue refuses a size below the rewards minimum or below the
+            # per-leg exchange notional, so the constraint belongs in the
+            # optimizer rather than in a post-hoc rejection. The lot is priced
+            # from the candidate's own leg prices (or the measured mid and
+            # quote distance), including the per-leg ``order_min_usd``, so a
+            # funded slice can never reach the engine under-lot.
+            lot = candidate_pair_lot({**cand, "min_size": min_sz})
+            lot_shares = 0
+            if lot is not None:
+                lot_shares, reward_floor, estimated = lot
+                if estimated:
+                    floor_estimated += 1
             c_min = max(lot_capital, c_floor, reward_floor)
         if not math.isfinite(c_min) or c_min > usable_capital:
             if reward_floor > usable_capital:
                 cid = str(cand.get("condition_id") or "")
-                reward_floor_blocked.append((cid, reward_floor))
+                try:
+                    order_min = float(cand.get("order_min_usd") or 0.0)
+                except (TypeError, ValueError):
+                    order_min = 0.0
+                reward_floor_blocked.append(
+                    (cid, lot_shares, reward_floor, estimated, order_min)
+                )
             continue
 
         raw_max_cap = cand.get("max_capital_usd")
@@ -308,15 +359,26 @@ def parse_candidates(
             "cost (a binary pair redeems for exactly $1.00)"
         )
     if reward_floor_blocked:
-        ids = ",".join(cid or "?" for cid, _ in reward_floor_blocked[:16])
+        ids = ",".join(cid or "?" for cid, *_ in reward_floor_blocked[:16])
         if len(reward_floor_blocked) > 16:
             ids += f",+{len(reward_floor_blocked) - 16}"
-        floors = sorted({round(floor, 2) for _, floor in reward_floor_blocked})
+        floors = sorted({round(item[2], 2) for item in reward_floor_blocked})
+        shares = sorted({item[1] for item in reward_floor_blocked})
+        measured = sum(1 for item in reward_floor_blocked if not item[3])
+        derived = len(reward_floor_blocked) - measured
+        order_mins = sorted({round(item[4], 2) for item in reward_floor_blocked if item[4] > 0.0})
+        basis = (
+            f"{measured} measured leg-price pair(s)"
+            + (f", {derived} mid/offset-derived" if derived else "")
+            + (f", order_min=${order_mins[0]:.2f}" + (f"-${order_mins[-1]:.2f}" if len(order_mins) > 1 else "") if order_mins else "")
+        )
         log.info(
             f"allocator: refused {len(reward_floor_blocked)} candidate(s): the "
-            f"rewards minimum pair notional ${floors[0]:.2f}"
+            f"concrete integer pair lot ${floors[0]:.2f}"
             + (f"-${floors[-1]:.2f}" if len(floors) > 1 else "")
-            + f" exceeds ${usable_capital:.2f} usable capital; ids={ids}"
+            + f" ({shares[0]}"
+            + (f"-{shares[-1]}" if len(shares) > 1 else "")
+            + f" shares/leg; {basis}) exceeds ${usable_capital:.2f} usable capital; ids={ids}"
         )
     return parsed_candidates, unmeasured
 

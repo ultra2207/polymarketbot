@@ -91,6 +91,15 @@ markets only, or batched inference. Do not replace the model.
   Open: catalyst mean 91 s p95 127 s, queue 153, ETA ~3400 s (see catalyst section); evaluate at
   G100k where 95 % coverage is required.
 
+- **G10k #1 - 2026-12-09 07:56:21-08:10:46 IST - FAILED (3 issues).** 201->174 markets, 4 maker
+  fills, rebates $0.7821, end equity 10000.78 (+$0.78), utilisation 85.1 %. Accounting clean:
+  identity $0.0041, unexplained $0.0050, zero negative-savings deskew, zero ERROR. Fails:
+  (a) 3 CRITICAL reservation-vs-ledger divergences +$0.12/+$5.20/+$6.25 (stale second valuation);
+  (b) 4 shutdown flattens refused `book is stale`, $832.76 unpaired (922 YES/310 NO/134 YES/20 YES);
+  (c) 26 min-size suppressions/refusals (5 markets; 19<20 integer floor, $7 slice, 0.001 leg → 5000
+  shares). **Wave 4**: [EquityAccounting] single equity source; [ShutdownInventory] fresh REST book
+  at shutdown; [SizingKKT] integer per-leg minimum + allocator hard min-pair constraint.
+
 ### Deferred / found later
 
 - Residual: portfolio-level pair-completion funding in `portfolio.py` (phase 2, after A).

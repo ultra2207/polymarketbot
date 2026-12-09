@@ -22,6 +22,7 @@ from polymarketbot.strategy.reward.scoring import (
     compute_book_side_scores,
     compute_minimum_score,
 )
+from polymarketbot.strategy.sizing import minimum_pair_shares
 
 logger = get_logger("trading.base")
 
@@ -537,41 +538,42 @@ class QuotingMixin:
                 tick=tick,
             )
 
-            # Enforce BOTH rewards minimum size AND exchange min_order_usd on every
-            # active leg so tiny cash slots rotate instead of sticking half-quoted.
+            # Enforce BOTH the rewards minimum size AND the per-leg exchange
+            # notional at one whole-share count. The floor is the smallest
+            # integer n with n >= rewards_min_size and n * leg_price >=
+            # min_order_usd on each resting leg; a slice below it cannot be
+            # placed at the venue, so the slot is marked unfunded instead of
+            # emitting a smaller order that would be refused on the next tick.
+            active_leg_prices: list[float] = []
             active_price_sum = 0.0
-            min_leg_price = 0.0
-            if not suppress_bid:
+            if not suppress_bid and target_bid_yes > 0.0:
+                active_leg_prices.append(target_bid_yes)
                 active_price_sum += target_bid_yes
-                if target_bid_yes > 0.0:
-                    min_leg_price = (
-                        target_bid_yes if min_leg_price <= 0.0 else min(min_leg_price, target_bid_yes)
-                    )
-            if not suppress_ask:
+            if not suppress_ask and target_bid_no > 0.0:
+                active_leg_prices.append(target_bid_no)
                 active_price_sum += target_bid_no
-                if target_bid_no > 0.0:
-                    min_leg_price = (
-                        target_bid_no if min_leg_price <= 0.0 else min(min_leg_price, target_bid_no)
-                    )
 
-            required_min_shares = float(self.rewards_min_size)
             min_order_usd = float(getattr(self, "min_order_usd", 0.0) or 0.0)
-            if min_order_usd > 0.0 and min_leg_price > 0.0:
-                required_min_shares = max(
-                    required_min_shares,
-                    math.ceil((min_order_usd / min_leg_price) * 100.0 - 1e-9) / 100.0,
-                )
+            floor_shares = minimum_pair_shares(
+                rewards_min_size=float(self.rewards_min_size),
+                min_order_usd=min_order_usd,
+                leg_prices=active_leg_prices,
+            )
+            affordable_int = (
+                math.floor(cash_balance / active_price_sum + 1e-9)
+                if active_price_sum > 0.0
+                else 0
+            )
+            configured = max(0, math.floor(float(self.quote_size) + 1e-9))
+            unfunded = (
+                active_price_sum <= 0.0
+                or affordable_int < floor_shares
+                or (floor_shares <= 0 and min_order_usd > 0.0)
+            )
 
-            eff_size = self.quote_size
-            if active_price_sum > 0:
-                affordable_shares = cash_balance / active_price_sum
-                if eff_size + 1e-9 < required_min_shares <= affordable_shares + 1e-9:
-                    eff_size = min(affordable_shares, required_min_shares)
-                else:
-                    eff_size = min(self.quote_size, affordable_shares)
-
-            if eff_size + 1e-9 < required_min_shares:
+            if unfunded:
                 self._min_size_suppressed = True
+                self._quote_floor_unfunded = True
                 suppress_ts = getattr(self, "_market_suppress_timestamps", None)
                 if suppress_ts is not None:
                     suppress_ts.append(float(ts))
@@ -579,10 +581,11 @@ class QuotingMixin:
                 if ts - last_warn >= 30.0:
                     self._last_min_size_warn_ts = float(ts)
                     logger.warning(
-                        f"[REWARDS MIN SIZE] Cash ${cash_balance:.2f} supports only {eff_size:.2f} shares at "
-                        f"combined price {active_price_sum:.3f} < required {required_min_shares:.2f} "
-                        f"(min_size={self.rewards_min_size:.1f}, min_order_usd=${min_order_usd:.2f}) "
-                        f"for {self.condition_id}; suppressing quotes."
+                        f"[REWARDS MIN SIZE] Cash ${cash_balance:.2f} funds {affordable_int} whole "
+                        f"share(s) at combined price {active_price_sum:.3f}, below the integer floor "
+                        f"{floor_shares} (min_size={self.rewards_min_size:.1f}, "
+                        f"min_order_usd=${min_order_usd:.2f}) for {self.condition_id}; "
+                        "marking the slot unfunded and cancelling quotes."
                     )
                 self._cancel_quote("BUY_YES")
                 self._cancel_quote("BUY_NO")
@@ -590,21 +593,36 @@ class QuotingMixin:
                 self._cancel_quote("SELL_NO")
                 return
             self._min_size_suppressed = False
+            self._quote_floor_unfunded = False
+            # Never floor below the lot: an affordable count at or above the
+            # floor quotes the configured size clamped to [floor, affordable].
+            eff_size = float(min(max(configured, floor_shares), affordable_int))
 
             # Apply each leg's streak size reduction; a size that no longer
-            # qualifies for rewards is not worth resting, so suppress the leg.
-            bid_size = eff_size * bid_size_mult
-            no_size = eff_size * no_size_mult
-            if not suppress_bid and bid_size + 1e-9 < self.rewards_min_size:
+            # clears its own integer floor is not worth resting, so suppress
+            # the leg rather than emit the smaller order.
+            bid_size = float(math.floor(eff_size * bid_size_mult + 1e-9))
+            no_size = float(math.floor(eff_size * no_size_mult + 1e-9))
+            bid_floor = minimum_pair_shares(
+                rewards_min_size=float(self.rewards_min_size),
+                min_order_usd=min_order_usd,
+                leg_prices=[target_bid_yes],
+            )
+            no_floor = minimum_pair_shares(
+                rewards_min_size=float(self.rewards_min_size),
+                min_order_usd=min_order_usd,
+                leg_prices=[target_bid_no],
+            )
+            if not suppress_bid and bid_size + 1e-9 < bid_floor:
                 logger.warning(
-                    f"[MICRO RISK] BID YES size {bid_size:.2f} < min_size="
-                    f"{self.rewards_min_size:.1f} after the streak reduction; suppressing the leg."
+                    f"[MICRO RISK] BID YES size {bid_size:.0f} < integer floor {bid_floor} "
+                    "after the streak reduction; suppressing the leg."
                 )
                 suppress_bid = True
-            if not suppress_ask and no_size + 1e-9 < self.rewards_min_size:
+            if not suppress_ask and no_size + 1e-9 < no_floor:
                 logger.warning(
-                    f"[MICRO RISK] BID NO size {no_size:.2f} < min_size="
-                    f"{self.rewards_min_size:.1f} after the streak reduction; suppressing the leg."
+                    f"[MICRO RISK] BID NO size {no_size:.0f} < integer floor {no_floor} "
+                    "after the streak reduction; suppressing the leg."
                 )
                 suppress_ask = True
 
@@ -630,8 +648,10 @@ class QuotingMixin:
             self._cancel_quote("SELL_NO")
             return
 
-        # Legacy Single-Token Mode (BUY YES + SELL YES)
-        if self.quote_size < self.rewards_min_size:
+        # Legacy Single-Token Mode (BUY YES + SELL YES). The per-leg exchange
+        # notional is enforced by ``_set_quote`` at the resolved price; here
+        # only the whole-share rewards minimum is available.
+        if math.floor(float(self.quote_size) + 1e-9) < math.ceil(float(self.rewards_min_size) - 1e-9):
             self._min_size_suppressed = True
             suppress_ts = getattr(self, "_market_suppress_timestamps", None)
             if suppress_ts is not None:

@@ -12,6 +12,7 @@ from polymarketbot.strategy.reward.scoring import (
     order_spread_cents,
     quadratic_order_score,
 )
+from polymarketbot.strategy.sizing import minimum_pair_shares
 from polymarketbot.strategy.venue.clob import ClobAPIError
 
 logger = get_logger("real_money_engine")
@@ -141,12 +142,20 @@ class QuoteMixin:
         # than silently suppressed at the venue layer.
         requested_size = float(math.floor(float(approved_size) + 1e-9))
         min_order_usd = float(getattr(self, "min_order_usd", 0.0) or 0.0)
-        below_min_shares = requested_size + 1e-9 < self.rewards_min_size
-        below_min_usd = (
-            min_order_usd > 0.0
-            and price * requested_size + 1e-9 < min_order_usd
+        # The integer, per-leg floor: n >= rewards_min_size and n * price >=
+        # the venue's per-order notional on this leg. The requested count is
+        # floored once, so a fractional approval (19.68) becomes 19 and is
+        # refused here only if the whole-share floor genuinely cannot be met.
+        floor_shares = minimum_pair_shares(
+            rewards_min_size=float(self.rewards_min_size),
+            min_order_usd=min_order_usd,
+            leg_prices=[price],
         )
-        if below_min_shares or below_min_usd:
+        below_min_shares = requested_size + 1e-9 < math.ceil(
+            float(self.rewards_min_size) - 1e-9
+        )
+        below_min_usd = floor_shares > 0 and requested_size + 1e-9 < floor_shares
+        if below_min_usd:
             suppress_ts = getattr(self, "_market_suppress_timestamps", None)
             if suppress_ts is not None:
                 suppress_ts.append(float(ts))
@@ -166,19 +175,23 @@ class QuoteMixin:
             if keys is None:
                 keys = {}
                 self._min_size_refusal_keys = keys
-            refusal_key = (reason_code, requested_size, min_order_usd)
+            refusal_key = (reason_code, requested_size, floor_shares, min_order_usd)
             if keys.get(qid) != refusal_key:
                 keys[qid] = refusal_key
                 if below_min_shares:
                     logger.warning(
                         f"Quote {qid} refused: integer size {requested_size:.0f} shares is below "
-                        f"rewards_min_size={self.rewards_min_size:.2f} "
-                        f"(reason={reason_code})"
+                        f"the whole-share floor {floor_shares} "
+                        f"(rewards_min_size={self.rewards_min_size:.2f}, "
+                        f"min_order_usd=${min_order_usd:.2f}, leg price {price:.4f}; "
+                        f"reason={reason_code})"
                     )
                 else:
                     logger.warning(
-                        f"Quote {qid} refused: notional ${price * requested_size:.2f} is below "
-                        f"min_order_usd=${min_order_usd:.2f} (reason={reason_code})"
+                        f"Quote {qid} refused: integer size {requested_size:.0f} shares is below "
+                        f"the whole-share floor {floor_shares} for this leg "
+                        f"(leg notional ${price * requested_size:.2f} < "
+                        f"min_order_usd=${min_order_usd:.2f}; reason={reason_code})"
                     )
             self._cancel_quote(qid)
             return

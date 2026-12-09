@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -172,16 +173,17 @@ def derive_quote_size(
     budget_size = avail_cash / cycles_budget
 
     # The binding minimum share count: the rewards qualification and the
-    # venue's per-order USDC notional on the cheap leg. Both legs quote the
-    # same count, so one count must clear both floors.
-    floor_size = max(0.0, float(min_size))
-    if order_min_usd is not None and order_min_usd > 0.0:
-        cheap = min(p_yes, p_no)
-        if cheap <= 0.0:
-            return 0.0
-        floor_size = max(floor_size, float(math.ceil(order_min_usd / cheap - 1e-9)))
-    if floor_size <= 0.0:
-        floor_size = float(default_min_size)
+    # venue's per-order USDC notional on the cheap leg, at whole shares. Both
+    # legs quote the same count, so one count must clear both floors.
+    order_min = float(order_min_usd or 0.0)
+    floor_shares = minimum_pair_shares(
+        rewards_min_size=max(0.0, float(min_size)),
+        min_order_usd=order_min,
+        leg_prices=[min(p_yes, p_no)] if order_min > 0.0 else (),
+    )
+    if floor_shares <= 0:
+        floor_shares = math.ceil(float(default_min_size) - 1e-9)
+    floor_size = float(floor_shares)
 
     affordable = float(math.floor(avail_cash / combined_price + 1e-9))
     if affordable + 1e-9 < floor_size:
@@ -194,6 +196,45 @@ def derive_quote_size(
     if shares + 1e-9 < floor_size:
         return 0.0
     return float(min(shares, affordable))
+
+
+def minimum_pair_shares(
+    *,
+    rewards_min_size: float,
+    min_order_usd: float = 0.0,
+    leg_prices: Sequence[float] = (),
+) -> int:
+    """Smallest whole-share count that qualifies on **every** leg.
+
+    A two-sided quote rests at one share count on both legs, so the count must
+    clear the rewards minimum and the venue's per-order USDC notional on each
+    leg at that leg's own price::
+
+        n = max(ceil(rewards_min_size),
+                max over legs of ceil(min_order_usd / leg_price))
+
+    Both terms are integer floors: ``n`` is whole shares, and a fractional
+    ``min_order_usd / price`` is rounded up because the venue rejects the
+    order below its notional. The cheap leg therefore sets the exchange term,
+    but each supplied leg is checked, so an asymmetric pair cannot slip a
+    sub-notional order through on its expensive side.
+
+    Returns ``0`` when a leg price is not a usable per-share price; the caller
+    must treat that as "this lot cannot be computed" and refuse to quote
+    rather than invent a size. ``min_order_usd <= 0`` means the market
+    publishes no exchange minimum and only the rewards floor applies.
+    """
+    floor = max(0, math.ceil(float(rewards_min_size) - 1e-9))
+    order_min = float(min_order_usd or 0.0)
+    if order_min > 0.0:
+        if not leg_prices:
+            return 0
+        for raw_price in leg_prices:
+            price = float(raw_price)
+            if not 0.0 < price < 1.0:
+                return 0
+            floor = max(floor, math.ceil(order_min / price - 1e-9))
+    return floor
 
 
 # ---------------------------------------------------------------------------

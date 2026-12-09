@@ -139,7 +139,7 @@ def test_flatten_leaves_residual_when_depth_cannot_absorb_size(tmp_path) -> None
         engine.close()
 
 
-def test_flatten_refuses_stale_book_and_infers_no_fill(tmp_path) -> None:
+def test_flatten_stale_book_without_rest_reader_leaves_residual(tmp_path) -> None:
     state, _clob, engine = _build(tmp_path)
     try:
         _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
@@ -152,9 +152,75 @@ def test_flatten_refuses_stale_book_and_infers_no_fill(tmp_path) -> None:
         assert engine.shares_yes == pytest.approx(190.0)
         assert report["filled_yes"] == pytest.approx(0.0)
         assert report["residual_yes"] == pytest.approx(190.0)
-        assert any("stale" in reason for reason in report["reasons"])
+        # Stale alone is no longer the refusal: the REST read was unavailable.
+        assert any(
+            "book refresh unavailable" in reason for reason in report["reasons"]
+        )
         assert state.erc1155_balances[YES_TOKEN] == pytest.approx(190.0)
         assert engine.cash == pytest.approx(cash_before)
+    finally:
+        engine.close()
+
+
+def test_flatten_refreshes_stale_book_over_rest_and_exits(tmp_path) -> None:
+    state, clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
+        _seed_book(engine, state, bid=0.26, ask=0.28)
+        engine._book_ts["YES"] = time.time() - 60.0
+        calls: list[str] = []
+
+        def _rest_book(token_id: str) -> dict:
+            calls.append(str(token_id))
+            if str(token_id) == YES_TOKEN:
+                return {
+                    "bids": [{"price": "0.26", "size": "500"}],
+                    "asks": [{"price": "0.28", "size": "500"}],
+                }
+            return {
+                "bids": [{"price": "0.72", "size": "500"}],
+                "asks": [{"price": "0.74", "size": "500"}],
+            }
+
+        clob.get_order_book = _rest_book
+
+        report = engine.flatten_inventory()
+
+        assert set(calls) == {YES_TOKEN, NO_TOKEN}
+        assert report["flat"] is True
+        assert report["filled_yes"] == pytest.approx(190.0)
+        assert engine.shares_yes == pytest.approx(0.0)
+        assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0)
+        # The REST refresh and the exit each paid the measured 1 ms flight.
+        assert float(report["budget_s"]) >= 0.002 - 1e-9
+    finally:
+        engine.close()
+
+
+def test_flatten_rest_failure_documents_residual(tmp_path) -> None:
+    state, clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
+        _seed_book(engine, state, bid=0.26, ask=0.28)
+        engine._book_ts["YES"] = time.time() - 60.0
+
+        def _rest_failure(_token_id: str):
+            raise RuntimeError("REST book read unavailable")
+
+        clob.get_order_book = _rest_failure
+
+        report = engine.flatten_inventory()
+
+        assert report["filled_yes"] == pytest.approx(0.0)
+        assert report["residual_yes"] == pytest.approx(190.0)
+        assert engine.shares_yes == pytest.approx(190.0)
+        assert any(
+            "book refresh failed" in reason
+            and "REST book read unavailable" in reason
+            for reason in report["reasons"]
+        )
+        # The measured flight was paid before the read was attempted.
+        assert float(report["budget_s"]) >= 0.001 - 1e-9
     finally:
         engine.close()
 

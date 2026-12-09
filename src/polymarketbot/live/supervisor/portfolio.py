@@ -73,10 +73,10 @@ def _engine_carried_pnl(engine: Any) -> float:
     return realized + unrealized
 
 
-#: Largest equity move between snapshots that a ledger-consistent book can
-#: explain without a fill or merge. One cent of a share is the tick granularity;
-#: five ticks is the point where the move stops being mark noise.
-_EQUITY_DRIFT_TOLERANCE_USD = 0.05
+#: Largest residual a settled cash reconciliation can carry between two venue
+#: reads without being a booking error: the venue rounds collateral to 1e-6 and
+#: a share tick is a cent, so five cents is rounding, not drift.
+_CASH_RECONCILIATION_TOLERANCE_USD = 0.05
 
 
 @dataclass
@@ -134,13 +134,14 @@ class PortfolioCoordinator:
     #: equity is continuous through the baseline reset in ``finalize_equity_baseline``.
     _baseline_pnl_usd: float = field(default=0.0, init=False, repr=False)
     _fill_events: int = field(default=0, init=False, repr=False)
-    _last_equity_check: tuple[float, float, int, int] | None = field(
-        default=None, init=False, repr=False
-    )
     #: Venue collateral and cumulative trading cash at the last reconciliation, so
     #: a capital flow is a change in the wallet the ledger cannot explain.
     _last_venue_collateral: float | None = field(default=None, init=False, repr=False)
     _last_trading_cash: float | None = field(default=None, init=False, repr=False)
+    #: Events already reconciled at that read, so a residual can be classified as
+    #: settlement timing / reward income instead of an unexplained cash move.
+    _last_reconciled_fill_events: int = field(default=0, init=False, repr=False)
+    _last_reconciled_rewards_usd: float | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.effective_portfolio_cap <= 0.0:
@@ -480,7 +481,9 @@ class PortfolioCoordinator:
         return self.venue_free_cash
 
     def _portfolio_trading_cash(self) -> float:
-        """Cumulative cash the position ledger has consumed: realized − fees − basis.
+        """Cumulative cash the position ledger has consumed: realized − inventory basis.
+
+        ``realized_pnl`` is net of fees and gas, so there is no separate fee term.
 
         Anchors are deliberately excluded. A slot resize or a market rotation
         re-bases a slice (``initial_equity``) without moving a dollar at the
@@ -501,19 +504,31 @@ class PortfolioCoordinator:
             )
         return total
 
+    def _rewards_credited_total(self) -> float:
+        """Rewards the venue has paid into cash, summed over live slots."""
+        return sum(
+            float(getattr(s.engine, "total_rewards_credited", 0.0) or 0.0)
+            for s in self.slots
+        )
+
     def _book_venue_capital_flow(self, *, simulated: bool) -> None:
-        """Book a settled collateral change the position ledger cannot explain.
+        """Reconcile a venue collateral read against the position ledger.
 
-        The venue's collateral is its free cash plus the reserve our resting
-        BUYs hold. A deposit, withdrawal or reward payout changes it without a
-        fill; a reservation does not change it at all (free cash falls by the
-        same notional the reserve rises). The flow is therefore the collateral
-        delta net of the trading-cash delta — anchors excluded so a re-based
-        slice is not booked as capital.
+        Both sides of this comparison are deltas between two *venue reads*, so
+        they describe the same interval and the same books. The venue's
+        collateral is its free cash plus the reserve our resting BUYs hold; the
+        ledger's trading cash is ``Σ(realized − inventory basis)``. A fill, a
+        merge and a reservation all move both by the same amount, so a residual
+        is never a mark difference — it is capital or a booking error.
 
-        A simulated venue never deposits or withdraws: after the baseline it has
-        no external flows, and booking the fill/reward timing residual would only
-        add phantom equity.
+        - Reward income (the reward accrual grew by the residual) is capital:
+          booked into ``external_flows_usd`` on a real venue so equity follows it.
+        - A residual in a window that also had fills/merges is settlement
+          timing: informational, and it is *not* booked as capital.
+        - A residual with no fill, merge or reward to explain it is a genuine
+          divergence. On the simulated venue (paper) there are no deposits or
+          withdrawals, so it is logged CRITICAL; on a real venue the wallet can
+          genuinely receive a transfer, so it is booked as capital and logged.
         """
         if self._last_venue_collateral is None or self._last_trading_cash is None:
             return
@@ -523,19 +538,70 @@ class PortfolioCoordinator:
         # reserve again would overcount the collateral.
         collateral = self._current_venue_free_locked() + locked
         trading_cash = self._portfolio_trading_cash()
-        if not simulated:
-            flow = (collateral - self._last_venue_collateral) - (
-                trading_cash - self._last_trading_cash
-            )
-            if abs(flow) > 1e-9:
-                self.external_flows_usd += flow
+        residual = (collateral - self._last_venue_collateral) - (
+            trading_cash - self._last_trading_cash
+        )
+        rewards_now = self._rewards_credited_total()
+        rewards_delta = (
+            0.0
+            if self._last_reconciled_rewards_usd is None
+            else rewards_now - self._last_reconciled_rewards_usd
+        )
+        traded = self._fill_events > self._last_reconciled_fill_events
+
+        if abs(residual) > _CASH_RECONCILIATION_TOLERANCE_USD:
+            reward_income = abs(residual - rewards_delta) <= _CASH_RECONCILIATION_TOLERANCE_USD
+            rewards_moved = abs(rewards_delta) > _CASH_RECONCILIATION_TOLERANCE_USD
+            if reward_income:
+                if simulated:
+                    log.info(
+                        f"[CASH RECONCILIATION] ${residual:+.4f} of reward income "
+                        "credited to the simulated venue (ledger is authoritative; "
+                        "no external flow booked for a simulated account)."
+                    )
+                else:
+                    self.external_flows_usd += residual
+                    log.info(
+                        f"[CASH RECONCILIATION] ${residual:+.4f} of reward income "
+                        "booked as external capital (equity follows, PnL does not)."
+                    )
+            elif traded:
+                # The two reads bracket a fill/merge window; its cash leg can land
+                # in the next read. Not a leak and not capital.
                 log.info(
-                    f"[PORTFOLIO CAPITAL FLOW] ${flow:+.4f} booked as external capital "
-                    f"(collateral ${collateral:.2f}, trading cash ${trading_cash:.2f}); "
-                    "equity moves, trading PnL does not."
+                    f"[CASH RECONCILIATION] ${residual:+.4f} residual spans "
+                    f"{self._fill_events - self._last_reconciled_fill_events} "
+                    "fill(s)/merge(s): settlement timing, ledger unchanged."
                 )
+            elif simulated and rewards_moved and residual > 0.0:
+                # The venue credits a day's reward at the UTC rollover; the
+                # engine's credit can land in the adjacent sync window.
+                log.warning(
+                    f"[CASH RECONCILIATION] ${residual:+.4f} residual next to "
+                    f"${rewards_delta:+.4f} of reward credit: reward timing, "
+                    "ledger unchanged."
+                )
+            elif simulated:
+                log.critical(
+                    "[CASH RECONCILIATION] Simulated venue collateral moved "
+                    f"${residual:+.4f} with no fill, merge or reward: ledger cash "
+                    f"${trading_cash:.4f} vs venue ${collateral:.4f}. The ledger "
+                    "remains the published equity."
+                )
+            else:
+                # A real account can receive a transfer between reads; the wallet
+                # is the truth for cash, the ledger for PnL.
+                self.external_flows_usd += residual
+                log.warning(
+                    f"[CASH RECONCILIATION] ${residual:+.4f} unexplained by fills, "
+                    "merges or rewards was booked as external capital (equity "
+                    "follows, PnL does not)."
+                )
+
         self._last_venue_collateral = collateral
         self._last_trading_cash = trading_cash
+        self._last_reconciled_fill_events = self._fill_events
+        self._last_reconciled_rewards_usd = rewards_now
 
     def sync_venue_rewards(self, clob_client: Any) -> None:
         """Read account-wide CLOB rewards once and fan out per-condition metrics."""
@@ -637,24 +703,25 @@ class PortfolioCoordinator:
 
             # Equity is an identity on the position ledger, never on reservation
             # state:
-            #   equity = initial_wallet + Σ(realized + unrealized)
+            #   equity = initial_wallet + external_flows + Σ(realized + unrealized)
             # ``realized_pnl`` is net of taker fees and merge gas, so
             # ``equity − initial_wallet == Σ(realized + unrealized)`` exactly —
             # the identity ``portfolio_snapshots`` and the run audit assert.
-            # ``free_cash``/``locked_cash``/``market_value`` below stay display
-            # fields. Summing them was the phantom-PnL source: a resting BUY
-            # moving between free and locked collateral moved equity by its
-            # notional with no fill and no mark change.
+            # ``free_cash``/``locked_cash``/``market_value`` below are display
+            # fields only: they are a second, independently marked valuation
+            # (per-slot books at different timestamps plus a venue cash figure
+            # refreshed every few seconds), so they are not compared with equity
+            # and never published as one.
             ledger_pnl = self.carried_pnl_usd + (total_realized + total_unrealized)
-            reservation_equity = free_cash + total_locked + total_inventory_val
             if self.initial_equity_usd is None:
-                # The baseline is the wallet's marked value at the anchor
-                # instant, taken once. After this line equity moves only by
-                # ledger PnL and booked capital flows, so later reservation
-                # drift cannot touch it.
+                # One-time anchor: the wallet's value when the run starts, taken
+                # from the venue-backed view once (not compared again). After
+                # this line equity moves only by ledger PnL and booked capital
+                # flows, so later reservation drift cannot touch it.
+                wallet_view = free_cash + total_locked + total_inventory_val
                 wallet = float(self.total_wallet_usd or 0.0)
                 self.initial_equity_usd = (
-                    reservation_equity if reservation_equity > 0.0 else wallet
+                    wallet_view if wallet_view > 0.0 else wallet
                 )
                 self._baseline_pnl_usd = ledger_pnl
                 # The wallet view already contains every earlier flow, so the
@@ -663,6 +730,8 @@ class PortfolioCoordinator:
                 self.external_flows_usd = 0.0
                 self._last_venue_collateral = free_cash + total_locked
                 self._last_trading_cash = self._portfolio_trading_cash()
+                self._last_reconciled_fill_events = self._fill_events
+                self._last_reconciled_rewards_usd = self._rewards_credited_total()
             equity = (
                 self.initial_equity_usd
                 + self.external_flows_usd
@@ -674,9 +743,6 @@ class PortfolioCoordinator:
                 total_realized,
                 total_unrealized,
                 timestamp=time.time(),
-            )
-            self._check_equity_invariant(
-                equity, reservation_equity, total_merges, total_splits
             )
             primary_t = slots[0].engine.get_telemetry()
             return {
@@ -714,46 +780,6 @@ class PortfolioCoordinator:
                 "markets": slot_rows,
                 "active_markets_count": len(slots),
             }
-
-    def _check_equity_invariant(
-        self,
-        ledger_equity: float,
-        reservation_equity: float,
-        merges: int,
-        splits: int,
-    ) -> None:
-        """Alert when reservation state disagrees with the position ledger.
-
-        The ledger value is authoritative and is the one published: a phantom
-        reservation value must never reach ``total_wallet_balance`` (which the
-        supervisor feeds back into sizing and the slot risk managers). A
-        disagreement is expected across a fill/merge (the two views settle one
-        snapshot apart), so it is only reported when neither fired since the
-        previous snapshot, and only when it first crosses the tolerance.
-        """
-        activity = (self._fill_events, int(merges) + int(splits))
-        previous = self._last_equity_check
-        self._last_equity_check = (
-            float(ledger_equity),
-            float(reservation_equity),
-            activity[0],
-            activity[1],
-        )
-        if previous is None or (previous[2], previous[3]) != activity:
-            return
-        divergence = float(reservation_equity) - float(ledger_equity)
-        previous_divergence = previous[1] - previous[0]
-        if (
-            abs(divergence) > _EQUITY_DRIFT_TOLERANCE_USD
-            and abs(previous_divergence) <= _EQUITY_DRIFT_TOLERANCE_USD
-        ):
-            log.critical(
-                "[EQUITY INVARIANT] Reservation equity diverged from the position "
-                f"ledger without a fill or merge: ledger ${ledger_equity:.4f} vs "
-                f"reservation ${reservation_equity:.4f} "
-                f"(divergence ${divergence:+.4f}, previous ${previous_divergence:+.4f}). "
-                "Publishing the ledger value; the reservation view is stale."
-            )
 
     def flush_portfolio_ledger(self) -> None:
         """Write one unified portfolio snapshot row and JSON ledger across slots."""

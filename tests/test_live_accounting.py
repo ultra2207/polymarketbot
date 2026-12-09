@@ -956,32 +956,168 @@ def test_slot_reanchor_does_not_book_an_external_flow(tmp_path):
     assert telemetry["external_flows_usd"] == pytest.approx(0.0)
 
 
-def test_reservation_view_divergence_is_reported_and_never_published(tmp_path):
+def _fake_slot_engine(cid: str, *, mark: float, shares: float, realized: float):
+    """Minimal slot engine exposing only what portfolio telemetry reads."""
+
+    class _Fake:
+        condition_id = cid
+
+        def __init__(self) -> None:
+            self.cash = 0.0
+            self.realized_pnl = realized
+            self.fees_paid_usd = 0.0
+            self.shares_yes = shares
+            self.shares_no = 0.0
+            self.avg_cost_yes = 0.5
+            self.avg_cost_no = 0.0
+            self.initial_equity = 10.0
+            self.mark = mark
+            self.total_rewards_credited = 0.0
+
+        def get_cash(self) -> float:
+            return self.cash
+
+        def _compute_locked_cash(self) -> float:
+            return 0.0
+
+        def _unrealized_pnl(self) -> float:
+            return (self.mark - self.avg_cost_yes) * self.shares_yes
+
+        def get_telemetry(self) -> dict:
+            return {
+                "mode": "REAL_MONEY",
+                "locked_cash": 0.0,
+                "market_value": self.mark * self.shares_yes,
+                "realized_pnl": self.realized_pnl,
+                "unrealized_pnl": self._unrealized_pnl(),
+                "shares_yes": self.shares_yes,
+                "shares_no": 0.0,
+                "fees_paid": 0.0,
+                "total_gas_fees": 0.0,
+                "total_merges": 0,
+                "total_splits": 0,
+                "total_volume_usd": 0.0,
+                "modelled_rewards": 0.0,
+                "actual_market_reward_usd": 0.0,
+                "actual_daily_rewards_usd": 0.0,
+                "actual_rewards_usd": 0.0,
+                "actual_rebates_usd": 0.0,
+                "daily_yield_usd": 0.0,
+                "active_quotes": [],
+                "latest_deskew": None,
+            }
+
+    return _Fake()
+
+
+def _paper_balance_clob(available: float):
+    class _Clob:
+        is_simulated = True
+
+        def __init__(self) -> None:
+            self.available = available
+
+        def get_balance(self) -> dict:
+            return {"available": self.available, "locked": 0.0}
+
+    return _Clob()
+
+
+def test_many_slots_with_marks_at_different_timestamps_never_cry_ledger_leak():
+    """The G10k shape: ~200 slots, marks from different books, big fills.
+
+    Equity is the ledger identity; the per-slot reservation valuation is never
+    compared with it, so a mark that lands a few seconds after another market's
+    cannot produce a CRITICAL about a phantom ledger leak. The venue reads that
+    bracket the fills reconcile exactly (same interval, same books).
+    """
     from loguru import logger as _loguru
 
-    engine, _clob, _ = make_engine(tmp_path)
+    coord = PortfolioCoordinator(
+        budget_cap_usd=10000.0,
+        total_wallet_usd=10000.0,
+        venue_free_cash=10000.0,
+        dry_run=False,
+    )
+    clob = _paper_balance_clob(10000.0)
+    engines = []
+    for i in range(200):
+        eng = _fake_slot_engine(
+            f"0x{i:040x}", mark=0.40 + (i % 7) * 0.01, shares=1.0, realized=0.0
+        )
+        engines.append(eng)
+        coord.attach_slot(
+            MarketSlot(
+                market={"condition_id": eng.condition_id, "question": f"M{i}"},
+                engine=eng,
+                allocated_capital_usd=10.0,
+                quote_sz=10.0,
+                spread_off=1.0,
+            )
+        )
+
+    records: list[str] = []
+    sink = _loguru.add(lambda message: records.append(message), level="CRITICAL")
+    try:
+        clob.available = 10000.0 + sum(e.realized_pnl for e in engines)
+        coord.sync_venue_balance(clob)
+        first = coord.get_portfolio_telemetry()
+        # The one-time anchor is the wallet view: cash plus the slots' marks.
+        anchor = 10000.0 + sum(e.mark * e.shares_yes for e in engines)
+        assert first["equity"] == pytest.approx(round(anchor, 2))
+        pnl0 = sum(e.realized_pnl + e._unrealized_pnl() for e in engines)
+        # The observed fills: change realized and marks between snapshots,
+        # with each slot's mark effectively from its own book timestamp.
+        for step in range(5):
+            for i, eng in enumerate(engines):
+                eng.realized_pnl += 0.01 * (i % 5) - 0.02
+                eng.mark = 0.40 + (i % 7) * 0.01 + 0.001 * step
+            # The venue's cash moves by the fills' ledger effect in the same
+            # interval, so the settlement reconciliation has nothing to explain.
+            clob.available = 10000.0 + sum(e.realized_pnl for e in engines)
+            coord.sync_venue_balance(clob)
+            telemetry = coord.get_portfolio_telemetry()
+            expected = first["equity"] + (
+                sum(e.realized_pnl + e._unrealized_pnl() for e in engines) - pnl0
+            )
+            assert telemetry["equity"] == pytest.approx(round(expected, 2))
+            assert "reservation_equity" not in telemetry
+    finally:
+        _loguru.remove(sink)
+
+    assert not [m for m in records if "EQUITY" in m or "CASH RECONCILIATION" in m]
+
+
+def test_simulated_venue_cash_leak_is_critical_and_never_moves_equity(tmp_path):
+    from loguru import logger as _loguru
+
+    engine, clob, _ = make_engine(tmp_path)
     go_live(engine)
     engine.cash = 100.0
     engine._locked_already_in_balance = False
     engine.trading_enabled = True
     coord = _coordinator_for(tmp_path, engine)
     prime_yes_book(engine)
-    coord.get_portfolio_telemetry()  # establish the baseline comparison
+    clob.is_simulated = True
+    coord.get_portfolio_telemetry()  # one-time anchor + reconciliation snapshot
 
-    # A stale reservation ledger: free cash inflated by a released-then-kept
-    # reserve, with no fill and no merge to explain it.
-    coord.venue_free_cash += 8.22
+    # A genuine reservation-cash leak: the simulated venue's collateral grows
+    # with no fill, merge or reward to explain it.
+    clob.available = 108.22
     records: list[str] = []
     sink = _loguru.add(lambda message: records.append(message), level="CRITICAL")
     try:
+        coord.sync_venue_balance(clob)
         telemetry = coord.get_portfolio_telemetry()
     finally:
         _loguru.remove(sink)
 
+    assert any("CASH RECONCILIATION" in message for message in records)
+    assert any("8.22" in message for message in records)
+    # The ledger stays the single published equity; the leak is not capital.
     assert telemetry["equity"] == pytest.approx(100.0)
     assert telemetry["total_wallet_balance"] == pytest.approx(100.0)
-    assert any("EQUITY INVARIANT" in message for message in records)
-    assert any("8.22" in message for message in records)
+    assert telemetry["external_flows_usd"] == pytest.approx(0.0)
 
 
 def test_six_basis_point_book_loss_cannot_trip_a_3000_daily_breaker():

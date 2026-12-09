@@ -263,9 +263,13 @@ class LifecycleMixin:
             remaining = max(0.0, owned - opposite)
             if remaining <= 1e-9:
                 return
-            if not self.has_fresh_book(tok):
+            # A WS-fed snapshot older than the reprice bound is not evidence
+            # that the market is gone: refresh both tokens over REST before
+            # refusing the residual.
+            refresh_reason = self._ensure_fresh_flatten_book(tok, report)
+            if refresh_reason is not None:
                 report["reasons"].append(
-                    f"{tok} exit refused: book is stale; {remaining:.2f} shares left"
+                    f"{tok} exit refused: {refresh_reason}; {remaining:.2f} shares left"
                 )
                 return
             # The marketable exit cannot land at decision time: pay the measured
@@ -277,9 +281,10 @@ class LifecycleMixin:
                 )
                 return
             report["budget_s"] = float(report["budget_s"]) + float(flight.total_s)
-            if not self.has_fresh_book(tok):
+            refresh_reason = self._ensure_fresh_flatten_book(tok, report)
+            if refresh_reason is not None:
                 report["reasons"].append(
-                    f"{tok} exit refused: book went stale during the flight; "
+                    f"{tok} exit refused: {refresh_reason} after the flight; "
                     f"{remaining:.2f} shares left"
                 )
                 return
@@ -320,6 +325,65 @@ class LifecycleMixin:
                 f"{tok} residual {residual:.2f} shares after {max_attempts} "
                 "bounded exit attempt(s)"
             )
+
+    def _ensure_fresh_flatten_book(
+        self, token_side: str, report: dict[str, Any]
+    ) -> str | None:
+        """Fresh snapshot for ``token_side``, refreshing both tokens over REST.
+
+        Returns ``None`` when a usable snapshot exists, otherwise the refusal
+        reason. A stale WS snapshot is not a refusal by itself: the REST read
+        is the fallback, and only its failure (or a still-empty book) leaves
+        the residual.
+        """
+        if self.has_fresh_book(token_side):
+            return None
+        return self._refresh_flatten_books(report)
+
+    def _refresh_flatten_books(self, report: dict[str, Any]) -> str | None:
+        """Fetch both outcome tokens' L2 books through the CLOB REST read path.
+
+        The snapshot is an action like any other: it pays the engine's measured
+        CLOB flight before it lands. ``get_order_book`` already runs through the
+        venue client's own request timeout and measured read-retry policy (a
+        bounded retry count with measured backoff), so the fetch cannot hang.
+        A failed read is returned as a documented refusal with the error; no
+        price is derived from a partial payload.
+        """
+        reader = getattr(self.clob_client, "get_order_book", None)
+        if not callable(reader):
+            return "book refresh unavailable: the venue client exposes no REST book read"
+        flight = self._await_tier2_landing(DeSkewPathway.DIRECT_CROSS)
+        if flight is None:
+            return "book refresh refused: no measured CLOB flight"
+        report["budget_s"] = float(report["budget_s"]) + float(flight.total_s)
+        failures: list[str] = []
+        for token_side, token_id in (("YES", self.asset_id_yes), ("NO", self.asset_id_no)):
+            try:
+                payload = reader(token_id)
+            except Exception as exc:  # noqa: BLE001 - a failed read leaves the residual
+                failures.append(f"{token_side} read failed: {exc}")
+                continue
+            if not isinstance(payload, dict):
+                failures.append(
+                    f"{token_side} read returned {type(payload).__name__}, not a book object"
+                )
+                continue
+            bids = payload.get("bids")
+            asks = payload.get("asks")
+            if not isinstance(bids, list) or not isinstance(asks, list):
+                failures.append(f"{token_side} book payload has no bids/asks lists")
+                continue
+            self.on_book_update(token_side, bids, asks, timestamp=time.time())
+            logger.info(
+                f"[SHUTDOWN] Flatten {self.condition_id[:12]}: refreshed "
+                f"{token_side} book over REST ({len(bids)} bid / {len(asks)} ask levels)"
+            )
+        if failures:
+            return "book refresh failed (" + "; ".join(failures) + ")"
+        if not (self.has_fresh_book("YES") and self.has_fresh_book("NO")):
+            return "book refresh did not produce a fresh snapshot"
+        return None
 
     def _displayed_exit_plan(
         self, token_side: str, max_size: float

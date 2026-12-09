@@ -156,6 +156,11 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
             f"unexplained equity step ${unexplained:.4f} > ${IDENTITY_TOLERANCE:.2f} at snapshot {unexplained_at}"
         )
 
+    utilisation = max((capital - float(r["cash"])) / capital for r in snaps) if capital else 0.0
+    rep.fact(f"max capital utilisation={utilisation:.2%} (sizing cap 85%)")
+    if capital >= 10000.0 and utilisation > 0.86:
+        rep.issue(f"capital utilisation {utilisation:.2%} exceeds the 85% sizing cap")
+
     deskew = list(conn.execute("select pathway, urgency, savings_cents from deskew_events"))
     for row in deskew:
         rep.fact(
@@ -210,7 +215,7 @@ def _shutdown_spread_refusals(path: Path, start: str, end: str) -> set[str]:
     return documented
 
 
-def audit_log(path: Path, start: str, end: str, rep: Report) -> None:
+def audit_log(path: Path, start: str, end: str, rep: Report, *, require_min_size: bool = False) -> None:
     if not path.exists():
         rep.issue(f"missing log {path}")
         return
@@ -242,6 +247,16 @@ def audit_log(path: Path, start: str, end: str, rep: Report) -> None:
         rep.issue(f"{shapes[shape]} × {shape}")
     total_crit = sum(shapes[s] for s in critical)
 
+    min_size = sum(
+        v
+        for k, v in shapes.items()
+        if "[REWARDS MIN SIZE]" in k
+        or "below rewards_min_size" in k
+        or "below min_order_usd" in k
+    )
+    rep.fact(f"min-size suppressions/refusals={min_size}")
+    if require_min_size and min_size:
+        rep.issue(f"{min_size} × quote suppressed/refused below the minimum pair size")
     cash_refusals = sum(v for k, v in shapes.items() if "exceeds free cash" in k)
     if cash_refusals:
         rep.issue(f"{cash_refusals} × de-skew refused for cash")
@@ -266,7 +281,13 @@ def main(argv: list[str] | None = None) -> int:
     rep = Report()
     documented = _shutdown_spread_refusals(Path(args.log), args.start, args.end)
     audit_db(Path(args.db), args.capital, rep, documented)
-    audit_log(Path(args.log), args.start, args.end, rep)
+    audit_log(
+        Path(args.log),
+        args.start,
+        args.end,
+        rep,
+        require_min_size=args.capital >= 10000.0,
+    )
 
     for msg in rep.facts:
         log.info(msg)
