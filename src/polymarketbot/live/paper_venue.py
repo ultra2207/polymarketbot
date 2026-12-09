@@ -974,12 +974,6 @@ class PaperCtfClient:
                 success=False, tx_hash="", condition_id=condition_id, complete_sets_merged=0.0,
                 usdc_unlocked=0.0, gas_fee_usd=0.0, gas_units_used=0, error="non-positive sets", status="failed",
             )
-        gas_usd = self.estimate_merge_cost_usd()
-        if gas_usd is None:
-            return MergeExecutionResult(
-                success=False, tx_hash="", condition_id=condition_id, complete_sets_merged=0.0,
-                usdc_unlocked=0.0, gas_fee_usd=0.0, gas_units_used=0, error="unmeasured merge gas", status="failed",
-            )
         block_s = load_measured_block_interval_s()
         if block_s is not None and block_s > 0.0:
             time.sleep(float(block_s))
@@ -1007,7 +1001,7 @@ class PaperCtfClient:
             self.state.erc1155_balances[y_tok] = max(0.0, y_bal - sets)
             self.state.erc1155_balances[n_tok] = max(0.0, n_bal - sets)
             unlocked = sets * 1.0
-            self.state.free_usdc = max(0.0, self.state.free_usdc + unlocked - float(gas_usd))
+            self.state.free_usdc = max(0.0, self.state.free_usdc + unlocked)
             txh = f"0xpaper_{uuid.uuid4().hex[:16]}"
             return MergeExecutionResult(
                 success=True, tx_hash=txh, condition_id=condition_id, complete_sets_merged=sets,

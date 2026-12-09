@@ -2453,3 +2453,75 @@ def test_portfolio_net_exposure_is_the_aggregate_not_the_primary_slot(tmp_path):
     finally:
         eng1.close()
         eng2.close()
+
+
+def test_detached_slot_keeps_its_fees_and_pnl_in_the_published_account(tmp_path):
+    """Run 2026-12-09 11:16: snapshot fees_paid $4.9555 != fills $6.7872, and an
+    equity-identity breach of $1.3738 — both were the *detached* slot.
+
+    0x010147a0 crossed its pair at 10:52:23 (taker fee $1.83168, rebate
+    $0.45792), then left the slot list. The aggregate was built from ``slots``
+    alone, so its fee, its rebate and its -$1.3738 result vanished from the
+    published totals while equity (which banks ``carried_pnl_usd``) still held
+    the loss.
+    """
+    eng1 = _make_engine(
+        tmp_path, condition_id="0xdetached", yes_tok="301", no_tok="302", initial_cash=100.0
+    )
+    eng2 = _make_engine(
+        tmp_path, condition_id="0xstays", yes_tok="401", no_tok="402", initial_cash=100.0
+    )
+    try:
+        coord = PortfolioCoordinator(
+            budget_cap_usd=200.0,
+            total_wallet_usd=200.0,
+            venue_free_cash=200.0,
+            dry_run=False,
+        )
+        for eng in (eng1, eng2):
+            coord.attach_slot(
+                MarketSlot(
+                    market={"condition_id": eng.condition_id, "question": eng.condition_id},
+                    engine=eng,
+                    allocated_capital_usd=100.0,
+                    quote_sz=20.0,
+                    spread_off=1.0,
+                )
+            )
+        # Anchor the equity baseline before any fill.
+        before = coord.get_portfolio_telemetry()
+
+        # A taker fill with a fee and a rebate on the slot that then detaches.
+        eng1._apply_fill("YES", "BUY", 20.0, 0.50, fee_usd=1.83168, is_taker=True)
+        eng1._apply_fill("NO", "BUY", 20.0, 0.36, maker_rebate_usd=0.45792)
+        fee_paid = 1.83168
+        rebate = 0.45792
+
+        coord.detach_slot("0xdetached")
+        after = coord.get_portfolio_telemetry()
+
+        # The fee survives the detach (the audit compares it with the fills).
+        assert after["fees_paid"] == pytest.approx(fee_paid, abs=1e-4)
+        assert after["rebates_credited_usd"] == pytest.approx(rebate, abs=1e-4)
+        # The published PnL keeps the detached slot's result, split as published.
+        assert after["realized_pnl"] == pytest.approx(
+            before["realized_pnl"] + rebate - fee_paid, abs=1e-4
+        )
+        # equity − capital == realized + unrealized, as the audit asserts
+        # (equity is published at 2 dp, so compare inside the audit tolerance).
+        assert after["equity"] - after["initial_equity"] == pytest.approx(
+            after["realized_pnl"] + after["unrealized_pnl"], abs=0.01
+        )
+
+        # The snapshot row the audit reads carries the same totals.
+        coord.flush_portfolio_ledger()
+        row = eng2._conn.execute(
+            "SELECT fees_paid, total_rewards, realized_pnl, equity "
+            "FROM portfolio_snapshots ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert float(row[0]) == pytest.approx(fee_paid, abs=1e-4)
+        assert float(row[1]) == pytest.approx(rebate, abs=1e-4)
+        assert float(row[2]) == pytest.approx(after["realized_pnl"], abs=1e-4)
+    finally:
+        eng1.close()
+        eng2.close()

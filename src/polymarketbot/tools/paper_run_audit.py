@@ -95,10 +95,9 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
     maker = sum(1 for r in fills if int(r["is_maker"] or 0))
     fees = sum(float(r["fee_usd"] or 0.0) for r in fills)
     rebates = sum(float(r["maker_rebate_usd"] or 0.0) for r in fills)
-    gas = float(last["total_gas_fees"] or 0.0)
     rep.fact(
         f"fills={len(fills)} maker={maker} taker={len(fills) - maker} "
-        f"fees=${fees:.4f} rebates=${rebates:.4f} gas=${gas:.4f}"
+        f"fees=${fees:.4f} rebates=${rebates:.4f}"
     )
 
     snapshot_fees = (
@@ -110,17 +109,15 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
     if snapshot_fees is None:
         rep.fact(
             "portfolio_snapshots has no fees_paid column (pre-fix recording); "
-            f"fees actually paid per fills+gas = ${fees + gas:.4f}"
+            f"fees actually paid per fills = ${fees:.4f}"
         )
     else:
         rep.fact(
-            f"fees paid (snapshot)=${snapshot_fees:.4f} "
-            f"(taker ${fees:.4f} + gas ${gas:.4f})"
+            f"fees paid (snapshot)=${snapshot_fees:.4f} (taker ${fees:.4f})"
         )
-        if abs(snapshot_fees - (fees + gas)) > 0.01:
+        if abs(snapshot_fees - fees) > 0.01:
             rep.issue(
-                f"snapshot fees_paid ${snapshot_fees:.4f} != fills+gas "
-                f"${fees + gas:.4f}"
+                f"snapshot fees_paid ${snapshot_fees:.4f} != fills ${fees:.4f}"
             )
 
     rep.fact(f"max equity-identity delta=${identity:.4f} (snapshot {identity_at})")
@@ -128,10 +125,10 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
         # A pre-fix recording booked fees into cash only, so its gross
         # realized series is short by exactly the fees paid. Name that case
         # instead of only reporting the leak.
-        if fees + gas > 0.0 and abs(identity - (fees + gas)) <= IDENTITY_TOLERANCE:
+        if fees > 0.0 and abs(identity - fees) <= IDENTITY_TOLERANCE:
             rep.issue(
                 f"equity identity breach ${identity:.4f} at snapshot {identity_at}: "
-                f"gross realized excludes ${fees + gas:.4f} of fees/gas "
+                f"gross realized excludes ${fees:.4f} of taker fees "
                 "(pre-fix recording of the reported run)"
             )
         else:
@@ -229,44 +226,58 @@ def _iter_log_lines(path: Path):
             yield from fh
 
 
-def _shutdown_exit_refusals(path: Path, start: str, end: str) -> set[str]:
-    """12-char market prefixes whose shutdown flatten refused an exit on the book.
+_FLATTEN_REASON = re.compile(r"\[SHUTDOWN\] Flatten (0x[0-9a-fA-F]+): (.+)$")
+_SUMMARY_CID = re.compile(r"(0x[0-9a-fA-F]{8,}).*?held because:")
+# A residual is only explained by a reason that names the venue book it hit, or
+# a venue/chain confirmation the run failed to obtain. Anything the engine did
+# to itself ("flatten deadline reached", "no measured flight") leaves the
+# position unexplained on purpose: those are defects, not market facts.
+_VENUE_BOUND = re.compile(
+    r"\bbid\b|\bask\b|\bdepth\b|\bspread\b|displayed book"
+    r"|filled nothing at \$"
+    r"|absorbed [0-9.]+ of [0-9.]+ displayed"
+    r"|read failed|read returned"
+    r"|merge not confirmed|not confirmed cancelled"
+)
 
-    The refusal reason carries the venue book it refused on (bid/ask/depth), so
-    a residual it accounts for is documented rather than unexplained. A wide
-    displayed spread is no longer a refusal: the flatten sells into the
-    displayed bid and reports the spread it paid.
+
+def _shutdown_exit_refusals(path: Path, start: str, end: str) -> set[str]:
+    """12-char market prefixes whose shutdown flatten left a documented residual.
+
+    A reason documents the residual only when it carries venue evidence: the
+    refusal names the book (depth, displayed spread with bid/ask, min order) or
+    reports that a submitted exit absorbed nothing / only part of the displayed
+    size, or that the venue/chain did not confirm a merge or a cancel. The
+    engine's own bounds (flatten deadline, missing latency measurement) never
+    document anything - run 2026-12-09 11:16:02's "exit not submitted: flatten
+    deadline reached during read/plan" was exactly such a defect.
     """
     documented: set[str] = set()
     if not path.exists():
         return documented
-    flatten_refusal = re.compile(r"\[SHUTDOWN\] Flatten (0x[0-9a-fA-F]+): .*?exit refused:")
-    summary_header = re.compile(r"(0x[0-9a-fA-F]{8,}).*held because:")
     in_summary = False
     summary_cid: str | None = None
     for line in _iter_log_lines(path):
-        m = TS.match(line)
-        if in_summary and m:
-            in_summary = False
-            summary_cid = None
         if not in_summary and "SHUTDOWN SUMMARY" in line:
             in_summary = True
             summary_cid = None
             continue
+        if in_summary and TS.match(line):
+            in_summary = False
+            summary_cid = None
+            continue
         if in_summary:
-            # The console summary has no timestamps: it follows SHUTDOWN SUMMARY
-            # and ends at the next timestamped line. Refusals are indented under
-            # the "0x…: … held because:" header.
-            header = summary_header.search(line)
+            header = _SUMMARY_CID.search(line)
             if header:
                 summary_cid = header.group(1)[:12]
-            if summary_cid and "exit refused:" in line:
+            if summary_cid and _VENUE_BOUND.search(line):
                 documented.add(summary_cid)
             continue
+        m = TS.match(line)
         if not m or not (start <= m.group(1) <= end):
             continue
-        hit = flatten_refusal.search(line)
-        if hit:
+        hit = _FLATTEN_REASON.search(line)
+        if hit and _VENUE_BOUND.search(hit.group(2)):
             documented.add(hit.group(1)[:12])
     return documented
 

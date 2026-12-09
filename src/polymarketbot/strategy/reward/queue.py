@@ -221,34 +221,6 @@ class PolygonPoSEnvironment:
     priority_fee_gwei: float
     pol_usd_rate: float
 
-    @classmethod
-    def measured(
-        cls,
-        chain_client: Any = None,
-        pol_usd_price: float | None = None,
-        rpc_urls: tuple[str, ...] | None = None,
-    ) -> PolygonPoSEnvironment:
-        """Build from live gas and POL/USD measurements; raise when unmeasurable.
-
-        ``base_fee_gwei`` receives the *all-in* price with a zero tip, so a
-        caller that already measured the effective price does not charge the
-        tip twice.
-        """
-        from polymarketbot.strategy.onchain.ctf import gas as _gas
-
-        reading = _gas.measure_gas(chain_client=chain_client, rpc_urls=rpc_urls)
-        rate = pol_usd_price if pol_usd_price is not None else _gas.get_dynamic_pol_usd_price()
-        if reading is None or rate is None:
-            raise _gas.GasUnmeasured(
-                f"Polygon PoS fee market unmeasured (gwei={None if reading is None else reading.gwei}, "
-                f"pol_usd={rate}); refusing to build a priced environment"
-            )
-        return cls(
-            base_fee_gwei=float(reading.gwei),
-            priority_fee_gwei=0.0,
-            pol_usd_rate=float(rate),
-        )
-
     @property
     def total_gas_price_gwei(self) -> float:
         return self.base_fee_gwei + self.priority_fee_gwei
@@ -579,14 +551,13 @@ def solve_inventory_liquidation_friction(
     p_mid: float,
     p_bid: float,
     p_ask_opp: float,
-    gas_merge_usd: float,
     taker_fee_rate: float,
 ) -> LiquidationFrictionResult:
     """Solve the closed-form minimum friction for flattening residual inventory q.
 
     Option A: Sell q into p_bid. Cost = q * (p_mid - p_bid + fee).
-    Option B: Buy q of opposite token at p_ask_opp + CTF merge.
-              Cost = q * (p_ask_opp - (1.00 - p_mid) + fee) + gas_merge.
+    Option B: Buy q of opposite token at p_ask_opp + CTF merge (gasless).
+              Cost = q * (p_ask_opp - (1.00 - p_mid) + fee).
 
     ``taker_fee_rate`` is required: the market's measured
     :attr:`polymarketbot.fees.FeeSchedule.rate`. A missing rate is a refusal,
@@ -617,12 +588,12 @@ def solve_inventory_liquidation_friction(
     # Route B: Synthetic Complete-Set Completion
     p_mid_opp = 1.00 - p_mid
     fee_opp = p_ask_opp * fee_rate
-    cost_synthetic = abs_q * (p_ask_opp - p_mid_opp + fee_opp) + gas_merge_usd
-    proceeds_synthetic = abs_q * 1.00 - abs_q * (p_ask_opp + fee_opp) - gas_merge_usd
+    cost_synthetic = abs_q * (p_ask_opp - p_mid_opp + fee_opp)
+    proceeds_synthetic = abs_q * 1.00 - abs_q * (p_ask_opp + fee_opp)
 
     synthetic_savings = cost_direct - cost_synthetic
-    # Synthetic Dominance Theorem: P_bid + P_ask_opp + Gas/q < 1.00
-    is_discount = (p_bid + fee_direct) + (p_ask_opp + fee_opp) + (gas_merge_usd / abs_q) < 1.00
+    # Synthetic Dominance Theorem: P_bid + P_ask_opp < 1.00 (the merge is free)
+    is_discount = (p_bid + fee_direct) + (p_ask_opp + fee_opp) < 1.00
 
     if cost_synthetic < cost_direct:
         route = LiquidationRoute.SYNTHETIC_MERGE
@@ -666,7 +637,6 @@ def solve_inventory_liquidation_friction(
 class SwitchingCostDecomposition:
     queue_value_lost_usd: float
     liquidation_friction_usd: float
-    gas_fees_usd: float
     opportunity_cost_downtime_usd: float
     total_switching_cost_usd: float
     liquidation_route: LiquidationRoute
@@ -675,7 +645,6 @@ class SwitchingCostDecomposition:
         return {
             "queue_value_lost_usd": round(self.queue_value_lost_usd, 4),
             "liquidation_friction_usd": round(self.liquidation_friction_usd, 4),
-            "gas_fees_usd": round(self.gas_fees_usd, 4),
             "opportunity_cost_downtime_usd": round(self.opportunity_cost_downtime_usd, 4),
             "total_switching_cost_usd": round(self.total_switching_cost_usd, 4),
             "liquidation_route": self.liquidation_route.value,
@@ -701,7 +670,6 @@ class CapitalMigrationEngine:
 
     def __init__(
         self,
-        gas_env: PolygonPoSEnvironment | None = None,
         ctf_profile: CTFGasProfile | None = None,
         *,
         queue_model: QueuePriorityValuationModel,
@@ -716,7 +684,7 @@ class CapitalMigrationEngine:
                 "CapitalMigrationEngine requires a measured queue model; build one "
                 "with QueueParameterFit.build_model and refuse when it returns None"
             )
-        self.gas_env = gas_env
+
         self.ctf_profile = ctf_profile or CTFGasProfile()
         self.queue_model = queue_model
         self.safety_hurdle_pct = safety_hurdle_pct
@@ -834,7 +802,6 @@ class CapitalMigrationEngine:
             p_mid=p_mid_a,
             p_bid=p_bid_a,
             p_ask_opp=p_ask_opp_a,
-            gas_merge_usd=merge_gas,
             taker_fee_rate=fee_rate,
         )
 
@@ -862,12 +829,11 @@ class CapitalMigrationEngine:
         # The total is the sum of measured components. A former ``max(0.02, ...)``
         # floor added $0.02 of switching friction that no measurement produced,
         # so a migration whose whole cost was $0.005 was priced at 4x.
-        total_cost = q_loss + liq.optimal_friction_usd + gas_fees + opp_cost
+        total_cost = q_loss + liq.optimal_friction_usd + opp_cost
 
         return SwitchingCostDecomposition(
             queue_value_lost_usd=q_loss,
             liquidation_friction_usd=liq.optimal_friction_usd,
-            gas_fees_usd=gas_fees,
             opportunity_cost_downtime_usd=opp_cost,
             total_switching_cost_usd=total_cost,
             liquidation_route=liq.route,

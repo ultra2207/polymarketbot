@@ -177,7 +177,6 @@ def build_dashboard_lines(
     lines.append(
         f"  {C_BOLD}POL Gas:{C_RESET}        {_num(t, 'pol_balance', '.4f')} POL    "
         f"{C_BOLD}Fees Paid:{C_RESET}      ${_num(t, 'fees_paid', '.4f')}    "
-        f"{C_BOLD}Gas (CTF):{C_RESET}      ${_num(t, 'total_gas_fees', '.3f')}"
     )
     lines.append(
         f"  {C_BOLD}Shares YES:{C_RESET}     {_num(t, 'shares_yes', '8.2f')}    "

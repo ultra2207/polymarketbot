@@ -829,22 +829,30 @@ def _residual_inventory_text(engines: list[Any]) -> str:
     return "; ".join(parts) if parts else "none"
 
 
-def _shutdown_flatten_bounds(
-    target_count: int,
-    concurrency: int,
-    rtt_s: float | None,
-    clob_client: Any,
+def _flatten_chain_cost_s(
+    rtt_s: float, clob_client: Any
 ) -> tuple[float, float] | None:
-    """``(deadline_s, landing_grace_s)`` for the whole flatten phase.
+    """Measured cost of one engine's worst-case flatten chain, plus its grace.
 
-    The per-engine chain is the flatten's own bound, not one flight: each of
-    ``FLATTEN_MAX_ATTEMPTS`` attempts can pay a merge, a refresh and an exit
-    flight, then a REST read and the landing (venue record reconcile) waits.
-    ``waves = ceil(targets / concurrency)``.
+    The chain is read from ``lifecycle._flatten_one_sided``, not assumed. Per
+    attempt and per one-sided side it makes five venue calls, each of which
+    costs one measured flight on the simulated venue and at most one request
+    timeout on a live one:
 
-    ``None`` means a term is unmeasured (RTT or the live client's request
-    timeout), so the deadline cannot be derived; the caller refuses the pathway
-    instead of assuming zero.
+    * one book refresh before the flight (two token reads over REST),
+    * the exit flight itself,
+    * one book refresh after the flight (two token reads again),
+    * the exit ``place_order``,
+    * the terminal cancel/reconcile read (open orders + the fill record).
+
+    The complete-set merge adds one more flight (and one place call). A bound of
+    three flights per attempt let the paper run of 2026-12-09 11:16 spend its
+    whole budget before the second attempt of a partially filled exit and then
+    refuse 13.59 sellable YES as "flatten deadline reached during read/plan".
+
+    ``None`` means a term is unmeasured (RTT, or a live client with no request
+    timeout), so no deadline can be derived; the caller refuses the pathway
+    rather than assuming zero.
     """
     from polymarketbot.live.engine.lifecycle import FLATTEN_MAX_ATTEMPTS
 
@@ -856,7 +864,6 @@ def _shutdown_flatten_bounds(
         # The paper venue has no network wait; its place and cancel calls each
         # sleep the measured flight instead.
         rest_timeout = 0.0
-        landing_timeout = 2.0 * rtt
     else:
         try:
             timeout_s = float(getattr(clob_client, "timeout", 0.0) or 0.0)
@@ -865,17 +872,41 @@ def _shutdown_flatten_bounds(
         if timeout_s <= 0.0:
             return None
         rest_timeout = timeout_s
-        landing_timeout = timeout_s
+    attempts = float(FLATTEN_MAX_ATTEMPTS)
+    sides = 2.0  # a one-sided excess can exist on YES and on NO
+    # Calls per attempt per side: 2 refreshes + exit flight + place + reconcile.
+    flights = 1.0 + 5.0 * sides * attempts
+    # REST reads per attempt per side: 2 refreshes x 2 tokens + place + 2
+    # reconcile reads (open orders, fill record).
+    reads = 7.0 * sides * attempts
+    chain_s = flights * rtt + reads * rest_timeout
+    # A task that was already inside an attempt when its deadline fired may
+    # still finish its refresh/read and submit, and a task that submitted just
+    # before the deadline may still land and reconcile.
+    landing_grace_s = 2.0 * rtt + 2.0 * rest_timeout + (rest_timeout or 2.0 * rtt)
+    return chain_s, landing_grace_s
+
+
+def _shutdown_flatten_bounds(
+    target_count: int,
+    concurrency: int,
+    rtt_s: float | None,
+    clob_client: Any,
+) -> tuple[float, float, float] | None:
+    """``(per_engine_s, landing_grace_s, phase_s)`` for the flatten phase.
+
+    Each engine's deadline is its own measured chain (:func:`_flatten_chain_cost_s`)
+    started when *its* task takes a slot, so a later wave is not charged for the
+    time an earlier wave spent. The phase waits ``waves`` chains plus one landing
+    grace.
+    """
+    cost = _flatten_chain_cost_s(rtt_s, clob_client)
+    if cost is None:
+        return None
+    chain_s, landing_grace_s = cost
     waves = math.ceil(int(target_count) / max(1, int(concurrency)))
-    flights_per_engine = float(FLATTEN_MAX_ATTEMPTS) * 3.0 * rtt
-    deadline_s = float(waves) * (
-        flights_per_engine + rest_timeout + landing_timeout
-    )
-    # A task that was already inside an attempt when the deadline fired may
-    # still finish its refresh/read and abort before submission, and a task
-    # that submitted just before the deadline may still land and reconcile.
-    landing_grace_s = 2.0 * rtt + 2.0 * rest_timeout + landing_timeout
-    return deadline_s, landing_grace_s
+    phase_s = float(waves) * chain_s + landing_grace_s
+    return chain_s, landing_grace_s, phase_s
 
 
 def _shutdown_phase_begin(name: str) -> None:
@@ -1037,18 +1068,22 @@ async def shutdown_trading_and_flatten(
                 f"{_residual_inventory_text([e for e, _ in flatten_targets])}"
             )
         else:
-            deadline_s, landing_grace_s = bounds
+            chain_s, landing_grace_s, phase_s = bounds
             log.info(
                 f"[SHUTDOWN] phase=flatten targets={len(flatten_targets)} "
-                f"deadline_s={deadline_s:.3f} landing_grace_s={landing_grace_s:.3f}"
+                f"per_engine_chain_s={chain_s:.3f} phase_s={phase_s:.3f} "
+                f"landing_grace_s={landing_grace_s:.3f}"
             )
         if bounds is not None and flatten_targets:
-            deadline_s, landing_grace_s = bounds
-            deadline_ts = time.monotonic() + deadline_s
+            chain_s, landing_grace_s, phase_s = bounds
             sem = asyncio.Semaphore(max(1, int(concurrency)))
 
             async def _flatten_one(eng: Any, fn: Any) -> None:
                 async with sem:
+                    # The deadline is this engine's own measured chain, started
+                    # when it gets a slot: a later wave must not inherit a
+                    # budget already spent by an earlier one.
+                    deadline_ts = time.monotonic() + chain_s
                     try:
                         report = await asyncio.to_thread(
                             lambda: fn(deadline_ts=deadline_ts)
@@ -1073,13 +1108,13 @@ async def shutdown_trading_and_flatten(
                 asyncio.create_task(_flatten_one(eng, fn)): eng
                 for eng, fn in flatten_targets
             }
-            _done, pending = await asyncio.wait(tasks, timeout=deadline_s)
+            _done, pending = await asyncio.wait(tasks, timeout=phase_s)
             if pending:
                 # The deadline stops *new* work; a started chain is allowed to
                 # land and reconcile. Do not cancel it here.
                 started = [tasks[task] for task in pending]
                 log.warning(
-                    f"[SHUTDOWN] phase=flatten deadline_s={deadline_s:.3f} reached; "
+                    f"[SHUTDOWN] phase=flatten phase_s={phase_s:.3f} reached; "
                     f"{len(pending)} unfinished engine(s) allowed to land within "
                     f"landing_grace_s={landing_grace_s:.3f}: "
                     f"{_residual_inventory_text(started)}"

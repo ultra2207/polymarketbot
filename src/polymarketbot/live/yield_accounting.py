@@ -203,7 +203,6 @@ class YieldMixin:
             decomp = SwitchingCostDecomposition(
                 queue_value_lost_usd=0.0,
                 liquidation_friction_usd=0.0,
-                gas_fees_usd=0.0,
                 opportunity_cost_downtime_usd=0.0,
                 total_switching_cost_usd=float("inf"),
                 liquidation_route=LiquidationRoute.ZERO_INVENTORY,
@@ -260,7 +259,6 @@ class YieldMixin:
             decomp = SwitchingCostDecomposition(
                 queue_value_lost_usd=0.0,
                 liquidation_friction_usd=0.0,
-                gas_fees_usd=0.0,
                 opportunity_cost_downtime_usd=0.0,
                 total_switching_cost_usd=float("inf"),
                 liquidation_route=LiquidationRoute.ZERO_INVENTORY,

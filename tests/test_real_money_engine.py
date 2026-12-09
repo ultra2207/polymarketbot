@@ -618,19 +618,8 @@ def test_real_money_engine_dynamic_merge_threshold_initialization():
             )
 
             try:
-                # Dynamic gas fee is calculated from live conditions (78_000 * 40e-9 * 0.092 = 0.000287)
-                assert engine.gas_fee_merge == 0.000287
-                # Dynamic auto_merge_threshold is set
                 assert engine.auto_merge_threshold == 1.0
 
-                # Test updating gas and threshold dynamically with 100 Gwei and $0.45 POL (78,000 * 100e-9 * 0.45 = 0.00351 USD)
-                with patch.object(ctf, "get_dynamic_gas_price_gwei", return_value=100.0), \
-                     patch("polymarketbot.strategy.onchain.ctf.gas.get_dynamic_pol_usd_price", return_value=0.45):
-                    gas_cost, threshold = engine.update_dynamic_gas_and_threshold()
-                    assert gas_cost == 0.00351
-                    assert threshold == 2.34
-                    assert engine.gas_fee_merge == gas_cost
-                    assert engine.auto_merge_threshold == threshold
             finally:
                 engine.close()
 
@@ -1741,7 +1730,8 @@ def test_safe_ctf_merge_complete_set_verification():
                 assert engine.shares_yes == 0.0
                 assert engine.shares_no == 0.0
                 assert engine.total_merges == 1
-                assert engine.cash == pytest.approx(cash_before + 10.0 - 0.015)
+                # A merge unlocks the full collateral: no gas cost is booked.
+                assert engine.cash == pytest.approx(cash_before + 10.0)
 
                 # Case 3: Requested amount_sets exceeds available sets -> clamped to
                 # what is held, still above the merge threshold.

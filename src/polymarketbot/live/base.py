@@ -77,6 +77,10 @@ from polymarketbot.strategy.reward.scoring import (
 
 logger = get_logger("trading.base")
 
+#: A complete set is one outcome share per leg, and merging costs nothing, so
+#: the smallest merge is one set. (Protocol lot, not a tuned threshold.)
+MERGE_MIN_COMPLETE_SETS = 1.0
+
 # Fit artifacts. Each is written by its own fitter from measured tape; a value
 # the file does not carry is *not* substituted here, because every number below
 # becomes a trading decision (quote retention, or the economic hurdle to moving
@@ -533,31 +537,13 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             float(cooldown_duration_seconds) if cooldown_duration_seconds is not None else None
         )
 
-        if gas_fee_merge is not None:
-            self.gas_fee_merge = float(gas_fee_merge)
-        else:
-            from polymarketbot.strategy.onchain.ctf import (
-                GasUnmeasured,
-                estimate_merge_cost_usd,
-            )
-
-            measured_gas = estimate_merge_cost_usd()
-            if measured_gas is None:
-                raise GasUnmeasured(
-                    "on-chain merge gas is unmeasured; refusing to size quotes and "
-                    "reserves against a guessed fee"
-                )
-            self.gas_fee_merge = float(measured_gas)
 
         if auto_merge_threshold is not None:
             self.auto_merge_threshold = float(auto_merge_threshold)
         else:
-            from polymarketbot.strategy.onchain.ctf import (
-                calculate_optimal_merge_threshold,
-            )
-            self.auto_merge_threshold = float(
-                calculate_optimal_merge_threshold(gas_cost_usd=self.gas_fee_merge)
-            )
+            # No cost to amortise: every complete set is worth merging at the
+            # venue's minimum, one set (one share per leg).
+            self.auto_merge_threshold = MERGE_MIN_COMPLETE_SETS
 
         self.institutional_mode = bool(institutional_mode)
         self.gamma = float(economics.gamma if gamma is None else gamma)

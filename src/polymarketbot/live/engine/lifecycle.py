@@ -182,12 +182,11 @@ class LifecycleMixin:
         reported as a refusal before submission, never as a fabricated fill.
 
         Returns one per-market report with merged sets, filled shares, realized
-        shutdown cost (spread + fees + merge gas), and the residual.
+        shutdown cost (spread + taker fees), and the residual.
         """
         report: dict[str, Any] = {
             "condition_id": self.condition_id,
             "merged_sets": 0.0,
-            "merge_gas_usd": 0.0,
             "exit_attempts": 0,
             "budget_s": 0.0,
             "filled_yes": 0.0,
@@ -217,7 +216,6 @@ class LifecycleMixin:
                     report["reasons"].append(f"complete-set merge failed: {exc}")
                 if merge_result is not None and merge_result.success:
                     report["merged_sets"] = float(merge_result.complete_sets_merged)
-                    report["merge_gas_usd"] = float(merge_result.gas_fee_usd)
                 else:
                     report["reasons"].append(
                         f"{complete_sets:.2f} complete sets left at par (merge not confirmed)"
@@ -234,10 +232,8 @@ class LifecycleMixin:
         with self._lock:
             report["residual_yes"] = float(self.shares_yes)
             report["residual_no"] = float(self.shares_no)
-        report["realized_cost_usd"] = (
-            float(report["spread_cost_usd"])
-            + float(report["fee_usd"])
-            + float(report["merge_gas_usd"])
+        report["realized_cost_usd"] = float(report["spread_cost_usd"]) + float(
+            report["fee_usd"]
         )
         with self._lock:
             direction = abs(float(self.shares_yes) - float(self.shares_no))
@@ -247,7 +243,7 @@ class LifecycleMixin:
         report["complete_sets_left"] = pairs_left
         summary = (
             f"[SHUTDOWN] Flatten {self.condition_id[:12]}: "
-            f"merged {report['merged_sets']:.2f} sets (gas ${report['merge_gas_usd']:.4f}) | "
+            f"merged {report['merged_sets']:.2f} sets | "
             f"sold {report['filled_yes']:.2f} YES / {report['filled_no']:.2f} NO "
             f"for ${report['proceeds_usd']:.2f} in {report['exit_attempts']} exit(s), "
             f"flight {report['budget_s']:.3f}s | "
@@ -321,12 +317,13 @@ class LifecycleMixin:
                 report["reasons"].append(f"{reason}; {remaining:.2f} shares left")
                 return
             limit_price, size, mid = plan
-            if self._flatten_deadline_reached(deadline_ts):
-                report["reasons"].append(
-                    f"{tok} exit not submitted: flatten deadline reached during "
-                    f"read/plan; {remaining:.2f} shares left"
-                )
-                return
+            # The deadline bounds *starting* work. This plan was already paid
+            # for (two book refreshes and a measured flight), the order is
+            # submitted immediately, and the supervisor deliberately lets a
+            # started chain land and reconcile — so refusing here could only
+            # leave a sellable position unsubmitted. Run 2026-12-09 11:16:02
+            # held 13.59 YES at $0.51 for exactly this reason:
+            # "YES exit not submitted: flatten deadline reached during read/plan".
             report["exit_attempts"] = int(report["exit_attempts"]) + 1
             filled, avg_price, fee = self._execute_flatten_exit(
                 tok, size, limit_price, report

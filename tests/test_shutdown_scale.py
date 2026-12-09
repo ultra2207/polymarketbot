@@ -125,9 +125,14 @@ def test_shutdown_200_engines_is_bounded_and_every_phase_is_logged() -> None:
         assert any(f"phase={phase} begin" in message for message in messages)
         _phase_elapsed(messages, phase)
 
-    deadline_match = re.search(r"phase=flatten targets=200 deadline_s=([0-9.]+)", "\n".join(messages))
+    deadline_match = re.search(
+        r"phase=flatten targets=200 per_engine_chain_s=([0-9.]+) phase_s=([0-9.]+)",
+        "\n".join(messages),
+    )
     assert deadline_match is not None
-    deadline_s = float(deadline_match.group(1))
+    chain_s = float(deadline_match.group(1))
+    deadline_s = float(deadline_match.group(2))
+    assert chain_s > 0.0
 
     assert all(engine.halted == 1 for engine in engines)
     assert all(engine.cancelled == 1 for engine in engines)
@@ -164,10 +169,13 @@ def test_shutdown_unconfirmed_cancel_still_exits_nonzero() -> None:
 
 def test_flatten_started_engine_lands_after_the_deadline() -> None:
     """A task already inside its exit chain is never cancelled at the deadline."""
-    slow = _FakeEngine(0, work_s=0.001, flatten_work_s=0.15)
-    slow._measured_clob_rtt_s = lambda: 0.001  # type: ignore[method-assign]
+    # The simulated venue's chain is 21 measured flights (13 chain + 8 landing):
+    # 0.21 s per engine, 0.25 s for the phase. 0.27 s of work outlives both and
+    # still lands inside the 0.04 s grace.
+    slow = _FakeEngine(0, work_s=0.001, flatten_work_s=0.27)
+    slow._measured_clob_rtt_s = lambda: 0.01  # type: ignore[method-assign]
     ctx = _context([slow])
-    ctx.clob_client.timeout = 0.05
+    ctx.clob_client.is_simulated = True
 
     started = time.monotonic()
     _, messages = _capture(
@@ -205,13 +213,22 @@ def test_flatten_refuses_when_measured_terms_are_unavailable(monkeypatch) -> Non
     assert any("residual inventory:" in message for message in messages)
     _phase_elapsed(messages, "flatten")
 
-def test_flatten_deadline_uses_the_whole_per_engine_chain() -> None:
+def test_flatten_chain_bound_covers_every_venue_call_the_chain_makes() -> None:
     clob = _FakeClob(timeout=0.5)
-    # One wave of 4 engines at concurrency 8: 2 attempts × (merge + refresh +
-    # exit) flights, plus the REST read and the landing timeouts.
-    deadline, grace = loop._shutdown_flatten_bounds(4, 8, 0.198, clob)
-    assert deadline == pytest.approx(2 * 3 * 0.198 + 0.5 + 0.5)
-    assert grace == pytest.approx(2 * 0.198 + 2 * 0.5 + 0.5)
+    rtt = 0.198
+    chain, grace, phase = loop._shutdown_flatten_bounds(4, 8, rtt, clob)
+    from polymarketbot.live.engine.lifecycle import FLATTEN_MAX_ATTEMPTS
+
+    attempts = FLATTEN_MAX_ATTEMPTS
+    # Per attempt and per one-sided side: 2 book refreshes, the exit flight,
+    # the place call and the reconcile -> 5 measured calls, 7 REST reads.
+    # The complete-set merge adds one flight.
+    flights = 1 + 5 * 2 * attempts
+    reads = 7 * 2 * attempts
+    assert chain == pytest.approx(flights * rtt + reads * 0.5)
+    assert grace == pytest.approx(2 * rtt + 2 * 0.5 + 0.5)
+    # One wave of 4 targets at concurrency 8.
+    assert phase == pytest.approx(chain + grace)
 
     assert loop._shutdown_flatten_bounds(4, 8, None, clob) is None
     assert loop._shutdown_flatten_bounds(4, 8, 0.198, _FakeClob(timeout=0.0)) is None
@@ -220,6 +237,44 @@ def test_flatten_deadline_uses_the_whole_per_engine_chain() -> None:
 def test_flatten_deadline_for_the_simulated_venue_has_no_network_timeout() -> None:
     clob = _FakeClob()
     clob.is_simulated = True
-    deadline, grace = loop._shutdown_flatten_bounds(2, 8, 0.1, clob)
-    assert deadline == pytest.approx(2 * 3 * 0.1 + 2 * 0.1)
+    from polymarketbot.live.engine.lifecycle import FLATTEN_MAX_ATTEMPTS
+
+    attempts = FLATTEN_MAX_ATTEMPTS
+    flights = 1 + 5 * 2 * attempts
+    chain, grace, phase = loop._shutdown_flatten_bounds(2, 8, 0.1, clob)
+    assert chain == pytest.approx(flights * 0.1)
     assert grace == pytest.approx(2 * 0.1 + 2 * 0.1)
+    assert phase == pytest.approx(chain + grace)
+
+
+def test_every_engine_starts_its_flatten_with_a_full_measured_chain() -> None:
+    """A later wave must not inherit a budget an earlier wave already spent.
+
+    Run 2026-12-09 11:16:02: 9 engines shared one phase deadline, the partially
+    filled 0x8488ccf9 exit ran out of it during read/plan, and 13.59 sellable
+    YES were never submitted. Each engine now gets its own measured chain when
+    it takes a slot.
+    """
+    budgets: list[float] = []
+
+    class _Timed(_FakeEngine):
+        def flatten_inventory(self, *, deadline_ts=None) -> dict:
+            budgets.append(float(deadline_ts) - time.monotonic())
+            return super().flatten_inventory(deadline_ts=deadline_ts)
+
+    # rtt 0.01 -> one in-flight venue call, so the two engines run in two waves.
+    engines = [_Timed(i, work_s=0.001, flatten_work_s=0.05) for i in range(2)]
+    for engine in engines:
+        engine._measured_clob_rtt_s = lambda: 0.01  # type: ignore[method-assign]
+    ctx = _context(engines)
+    ctx.clob_client.timeout = 0.02
+
+    _, messages = _capture(
+        lambda: asyncio.run(loop.shutdown_trading_and_flatten(ctx, engines))
+    )
+
+    chain_s, _grace, _phase = loop._shutdown_flatten_bounds(2, 1, 0.01, ctx.clob_client)
+    assert len(budgets) == 2
+    for budget in budgets:
+        assert budget >= chain_s - 0.05
+    assert any("per_engine_chain_s=" in message for message in messages)

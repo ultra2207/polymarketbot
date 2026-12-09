@@ -172,21 +172,7 @@ class RealMoneyTradingEngine(
         if self.clob_client.dry_run or self.ctf_client.dry_run:
             self.dry_run = True
 
-        effective_gas_fee = gas_fee_merge
-        if effective_gas_fee is None:
-            effective_gas_fee = self.ctf_client.estimate_merge_cost_usd()
-            if effective_gas_fee is None:
-                from polymarketbot.strategy.onchain.ctf import GasUnmeasured
-
-                raise GasUnmeasured(
-                    "on-chain merge gas is unmeasured; refusing to construct the live "
-                    "engine on a guessed fee"
-                )
         effective_merge_threshold = auto_merge_threshold
-        if effective_merge_threshold is None:
-            effective_merge_threshold = self.ctf_client.calculate_optimal_merge_threshold(
-                gas_cost_usd=float(effective_gas_fee)
-            )
 
         super().__init__(
             condition_id=condition_id,
@@ -197,7 +183,9 @@ class RealMoneyTradingEngine(
             daily_reward_rate=daily_reward_rate,
             rewards_max_spread_cents=rewards_max_spread_cents,
             rewards_min_size=rewards_min_size,
-            auto_merge_threshold=float(effective_merge_threshold),
+            auto_merge_threshold=(
+                None if effective_merge_threshold is None else float(effective_merge_threshold)
+            ),
             gas_fee_merge=float(effective_gas_fee),
             institutional_mode=institutional_mode,
             gamma=gamma,
@@ -272,7 +260,6 @@ class RealMoneyTradingEngine(
         self.realized_pnl: float = 0.0
         self.total_volume_traded_usd: float = 0.0
         self.fees_paid_usd: float = 0.0
-        self.total_gas_fees: float = 0.0
         self.total_merges: int = 0
         self.total_splits: int = 0
 

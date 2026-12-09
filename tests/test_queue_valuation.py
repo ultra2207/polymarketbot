@@ -1,4 +1,4 @@
-"""Economic-property tests for FIFO queue priority, CTF gas and switching frictions.
+"""Economic-property tests for FIFO queue priority and switching frictions.
 
 The queue model has no default parameters, so every test supplies the fitted
 inputs explicitly. Assertions are economic properties (monotonicity, refusal),
@@ -13,7 +13,6 @@ from polymarketbot.strategy.reward.queue import (
     CapitalMigrationEngine,
     CTFGasProfile,
     LiquidationRoute,
-    PolygonPoSEnvironment,
     QueuePriorityValuationModel,
     solve_inventory_liquidation_friction,
 )
@@ -30,30 +29,8 @@ def _fitted_model() -> QueuePriorityValuationModel:
     )
 
 
-def _measured_gas_env() -> PolygonPoSEnvironment:
-    """A priced environment supplied by the test instead of a network read."""
-    return PolygonPoSEnvironment(
-        base_fee_gwei=100.0,
-        priority_fee_gwei=0.0,
-        pol_usd_rate=0.09,
-    )
-
-
 def _engine() -> CapitalMigrationEngine:
-    return CapitalMigrationEngine(
-        gas_env=_measured_gas_env(),
-        queue_model=_fitted_model(),
-    )
-
-
-def test_polygon_gas_calculations() -> None:
-    env = PolygonPoSEnvironment(base_fee_gwei=35.0, priority_fee_gwei=45.0, pol_usd_rate=0.35)
-    assert env.total_gas_price_gwei == 80.0
-
-    profile = CTFGasProfile()
-    cost_usd = env.gas_units_to_usd(profile.gas_merge_direct_typical)
-    # 78,000 * 80e-9 * 0.35 = 0.002184 USD
-    assert 0.0020 <= cost_usd <= 0.0025
+    return CapitalMigrationEngine(queue_model=_fitted_model())
 
 
 def test_queue_model_refuses_unmeasured_parameters() -> None:
@@ -105,13 +82,12 @@ def test_deeper_queue_strictly_lowers_projection() -> None:
 
 def test_synthetic_liquidation_dominance() -> None:
     # Scenario 1: Direct bid is depressed (0.45) but opposite ask is tight (0.51)
-    # Sum: 0.45 + 0.51 + Gas/q < 1.00 -> Synthetic completion should dominate!
+    # Sum: 0.45 + 0.51 < 1.00 -> Synthetic completion should dominate!
     res_synth = solve_inventory_liquidation_friction(
         q=150.0,
         p_mid=0.50,
         p_bid=0.45,
         p_ask_opp=0.51,
-        gas_merge_usd=0.015,
         taker_fee_rate=0.0,
     )
     assert res_synth.route == LiquidationRoute.SYNTHETIC_MERGE
@@ -125,7 +101,6 @@ def test_synthetic_liquidation_dominance() -> None:
         p_mid=0.50,
         p_bid=0.495,
         p_ask_opp=0.53,
-        gas_merge_usd=0.015,
         taker_fee_rate=0.0,
     )
     assert res_direct.route == LiquidationRoute.DIRECT_CROSS
@@ -139,7 +114,14 @@ def test_missing_taker_fee_is_refused() -> None:
             p_mid=0.50,
             p_bid=0.45,
             p_ask_opp=0.51,
-            gas_merge_usd=0.015,
+            )
+    with pytest.raises(ValueError):
+        solve_inventory_liquidation_friction(
+            q=150.0,
+            p_mid=0.50,
+            p_bid=0.45,
+            p_ask_opp=0.51,
+                taker_fee_rate=None,  # type: ignore[arg-type]
         )
     with pytest.raises(ValueError):
         solve_inventory_liquidation_friction(
@@ -147,17 +129,7 @@ def test_missing_taker_fee_is_refused() -> None:
             p_mid=0.50,
             p_bid=0.45,
             p_ask_opp=0.51,
-            gas_merge_usd=0.015,
-            taker_fee_rate=None,  # type: ignore[arg-type]
-        )
-    with pytest.raises(ValueError):
-        solve_inventory_liquidation_friction(
-            q=150.0,
-            p_mid=0.50,
-            p_bid=0.45,
-            p_ask_opp=0.51,
-            gas_merge_usd=0.015,
-            taker_fee_rate=-0.01,
+                taker_fee_rate=-0.01,
         )
 
 
@@ -293,7 +265,6 @@ def test_pricing_expected_losses_adapts_to_queue_ratio_and_level_size() -> None:
         mid_price=0.50,
         competing_score=500.0,
         regime=regime,
-        gas_fee_per_merge=0.01,
     )
     exposed = calculate_expected_yield(**common, queue_ratio=0.02, level_size_shares=100.0)
     shielded = calculate_expected_yield(**common, queue_ratio=0.95, level_size_shares=1000.0)
@@ -413,7 +384,7 @@ def test_quote_mixin_requeues_behind_on_persistent_front_erosion() -> None:
         tick_size = 0.01
         daily_reward_rate = 10.0
         clob_client = SimpleNamespace(last_clob_rtt_ms=50.0)
-        migration_engine = CapitalMigrationEngine(gas_env=_measured_gas_env(), queue_model=q_model)
+        migration_engine = CapitalMigrationEngine(queue_model=q_model)
         micro_risk = SimpleNamespace(queue_progress=tracker.progress, _markout=_DummyMarkout())
 
         @staticmethod

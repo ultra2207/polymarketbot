@@ -53,8 +53,8 @@ if TYPE_CHECKING:
 log = get_logger("real_money_trader")
 
 
-def _engine_carried_pnl(engine: Any) -> float:
-    """The slot's own ledger PnL: ``realized + unrealized``.
+def _engine_pnl_split(engine: Any) -> tuple[float, float]:
+    """The slot's own ledger PnL as ``(realized, unrealized)``.
 
     ``realized_pnl`` is net of taker fees and merge gas (see ``_apply_fill``),
     so no separate fee subtraction belongs here. Read from the engine's
@@ -70,6 +70,12 @@ def _engine_carried_pnl(engine: Any) -> float:
             unrealized = float(unrealized_fn() or 0.0)
         except (TypeError, ValueError):
             unrealized = 0.0
+    return realized, unrealized
+
+
+def _engine_carried_pnl(engine: Any) -> float:
+    """The slot's own ledger PnL: ``realized + unrealized``."""
+    realized, unrealized = _engine_pnl_split(engine)
     return realized + unrealized
 
 
@@ -293,10 +299,38 @@ class PortfolioCoordinator:
             for idx, slot in enumerate(self.slots):
                 if slot.condition_id == condition_id:
                     removed = self.slots.pop(idx)
-                    # Bank the slot's ledger PnL before it leaves the sum, so a
-                    # market switch cannot step portfolio equity by its result.
-                    self.carried_pnl_usd += _engine_carried_pnl(removed.engine)
-                    removed.engine._portfolio_coordinator = None
+                    engine = removed.engine
+                    realized, unrealized = _engine_pnl_split(engine)
+                    self.carried_pnl_usd += realized + unrealized
+                    self.carried_realized_usd += realized
+                    self.carried_unrealized_usd += unrealized
+                    self.carried_fees_paid_usd += float(
+                        getattr(engine, "fees_paid_usd", 0.0) or 0.0
+                    )
+                    self.carried_merges += int(getattr(engine, "total_merges", 0) or 0)
+                    self.carried_splits += int(getattr(engine, "total_splits", 0) or 0)
+                    self.carried_volume_usd += float(
+                        getattr(engine, "total_volume_traded_usd", 0.0) or 0.0
+                    )
+                    self.carried_rebates_credited_usd += float(
+                        getattr(engine, "rebates_credited_usd", 0.0) or 0.0
+                    )
+                    self.carried_rewards_credited_usd += float(
+                        getattr(engine, "total_rewards_credited", 0.0) or 0.0
+                    )
+                    self.carried_actual_rewards_usd = max(
+                        self.carried_actual_rewards_usd,
+                        float(getattr(engine, "actual_rewards_usd", 0.0) or 0.0),
+                    )
+                    self.carried_actual_daily_rewards_usd = max(
+                        self.carried_actual_daily_rewards_usd,
+                        float(getattr(engine, "actual_daily_rewards_usd", 0.0) or 0.0),
+                    )
+                    self.carried_actual_rebates_usd = max(
+                        self.carried_actual_rebates_usd,
+                        float(getattr(engine, "actual_rebates_usd", 0.0) or 0.0),
+                    )
+                    engine._portfolio_coordinator = None
                     return removed
         return None
 
@@ -542,7 +576,7 @@ class PortfolioCoordinator:
 
     def _rewards_credited_total(self) -> float:
         """Rewards the venue has paid into cash, summed over live slots."""
-        return sum(
+        return self.carried_rewards_credited_usd + sum(
             float(getattr(s.engine, "total_rewards_credited", 0.0) or 0.0)
             for s in self.slots
         )
@@ -709,7 +743,6 @@ class PortfolioCoordinator:
                 total_shares_y += float(t.get("shares_yes") or 0.0)
                 total_shares_n += float(t.get("shares_no") or 0.0)
                 total_fees += float(t.get("fees_paid") or 0.0)
-                total_gas += float(t.get("total_gas_fees") or 0.0)
                 total_merges += int(t.get("total_merges") or 0)
                 total_splits += int(t.get("total_splits") or 0)
                 total_volume += float(t.get("total_volume_usd") or 0.0)
@@ -780,11 +813,14 @@ class PortfolioCoordinator:
                 + self.external_flows_usd
                 + (ledger_pnl - self._baseline_pnl_usd)
             )
-            # Daily loss is measured against the account wallet and only here.
+            # Daily loss is measured against the account wallet and only here,
+            # on the whole account's realized/unrealized (attached + carried).
+            realized_total = total_realized + self.carried_realized_usd
+            unrealized_total = total_unrealized + self.carried_unrealized_usd
             self.evaluate_account_risk(
                 equity,
-                total_realized,
-                total_unrealized,
+                realized_total,
+                unrealized_total,
                 timestamp=time.time(),
             )
             primary_t = slots[0].engine.get_telemetry()
@@ -794,6 +830,13 @@ class PortfolioCoordinator:
             # of 2026-12-09 09:58 printed "YES 93.00 / NO 0.00 | net exposure
             # +73.00" because +73 was slots[0]'s single-market net while 93 was
             # the aggregate (73 + 20 shares held in two different markets).
+            #
+            # Every cumulative total below is attached slots + carried totals,
+            # so a market that detaches mid-run (switch, completed pair, drain)
+            # keeps contributing what it actually did. Publishing attached-only
+            # counters is what made the 2026-12-09 11:16 snapshot read
+            # fees_paid $4.9555 against $6.7872 paid, and realized_pnl 7.7368
+            # against an equity that also carried the detached slot's -1.3738.
             return {
                 **primary_t,
                 "equity": round(equity, 2),
@@ -804,8 +847,8 @@ class PortfolioCoordinator:
                 "total_wallet_balance": round(equity, 2),
                 "trading_bankroll": round(self.effective_portfolio_cap, 2),
                 "market_value": round(total_inventory_val, 2),
-                "realized_pnl": round(total_realized, 4),
-                "unrealized_pnl": round(total_unrealized, 4),
+                "realized_pnl": round(realized_total, 4),
+                "unrealized_pnl": round(unrealized_total, 4),
                 "external_flows_usd": round(self.external_flows_usd, 4),
                 # Trading PnL only: a deposit raises equity but is not a gain.
                 "total_pnl": round(ledger_pnl - self._baseline_pnl_usd, 4),
@@ -814,19 +857,32 @@ class PortfolioCoordinator:
                 "net_exposure": round(total_shares_y - total_shares_n, 2),
                 "complete_sets": round(min(total_shares_y, total_shares_n), 2),
                 "active_quotes": all_quotes,
-                "total_merges": total_merges,
-                "total_splits": total_splits,
-                "total_gas_fees": round(total_gas, 4),
-                "total_rewards": round(total_modelled_rewards, 4),
-                "modelled_rewards": round(total_modelled_rewards, 4),
-                "actual_rewards": round(actual_total_rew, 4),
-                "actual_rewards_usd": round(actual_total_rew, 4),
-                "actual_rebates_usd": round(actual_rebates, 4),
-                "rebates_credited_usd": round(rebates_credited, 4),
-                "actual_daily_rewards_usd": round(actual_day_rew, 4),
+                "total_merges": total_merges + self.carried_merges,
+                "total_splits": total_splits + self.carried_splits,
+                "total_rewards": round(
+                    total_modelled_rewards + self.carried_rewards_credited_usd, 4
+                ),
+                "modelled_rewards": round(
+                    total_modelled_rewards + self.carried_rewards_credited_usd, 4
+                ),
+                "actual_rewards": round(
+                    max(actual_total_rew, self.carried_actual_rewards_usd), 4
+                ),
+                "actual_rewards_usd": round(
+                    max(actual_total_rew, self.carried_actual_rewards_usd), 4
+                ),
+                "actual_rebates_usd": round(
+                    max(actual_rebates, self.carried_actual_rebates_usd), 4
+                ),
+                "rebates_credited_usd": round(
+                    rebates_credited + self.carried_rebates_credited_usd, 4
+                ),
+                "actual_daily_rewards_usd": round(
+                    max(actual_day_rew, self.carried_actual_daily_rewards_usd), 4
+                ),
                 "actual_market_reward_usd": round(total_rew_mkt, 4),
-                "fees_paid": round(total_fees, 6),
-                "total_volume_usd": round(total_volume, 2),
+                "fees_paid": round(total_fees + self.carried_fees_paid_usd, 6),
+                "total_volume_usd": round(total_volume + self.carried_volume_usd, 2),
                 "daily_yield_usd": round(total_daily_yield, 2),
                 "expected_payout_usd": round(total_expected_payout, 4),
                 "markets": slot_rows,
@@ -868,10 +924,8 @@ class PortfolioCoordinator:
                             # been credited (run 2026-12-09 09:44-09:58).
                             float(t.get("modelled_rewards") or 0.0)
                             + float(t.get("rebates_credited_usd") or 0.0),
-                            float(t.get("total_gas_fees") or 0.0),
-                            # Total paid: taker fees plus merge gas.
-                            float(t.get("fees_paid") or 0.0)
-                            + float(t.get("total_gas_fees") or 0.0),
+                            # Total paid: taker fees only.
+                            float(t.get("fees_paid") or 0.0),
                             int(t.get("total_merges") or 0),
                             int(t.get("total_splits") or 0),
                             float(t.get("total_volume_usd") or 0.0),

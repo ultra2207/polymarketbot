@@ -402,7 +402,14 @@ def test_flatten_deadline_already_passed_starts_no_exit(tmp_path) -> None:
         engine.close()
 
 
-def test_flatten_deadline_during_read_plan_refuses_before_submit(tmp_path) -> None:
+def test_flatten_submits_when_the_deadline_passes_during_read_plan(tmp_path) -> None:
+    """Run 2026-12-09 11:16:02: 13.59 sellable YES were left unsubmitted.
+
+    ``deadline_ts`` bounds *starting* work. Once the read/plan phase has
+    produced a plan (two refreshes and a measured flight already paid), the
+    order is submitted immediately and the supervisor lets it land — refusing
+    there can only strand a sellable position.
+    """
     state, clob, engine = _build(tmp_path)
     try:
         _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
@@ -426,13 +433,10 @@ def test_flatten_deadline_during_read_plan_refuses_before_submit(tmp_path) -> No
 
         report = engine.flatten_inventory(deadline_ts=deadline_ts)
 
-        assert report["filled_yes"] == pytest.approx(0.0)
-        assert engine.shares_yes == pytest.approx(190.0)
-        assert state.orders == {}
-        assert any(
-            "exit not submitted: flatten deadline reached during read/plan" in reason
-            for reason in report["reasons"]
-        )
+        assert report["filled_yes"] == pytest.approx(190.0)
+        assert engine.shares_yes == pytest.approx(0.0)
+        assert report["flat"] is True
+        assert not any("not submitted" in reason for reason in report["reasons"])
     finally:
         engine.close()
 
@@ -462,3 +466,41 @@ def test_flatten_exit_submitted_before_deadline_still_lands(tmp_path) -> None:
         assert not any("filled nothing" in reason for reason in report["reasons"])
     finally:
         engine.close()
+
+
+def test_audit_parser_documents_only_venue_bound_exit_refusals(tmp_path) -> None:
+    """A residual is excused only by a book-refusal reason, never by the deadline.
+
+    Run 2026-12-09 11:16:02's residual reason was the supervisor's own deadline
+    ("YES exit not submitted: flatten deadline reached during read/plan"). That
+    is not a venue bound, so the audit must keep flagging such a market while
+    accepting a refusal that names the book (depth, min order, crossed book).
+    """
+    from polymarketbot.tools.paper_run_audit import _shutdown_exit_refusals
+
+    log = tmp_path / "app.log"
+    log.write_text(
+        "2026-12-09 11:16:02 IST | WARNING | real_money_engine | lifecycle.py:263 | "
+        "[SHUTDOWN] Flatten 0x8488ccf93e: YES exit not submitted: flatten deadline "
+        "reached during read/plan; 13.59 shares left\n"
+        "2026-12-09 11:16:02 IST | WARNING | real_money_engine | lifecycle.py:263 | "
+        "[SHUTDOWN] Flatten 0x025b744b6c: YES exit refused: no displayed bid depth "
+        "at/above $0.110 (book: bid $0.160 / ask $0.200, 1 displayed bid level(s), "
+        "0 shares inside the band); 20.00 shares left\n"
+        "2026-12-09 11:16:03 IST | WARNING | real_money_engine | lifecycle.py:263 | "
+        "[SHUTDOWN] Flatten 0x0a2b9c4d11: YES exit filled nothing at $0.420; "
+        "13.59 shares left\n"
+        "2026-12-09 11:16:04 IST | WARNING | real_money_engine | lifecycle.py:263 | "
+        "[SHUTDOWN] Flatten 0x0b3c1d5e22: YES exit refused: no measured flight; "
+        "8.00 shares left\n",
+        encoding="utf-8",
+    )
+
+    documented = _shutdown_exit_refusals(
+        log, "2026-12-09 10:00:00", "2026-12-09 12:00:00"
+    )
+
+    # The deadline refusal and the missing measurement are the engine's own
+    # bounds, so they document nothing; a submitted exit that the displayed
+    # book did not fill does.
+    assert documented == {"0x025b744b6c", "0x0a2b9c4d11"}

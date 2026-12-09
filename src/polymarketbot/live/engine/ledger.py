@@ -91,9 +91,8 @@ class LedgerMixin:
                     # rebates actually booked (already inside realized_pnl).
                     self.total_rewards_credited
                     + float(getattr(self, "rebates_credited_usd", 0.0)),
-                    self.total_gas_fees,
-                    # Total paid: taker fees plus merge gas.
-                    self.fees_paid_usd + self.total_gas_fees,
+                    # Total paid: taker fees only.
+                    self.fees_paid_usd,
                     self.total_merges,
                     self.total_splits,
                     self.total_volume_traded_usd,
@@ -152,7 +151,6 @@ class LedgerMixin:
                 "fees_paid": self.fees_paid_usd,
                 "order_version": self._order_version_safe(),
                 "tick_size": self.tick_size,
-                "total_gas_fees": self.total_gas_fees,
                 "total_merges": self.total_merges,
                 "total_splits": self.total_splits,
             },
@@ -235,7 +233,6 @@ class LedgerMixin:
             "recent_fills": [f.to_dict() for f in self.fills_history[-5:]],
             "total_merges": self.total_merges,
             "total_splits": self.total_splits,
-            "total_gas_fees": round(self.total_gas_fees, 4),
             "total_rewards": round(self.total_rewards_credited, 4),
             "theoretical_rewards_usd": round(self.total_rewards_credited, 4),
             "modelled_rewards": round(self.total_rewards_credited, 4),
