@@ -259,6 +259,55 @@ class PaperVenueState:
             locked = float(self.locked_shares.get(str(token_id), 0.0))
             return max(0.0, held - locked)
 
+    def _complement_token(self, token_id: str) -> str | None:
+        """The other outcome token of this token's registered market."""
+        tok = str(token_id)
+        meta = self.token_meta.get(tok)
+        if not meta:
+            return None
+        market = self.markets_meta.get(str(meta.get("condition_id") or ""))
+        if not market:
+            return None
+        yes_tok, no_tok = str(market["yes_token"]), str(market["no_token"])
+        if tok == yes_tok:
+            return no_tok
+        if tok == no_tok:
+            return yes_tok
+        return None
+
+    def _mirror_depth(self, token_id: str, *, side: str) -> list[tuple[float, float]]:
+        """Complementary depth mirrored onto one side of this token's book.
+
+        On the binary CLOB a bid on YES at ``p`` is an ask on NO at ``1 - p``
+        with the same size, and vice versa: the two tokens share one order
+        book. A one-sided snapshot (``best_bid_ask`` frames whose prices were
+        never sized) leaves the own side empty while the complement still
+        displays the liquidity. Only consulted when the own side has no levels,
+        so a fully two-sided book is never double-counted.
+        """
+        comp = self._complement_token(token_id)
+        if comp is None:
+            return []
+        comp_bids, comp_asks = self.books.get(comp, ([], []))
+        source = comp_asks if side == "bids" else comp_bids
+        levels: list[tuple[float, float]] = []
+        for price, size in source:
+            mirrored = round(1.0 - float(price), 6)
+            if 0.0 < mirrored < 1.0 and float(size) > 0.0:
+                levels.append((mirrored, float(size)))
+        levels.sort(key=lambda item: item[0], reverse=(side == "bids"))
+        return levels
+
+    def effective_book(self, token_id: str) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
+        """Book this token can actually be matched against (see ``_mirror_depth``)."""
+        tok = str(token_id)
+        bids, asks = self.books.get(tok, ([], []))
+        if not bids:
+            bids = self._mirror_depth(tok, side="bids")
+        if not asks:
+            asks = self._mirror_depth(tok, side="asks")
+        return bids, asks
+
     def _raw_book_payload(self, token_id: str) -> dict[str, Any] | None:
         pair = self.books.get(str(token_id))
         if pair is None:
@@ -518,6 +567,23 @@ class PaperClobClient:
             "maker_address": PAPER_MAKER_ADDRESS,
         }
 
+    def get_order_book(self, token_id: str) -> dict[str, Any]:
+        """REST-equivalent L2 book read from the simulated CLOB state.
+
+        Returns the same ``{"bids": [{"price", "size"}], "asks": [...]}`` shape
+        the public CLOB ``/book`` endpoint returns, so the engine's REST refresh
+        path is exercised 1:1 against the paper venue. A one-sided token reads
+        the complementary token's mirrored depth, which is the same liquidity
+        the simulated matcher crosses; a token with no snapshot at all reads as
+        an empty book, never a fabricated level.
+        """
+        with self.state._lock:
+            bids, asks = self.state.effective_book(str(token_id))
+            return {
+                "bids": [{"price": f"{p:.6f}", "size": f"{s:.6f}"} for p, s in bids],
+                "asks": [{"price": f"{p:.6f}", "size": f"{s:.6f}"} for p, s in asks],
+            }
+
     def get_open_orders(self, market: str | None = None) -> list[dict[str, Any]]:
         with self.state._lock:
             return [
@@ -610,7 +676,7 @@ class PaperClobClient:
         landing_ts = time.time()
 
         with self.state._lock:
-            bids, asks = self.state.books.get(tok, ([], []))
+            bids, asks = self.state.effective_book(tok)
             best_bid = bids[0][0] if bids else None
             best_ask = asks[0][0] if asks else None
             crosses = (

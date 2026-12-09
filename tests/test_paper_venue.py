@@ -309,3 +309,34 @@ def test_paper_venue_crossing_trade_replay_fills_resting_bid() -> None:
     # Maker fill: no gas, no fee on a zero-fee market, free cash unchanged.
     assert state.free_usdc == pytest.approx(cash_before)
     assert locked_before - state.locked_usdc == pytest.approx(20.0 * 0.47)
+
+
+def test_paper_venue_rest_book_read_returns_the_same_book_as_the_feed() -> None:
+    """The paper venue's REST book read mirrors the public ``/book`` payload."""
+    state = PaperVenueState(initial_cash=1000.0, _injected_rtt_ms=1.0)
+    state.register_market("0xbook", "4101", "4102", tick_size=0.01)
+    clob = PaperClobClient(state)
+    state.on_book(
+        "4101",
+        bids=[(0.48, 100.0), (0.47, 50.0)],
+        asks=[(0.52, 70.0), (0.53, 30.0)],
+        ts=time.time(),
+    )
+
+    yes_book = clob.get_order_book("4101")
+    assert [
+        (float(level["price"]), float(level["size"])) for level in yes_book["bids"]
+    ] == [(0.48, 100.0), (0.47, 50.0)]
+    assert [
+        (float(level["price"]), float(level["size"])) for level in yes_book["asks"]
+    ] == [(0.52, 70.0), (0.53, 30.0)]
+
+    # A token whose own side never printed reads the complementary depth the
+    # simulated matcher crosses: YES bid 0.48 == NO ask 0.52.
+    no_book = clob.get_order_book("4102")
+    assert [
+        (float(level["price"]), float(level["size"])) for level in no_book["bids"]
+    ] == [(0.48, 70.0), (0.47, 30.0)]
+    assert [
+        (float(level["price"]), float(level["size"])) for level in no_book["asks"]
+    ] == [(0.52, 100.0), (0.53, 50.0)]

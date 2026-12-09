@@ -146,6 +146,9 @@ def test_flatten_stale_book_without_rest_reader_leaves_residual(tmp_path) -> Non
         _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
         _seed_book(engine, state, bid=0.26, ask=0.28)
         engine._book_ts["YES"] = time.time() - 60.0
+        # The paper client now exposes the venue's own REST book read; this
+        # case is the client that has no book-read path at all.
+        _clob.get_order_book = None
         cash_before = engine.cash
 
         report = engine.flatten_inventory()
@@ -504,3 +507,56 @@ def test_audit_parser_documents_only_venue_bound_exit_refusals(tmp_path) -> None
     # bounds, so they document nothing; a submitted exit that the displayed
     # book did not fill does.
     assert documented == {"0x025b744b6c", "0x0a2b9c4d11"}
+
+
+def test_flatten_sells_into_a_complement_mirrored_bid(tmp_path) -> None:
+    """Run 2026-12-09 13:56:32: a $0.210 YES bid with 0 parsed levels.
+
+    Only the NO book had arrived. A YES bid at $0.210 *is* a NO ask at $0.790,
+    so the exit must mirror that displayed depth (1330 shares, ~$279) instead
+    of refusing a sellable position because the YES side had no snapshot.
+    """
+    state, _clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=1330.0, no=0.0, yes_cost=0.30)
+        now = time.time()
+        no_bids = [(0.29, 1500.0)]
+        no_asks = [(0.79, 1500.0)]
+        state.on_book(NO_TOKEN, bids=no_bids, asks=no_asks, ts=now)
+        engine.on_book_update("NO", no_bids, no_asks, timestamp=now)
+        cash_before = engine.cash
+
+        report = engine.flatten_inventory()
+
+        assert report["flat"] is True
+        assert report["filled_yes"] == pytest.approx(1330.0)
+        assert report["residual_yes"] == pytest.approx(0.0)
+        assert report["proceeds_usd"] == pytest.approx(1330.0 * 0.21)
+        assert engine.cash == pytest.approx(cash_before + 1330.0 * 0.21)
+        assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0)
+    finally:
+        engine.close()
+
+
+def test_flatten_refuses_a_genuinely_empty_book_with_its_evidence(tmp_path) -> None:
+    """No displayed bid at all refuses, naming the book it priced."""
+    state, _clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
+        now = time.time()
+        engine.on_book_update("YES", [], [], timestamp=now)
+        engine.on_book_update("NO", [], [], timestamp=now)
+        engine._best_bids["YES"] = 0.21
+        engine._best_asks["YES"] = 0.71
+
+        report = engine.flatten_inventory(attempts=1)
+
+        assert report["filled_yes"] == pytest.approx(0.0)
+        assert report["residual_yes"] == pytest.approx(190.0)
+        assert engine.shares_yes == pytest.approx(190.0)
+        reason = next(r for r in report["reasons"] if "no displayed bid depth" in r)
+        assert "bid $0.210" in reason and "ask $0.710" in reason
+        assert "0 displayed bid level(s)" in reason
+        assert "0.00 shares inside the band" in reason
+    finally:
+        engine.close()

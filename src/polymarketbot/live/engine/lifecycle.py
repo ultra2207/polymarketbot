@@ -435,7 +435,32 @@ class LifecycleMixin:
         prices, and the spread it pays is reported as realized cost.
         """
         tok = str(token_side).upper()
+        comp = "NO" if tok == "YES" else "YES"
+        # A binary market's depth is shared: a displayed bid for this token at
+        # ``p`` is an ask for the complement at ``1 - p`` with the same size.
+        # ``get_best_bid_ask`` already cross-infers the touch from the
+        # complement, so the band math must mirror the complementary ask depth
+        # the same way. Without this, a book that only arrived on the other
+        # token shows a best bid with zero parsed levels and refuses a sellable
+        # residual (run 2026-12-09 13:56:32: 1330 YES, bid $0.210, 0 levels).
+        levels = list(self._book_depth.get(tok, ([], []))[0])
+        mirrored = False
+        if not levels:
+            comp_asks = self._book_depth.get(comp, ([], []))[1]
+            levels = [
+                (round(1.0 - float(price), 6), float(size))
+                for price, size in comp_asks
+                if 0.0 < float(price) < 1.0 and float(size) > 0.0
+            ]
+            mirrored = bool(levels)
         bid, ask = self.get_best_bid_ask(tok)
+        if levels:
+            # The depth is the same book the touch describes; a cross-inferred
+            # best bid is rounded to 4 dp, so keep the touch at least at the
+            # displayed top level instead of dropping it as "above the bid".
+            top_level = max(price for price, _size in levels)
+            if bid is None or float(bid) < top_level - 1e-9:
+                bid = top_level
         if bid is None or not (0.0 < float(bid) < 1.0):
             return None, f"{tok} exit refused: no displayed bid"
         best_bid = float(bid)
@@ -461,21 +486,20 @@ class LifecycleMixin:
                 )
 
         floor_price = max(0.0, best_bid - max_cross_spread)
-        levels = self._book_depth.get(tok, ([], []))[0]
         cumulative = 0.0
+        in_band_shares = 0.0
         limit_price = best_bid
         for level in sorted(levels, key=lambda lv: -float(lv[0])):
             try:
                 price, size = float(level[0]), float(level[1])
             except (TypeError, ValueError, IndexError):
                 continue
-            if (
-                price <= 0.0
-                or price > best_bid + 1e-9
-                or price < floor_price - 1e-9
-                or size <= 0.0
-            ):
+            if price < floor_price - 1e-9:
+                # Levels are descending: nothing below this can be in band.
+                break
+            if price <= 0.0 or price > best_bid + 1e-9 or size <= 0.0:
                 continue
+            in_band_shares += size
             cumulative += size
             limit_price = price
             if cumulative >= float(max_size) - 1e-9:
@@ -483,10 +507,12 @@ class LifecycleMixin:
         size = min(float(max_size), cumulative)
         if size <= 1e-9:
             ask_text = "absent" if ask is None else f"${float(ask):.3f}"
+            source = f" mirrored from {comp} asks" if mirrored else ""
             return None, (
                 f"{tok} exit refused: no displayed bid depth at/above "
                 f"${floor_price:.3f} (book: bid ${best_bid:.3f} / ask {ask_text}, "
-                f"{len(levels)} displayed bid level(s), 0 shares inside the band)"
+                f"{len(levels)} displayed bid level(s){source}, "
+                f"{in_band_shares:.2f} shares inside the band)"
             )
         # The venue floors order size to 2 dp; check the notional on the size
         # that will actually be emitted, not the raw displayed depth.
