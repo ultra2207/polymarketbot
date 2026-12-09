@@ -240,12 +240,32 @@ def _shutdown_exit_refusals(path: Path, start: str, end: str) -> set[str]:
     documented: set[str] = set()
     if not path.exists():
         return documented
-    match = re.compile(r"\[SHUTDOWN\] Flatten (0x[0-9a-fA-F]+): .*?exit refused:")
+    flatten_refusal = re.compile(r"\[SHUTDOWN\] Flatten (0x[0-9a-fA-F]+): .*?exit refused:")
+    summary_header = re.compile(r"(0x[0-9a-fA-F]{8,}).*held because:")
+    in_summary = False
+    summary_cid: str | None = None
     for line in _iter_log_lines(path):
         m = TS.match(line)
+        if in_summary and m:
+            in_summary = False
+            summary_cid = None
+        if not in_summary and "SHUTDOWN SUMMARY" in line:
+            in_summary = True
+            summary_cid = None
+            continue
+        if in_summary:
+            # The console summary has no timestamps: it follows SHUTDOWN SUMMARY
+            # and ends at the next timestamped line. Refusals are indented under
+            # the "0x…: … held because:" header.
+            header = summary_header.search(line)
+            if header:
+                summary_cid = header.group(1)[:12]
+            if summary_cid and "exit refused:" in line:
+                documented.add(summary_cid)
+            continue
         if not m or not (start <= m.group(1) <= end):
             continue
-        hit = match.search(line)
+        hit = flatten_refusal.search(line)
         if hit:
             documented.add(hit.group(1)[:12])
     return documented
