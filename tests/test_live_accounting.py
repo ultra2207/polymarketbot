@@ -18,7 +18,7 @@ from polymarketbot.live.paper_venue import (
 )
 from polymarketbot.live.supervisor.portfolio import MarketSlot, PortfolioCoordinator
 from polymarketbot.risk.manager import RiskManager
-from polymarketbot.risk.models import RiskConfig
+from polymarketbot.risk.models import CircuitBreakerReason, RiskConfig
 from polymarketbot.strategy.onchain.ctf import MergeExecutionResult
 from polymarketbot.strategy.onchain.settlement import (
     NEGRISK_ADAPTER,
@@ -663,6 +663,90 @@ def test_deposit_needs_a_settled_sync_and_a_reservation_does_not_move_equity(tmp
     assert engine.get_equity() == pytest.approx(150.0)
     engine._cancel_quote("BUY_YES")
     assert engine.get_equity() == pytest.approx(150.0)
+
+
+def test_daily_loss_is_account_level_not_slot_level(tmp_path):
+    """A slot's slice-sized mark must not halt its market; the wallet breaker must.
+
+    G3k #3 tripped ``DAILY_LOSS_LIMIT`` on a $218.81 slot for a $14.30 intraday
+    mark while the account was down $20 on $3000 (0.7%).
+    """
+    engine, _clob, _ = make_engine(tmp_path, cash=200.0)
+    go_live(engine)
+    engine.cash = 200.0
+    engine._locked_already_in_balance = False
+    engine.trading_enabled = True
+    coord = PortfolioCoordinator(
+        budget_cap_usd=3000.0,
+        total_wallet_usd=3000.0,
+        venue_free_cash=3000.0,
+        dry_run=False,
+    )
+    coord.attach_slot(
+        MarketSlot(
+            market={"condition_id": "0xCOND", "question": "Slot breaker"},
+            engine=engine,
+            allocated_capital_usd=200.0,
+            quote_sz=20.0,
+            spread_off=2.0,
+        )
+    )
+
+    slot_rm = engine.risk_manager
+    assert slot_rm.config.daily_loss_breaker_enabled is False
+
+    # 200 shares at a 0.50 basis marked at 0.405: a $19 intraday mark on a $200
+    # slice (9.5% > the 5% slot limit) and below the $20 slot drawdown limit.
+    engine.shares_yes = 200.0
+    engine.avg_cost_yes = 0.50
+    engine._best_bids["YES"], engine._best_asks["YES"] = 0.40, 0.41
+    engine._book_ts["YES"] = time.time()
+    assert engine._unrealized_pnl() == pytest.approx(-19.0)
+    slot_equity = engine.get_equity()
+    assert slot_equity == pytest.approx(181.0)
+
+    slot_rm.update_portfolio_pnl(
+        current_equity=slot_equity,
+        realized_pnl=0.0,
+        unrealized_pnl=-19.0,
+        timestamp=TA_TS,
+    )
+    assert slot_rm.portfolio_state.daily_loss_usd == pytest.approx(19.0)
+    assert slot_rm.portfolio_state.is_halted is False
+    assert not any(
+        e.reason == CircuitBreakerReason.DAILY_LOSS_LIMIT
+        for e in slot_rm.portfolio_state.circuit_breaker_events
+    )
+
+    # The account manager ($3000 wallet, $150 = 5% limit) trips at $151.
+    account_status = coord.evaluate_account_risk(
+        current_equity=3000.0 - 151.0,
+        realized_pnl=0.0,
+        unrealized_pnl=-151.0,
+        timestamp=TA_TS,
+    )
+    assert account_status.value == "HALTED"
+    assert coord.risk_manager.portfolio_state.is_halted is True
+    assert any(
+        e.reason == CircuitBreakerReason.DAILY_LOSS_LIMIT
+        for e in coord.risk_manager.portfolio_state.circuit_breaker_events
+    )
+    # The account halt reaches every slot so no market keeps quoting through it.
+    assert slot_rm.portfolio_state.is_halted is True
+
+    # A real 5% account loss still trips on a fresh account manager.
+    account_rm = RiskManager(RiskConfig(total_bankroll_usd=3000.0))
+    status = account_rm.update_portfolio_pnl(
+        current_equity=3000.0 - 150.0,
+        realized_pnl=0.0,
+        unrealized_pnl=-150.0,
+        timestamp=TA_TS,
+    )
+    assert status.value == "HALTED"
+    assert any(
+        e.reason == CircuitBreakerReason.DAILY_LOSS_LIMIT
+        for e in account_rm.portfolio_state.circuit_breaker_events
+    )
 
 
 def test_portfolio_equity_is_continuous_through_reserve_fill_cancel_replace(tmp_path):

@@ -34,6 +34,8 @@ from polymarketbot.live.supervisor.sizing import (
     matched_pair_quote_size,
 )
 from polymarketbot.logs import get_logger
+from polymarketbot.risk.manager import RiskManager
+from polymarketbot.risk.models import RiskConfig, RiskStatus
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
 from polymarketbot.strategy.reward.catalyst_researcher import evaluate_pre_event_exit
@@ -122,6 +124,10 @@ class PortfolioCoordinator:
     #: Capital that arrived at or left the venue without a fill (deposit,
     #: withdrawal, reward payout). It raises equity but is never trading PnL.
     external_flows_usd: float = 0.0
+    #: Account-level breaker owner. The daily-loss limit protects the wallet,
+    #: so only this manager evaluates it; slot managers keep drawdown and the
+    #: per-market cost caps.
+    risk_manager: Any | None = field(default=None, init=False, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     #: ``(ledger_pnl − baseline_pnl)`` captured with ``initial_equity_usd`` so
     #: equity is continuous through the baseline reset in ``finalize_equity_baseline``.
@@ -138,6 +144,10 @@ class PortfolioCoordinator:
     def __post_init__(self) -> None:
         if self.effective_portfolio_cap <= 0.0:
             self.effective_portfolio_cap = float(self.budget_cap_usd)
+        wallet = float(self.total_wallet_usd or self.budget_cap_usd or 0.0)
+        if wallet > 0.0:
+            # The only manager whose daily-loss bankroll is the account wallet.
+            self.risk_manager = RiskManager(RiskConfig(total_bankroll_usd=wallet))
 
     def update_budget_ceiling(
         self, *, total_wallet_usd: float, budget_cap_usd: float
@@ -147,6 +157,7 @@ class PortfolioCoordinator:
             self.total_wallet_usd = float(total_wallet_usd)
             self.budget_cap_usd = float(budget_cap_usd)
             self.effective_portfolio_cap = float(budget_cap_usd)
+            self._sync_account_risk_bankroll()
             for s in self.slots:
                 eng = s.engine
                 pnl_now = float(getattr(eng, "realized_pnl", 0.0) or 0.0) - float(
@@ -155,6 +166,71 @@ class PortfolioCoordinator:
                 s.pnl_baseline = pnl_now
                 eng._dynamic_budget_cap = float(s.allocated_capital_usd)
                 eng._dynamic_pnl_baseline = pnl_now
+
+    def _sync_account_risk_bankroll(self) -> None:
+        """Keep the account breaker's bankroll and limits on the wallet."""
+        rm = self.risk_manager
+        if rm is None:
+            return
+        wallet = float(self.total_wallet_usd or 0.0)
+        if wallet <= 0.0:
+            return
+        cfg = rm.config
+        cfg.total_bankroll_usd = wallet
+        cfg.daily_loss_limit_usd = round(wallet * float(cfg.daily_loss_limit_pct), 2)
+        cfg.max_drawdown_usd = round(wallet * float(cfg.max_drawdown_pct), 2)
+        st = rm.portfolio_state
+        previous = float(st.bankroll_usd or 0.0)
+        if previous > 0.0 and abs(wallet - previous) > 1e-9:
+            # A deposit/withdrawal is capital, not PnL: shift the day and peak
+            # baselines with the wallet so the account breakers stay neutral.
+            delta = wallet - previous
+            st.day_start_equity_usd += delta
+            st.peak_equity_usd += delta
+            st.current_equity_usd += delta
+        st.bankroll_usd = wallet
+
+    def evaluate_account_risk(
+        self,
+        current_equity: float,
+        realized_pnl: float,
+        unrealized_pnl: float,
+        timestamp: float | None = None,
+    ) -> Any | None:
+        """Evaluate the account-level breakers on wallet-sized equity.
+
+        This is the only manager that can trip ``DAILY_LOSS_LIMIT``: slot
+        managers have the breaker disabled and keep drawdown plus the
+        per-market cost caps. On a halt every slot's risk state is marked so
+        that engine stops quoting its market; the account keeps its inventory.
+        """
+        rm = self.risk_manager
+        if rm is None or not self.slots:
+            return None
+        status = rm.update_portfolio_pnl(
+            current_equity=float(current_equity),
+            realized_pnl=float(realized_pnl),
+            unrealized_pnl=float(unrealized_pnl),
+            timestamp=timestamp,
+        )
+        if rm.portfolio_state.is_halted:
+            self._propagate_account_halt()
+        return status
+
+    def _propagate_account_halt(self) -> None:
+        """Stop every slot's quoting because the account breaker halted."""
+        for s in self.slots:
+            rm = getattr(s.engine, "risk_manager", None)
+            st = getattr(rm, "portfolio_state", None)
+            if st is None or st.is_halted:
+                continue
+            st.is_halted = True
+            st.status = RiskStatus.HALTED
+            log.critical(
+                "[PORTFOLIO BREAKER] Account-level risk halt applied to "
+                f"{s.condition_id[:12]}: this market stops quoting (drawdown and "
+                "per-market caps still guard its inventory)."
+            )
 
     def attach_slot(self, slot: MarketSlot) -> None:
         """Register ``slot`` and bind its engine to shared wallet accounting."""
@@ -192,6 +268,12 @@ class PortfolioCoordinator:
             rm = getattr(engine, "risk_manager", None)
             rm_state = getattr(rm, "portfolio_state", None) if rm is not None else None
             if rm_state is not None:
+                cfg = getattr(rm, "config", None)
+                if cfg is not None:
+                    # Daily loss is the account's breaker. A slot's slice-sized
+                    # intraday mark must not halt its market; drawdown, the kill
+                    # switch and the per-market cost caps remain slot guards.
+                    cfg.daily_loss_breaker_enabled = False
                 rm_state.bankroll_usd = float(slot.allocated_capital_usd)
                 rm_state.day_start_equity_usd = slot_equity
                 rm_state.peak_equity_usd = slot_equity
@@ -589,6 +671,13 @@ class PortfolioCoordinator:
                 self.initial_equity_usd
                 + self.external_flows_usd
                 + (ledger_pnl - self._baseline_pnl_usd)
+            )
+            # Daily loss is measured against the account wallet and only here.
+            self.evaluate_account_risk(
+                equity,
+                total_realized - total_fees,
+                total_unrealized,
+                timestamp=time.time(),
             )
             self._check_equity_invariant(
                 equity, reservation_equity, total_merges, total_splits

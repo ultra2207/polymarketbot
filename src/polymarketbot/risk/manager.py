@@ -779,7 +779,15 @@ class RiskManager:
             float(self.daily_loss_floor_usd or 0.0),
         )
 
-        if daily_loss > 1e-9 and daily_loss >= daily_limit_usd:
+        # The daily-loss limit is an account-level breaker: bankroll is the
+        # wallet, so a slot manager under a PortfolioCoordinator has it disabled
+        # and keeps only drawdown/per-market guards. ``daily_loss_usd`` is still
+        # recorded on every manager for telemetry.
+        if (
+            bool(getattr(self.config, "daily_loss_breaker_enabled", True))
+            and daily_loss > 1e-9
+            and daily_loss >= daily_limit_usd
+        ):
             msg = (
                 f"Daily loss ${daily_loss:.2f} ({daily_loss_pct * 100.0:.2f}% of "
                 f"bankroll ${bankroll:.2f}) reached limit ${daily_limit_usd:.2f} "

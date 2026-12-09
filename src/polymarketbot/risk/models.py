@@ -148,6 +148,12 @@ class RiskConfig:
     # 2. Max Drawdown Circuit Breakers
     daily_loss_limit_usd: float | None = None  # Dynamically derived from daily_loss_limit_pct
     daily_loss_limit_pct: float = 0.05  # 5% daily loss limit
+    #: The daily-loss limit is an account-level breaker (bankroll is the wallet).
+    #: A slot risk manager under a ``PortfolioCoordinator`` must not halt its
+    #: market on that slot's slice-sized intraday mark; the coordinator disables
+    #: this flag for every attached slot and evaluates it on the account manager.
+    #: Standalone engines keep the breaker on (today's behaviour).
+    daily_loss_breaker_enabled: bool = True
     max_drawdown_usd: float | None = None  # Dynamically derived from max_drawdown_pct
     max_drawdown_pct: float = 0.10  # 10% max drawdown limit
 

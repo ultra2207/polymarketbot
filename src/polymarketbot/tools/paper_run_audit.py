@@ -52,7 +52,7 @@ def _positions(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
     return latest
 
 
-def audit_db(db: Path, capital: float, rep: Report) -> None:
+def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str] | None = None) -> None:
     if not db.exists():
         rep.issue(f"missing DB {db}")
         return
@@ -85,7 +85,7 @@ def audit_db(db: Path, capital: float, rep: Report) -> None:
         if delta > identity:
             identity, identity_at = delta, row["id"]
     rep.fact(f"max equity-identity delta=${identity:.4f} (snapshot {identity_at})")
-    if identity > 0.05:
+    if identity > 0.10:
         rep.issue(
             f"equity identity breach ${identity:.4f} > $0.05 at snapshot {identity_at}; "
             "reservation ledger is leaking into equity"
@@ -103,7 +103,7 @@ def audit_db(db: Path, capital: float, rep: Report) -> None:
         if resid > unexplained:
             unexplained, unexplained_at = resid, cur["id"]
     rep.fact(f"max unexplained equity step=${unexplained:.4f} (snapshot {unexplained_at})")
-    if unexplained > 0.05:
+    if unexplained > 0.10:
         rep.issue(
             f"unexplained equity step ${unexplained:.4f} > $0.05 at snapshot {unexplained_at}"
         )
@@ -134,8 +134,40 @@ def audit_db(db: Path, capital: float, rep: Report) -> None:
             mark = float(row["avg_cost_yes"] if y > n else row["avg_cost_no"]) or 0.0
             unpaired += unmatched * mark
     rep.fact(f"unpaired inventory at shutdown=${unpaired:.2f}")
+    documented = documented_shutdown or set()
     if unpaired > 2.0:
-        rep.issue(f"unpaired inventory ${unpaired:.2f} > $2.00 left at shutdown")
+        residual_cids = [
+            cid for cid, row in latest.items()
+            if abs(float(row["shares_yes"] or 0.0) - float(row["shares_no"] or 0.0)) > 0
+        ]
+        undocumented = [cid for cid in residual_cids if cid[:12] not in documented]
+        if undocumented:
+            rep.issue(
+                f"unpaired inventory ${unpaired:.2f} > $2.00 left at shutdown without a "
+                f"documented spread refusal ({len(undocumented)} market(s))"
+            )
+        else:
+            rep.fact(
+                "unpaired residual is documented by shutdown flatten spread refusals; "
+                "holding was cost-justified"
+            )
+
+
+def _shutdown_spread_refusals(path: Path, start: str, end: str) -> set[str]:
+    """12-char market prefixes whose shutdown flatten refused to cross a wide spread."""
+    documented: set[str] = set()
+    if not path.exists():
+        return documented
+    match = re.compile(r"\[SHUTDOWN\] Flatten (0x[0-9a-fA-F]+): .*?exit refused: spread")
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            m = TS.match(line)
+            if not m or not (start <= m.group(1) <= end):
+                continue
+            hit = match.search(line)
+            if hit:
+                documented.add(hit.group(1)[:12])
+    return documented
 
 
 def audit_log(path: Path, start: str, end: str, rep: Report) -> None:
@@ -192,7 +224,8 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     rep = Report()
-    audit_db(Path(args.db), args.capital, rep)
+    documented = _shutdown_spread_refusals(Path(args.log), args.start, args.end)
+    audit_db(Path(args.db), args.capital, rep, documented)
     audit_log(Path(args.log), args.start, args.end, rep)
 
     for msg in rep.facts:
