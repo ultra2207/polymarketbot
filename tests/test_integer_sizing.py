@@ -644,3 +644,81 @@ def test_unfundable_slot_is_rotated_despite_accrued_rewards(monkeypatch, tmp_pat
         )
     finally:
         engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Total integer capital reconciliation (gate #14: 87.02% vs 85% cap)
+# ---------------------------------------------------------------------------
+
+
+def _funded_book(n: int, *, cap: float, pair_sum: float = 0.97, lot: int = 20):
+    funded = []
+    for i in range(n):
+        m = {
+            "P": 500.0,
+            "D": 100.0,
+            "alpha": 1.0,
+            "pair_sum": pair_sum,
+            "lot_shares": lot,
+            "capital_per_share": pair_sum,
+            "existing_capital_usd": 0.0,
+            "marginal_at_floor": 1.0 - i * 1e-6,
+            "cand": {"condition_id": f"0xlot{i:04d}"},
+        }
+        funded.append((m, cap))
+    return funded
+
+
+def test_rounded_lots_over_the_cap_trim_the_lowest_value_tail() -> None:
+    from polymarketbot.strategy.reward.allocator_candidates import (
+        reconcile_integer_capital,
+    )
+
+    # 340 slices granted $18.75 each but resting 20 whole shares at 0.97 =
+    # $19.40 each: integer notional $6,596 vs a $6,445 cap (87.0% of the
+    # wallet on an 85% cap). The tail is trimmed; surviving slices keep their
+    # whole-share lot, never a sub-lot shrink.
+    funded = _funded_book(340, cap=18.75)
+    base = 6445.0
+    kept = reconcile_integer_capital(funded, base, label="TEST")
+    assert 0 < len(kept) < 340
+    # Never shrink a slice below its lot: every survivor rests the full lot.
+    assert all(cap == pytest.approx(19.40) for _m, cap in kept)
+    assert sum(cap for _m, cap in kept) <= base + 1e-9
+    # The tail dropped is the lowest marginal yield (value order).
+    kept_ids = {m["cand"]["condition_id"] for m, _cap in kept}
+    dropped = {m["cand"]["condition_id"] for m, _c in funded} - kept_ids
+    assert dropped == {f"0xlot{i:04d}" for i in range(len(kept), 340)}
+
+
+def test_rounded_lots_under_the_cap_are_unchanged() -> None:
+    from polymarketbot.strategy.reward.allocator_candidates import (
+        reconcile_integer_capital,
+    )
+
+    funded = _funded_book(340, cap=18.75)  # $6,596 integer notional
+    kept = reconcile_integer_capital(funded, 7000.0, label="TEST")
+    assert len(kept) == 340
+    assert {m["cand"]["condition_id"] for m, _c in kept} == {
+        m["cand"]["condition_id"] for m, _c in funded
+    }
+    assert sum(cap for _m, cap in kept) == pytest.approx(340 * 19.40)
+
+
+def test_fitted_pair_never_exceeds_the_slice_plus_measured_slack() -> None:
+    from polymarketbot.live.supervisor.sizing import (
+        SMALL_OVERAGE_TOLERANCE_USD,
+        fit_pair_to_budget,
+    )
+
+    size, cost, cap = fit_pair_to_budget(
+        pair_size=1000.0,
+        pair_cost=1000.0 * 0.97,
+        budget_usd=1000.0,
+        total_wallet_usd=50_000.0,
+        min_floor_size=20.0,
+        allow_resize=True,
+    )
+    assert size >= 20.0
+    assert cost <= 1000.0 + SMALL_OVERAGE_TOLERANCE_USD + 1e-9
+    assert cap <= 1000.0 + SMALL_OVERAGE_TOLERANCE_USD + 1e-9

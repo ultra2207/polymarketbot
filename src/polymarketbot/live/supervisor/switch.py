@@ -958,7 +958,10 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         - sum(
             float(s.allocated_capital_usd)
             for s in ctx.slots
-            if not s.draining and not s.market_halt_done
+            # A draining slot's capital is still locked until it closes; only
+            # halted slots release theirs. Omitting draining slots here let a
+            # top-up or deploy spend capital the drain had not returned yet.
+            if not s.market_halt_done
         ),
     )
     for slot in list(ctx.slots):

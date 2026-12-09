@@ -114,7 +114,9 @@ def test_allocation_at_the_pair_lot_emits_twenty_whole_shares() -> None:
     result = _solve([_candidate()], bankroll=20.00)
     assert len(result.allocations) == 1
     allocation = result.allocations[0]
-    assert allocation.allocated_capital == pytest.approx(20.00)
+    # The slice is now the integer notional it actually rests (20 x 0.98),
+    # not the dollar level the solver granted inside it.
+    assert allocation.allocated_capital == pytest.approx(20 * 0.98)
     assert allocation.quote_size == 20.0
     assert allocation.quote_size == math.floor(allocation.quote_size)
 

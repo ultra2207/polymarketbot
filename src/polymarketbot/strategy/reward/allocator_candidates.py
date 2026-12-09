@@ -26,16 +26,11 @@ log = get_logger("rewards_allocator")
 
 
 def quotable_shares(m: dict[str, Any], cap: float) -> int:
-    """Whole-share leg count a funded slice can actually rest at the venue.
+    """Whole-share leg count a funded slice can rest at the venue.
 
     ``cap`` is the slice the solve granted (an increment for an active slot);
-    the slot's total is ``cap + existing_capital_usd``. The divisor is the
-    measured pair cost **plus one venue tick**: the engine rounds each leg to
-    the market tick independently, so the two resting legs can sum a tick above
-    the modelled pair, and a count sized on the bare pair is one share short on
-    the second leg at quote time - exactly the slice the quote path refuses.
-    Dividing by the tick-inclusive cost emits a count whose resting pair fits
-    the capital at the prices the engine will use.
+    the slot's total is ``cap + existing_capital_usd``. Shares are whole, so
+    the slice's integer notional is ``shares x pair_sum``.
     """
     pair_sum = float(m.get("pair_sum") or 0.0)
     if not math.isfinite(pair_sum) or pair_sum <= 0.0:
@@ -45,6 +40,110 @@ def quotable_shares(m: dict[str, Any], cap: float) -> int:
     existing = max(0.0, float(m.get("existing_capital_usd") or 0.0))
     total = max(0.0, float(cap)) + existing
     return int(math.floor(total / pair_sum + 1e-9))
+
+
+def _slice_marginal_value(m: dict[str, Any], cap: float) -> float:
+    """The solver's value order for a slice (marginal yield, else lot yield)."""
+    value = m.get("marginal_at_floor")
+    if value is not None:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            pass
+    stay, fill = _fill_side_of(m)
+    return float(
+        marginal_total_yield(cap, m["P"], m["D"], m["alpha"], stay, fill)
+    )
+
+
+def reconcile_integer_capital(
+    funded: list[tuple[dict[str, Any], float]],
+    usable_capital: float,
+    *,
+    label: str,
+) -> list[tuple[dict[str, Any], float]]:
+    """Make the summed **integer** notional fit ``usable_capital``.
+
+    Whole-share lot rounding is per slice: a slice funded at its integer lot
+    can rest up to one share's pair cost above the dollar slice it was granted
+    (the solver's ``cap`` is a dollar level; the venue locks ``shares x
+    pair_sum``). Summed over ~300-400 markets that rounding slack can push
+    total locked capital above the global sizing cap. This reconciles the
+    actual posts, not the cap and not the audit:
+
+    1. price every funded slice at its whole-share count (never below the
+       market's integer lot, so no slice is shrunk below quotability),
+    2. sum the integer notional each slice will really lock,
+    3. if that total exceeds ``usable_capital``, drop the funded slices with
+       the lowest solver value (marginal yield) until it fits.
+
+    Returns the surviving ``(market, integer slice capital)`` pairs. The trim
+    and the measured slack are logged once per solve.
+    """
+    entries: list[tuple[dict[str, Any], float, int, float, float]] = []
+    for m, cap in funded:
+        pair_sum = float(m.get("pair_sum") or 0.0)
+        if not math.isfinite(pair_sum) or pair_sum <= 0.0:
+            pair_sum = float(m.get("capital_per_share") or 1.0)
+        if pair_sum <= 0.0:
+            continue
+        lot_shares = int(m.get("lot_shares") or 0)
+        shares = max(quotable_shares(m, cap), lot_shares)
+        existing = max(0.0, float(m.get("existing_capital_usd") or 0.0))
+        integer_notional = float(shares) * pair_sum
+        # The capital this solve consumes: the whole notch above existing
+        # capital for an active slot, the whole pair for a new one. Rounded to
+        # the cent the slot cap is reported in, so the reconciled sum is the
+        # sum of what is actually emitted.
+        slice_capital = round(max(0.0, integer_notional - existing), 2)
+        entries.append(
+            (m, slice_capital, shares, integer_notional, _slice_marginal_value(m, cap))
+        )
+
+    total_integer = sum(entry[1] for entry in entries)
+    granted = sum(float(cap) for _m, cap in funded)
+    slack = total_integer - granted
+    eps = 1e-9
+    if total_integer <= float(usable_capital) + eps:
+        if abs(slack) > 1e-9:
+            log.info(
+                f"allocator: {label} integer lot reconciliation: integer notional "
+                f"${total_integer:.2f} vs ${float(usable_capital):.2f} cap "
+                f"(rounding slack {slack:+.2f}); no trim"
+            )
+        return [(m, round(slice_capital, 2)) for m, slice_capital, *_ in entries]
+
+    # Lowest solver value first: dropping those loses the least reward yield.
+    trimmed: list[tuple[str, float, int, float]] = []
+    entries.sort(key=lambda entry: entry[4])
+    while entries and total_integer > float(usable_capital) + eps:
+        m, slice_capital, shares, _notional, value = entries.pop(0)
+        total_integer -= slice_capital
+        trimmed.append(
+            (
+                str(m["cand"].get("condition_id") or ""),
+                value,
+                shares,
+                slice_capital,
+            )
+        )
+    ids = ",".join(cid or "?" for cid, *_ in trimmed[:12])
+    if len(trimmed) > 12:
+        ids += f",+{len(trimmed) - 12}"
+    values = sorted(item[1] for item in trimmed)
+    log.info(
+        f"allocator: {label} integer lot reconciliation: integer notional "
+        f"${total_integer + sum(item[3] for item in trimmed):.2f} vs "
+        f"${float(usable_capital):.2f} cap (rounding slack {slack:+.2f}); trimmed "
+        f"{len(trimmed)} lowest-value slice(s) "
+        f"(marginal yield {values[0]:.6f}-{values[-1]:.6f}/USD/day) to "
+        f"${total_integer:.2f}; ids={ids}"
+    )
+    kept = [
+        (m, round(slice_capital, 2))
+        for m, slice_capital, *_ in entries
+    ]
+    return kept
 
 
 def candidate_pair_lot(cand: dict[str, Any]) -> tuple[int, float, bool] | None:

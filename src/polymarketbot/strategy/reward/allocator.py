@@ -26,6 +26,7 @@ from polymarketbot.strategy.reward.allocator_candidates import (
     parse_candidates,
     prune_dominated,
     quotable_shares,
+    reconcile_integer_capital,
 )
 from polymarketbot.strategy.reward.governor import (
     ContinuousOptimizationGovernor,
@@ -299,6 +300,7 @@ class LiquidityRewardsAllocator:
         total_allocated = 0.0
         total_payout = 0.0
         below_lot: list[tuple[str, int, int, float, float]] = []
+        emit: list[tuple[dict[str, Any], float]] = []
 
         for m, cap in funded:
             if m["c_min"] > 0.0 and cap + 1e-9 < m["c_min"]:
@@ -321,8 +323,6 @@ class LiquidityRewardsAllocator:
             if not math.isfinite(pair_sum) or pair_sum <= 0.0:
                 pair_sum = float(m.get("capital_per_share") or 1.0)
             lot_shares = int(m.get("lot_shares") or 0)
-            # The quotable integer count: whole shares whose resting pair at
-            # the tick-rounded leg prices fits the capital the solve granted.
             shares = quotable_shares(m, cap)
             if lot_shares > 0 and shares < lot_shares:
                 # The optimal slice cannot be quoted. Raise it to the measured
@@ -357,6 +357,15 @@ class LiquidityRewardsAllocator:
                         )
                     )
                     continue
+            emit.append((m, float(cap)))
+
+        # The solve allocates dollars; the venue locks whole shares. Sum the
+        # integer notional the slices will really rest and drop the
+        # lowest-value tail if the per-slice lot rounding pushed the total over
+        # the sizing cap.
+        emit = reconcile_integer_capital(emit, usable_capital, label="MILP")
+
+        for m, cap in emit:
             priced = allocation_for_capital(
                 m, cap, min_daily_payout=float(floor_target)
             )
@@ -366,7 +375,7 @@ class LiquidityRewardsAllocator:
             # Shares are whole units at the venue; the count is the total the
             # slot will rest (existing capital included for an active slot),
             # never a sub-lot fraction the quote path would refuse.
-            allocation.quote_size = float(shares)
+            allocation.quote_size = float(quotable_shares(m, cap))
             allocations.append(allocation)
             total_allocated += cap
             total_payout += payout

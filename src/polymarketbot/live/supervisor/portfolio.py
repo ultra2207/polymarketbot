@@ -1951,6 +1951,16 @@ def rebalance_active_portfolio(
     if target_budget <= 0.0:
         return []
     committed_cap = sum(float(s.allocated_capital_usd) for s in active_slots)
+    # Capital is only free once the slot is closed, not when it starts
+    # draining: a draining slot's quotes still lock collateral while it
+    # unwinds. Counting committed capital from active slots alone let the
+    # growth branch allocate the same dollars twice, and the portfolio's
+    # locked cash then exceeded the sizing cap (gate #14: 87.02% vs 85%).
+    committed_total = sum(
+        float(s.allocated_capital_usd)
+        for s in (getattr(ctx, "slots", None) or [])
+        if not s.market_halt_done
+    )
     active_by_cid = {s.condition_id: s for s in active_slots}
     excluded = set(getattr(ctx, "switch_excluded_conditions", set())) | active_cooldown_cids(
         ctx, now
@@ -1990,7 +2000,7 @@ def rebalance_active_portfolio(
                 )
         return []
 
-    free_cap = round(max(0.0, target_budget - committed_cap), 2)
+    free_cap = round(max(0.0, target_budget - committed_total), 2)
     min_pair_step = _sizing_mod._smallest_pair_unit_cost(ctx)
     if free_cap + 1e-9 < min_pair_step:
         return []

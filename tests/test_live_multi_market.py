@@ -243,7 +243,14 @@ def test_kkt_water_filling_splits_sub_floor_portfolio():
     )
     assert len(plans) == 2
     total_alloc = sum(p["allocated_capital_usd"] for p in plans)
-    assert total_alloc == pytest.approx(37.0, abs=0.1)
+    # The plan now carries the integer notional each slice rests (whole
+    # shares x pair sum), which can be slightly under the dollar budget.
+    assert total_alloc <= 37.0 + 1e-9
+    assert total_alloc >= 30.0
+    assert all(
+        p["allocation"].quote_size == float(int(p["allocation"].quote_size))
+        for p in plans
+    )
     # Each market individually yields well under $1/day (~$0.35-$0.36/day)
     assert all(0.1 < p["expected_net_daily"] < 1.0 for p in plans)
 
