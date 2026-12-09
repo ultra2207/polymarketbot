@@ -24,6 +24,7 @@ from polymarketbot.live.runner_market import (
 from polymarketbot.live.store import (
     get_cached_catalyst_analyses_bulk,
     get_cached_catalyst_analysis,
+    measured_switch_costs,
     resolve_catalyst_db_path,
 )
 from polymarketbot.live.supervisor.kkt_cache import (
@@ -655,11 +656,25 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
         if cache is None:
             cache = ContinuousKktCache()
             ctx.kkt_cache = cache
+        # Measured per-market round-trip cost over the catalyst horizon: fees + adverse
+        # fill + de-skew spend already paid for this condition. An allocation is retained
+        # unless the new solve's marginal-yield gain beats this measured cost.
+        switch_costs = {}
+        journal_db = getattr(getattr(ctx, "args", None), "db", None)
+        if journal_db:
+            # Cost window = this run so far: early fills/de-skews price later solves, so the
+            # hysteresis is informed by actual venue cost rather than a fixed lookback.
+            run_window_s = max(60.0, now - float(getattr(ctx, "start_time", now) or now))
+            try:
+                switch_costs = measured_switch_costs(journal_db, window_s=run_window_s, now=now)
+            except Exception as exc:  # noqa: BLE001 - hysteresis must never block a solve
+                log.debug(f"[KKT] switch-cost telemetry unavailable: {exc}")
         cache.update_from_solve(
             budget_usd=float(ctx.trading_bankroll or 0.0),
             plans=plans,
             enriched_candidates=enriched_pool,
             active_cids=active_cids,
+            switch_cost_usd_by_cid=switch_costs,
             now=now,
         )
         waitlist = cache.get_waitlist_candidates(

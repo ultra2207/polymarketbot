@@ -1357,3 +1357,89 @@ def reset_run_journal(
         except OSError:
             pass
     return removed
+
+
+def measured_switch_costs(
+    conn_or_path: Any,
+    *,
+    window_s: float = 3600.0,
+    now: float | None = None,
+) -> dict[str, float]:
+    """Return each condition's measured round-trip cost over the recent window, in USD.
+
+    The cost is what the venue already charged to hold and rotate that market: taker/maker
+    ``fee_usd`` plus adverse ``slippage_cents`` on every fill, and the de-skew spend recorded in
+    ``rebalances`` (``crossed_cents`` per share times the inventory the rebalance moved, plus
+    ``taker_fee_usd``). Nothing is assumed: a condition with no recorded event in the window is
+    simply absent from the mapping and the caller decides how to treat an unmeasured cost.
+    """
+    ts_now = float(now if now is not None else time.time())
+    since = ts_now - max(0.0, float(window_s))
+    out: dict[str, float] = {}
+    try:
+        if isinstance(conn_or_path, sqlite3.Connection):
+            conn = conn_or_path
+            owns_conn = False
+        else:
+            path = Path(conn_or_path)
+            if not path.exists():
+                return {}
+            conn = sqlite3.connect(str(path), timeout=BUSY_TIMEOUT_MS / 1000.0)
+            owns_conn = True
+        try:
+            tables = {
+                str(row[0])
+                for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if "fills" in tables:
+                cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(fills)")}
+                fee = "COALESCE(fee_usd, 0.0)" if "fee_usd" in cols else "0.0"
+                slip = (
+                    "COALESCE(slippage_cents, 0.0) * COALESCE(size, 0.0) / 100.0"
+                    if {"slippage_cents", "size"} <= cols
+                    else "0.0"
+                )
+                for cid, cost in conn.execute(
+                    f"SELECT condition_id, SUM({fee} + {slip}) FROM fills "
+                    "WHERE timestamp >= ? GROUP BY condition_id",
+                    (since,),
+                ):
+                    if cid:
+                        out[str(cid)] = out.get(str(cid), 0.0) + max(0.0, float(cost or 0.0))
+            if "rebalances" in tables:
+                cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(rebalances)")}
+                crossed = (
+                    "COALESCE(crossed_cents, 0.0) * ABS(COALESCE(inventory_after, 0.0) "
+                    "- COALESCE(inventory_before, 0.0)) / 100.0"
+                    if {"crossed_cents", "inventory_after", "inventory_before"} <= cols
+                    else "0.0"
+                )
+                fee = "COALESCE(taker_fee_usd, 0.0)" if "taker_fee_usd" in cols else "0.0"
+                for cid, cost in conn.execute(
+                    f"SELECT condition_id, SUM({crossed} + {fee}) FROM rebalances "
+                    "WHERE ts >= ? GROUP BY condition_id",
+                    (since,),
+                ):
+                    if cid:
+                        out[str(cid)] = out.get(str(cid), 0.0) + max(0.0, float(cost or 0.0))
+            if "deskew_events" in tables:
+                cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(deskew_events)")}
+                saved = (
+                    "ABS(COALESCE(savings_cents, 0.0)) * COALESCE(size, 0.0) / 100.0"
+                    if {"savings_cents", "size"} <= cols
+                    else "0.0"
+                )
+                for cid, cost in conn.execute(
+                    f"SELECT condition_id, SUM({saved}) FROM deskew_events "
+                    "WHERE timestamp >= ? GROUP BY condition_id",
+                    (since,),
+                ):
+                    if cid:
+                        out[str(cid)] = out.get(str(cid), 0.0) + max(0.0, float(cost or 0.0))
+        finally:
+            if owns_conn:
+                conn.close()
+    except Exception as exc:  # noqa: BLE001 - cost telemetry must never break a solve
+        log.debug(f"[KKT] measured_switch_costs unavailable: {exc}")
+        return out
+    return out

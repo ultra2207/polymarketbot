@@ -20,6 +20,7 @@ from typing import Any, Mapping, Sequence
 
 import requests
 
+from polymarketbot.fees import FeeSchedule, taker_fee
 from polymarketbot.logs import get_logger
 from polymarketbot.net import configure_http_pool
 from polymarketbot.strategy.reward.allocator_candidates import (
@@ -157,6 +158,35 @@ def create_pooled_http_session(pool_size: int = 64) -> requests.Session:
     return configure_http_pool(requests.Session(), pool_size=pool_size)
 
 
+def _book_switch_cost_usd(
+    capital_usd: float,
+    cand: Mapping[str, Any],
+    horizon_days: float,
+    noise_rate: float,
+) -> tuple[float | None, str]:
+    """Price a switch from the decision-time book when the journal has no own-cost history.
+
+    Cost = (best ask - best bid) on the leg that must be crossed x allocated shares, plus the
+    venue taker fee for that price (the candidate's published ``fee_rate_bps``), plus the
+    observed solve-to-solve yield-rate noise over the same payback horizon. Returns
+    ``(None, "")`` when the candidate carries no measured touch spread or no share price, so
+    the caller can fall back to a run-level measurement instead of inventing a number.
+    """
+    touch = cand.get("touch_spread_cents")
+    pair = float(cand.get("capital_per_share") or cand.get("pair_cost") or 0.0)
+    price = float(cand.get("real_mid") or cand.get("mid_yes") or 0.0)
+    if touch is None or pair <= 0.0 or not 0.0 < price < 1.0:
+        return None, ""
+    shares = max(0.0, float(capital_usd)) / pair
+    spread_usd = abs(float(touch)) / 100.0 * shares
+    bps = float(cand.get("fee_rate_bps") or 0.0)
+    fee_usd = (
+        taker_fee(shares, price, FeeSchedule(rate=bps / 10000.0)) if bps > 0.0 else 0.0
+    )
+    noise_usd = max(0.0, float(noise_rate)) * max(0.0, float(capital_usd)) * max(0.0, horizon_days)
+    return spread_usd + fee_usd + noise_usd, "book"
+
+
 @dataclass(frozen=True)
 class CachedKktBook:
     """Immutable snapshot of a global KKT portfolio solve."""
@@ -168,6 +198,8 @@ class CachedKktBook:
     ranked_waitlist: list[dict[str, Any]]
     candidates_by_cid: dict[str, dict[str, Any]]
     version: int
+    retained_conditions: tuple[str, ...] = ()
+    retention_sources: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -176,6 +208,9 @@ class ContinuousKktCache:
 
     latest: CachedKktBook | None = None
     _invalidated_until: dict[str, float] = field(default_factory=dict)
+    # Observed solve-to-solve yield rate per cid; length is however many solves the run
+    # has recorded (no preset N), and the mean absolute successive change is the noise.
+    _rate_history: dict[str, list[float]] = field(default_factory=dict)
     _version: int = 0
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
@@ -188,6 +223,14 @@ class ContinuousKktCache:
         with self._lock:
             self._invalidated_until[cid] = ts + max(5.0, float(ttl_s))
 
+    def _rate_noise(self, cid: str) -> float:
+        """Mean absolute solve-to-solve change in this cid's yield rate (USD/USD/day)."""
+        rates = self._rate_history.get(str(cid)) or []
+        if len(rates) < 2:
+            return 0.0
+        deltas = [abs(b - a) for a, b in zip(rates, rates[1:])]
+        return sum(deltas) / len(deltas)
+
     def snapshot(self) -> CachedKktBook | None:
         with self._lock:
             return self.latest
@@ -199,6 +242,8 @@ class ContinuousKktCache:
         plans: Sequence[dict[str, Any]],
         enriched_candidates: Sequence[dict[str, Any]],
         active_cids: set[str] | None = None,
+        switch_cost_usd_by_cid: Mapping[str, float] | None = None,
+        payback_horizon_seconds: float = 3600.0,
         now: float | None = None,
     ) -> CachedKktBook:
         """Publish a newly solved global KKT book + ranked waitlist."""
@@ -219,6 +264,9 @@ class ContinuousKktCache:
                 "condition_id": cid,
                 "allocated_capital_usd": cap,
                 "expected_net_daily": float(plan.get("expected_net_daily") or 0.0),
+                "marginal_yield": (
+                    float(plan.get("expected_net_daily") or 0.0) / cap if cap > 0.0 else 0.0
+                ),
                 "candidate": cand,
                 "allocation": alloc,
             }
@@ -244,6 +292,11 @@ class ContinuousKktCache:
         cands_by_cid: dict[str, dict[str, Any]] = {}
         waitlist: list[dict[str, Any]] = []
         # Score remaining viable candidates by unconstrained marginal yield at their entry lot
+        enriched_cids = {
+            str(c.get("condition_id") or "")
+            for c in enriched_candidates
+            if isinstance(c, Mapping)
+        }
         parsed_all, _ = parse_candidates(
             list(enriched_candidates), max(1.0, float(budget_usd)), floor_target=0.0
         )
@@ -283,6 +336,94 @@ class ContinuousKktCache:
             )
 
         waitlist.sort(key=lambda item: item["marginal_yield"], reverse=True)
+
+        for cid, item in allocs_by_cid.items():
+            self._rate_history.setdefault(cid, []).append(float(item.get("marginal_yield") or 0.0))
+
+        # ---- measured switching-cost hysteresis -------------------------------------------
+        # A solve that merely reallocates the same capital must not churn the selected set.
+        # An incumbent is dropped only when the best new allocation's marginal-yield
+        # improvement over the payback horizon is worth more than the venue already charged
+        # to hold/rotate that market (measured fees + adverse fill + de-skew spend).
+        retained_cids: list[str] = []
+        retained_sources: dict[str, str] = {}
+        prev_allocs = self.latest.allocations_by_cid if self.latest is not None else {}
+        switch_costs = dict(switch_cost_usd_by_cid or {})
+        horizon_days = max(0.0, float(payback_horizon_seconds)) / 86400.0
+        new_rates = [
+            float(item.get("marginal_yield") or 0.0) for item in allocs_by_cid.values()
+        ]
+        best_new_rate = max(new_rates, default=0.0)
+        retained_journal = retained_book = unpriced = 0
+        if best_new_rate > 0.0 and horizon_days > 0.0 and prev_allocs:
+            measured_avg = (
+                sum(switch_costs.values()) / len(switch_costs) if switch_costs else None
+            )
+            for cid, old in prev_allocs.items():
+                if cid in allocs_by_cid or cid in active_set:
+                    continue
+                if cid not in cands_by_cid and cid not in enriched_cids:
+                    continue
+                if float(self._invalidated_until.get(cid, 0.0) or 0.0) > ts:
+                    continue
+                cap = float(old.get("allocated_capital_usd") or 0.0)
+                if cap <= 0.0:
+                    continue
+                incumbent_rate = float(old.get("expected_net_daily") or 0.0) / cap
+                gain_usd = max(0.0, best_new_rate - incumbent_rate) * cap * horizon_days
+                # Precedence: this cid's own journal actuals, then the decision-time book
+                # (measured touch spread + venue taker fee + observed yield noise), then the
+                # run's average journal cost. Truly unpriceable incumbents are not retained.
+                if cid in switch_costs:
+                    cost_usd, source = switch_costs[cid], "journal"
+                else:
+                    cand = old.get("candidate") or cands_by_cid.get(cid) or {}
+                    cost_usd, source = _book_switch_cost_usd(
+                        cap, cand, horizon_days, self._rate_noise(cid)
+                    )
+                    if cost_usd is None:
+                        cost_usd, source = measured_avg, "journal_avg"
+                if cost_usd is None:
+                    unpriced += 1
+                    continue
+                if gain_usd <= cost_usd:
+                    retained_cids.append(cid)
+                    retained_sources[cid] = source
+                    retained_journal += int(source.startswith("journal"))
+                    retained_book += int(source == "book")
+                    allocs_by_cid[cid] = dict(old)
+            # Budget integrity: retaining an incumbent displaces the weakest non-active
+            # entrant; if that is still not enough, drop the smallest retained lot.
+            budget = max(0.0, float(budget_usd))
+            total_cap = sum(float(a.get("allocated_capital_usd") or 0.0) for a in allocs_by_cid.values())
+            if total_cap > budget and retained_cids:
+                removable = sorted(
+                    (
+                        (cid, float(a.get("marginal_yield") or 0.0))
+                        for cid, a in allocs_by_cid.items()
+                        if cid not in active_set and cid not in retained_cids
+                    ),
+                    key=lambda pair: pair[1],
+                )
+                for cid, _rate in removable:
+                    if total_cap <= budget:
+                        break
+                    total_cap -= float(allocs_by_cid.pop(cid).get("allocated_capital_usd") or 0.0)
+                while total_cap > budget and retained_cids:
+                    worst = min(
+                        retained_cids,
+                        key=lambda c: float(allocs_by_cid[c].get("allocated_capital_usd") or 0.0),
+                    )
+                    retained_cids.remove(worst)
+                    total_cap -= float(allocs_by_cid.pop(worst).get("allocated_capital_usd") or 0.0)
+            if retained_cids or unpriced:
+                log.info(
+                    f"[KKT] Switch hysteresis retained {len(retained_cids)}/"
+                    f"{len(prev_allocs)} allocation(s) (journal={retained_journal}, "
+                    f"book={retained_book}, unpriced={unpriced}; horizon="
+                    f"{float(payback_horizon_seconds):.0f}s, journal_priced="
+                    f"{len(switch_costs)} cid(s), noise={sum(1 for c in retained_cids if self._rate_noise(c) > 0.0)} cid(s))."
+                )
         with self._lock:
             self._version += 1
             # Prune expired invalidations on full rebuild
@@ -297,6 +438,8 @@ class ContinuousKktCache:
                 ranked_waitlist=waitlist,
                 candidates_by_cid=cands_by_cid,
                 version=self._version,
+                retained_conditions=tuple(retained_cids),
+                retention_sources=retained_sources,
             )
             self.latest = book
             return book
