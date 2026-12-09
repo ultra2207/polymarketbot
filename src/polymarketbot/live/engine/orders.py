@@ -11,6 +11,10 @@ from polymarketbot.strategy.venue.clob import ClobAPIError
 
 logger = get_logger("real_money_engine")
 
+# Venue statuses that mean the order will never trade again.
+_CANCEL_STATUSES = frozenset({"CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED"})
+_TERMINAL_STATUSES = _CANCEL_STATUSES | {"MATCHED", "INVALID"}
+
 
 class OrderSyncMixin:
     """Reconcile resting orders strictly against exchange facts."""
@@ -85,6 +89,66 @@ class OrderSyncMixin:
             return ""
         return str(ord_info.get("status", "") or "").upper()
 
+    def _order_is_cancelled(self, ord_info: Any) -> bool:
+        """True when the venue record states this order was cancelled."""
+        return self._order_status(ord_info) in _CANCEL_STATUSES
+
+    def _mark_order_cancel_acked(self, order_id: str) -> None:
+        """Remember that the venue acknowledged cancelling ``order_id``.
+
+        A cancelled order can leave the open list while ``get_order`` no longer
+        returns a record (a misbehaving or in-memory venue). Without this mark
+        the next sync cannot tell that disappearance from an unexplained
+        orphan and logs a false CRITICAL.
+        """
+        oid = str(order_id or "")
+        if not oid:
+            return
+        acked = getattr(self, "_cancel_acked_order_ids", None)
+        if acked is None:
+            acked = set()
+            self._cancel_acked_order_ids = acked
+        acked.add(oid)
+
+    def _order_cancel_acked(self, order_id: str) -> bool:
+        oid = str(order_id or "")
+        return bool(oid) and oid in getattr(self, "_cancel_acked_order_ids", ())
+
+    def _cancel_recorded(self, qdata: dict[str, Any]) -> bool:
+        """True when this quote carries a local cancellation acknowledgement/request."""
+        order_id = str(qdata.get("order_id", "") or "")
+        if self._order_cancel_acked(order_id):
+            return True
+        if qdata.get("cancel_acked") or qdata.get("cancel_requested"):
+            return True
+        # ``CANCELLING`` is set when the venue did not confirm a cancel; the
+        # order leaving the open list without a record confirms it is gone.
+        return str(qdata.get("status", "") or "").upper() == "CANCELLING"
+
+    def _drop_cancelled_order(
+        self,
+        qid: str,
+        qdata: dict[str, Any],
+        order_id: str,
+        reason: str,
+        *,
+        booked_fill: bool = False,
+    ) -> None:
+        """Remove a cancelled order from tracking without inferring a fill."""
+        self._release_reserved_cash(qdata)
+        self.mark_quote_row(qid, "CANCELLED")
+        self.active_quotes.pop(qid, None)
+        token_side = str(qdata.get("token_side", "")).upper()
+        self.micro_risk.on_cancel(
+            self.asset_id_yes if token_side == "YES" else self.asset_id_no,
+            order_id,
+        )
+        fill_note = "partial fill booked" if booked_fill else "no fill booked"
+        logger.info(
+            f"Order {order_id} resolved cancelled ({reason}); "
+            f"removed from tracking, {fill_note}"
+        )
+
     def _reconcile_order_from_record(
         self,
         qdata: dict[str, Any],
@@ -127,9 +191,8 @@ class OrderSyncMixin:
             )
         qdata["size_matched"] = max(prev_matched, current_matched)
 
-        terminal_statuses = {"MATCHED", "CANCELED", "CANCELLED", "CANCELED_MARKET_RESOLVED", "INVALID"}
         is_terminal = (
-            status in terminal_statuses
+            status in _TERMINAL_STATUSES
             or current_matched >= original_size - 1e-9
             or float(qdata.get("size_matched", prev_matched)) >= quote_size - 1e-9
         )
@@ -153,7 +216,15 @@ class OrderSyncMixin:
             logger.debug(f"Final order lookup for {order_id} failed ({e})")
             return None, False
         if not isinstance(ord_info, dict):
+            # This helper only runs while an order is being cleared; a venue
+            # that dropped the record has still acknowledged it is no longer
+            # open, so a later sync must not report it as an unexplained
+            # orphan.
+            qdata["cancel_requested"] = True
             return None, False
+        if self._order_is_cancelled(ord_info):
+            self._mark_order_cancel_acked(order_id)
+            qdata["cancel_acked"] = True
         fill_record, _unreadable, is_terminal = self._reconcile_order_from_record(
             qdata, ord_info, ts, note
         )
@@ -237,9 +308,17 @@ class OrderSyncMixin:
                     )
                     continue
                 if ord_info is None:
+                    if self._cancel_recorded(qdata):
+                        self._drop_cancelled_order(
+                            qid,
+                            qdata,
+                            order_id,
+                            "cancelled locally, venue record unavailable",
+                        )
+                        continue
                     logger.critical(
-                        f"Order {order_id} left the open list and the venue returned no record; "
-                        "keeping it tracked, no fill booked"
+                        f"Order {order_id} left the open list with no cancellation record and "
+                        "the venue returned no record; keeping it tracked, no fill booked"
                     )
                     continue
                 if not self._order_matches_market(ord_info):
@@ -260,6 +339,17 @@ class OrderSyncMixin:
                     continue
                 if fill_rec is not None:
                     new_fills.append(fill_rec)
+
+                if is_terminal and self._order_is_cancelled(ord_info):
+                    self._mark_order_cancel_acked(order_id)
+                    self._drop_cancelled_order(
+                        qid,
+                        qdata,
+                        order_id,
+                        "venue record says cancelled",
+                        booked_fill=fill_rec is not None,
+                    )
+                    continue
 
                 if is_terminal:
                     self._release_reserved_cash(qdata)

@@ -186,3 +186,88 @@ def test_paper_main_delegates_to_unified_live_runner(monkeypatch, tmp_path) -> N
     assert ns.multi_market is True
     assert ns.start_bonsai_server is True
     assert ns.no_catalyst is False
+
+
+def test_paper_get_order_returns_completed_record_after_leaving_live_book() -> None:
+    state = PaperVenueState(initial_cash=100.0, _injected_rtt_ms=1.0)
+    state.register_market("0xpaper_taker", "2001", "2002", tick_size=0.01, fee_schedule=_zero_fee())
+    state.on_book("2001", bids=[(0.48, 100.0)], asks=[(0.49, 100.0)], ts=time.time())
+    clob = PaperClobClient(state)
+
+    res = clob.place_order("2001", "BUY", 0.49, 5.0, post_only=False)
+    assert res.success and res.status == "MATCHED"
+    oid = res.order_id
+    record = clob.get_order(oid)
+    assert record is not None and record["status"] == "MATCHED"
+
+    # Even if the live book no longer carries the row, the venue's order
+    # history still answers for a known completed order.
+    removed = state.orders.pop(oid)
+    try:
+        history = clob.get_order(oid)
+    finally:
+        state.orders[oid] = removed
+    assert history is not None and history["status"] == "MATCHED"
+    assert float(history["size_matched"]) == pytest.approx(5.0)
+
+
+def test_paper_cancel_then_sync_resolves_order_without_false_orphan(tmp_path) -> None:
+    from loguru import logger as _loguru
+
+    cid = "0xpaper_cancel"
+    state = PaperVenueState(initial_cash=100.0, _injected_rtt_ms=2.0)
+    state.register_market(cid, "3001", "3002", tick_size=0.01, fee_schedule=_zero_fee())
+    state.on_book("3001", bids=[(0.48, 100.0)], asks=[(0.52, 100.0)], ts=time.time())
+    clob = PaperClobClient(state)
+    ctf = PaperCtfClient(state, uses_relayer=False)
+    eng = RealMoneyTradingEngine(
+        condition_id=cid,
+        asset_id_yes="3001",
+        asset_id_no="3002",
+        clob_client=clob,
+        ctf_client=ctf,
+        initial_cash=100.0,
+        quote_size=10.0,
+        spread_offset_cents=1.0,
+        auto_merge_threshold=1.0,
+        fee_schedule=_zero_fee(),
+        db_path=str(tmp_path / "paper_cancel.db"),
+        ledger_path=str(tmp_path / "paper_cancel.ledger.json"),
+        dry_run=False,
+    )
+    try:
+        placed = clob.place_order("3001", "BUY", 0.49, 10.0, post_only=True)
+        assert placed.success and placed.status == "LIVE"
+        oid = placed.order_id
+        eng.active_quotes["BUY_YES"] = {
+            "quote_id": "BUY_YES",
+            "order_id": oid,
+            "market": cid,
+            "token_side": "YES",
+            "side": "BUY",
+            "price": 0.49,
+            "size": 10.0,
+            "size_matched": 0.0,
+            "is_taker": False,
+            "status": "LIVE",
+        }
+        assert oid not in state.terminal_orders
+
+        assert clob.cancel_order(oid) is True
+        record = clob.get_order(oid)
+        assert record is not None and record["status"] == "CANCELED"
+
+        records: list[str] = []
+        sink = _loguru.add(lambda message: records.append(str(message)), level="CRITICAL")
+        try:
+            fills = eng.sync_live_orders_and_fills()
+        finally:
+            _loguru.remove(sink)
+
+        assert fills == []
+        assert eng.fills_history == []
+        assert "BUY_YES" not in eng.active_quotes
+        assert eng.shares_yes == 0.0
+        assert not any("left the open list" in message for message in records)
+    finally:
+        eng.close()

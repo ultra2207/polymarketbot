@@ -268,6 +268,11 @@ class DeskewMixin:
         cash that exists, and it cannot push the token or portfolio past the
         configured cost caps (the caps are already a refusal, not a resize, so
         the emergency exit size is never silently changed).
+
+        A BUY that pairs existing opposite inventory is a complete set worth
+        par, not new directional exposure: the shares it matches leave the
+        measured inventory at the basis they were bought for, and only the
+        unhedged remainder adds its price to the cap.
         """
         state = getattr(self.risk_manager, "portfolio_state", None)
         if bool(getattr(self.risk_manager, "kill_switch_active", False)) or bool(
@@ -281,9 +286,20 @@ class DeskewMixin:
         if notional > free_cash + 1e-9:
             return f"taker BUY ${notional:.4f} exceeds free cash ${free_cash:.4f}"
         cfg = self.risk_manager.config
-        owned = float(self.shares_yes if target_token == "YES" else self.shares_no)
-        avg = float(self.avg_cost_yes if target_token == "YES" else self.avg_cost_no)
-        token_cost = (max(0.0, owned) * avg) + notional
+        owned = float(getattr(self, "shares_yes" if target_token == "YES" else "shares_no", 0.0) or 0.0)
+        avg = float(getattr(self, "avg_cost_yes" if target_token == "YES" else "avg_cost_no", 0.0) or 0.0)
+        opposite = "NO" if target_token == "YES" else "YES"
+        owned_opposite = float(
+            getattr(self, "shares_no" if opposite == "NO" else "shares_yes", 0.0) or 0.0
+        )
+        avg_opposite = float(
+            getattr(self, "avg_cost_no" if opposite == "NO" else "avg_cost_yes", 0.0) or 0.0
+        )
+        matched = min(float(target_size), max(0.0, owned_opposite))
+        unhedged = max(0.0, float(target_size) - matched)
+        # The matched shares complete a held set: their purchase price is not
+        # charged again (only the unhedged remainder adds directional cost).
+        token_cost = max(0.0, owned) * avg + (unhedged * float(target_price))
         token_cap = getattr(cfg, "max_position_cost_per_market", None)
         if token_cap is not None and token_cost > float(token_cap) + 1e-9:
             return (
@@ -292,13 +308,78 @@ class DeskewMixin:
             )
         portfolio_cap = getattr(cfg, "max_portfolio_inventory_usd", None)
         if portfolio_cap is not None:
-            after = float(self._inventory_value()) + notional
+            # The engine's inventory is this market's inventory. The matched
+            # opposite shares become a complete set, so only the unhedged
+            # remainder adds to the directional inventory the cap bounds.
+            after = max(
+                0.0, float(self._inventory_value()) - matched * max(0.0, avg_opposite)
+            ) + (unhedged * float(target_price))
             if after > float(portfolio_cap) + 1e-9:
                 return (
                     f"taker BUY would take inventory to ${after:.2f} "
                     f"(cap ${float(portfolio_cap):.2f})"
                 )
         return None
+
+    def _tier2_refusal_interval_s(self) -> float:
+        """Quiet period for a repeated refusal: the deskew re-attempt interval.
+
+        A refused cross is retried on every quote tick otherwise, which logged
+        the same decision twelve times in six seconds. The measured re-attempt
+        interval already sets how often the deskew may act, so it also sets how
+        often the identical refusal may be reported.
+        """
+        return max(0.0, float(getattr(self, "deskew_min_interval_s", 0.0) or 0.0))
+
+    @staticmethod
+    def _tier2_refusal_kind(refusal: str) -> str:
+        """Stable reason class for a refusal, without the changing dollar value."""
+        text = refusal.lower()
+        if "kill-switched" in text or "halted" in text:
+            return "risk_halt"
+        if "free cash" in text:
+            return "free_cash"
+        if "inventory" in text:
+            return "portfolio_inventory"
+        return "market_cost"
+
+    def _tier2_refusal_buckets(self, size: float, price: float) -> tuple[int, int]:
+        """Whole-share and tick buckets: a book or size change is a new decision."""
+        tick = float(getattr(self, "tick_size", 0.0) or 0.0)
+        price_bucket = round(float(price) / tick) if tick > 0.0 else 0
+        return round(float(size)), price_bucket
+
+    def _tier2_refusal_suppressed(self, ts: float, size: float, price: float) -> bool:
+        """Whether this exact refused decision was already reported this interval."""
+        attempt = getattr(self, "_tier2_refusal_attempt", None)
+        interval = self._tier2_refusal_interval_s()
+        if attempt is None or interval <= 0.0:
+            return False
+        market, size_bucket, price_bucket, attempted_ts = attempt
+        if market != str(getattr(self, "condition_id", "") or ""):
+            return False
+        wanted = self._tier2_refusal_buckets(size, price)
+        return wanted == (size_bucket, price_bucket) and (ts - attempted_ts) < interval
+
+    def _record_tier2_refusal(
+        self, refusal: str, size: float, price: float, ts: float, *, at_landing: bool = False
+    ) -> None:
+        """Remember the refused decision and log it once per measured interval."""
+        market = str(getattr(self, "condition_id", "") or "")
+        size_bucket, price_bucket = self._tier2_refusal_buckets(size, price)
+        self._tier2_refusal_attempt = (market, size_bucket, price_bucket, ts)
+        logs = getattr(self, "_tier2_refusal_logs", None)
+        if logs is None:
+            logs = {}
+            self._tier2_refusal_logs = logs
+        key = (market, self._tier2_refusal_kind(refusal), size_bucket, price_bucket)
+        last = logs.get(key)
+        interval = self._tier2_refusal_interval_s()
+        if last is not None and interval > 0.0 and (ts - last) < interval:
+            return
+        logs[key] = ts
+        suffix = " at landing" if at_landing else ""
+        logger.warning(f"Tier 2 de-skew refused{suffix}: {refusal}")
 
     def _execute_tier2_taker_deskew(self, decision: DeSkewDecision, ts: float) -> bool:
         """Execute Tier 2 emergency cross-spread taker execution on CLOB.
@@ -373,6 +454,13 @@ class DeskewMixin:
             )
             return True
 
+        # The same refused decision was retried on every quote tick. Suppress it
+        # until the book price or the size actually changes, and until the
+        # deskew re-attempt interval has elapsed; otherwise the gate is only
+        # re-evaluated to emit another identical warning.
+        if self._tier2_refusal_suppressed(ts, target_size, target_price):
+            return True
+
         # Approve the cross before paying the measured flight. Sleeping the
         # ~1.6 s flight first meant every capital refusal still cost that sleep
         # on every quote tick. When the only thing standing between the cross
@@ -390,7 +478,7 @@ class DeskewMixin:
             target_token, target_side, target_size, target_price
         )
         if refusal is not None:
-            logger.warning(f"Tier 2 de-skew refused: {refusal}")
+            self._record_tier2_refusal(refusal, target_size, target_price, ts)
             return True
 
         # The taker leg cannot land at decision time: pay the measured flight,
@@ -434,7 +522,9 @@ class DeskewMixin:
             target_token, target_side, landing_size, target_price
         )
         if refusal is not None:
-            logger.warning(f"Tier 2 de-skew refused at landing: {refusal}")
+            self._record_tier2_refusal(
+                refusal, landing_size, target_price, ts, at_landing=True
+            )
             return True
         target_size = landing_size
 

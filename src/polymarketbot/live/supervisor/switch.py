@@ -24,6 +24,7 @@ from polymarketbot.live.runner_market import (
 from polymarketbot.live.store import (
     get_cached_catalyst_analyses_bulk,
     get_cached_catalyst_analysis,
+    resolve_catalyst_db_path,
 )
 from polymarketbot.live.supervisor.kkt_cache import (
     DEFAULT_WAITLIST_CATALYST_LIMIT,
@@ -134,13 +135,12 @@ def _resolve_catalyst_db_path(ctx: RunContext) -> str | None:
     explicit = getattr(ctx, "catalyst_db_path", None)
     if explicit:
         return str(explicit)
-    eng = getattr(ctx, "engine", None)
-    dbp = getattr(eng, "db_path", None)
-    if dbp:
-        return str(dbp)
     args = getattr(ctx, "args", None)
-    arg_db = getattr(args, "db_path", None)
-    return str(arg_db) if arg_db else None
+    journal_db = getattr(getattr(ctx, "engine", None), "db_path", None) or getattr(
+        args, "db_path", None
+    )
+    resolved = resolve_catalyst_db_path(None, journal_db)
+    return str(resolved) if resolved else None
 
 
 def _active_catalyst_exit_reason(ctx: RunContext, cid: str, now: float) -> str | None:
@@ -682,7 +682,10 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
     coord = getattr(ctx, "catalyst_coordinator", None)
     if coord is not None:
         targets = build_prioritized_catalyst_targets(
-            active_slots, waitlist, waitlist_limit=DEFAULT_WAITLIST_CATALYST_LIMIT
+            active_slots,
+            waitlist,
+            waitlist_limit=DEFAULT_WAITLIST_CATALYST_LIMIT,
+            coordinator=coord,
         )
         if targets:
             try:

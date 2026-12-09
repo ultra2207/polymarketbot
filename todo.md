@@ -51,6 +51,20 @@ move, no unmeasured parameter introduced, and every deferral recorded here with 
   caching, backpressure + ETA metrics, never block quoting. Files: `strategy/reward/catalyst_researcher.py`,
   `strategy/reward/catalyst_guard.py`, `live/supervisor/loop.py`, `live/store.py`, `live/supervisor/startup.py`. [E]
 
+### Run log
+
+- **G3k #1 — 2026-12-09 05:56:32–06:09:23 IST — FAILED.** 79→59 markets, 4 maker fills, 0 fees,
+  $0.2535 rebates, end equity 2994.93. Audit: equity identity delta $70.15, no-fill swing $129.78,
+  1 CRITICAL equity invariant, 12 × inventory-cap deskew refusals ($107.62 vs $102.09), 3 CRITICAL
+  orphan orders (`mock_ord_…`), $303.82 unpaired at shutdown, ~60 volatility cooldowns at the
+  1.1749c drift threshold. Catalyst 4 slots, ~75 s/market, 19 analysed, hit 12 %.
+- **Wave 2** (from G3k): [EquityFlowsVol] stop reservation churn entering external flows; revert the
+  drift-based jump threshold to the configured 2.0c jump threshold (drift ≠ jump). [DeskewCapDedupe]
+  net pair-completion against the per-market/portfolio cost caps; dedupe refusal loops and stop
+  re-attempting unchanged decisions. [OrderLifecycle] distinguish cancelled vs unknown orphan orders;
+  no false CRITICAL. [CatalystScale2] preserve the research cache across `--fresh`, wire the live
+  coordinator into the waitlist limit, finite ETA at t=0, capacity cap on the backlog.
+
 ### Deferred / found later
 
 - Residual: portfolio-level pair-completion funding in `portfolio.py` (phase 2, after A).

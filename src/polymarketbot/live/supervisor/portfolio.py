@@ -130,10 +130,10 @@ class PortfolioCoordinator:
     _last_equity_check: tuple[float, float, int, int] | None = field(
         default=None, init=False, repr=False
     )
-    #: Venue collateral and position-ledger cash at the last reconciliation, so a
-    #: capital flow is a change in the wallet the ledger cannot explain.
+    #: Venue collateral and cumulative trading cash at the last reconciliation, so
+    #: a capital flow is a change in the wallet the ledger cannot explain.
     _last_venue_collateral: float | None = field(default=None, init=False, repr=False)
-    _last_ledger_cash: float | None = field(default=None, init=False, repr=False)
+    _last_trading_cash: float | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.effective_portfolio_cap <= 0.0:
@@ -394,13 +394,22 @@ class PortfolioCoordinator:
                     self.venue_free_cash = avail
                     for s in self.slots:
                         s.engine.cash = avail
-                    self._book_venue_capital_flow()
+                    self._book_venue_capital_flow(
+                        simulated=bool(getattr(clob_client, "is_simulated", False))
+                    )
                 return avail
         return self.venue_free_cash
 
-    def _portfolio_ledger_cash(self) -> float:
-        """Position-ledger cash across slots: anchor + realized − fees − basis."""
-        total = 0.0
+    def _portfolio_trading_cash(self) -> float:
+        """Cumulative cash the position ledger has consumed: realized − fees − basis.
+
+        Anchors are deliberately excluded. A slot resize or a market rotation
+        re-bases a slice (``initial_equity``) without moving a dollar at the
+        venue, so including anchors made every rotation look like a capital
+        flow. ``carried_pnl_usd`` covers slots already detached; they are flat
+        when detached, so their carried mark is realized cash.
+        """
+        total = float(self.carried_pnl_usd)
         for s in self.slots:
             eng = s.engine
             basis = float(getattr(eng, "shares_yes", 0.0) or 0.0) * float(
@@ -409,43 +418,47 @@ class PortfolioCoordinator:
                 getattr(eng, "avg_cost_no", 0.0) or 0.0
             )
             total += (
-                float(getattr(eng, "initial_equity", 0.0) or 0.0)
-                + float(getattr(eng, "realized_pnl", 0.0) or 0.0)
+                float(getattr(eng, "realized_pnl", 0.0) or 0.0)
                 - float(getattr(eng, "fees_paid_usd", 0.0) or 0.0)
                 - basis
             )
         return total
 
-    def _book_venue_capital_flow(self) -> None:
-        """Book a collateral change the position ledger cannot explain.
+    def _book_venue_capital_flow(self, *, simulated: bool) -> None:
+        """Book a settled collateral change the position ledger cannot explain.
 
         The venue's collateral is its free cash plus the reserve our resting
         BUYs hold. A deposit, withdrawal or reward payout changes it without a
         fill; a reservation does not change it at all (free cash falls by the
-        same notional the reserve rises). So the flow is the collateral delta
-        net of the ledger-cash delta, and it enters equity as capital, never as
-        PnL.
+        same notional the reserve rises). The flow is therefore the collateral
+        delta net of the trading-cash delta — anchors excluded so a re-based
+        slice is not booked as capital.
+
+        A simulated venue never deposits or withdraws: after the baseline it has
+        no external flows, and booking the fill/reward timing residual would only
+        add phantom equity.
         """
-        if self._last_venue_collateral is None or self._last_ledger_cash is None:
+        if self._last_venue_collateral is None or self._last_trading_cash is None:
             return
         locked = sum(float(s.engine._compute_locked_cash()) for s in self.slots)
         # ``_current_venue_free_locked`` is the calibrated free cash: in mode B
         # the reported balance already includes the reserve, so adding the
         # reserve again would overcount the collateral.
         collateral = self._current_venue_free_locked() + locked
-        ledger_cash = self._portfolio_ledger_cash()
-        flow = (collateral - self._last_venue_collateral) - (
-            ledger_cash - self._last_ledger_cash
-        )
-        if abs(flow) > 1e-9:
-            self.external_flows_usd += flow
-            log.info(
-                f"[PORTFOLIO CAPITAL FLOW] ${flow:+.4f} booked as external capital "
-                f"(collateral ${collateral:.2f}, ledger cash ${ledger_cash:.2f}); "
-                "equity moves, trading PnL does not."
+        trading_cash = self._portfolio_trading_cash()
+        if not simulated:
+            flow = (collateral - self._last_venue_collateral) - (
+                trading_cash - self._last_trading_cash
             )
+            if abs(flow) > 1e-9:
+                self.external_flows_usd += flow
+                log.info(
+                    f"[PORTFOLIO CAPITAL FLOW] ${flow:+.4f} booked as external capital "
+                    f"(collateral ${collateral:.2f}, trading cash ${trading_cash:.2f}); "
+                    "equity moves, trading PnL does not."
+                )
         self._last_venue_collateral = collateral
-        self._last_ledger_cash = ledger_cash
+        self._last_trading_cash = trading_cash
 
     def sync_venue_rewards(self, clob_client: Any) -> None:
         """Read account-wide CLOB rewards once and fan out per-condition metrics."""
@@ -571,7 +584,7 @@ class PortfolioCoordinator:
                 # twice.
                 self.external_flows_usd = 0.0
                 self._last_venue_collateral = free_cash + total_locked
-                self._last_ledger_cash = self._portfolio_ledger_cash()
+                self._last_trading_cash = self._portfolio_trading_cash()
             equity = (
                 self.initial_equity_usd
                 + self.external_flows_usd

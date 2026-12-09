@@ -64,7 +64,9 @@ class LedgerMixin:
         cash_val, locked_val, inventory_val = self._accounting_snapshot()
         equity_val = self._ledger_equity()
         pos = self.get_position(self.condition_id)
-        total_pnl_val = equity_val - self.initial_equity
+        # External capital is not PnL: a settled deposit raises equity but not
+        # the trading result. With a coordinator the portfolio owns the anchor.
+        total_pnl_val = equity_val - self.initial_equity - self._external_capital_flow()
 
         coord = getattr(self, "_portfolio_coordinator", None)
         should_write_portfolio = write_snapshot and coord is None
@@ -213,7 +215,10 @@ class LedgerMixin:
             "market_value": round(inventory_val, 2),
             "realized_pnl": round(pos.realized_pnl, 4),
             "unrealized_pnl": round(self._unrealized_pnl(), 4),
-            "total_pnl": round(equity_val - self.initial_equity, 4),
+            "external_flows_usd": round(self._external_capital_flow(), 4),
+            "total_pnl": round(
+                equity_val - self.initial_equity - self._external_capital_flow(), 4
+            ),
             "shares_yes": round(pos.shares_yes, 2),
             "shares_no": round(pos.shares_no, 2),
             "net_exposure": round(pos.net_exposure, 2),

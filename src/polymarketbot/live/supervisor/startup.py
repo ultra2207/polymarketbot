@@ -46,10 +46,24 @@ async def prepare_venue(ctx: RunContext) -> int | None:
                 f"[FRESH] Cleared {removed} previous-run row(s) from {ctx.args.db_path} "
                 "(preserved cached LLM catalyst analyses)."
             )
-    cat_db = getattr(ctx, "catalyst_db_path", None) or getattr(ctx.args, "db_path", None)
-    if cat_db:
-        from polymarketbot.live.store import catalyst_cache_stats
+    journal_db = getattr(getattr(ctx, "engine", None), "db_path", None) or getattr(
+        ctx.args, "db_path", None
+    )
+    from polymarketbot.live.store import (
+        catalyst_cache_stats,
+        resolve_catalyst_db_path,
+        seed_catalyst_cache,
+    )
 
+    cat_db = resolve_catalyst_db_path(getattr(ctx, "catalyst_db_path", None), journal_db)
+    if cat_db:
+        ctx.catalyst_db_path = cat_db
+        seeded = seed_catalyst_cache(cat_db, from_db=journal_db)
+        if seeded:
+            log.info(
+                f"[CATALYST] Migrated {seeded} cached analysis row(s) from {journal_db} "
+                f"into the dedicated research cache {cat_db}."
+            )
         cache_stats = catalyst_cache_stats(cat_db)
         if cache_stats.get("rows"):
             log.info(

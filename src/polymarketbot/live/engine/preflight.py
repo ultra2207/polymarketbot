@@ -236,6 +236,10 @@ class PreflightMixin:
                 return balances
 
         self.locked_cash = self._compute_locked_cash()
+        if not self.dry_run:
+            # An authoritative balance read is the only place external capital
+            # can enter equity. Reservation state never does.
+            self.settle_venue_balance(self.cash)
         if not self.dry_run and not bool(
             getattr(self.ctf_client, "uses_relayer", False)
         ):

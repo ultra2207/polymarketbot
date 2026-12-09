@@ -1853,14 +1853,18 @@ def test_sync_live_balances_and_alias():
                 assert engine.get_locked_cash() == 10.0
 
                 # Mode A: the endpoint's `available` already excludes the reserve.
+                # Locked collateral is reservation state, not capital: equity is
+                # the position ledger (anchor + realized − fees + mark), so
+                # handing cash to a resting BUY cannot move it.
                 engine._locked_already_in_balance = False
                 assert engine.get_cash() == 250.0
-                assert engine.get_equity() == 260.0  # free + locked + inventory(0)
+                assert engine.get_locked_cash() == 10.0
+                assert engine.get_equity() == 250.0
 
                 # Mode B: the endpoint's `available` still includes the reserve.
                 engine._locked_already_in_balance = True
                 assert engine.get_cash() == 240.0
-                assert engine.get_equity() == 250.0  # free + locked + inventory(0)
+                assert engine.get_equity() == 250.0
                 assert engine.active_quotes["BUY_YES"]["size_matched"] == 0.0
 
                 # A failed balance call leaves every figure untouched.

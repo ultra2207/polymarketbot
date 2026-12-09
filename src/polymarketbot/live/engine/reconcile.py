@@ -27,6 +27,7 @@ class ReconcileMixin:
             if self.dry_run:
                 self.locked_cash = 0.0
                 self.initial_equity = float(self.cash)
+                self.external_flows_usd = 0.0
                 return {
                     "mode": "DRY_RUN",
                     "cash": self.cash,
@@ -155,6 +156,10 @@ class ReconcileMixin:
             balance = self.clob_client.get_balance()
             self.cash = float(balance["available"])
             self.locked_cash = 0.0
+            # The anchor is the settled wallet value at this instant, so any
+            # flow booked before it (e.g. the construction-time balance sync) is
+            # part of the anchor, not a separate capital event.
+            self.external_flows_usd = 0.0
             self.initial_equity = float(
                 self.get_cash() + self.get_locked_cash() + self._inventory_value()
             )
@@ -272,6 +277,7 @@ class ReconcileMixin:
                 ):
                     self._cost_basis_unknown = False
 
+            self.external_flows_usd = 0.0
             self.initial_equity = float(
                 self.get_cash() + self.get_locked_cash() + self._inventory_value()
             )

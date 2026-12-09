@@ -22,6 +22,7 @@ from urllib.parse import urlparse
 import httpx
 
 from polymarketbot.live.store import (
+    catalyst_cache_stats,
     ensure_catalyst_schema,
     get_cached_catalyst_analyses_bulk,
     save_catalyst_analysis_to_db,
@@ -45,10 +46,11 @@ _DEFAULT_UNSCHEDULED_TTL_SECONDS = 12 * 3600.0
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 
-# Measured on the 2026-12-09 paper run (98 snapshots, 59 markets): one Bonsai market analysis took
-# ~60 s wall-clock.  The per-market timeout is only a stuck-request guard, so it is that measurement
-# times a generous hang multiple; it is never a tuning knob for normal analyses.
-_MEASURED_MARKET_ANALYSIS_SECONDS = 60.0
+# Measured on the 2026-12-09 G3k paper run: 19 analyses drained over 11 minutes on 4 slots, i.e.
+# ~75 s wall-clock per Bonsai market.  It is the pre-sample basis for the backlog cap and the ETA
+# until the first live sample lands.  The per-market timeout is only a stuck-request guard, so it
+# is that measurement times a generous hang multiple; it is never a tuning knob for normal analyses.
+_MEASURED_MARKET_ANALYSIS_SECONDS = 75.0
 _HANG_GUARD_MULTIPLE = 10.0
 _DEFAULT_MARKET_TIMEOUT_SECONDS = _MEASURED_MARKET_ANALYSIS_SECONDS * _HANG_GUARD_MULTIPLE
 # Research backlog horizon: how far ahead of the next full KKT re-triage (MARKET_STATUS_INTERVAL)
@@ -365,6 +367,8 @@ class CatalystQueueCoordinator:
         # --- measurement (all derived from observed work, nothing guessed) ---
         self._cache_checked: int = 0
         self._cache_hits: int = 0
+        self._warm_cache_rows: int = 0
+        self._warm_cache_seeded: bool = False
         self._known_cached_until: dict[str, tuple[float, str]] = {}
         self._catalyst_conn: sqlite3.Connection | None = None
         self._analysed_total: int = 0
@@ -374,11 +378,10 @@ class CatalystQueueCoordinator:
         self._last_stats_log_ts: float = 0.0
 
     def _derive_pending_cap(self) -> int:
-        """Size the pending backlog from observed latency and the re-triage horizon."""
+        """Size the pending backlog from the planning latency and the re-triage horizon."""
         if self._pending_cap_override is not None:
             return max(1, int(self._pending_cap_override))
-        latency = self.mean_latency_seconds or _MEASURED_MARKET_ANALYSIS_SECONDS
-        per_slot = max(1, round(self.queue_horizon_seconds / latency))
+        per_slot = max(1, round(self.queue_horizon_seconds / self.basis_latency_seconds))
         return max(1, self.max_slots * per_slot)
 
     @property
@@ -387,6 +390,44 @@ class CatalystQueueCoordinator:
             return None
         return sum(self._latencies) / len(self._latencies)
 
+    @property
+    def basis_latency_seconds(self) -> float:
+        """Per-market seconds to plan with: the live mean once sampled, else the measured basis."""
+        mean = self.mean_latency_seconds
+        return float(mean) if mean is not None and mean > 0.0 else float(_MEASURED_MARKET_ANALYSIS_SECONDS)
+
+    @property
+    def latency_basis_source(self) -> str:
+        """Provenance of :attr:`basis_latency_seconds`, logged with every derived capacity."""
+        mean = self.mean_latency_seconds
+        return "measured mean" if mean is not None and mean > 0.0 else "2026-12-09 G3k basis"
+
+    @property
+    def pending_capacity(self) -> int:
+        """How many markets the slots can research inside one re-triage horizon."""
+        return self._pending_cap
+
+    def record_measured_latency(self, seconds: float) -> None:
+        """Feed one observed per-market analysis duration and re-derive the capacity.
+
+        The backlog is trimmed to the new capacity immediately, so a run that turns out
+        slower than the pre-sample basis never keeps queueing work it cannot clear.
+        """
+        value = float(seconds)
+        if value <= 0.0:
+            return
+        self._latencies.append(value)
+        self._pending_cap = self._derive_pending_cap()
+        dropped = self._trim_pending_to_cap()
+        if dropped:
+            log.info(
+                f"[CATALYST] Backlog trimmed to the measured capacity: {dropped} market(s) "
+                f"dropped (cap={self._pending_cap} = {self.max_slots} slot(s) x "
+                f"round({self.queue_horizon_seconds:.0f}s horizon / "
+                f"{self.basis_latency_seconds:.1f}s per market, {self.latency_basis_source}))."
+            )
+        self._maybe_log_stats()
+
     def _percentile_latency(self, pct: float) -> float | None:
         if not self._latencies:
             return None
@@ -394,15 +435,16 @@ class CatalystQueueCoordinator:
         idx = min(len(ordered) - 1, max(0, round((pct / 100.0) * (len(ordered) - 1))))
         return ordered[idx]
 
-    def eta_seconds(self) -> float | None:
-        """Projected wall-clock time to clear every queued and in-flight market."""
-        latency = self.mean_latency_seconds
-        if latency is None:
-            return None
+    def eta_seconds(self) -> float:
+        """Projected wall-clock time to clear every queued and in-flight market.
+
+        Uses the live measured mean once a sample exists and the measured pre-sample
+        basis before that, so the ETA is finite from the first tick instead of ``n/a``.
+        """
         outstanding = len(self._pending) + len(self._in_flight)
         if outstanding == 0:
             return 0.0
-        return outstanding * latency / max(1, self._active_slot_cap)
+        return outstanding * self.basis_latency_seconds / max(1, self._active_slot_cap)
 
     def stats_snapshot(self) -> dict[str, Any]:
         """Return the queue instrumentation shared with the dashboard and the periodic log line."""
@@ -422,6 +464,9 @@ class CatalystQueueCoordinator:
             "mean_latency_s": latency,
             "p95_latency_s": self._percentile_latency(95.0),
             "eta_seconds": self.eta_seconds(),
+            "eta_basis_s": self.basis_latency_seconds,
+            "eta_basis": self.latency_basis_source,
+            "warm_cache_rows": self._warm_cache_rows,
             "cache_hit_rate": self._cache_hits / checked,
             "cache_hits": self._cache_hits,
             "cache_misses": self._cache_checked - self._cache_hits,
@@ -439,8 +484,6 @@ class CatalystQueueCoordinator:
             return
         self._last_stats_log_ts = now
         snap = self.stats_snapshot()
-        eta = snap["eta_seconds"]
-        eta_str = "n/a" if eta is None else f"{eta:.0f}s"
         p95 = snap["p95_latency_s"]
         p95_str = "n/a" if p95 is None else f"{p95:.1f}s"
         log.info(
@@ -448,8 +491,10 @@ class CatalystQueueCoordinator:
             f"in_flight={snap['in_flight']}/{snap['active_slot_cap']} "
             f"slot_util={snap['slot_utilisation']:.0%} "
             f"latency mean={self.mean_latency_seconds or 0.0:.1f}s p95={p95_str} "
-            f"eta={eta_str} cache_hit={snap['cache_hit_rate']:.0%} "
+            f"eta={snap['eta_seconds']:.0f}s (basis {snap['eta_basis_s']:.0f}s "
+            f"{snap['eta_basis']}) cache_hit={snap['cache_hit_rate']:.0%} "
             f"({snap['cache_hits']}/{snap['cache_hits'] + snap['cache_misses']}) "
+            f"warm={snap['warm_cache_rows']} "
             f"analysed={snap['analysed']} failed={snap['failed']} "
             f"timeouts={snap['timeouts']} dropped={snap['dropped']} "
             f"model={snap['model']} prompt={snap['prompt_version']}"
@@ -458,11 +503,42 @@ class CatalystQueueCoordinator:
     def start(self) -> None:
         if self._started:
             return
+        self._seed_warm_cache()
         self._started = True
         for idx in range(self.max_slots):
             self._workers.append(
                 asyncio.create_task(self._worker_loop(), name=f"catalyst-worker-{idx}")
             )
+
+    def _seed_warm_cache(self, *, now_ts: float | None = None) -> int:
+        """Count rows already researched for this (model, prompt) before the run starts.
+
+        Without this the first stats line reads ``cache_hit=0%`` even when the whole
+        pre-run research cache is reusable, which is exactly the signal an operator
+        uses to decide whether a fresh run is paying for the same markets twice.
+        """
+        if self._warm_cache_seeded:
+            return self._warm_cache_rows
+        self._warm_cache_seeded = True
+        stats = catalyst_cache_stats(
+            self.db_path,
+            now=now_ts,
+            model_name=self.model_name,
+            prompt_version=self.prompt_version,
+        )
+        valid = int(stats.get("valid") or 0)
+        rows = int(stats.get("rows") or 0)
+        if valid > 0:
+            self._warm_cache_rows = valid
+            self._cache_hits += valid
+            self._cache_checked += valid
+        if rows:
+            log.info(
+                f"[CATALYST] Pre-run cache: {valid}/{rows} row(s) reusable for "
+                f"model={self.model_name} prompt={self.prompt_version}; "
+                "counted in the cache-hit metric."
+            )
+        return valid
 
     async def shutdown(self) -> None:
         for task in self._workers:
@@ -787,8 +863,7 @@ class CatalystQueueCoordinator:
                     log.warning(f"[CATALYST] Background analysis failed for {cid[:12]}: {exc}")
                 finally:
                     if attempt_started is not None:
-                        self._latencies.append(time.monotonic() - attempt_started)
-                        self._pending_cap = self._derive_pending_cap()
+                        self.record_measured_latency(time.monotonic() - attempt_started)
                     await self._erase_slot(client, slot_id)
                     self._slot_queue.put_nowait(slot_id)
                     self._in_flight.discard(cid)

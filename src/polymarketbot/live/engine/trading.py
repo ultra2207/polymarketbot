@@ -258,6 +258,9 @@ class RealMoneyTradingEngine(
         self.cash: float = self.initial_cash
         self.locked_cash: float = 0.0
         self.initial_equity: float = self.initial_cash
+        # Capital that entered/left the venue without a fill. Booked only by an
+        # explicit settled-balance sync, never by a free/locked collateral read.
+        self.external_flows_usd: float = 0.0
         # Gas balance is measured by ``sync_live_balances``; ``None`` means no
         # figure has been read yet (never a fabricated 0.50 POL placeholder).
         self.pol_balance: float | None = None

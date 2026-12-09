@@ -13,7 +13,7 @@ import math
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from decimal import ROUND_DOWN, Decimal
 from typing import Any
@@ -177,6 +177,11 @@ class PaperVenueState:
     erc1155_balances: dict[str, float] = field(default_factory=dict)
     locked_shares: dict[str, float] = field(default_factory=dict)
     orders: dict[str, _SimOrder] = field(default_factory=dict)
+    # Terminal snapshots (matched/cancelled) so ``get_order`` can answer for a
+    # known order even after it leaves the live book, as the real CLOB's order
+    # history does. Reconciliation must never read a cancelled/completed order
+    # as an unknown id.
+    terminal_orders: dict[str, _SimOrder] = field(default_factory=dict)
     queue_tracker: QueuePositionTracker = field(default_factory=QueuePositionTracker)
     books: dict[str, tuple[list[tuple[float, float]], list[tuple[float, float]]]] = field(
         default_factory=dict
@@ -430,6 +435,7 @@ class PaperVenueState:
                 fills.append((oid, delta))
                 if ord_obj.size_matched >= ord_obj.original_size - 1e-9:
                     ord_obj.status = "MATCHED"
+                    self.terminal_orders[oid] = replace(ord_obj)
                     self.queue_tracker.drop(tok, oid)
         return fills
 
@@ -523,8 +529,16 @@ class PaperClobClient:
             ]
 
     def get_order(self, order_id: str) -> dict[str, Any] | None:
+        """One order record by id, including cancelled/completed orders.
+
+        The CLOB keeps an order-history record after an order leaves the open
+        list; ``None`` means the venue has no such order at all. Reading a
+        cancelled order as ``None`` would make the engine treat a confirmed
+        cancellation as an unexplained orphan.
+        """
+        oid = str(order_id or "")
         with self.state._lock:
-            ord_obj = self.state.orders.get(str(order_id))
+            ord_obj = self.state.orders.get(oid) or self.state.terminal_orders.get(oid)
             return None if ord_obj is None else self._order_dict(ord_obj)
 
     def place_order(
@@ -665,6 +679,7 @@ class PaperClobClient:
                     post_only=False, fee_schedule=sched, size_matched=filled, status="MATCHED",
                 )
                 self.state.orders[oid] = ord_obj
+                self.state.terminal_orders[oid] = replace(ord_obj)
                 return OrderPlacementResult(
                     success=True, order_id=oid, status="MATCHED", side=side_norm,
                     price=vwap, size=filled,
@@ -740,6 +755,7 @@ class PaperClobClient:
                 )
                 ord_obj.locked_shares = 0.0
             ord_obj.status = "CANCELED"
+            self.state.terminal_orders[oid] = replace(ord_obj)
             self.state.queue_tracker.drop(ord_obj.token_id, oid)
             return True
 
@@ -924,13 +940,13 @@ class PaperCtfClient:
     @staticmethod
     def calculate_optimal_merge_threshold(
         gas_cost_usd: float | None = None,
+        fee_basis_points: float = 0.0,
         *,
-        gas_price_gwei: float | None = None,
         pol_usd_price: float | None = None,
     ) -> float:
         return calculate_optimal_merge_threshold(
             gas_cost_usd=gas_cost_usd,
-            gas_price_gwei=gas_price_gwei,
+            fee_basis_points=fee_basis_points,
             pol_usd_price=pol_usd_price,
         )
 

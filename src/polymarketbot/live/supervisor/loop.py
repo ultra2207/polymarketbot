@@ -13,6 +13,7 @@ import requests
 from polymarketbot import profiling as _profiling
 from polymarketbot.live.base import reload_fit_artifacts
 from polymarketbot.live.runner_ui import render_dashboard, write_final_summary
+from polymarketbot.live.store import resolve_catalyst_db_path
 from polymarketbot.live.supervisor import feed, lifecycle, refit, switch
 from polymarketbot.live.supervisor.kkt_cache import (
     DEFAULT_KKT_CACHE_REFRESH_INTERVAL_S,
@@ -838,10 +839,9 @@ async def run_loop(ctx: RunContext) -> int:
         if getattr(ctx, "catalyst_coordinator", None) is None and not getattr(
             ctx.args, "no_catalyst", False
         ):
-            cat_db = (
-                getattr(ctx, "catalyst_db_path", None)
-                or getattr(ctx.engine, "db_path", None)
-                or getattr(ctx.args, "db_path", None)
+            cat_db = resolve_catalyst_db_path(
+                getattr(ctx, "catalyst_db_path", None),
+                getattr(ctx.engine, "db_path", None) or getattr(ctx.args, "db_path", None),
             )
             if cat_db:
                 if getattr(ctx.args, "start_bonsai_server", False) or getattr(
@@ -888,7 +888,10 @@ async def run_loop(ctx: RunContext) -> int:
                     else list(getattr(ctx, "_prefetched_scan_candidates", None) or [])
                 )
                 prioritized_targets = build_prioritized_catalyst_targets(
-                    slots_now, waitlist, waitlist_limit=DEFAULT_WAITLIST_CATALYST_LIMIT
+                    slots_now,
+                    waitlist,
+                    waitlist_limit=DEFAULT_WAITLIST_CATALYST_LIMIT,
+                    coordinator=coord,
                 )
                 if not prioritized_targets and getattr(ctx, "market", None):
                     prioritized_targets = [

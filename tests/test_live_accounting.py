@@ -11,6 +11,11 @@ import pytest
 
 from polymarketbot.fees import schedule_for_market
 from polymarketbot.live.engine import RealMoneyTradingEngine
+from polymarketbot.live.paper_venue import (
+    PaperClobClient,
+    PaperCtfClient,
+    PaperVenueState,
+)
 from polymarketbot.live.supervisor.portfolio import MarketSlot, PortfolioCoordinator
 from polymarketbot.risk.manager import RiskManager
 from polymarketbot.risk.models import RiskConfig
@@ -352,6 +357,100 @@ def test_open_order_fill_is_booked_at_exchange_price_not_local_quote(tmp_path):
     assert fills[0].fill_size == pytest.approx(3.0)
 
 
+def _loguru_records(level: str):
+    from loguru import logger as _loguru
+
+    records: list[str] = []
+    sink = _loguru.add(lambda message: records.append(str(message)), level=level)
+    return _loguru, sink, records
+
+
+def test_locally_cancelled_order_without_venue_record_is_not_an_orphan(tmp_path):
+    engine, clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    engine.active_quotes["BUY_YES"] = quote(matched=0.0)
+    engine.active_quotes["BUY_YES"]["status"] = "CANCELLING"
+    clob.open_orders = []
+    clob.order_by_id.pop("ord_1", None)
+
+    _loguru, sink, records = _loguru_records("INFO")
+    try:
+        fills = engine.sync_live_orders_and_fills()
+    finally:
+        _loguru.remove(sink)
+
+    assert fills == []
+    assert "BUY_YES" not in engine.active_quotes
+    assert not any("left the open list" in message for message in records)
+    assert any("resolved cancelled" in message for message in records)
+
+
+def test_venue_acknowledged_cancel_missing_record_resolves_cancelled(tmp_path):
+    engine, clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    engine.active_quotes["BUY_YES"] = quote(matched=0.0)
+    engine._mark_order_cancel_acked("ord_1")
+    clob.open_orders = []
+    clob.order_by_id.pop("ord_1", None)
+
+    _loguru, sink, records = _loguru_records("CRITICAL")
+    try:
+        fills = engine.sync_live_orders_and_fills()
+    finally:
+        _loguru.remove(sink)
+
+    assert fills == []
+    assert "BUY_YES" not in engine.active_quotes
+    assert not any("left the open list" in message for message in records)
+    assert engine.shares_yes == 0.0
+
+
+def test_venue_cancelled_record_drops_order_without_booking_a_fill(tmp_path):
+    engine, clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    engine.active_quotes["BUY_YES"] = quote(price=0.40, size=10.0, matched=0.0)
+    clob.open_orders = []
+    clob.order_by_id["ord_1"] = {
+        "id": "ord_1",
+        "market": "0xCOND",
+        "status": "CANCELED",
+        "size_matched": "0",
+        "original_size": "10",
+        "price": "0.40",
+    }
+
+    _loguru, sink, records = _loguru_records("INFO")
+    try:
+        fills = engine.sync_live_orders_and_fills()
+    finally:
+        _loguru.remove(sink)
+
+    assert fills == []
+    assert engine.fills_history == []
+    assert engine.shares_yes == 0.0
+    assert "BUY_YES" not in engine.active_quotes
+    assert any("venue record says cancelled" in message for message in records)
+
+
+def test_missing_order_without_any_cancel_record_stays_critical_and_tracked(tmp_path):
+    engine, clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    engine.active_quotes["BUY_YES"] = quote(matched=2.0)
+    clob.open_orders = []
+    clob.order_by_id.pop("ord_1", None)
+
+    _loguru, sink, records = _loguru_records("CRITICAL")
+    try:
+        fills = engine.sync_live_orders_and_fills()
+    finally:
+        _loguru.remove(sink)
+
+    assert fills == []
+    assert "BUY_YES" in engine.active_quotes
+    assert engine.active_quotes["BUY_YES"]["size_matched"] == pytest.approx(2.0)
+    assert any("left the open list" in message for message in records)
+
+
 # ---------------------------------------------------------------------------
 # Cash / locked / equity
 # ---------------------------------------------------------------------------
@@ -535,7 +634,7 @@ def _coordinator_for(tmp_path, engine: RealMoneyTradingEngine) -> PortfolioCoord
     return coord
 
 
-def test_deposit_raises_equity_and_a_reservation_does_not(tmp_path):
+def test_deposit_needs_a_settled_sync_and_a_reservation_does_not_move_equity(tmp_path):
     engine, _clob, _ = make_engine(tmp_path)
     go_live(engine)
     engine.cash = 100.0
@@ -544,10 +643,19 @@ def test_deposit_raises_equity_and_a_reservation_does_not(tmp_path):
     prime_yes_book(engine)
     assert engine.get_equity() == pytest.approx(100.0)
 
-    # A venue deposit is external capital: equity follows it, PnL does not.
+    # A free-cash read moving is reservation churn, not capital: the on-demand
+    # balance never moves equity.
     engine.cash += 50.0
+    assert engine.get_equity() == pytest.approx(100.0)
+    assert engine.external_flows_usd == pytest.approx(0.0)
+
+    # Only an authoritative settled balance books external capital.
+    assert engine.settle_venue_balance(150.0, locked=0.0) == pytest.approx(50.0)
     assert engine.get_equity() == pytest.approx(150.0)
     assert engine.realized_pnl == pytest.approx(0.0)
+    telemetry = engine.get_telemetry()
+    assert telemetry["external_flows_usd"] == pytest.approx(50.0)
+    assert telemetry["total_pnl"] == pytest.approx(0.0)
 
     # A resting BUY only moves notional between free and locked collateral.
     engine._set_quote("YES", "BUY", 0.49, 20.0, time.time())
@@ -632,6 +740,134 @@ def test_portfolio_deposit_raises_equity_but_a_reservation_does_not(tmp_path):
     telemetry = coord.get_portfolio_telemetry()
     assert telemetry["equity"] == pytest.approx(150.0)
     assert telemetry["external_flows_usd"] == pytest.approx(50.0)
+
+
+def _paper_engine(tmp_path, cash: float = 500.0):
+    """Live engine over the real simulated venue (no fakes, no network)."""
+    cid = "0xpaper_eq"
+    sched = schedule_for_market({"conditionId": cid, "feesEnabled": False})
+    state = PaperVenueState(initial_cash=cash, uses_relayer=True, _injected_rtt_ms=5.0)
+    state.register_market(
+        cid,
+        "1111",
+        "2222",
+        tick_size=0.01,
+        fee_schedule=sched,
+        daily_reward_rate=50.0,
+        max_spread_cents=4.0,
+        min_size=10.0,
+    )
+    clob = PaperClobClient(state)
+    ctf = PaperCtfClient(state, uses_relayer=True)
+    engine = RealMoneyTradingEngine(
+        condition_id=cid,
+        asset_id_yes="1111",
+        asset_id_no="2222",
+        clob_client=clob,
+        ctf_client=ctf,
+        initial_cash=cash,
+        quote_size=10.0,
+        spread_offset_cents=1.0,
+        daily_reward_rate=50.0,
+        rewards_max_spread_cents=4.0,
+        rewards_min_size=10.0,
+        auto_merge_threshold=10.0,
+        fee_schedule=sched,
+        db_path=tmp_path / "paper_eq.db",
+        ledger_path=tmp_path / "paper_eq.ledger.json",
+        dry_run=False,
+    )
+    coord = PortfolioCoordinator(
+        budget_cap_usd=cash,
+        total_wallet_usd=cash,
+        venue_free_cash=cash,
+        dry_run=False,
+    )
+    coord.attach_slot(
+        MarketSlot(
+            market={"condition_id": cid, "question": "Paper equity"},
+            engine=engine,
+            allocated_capital_usd=cash,
+            quote_sz=10.0,
+            spread_off=1.0,
+        )
+    )
+    return engine, state, clob, coord
+
+
+def test_paper_venue_place_cancel_replace_keeps_equity_constant(tmp_path):
+    """The real simulated venue, through the real quote path: no fills, no merges.
+
+    Every quote reserves and releases collateral in the venue state. Equity is
+    the position-ledger identity, so none of that churn may move it.
+    """
+    engine, state, clob, coord = _paper_engine(tmp_path)
+    now = time.time()
+    for tok in ("YES", "NO"):
+        state.on_book("1111" if tok == "YES" else "2222", [(0.48, 20.0)], [(0.52, 100.0)], ts=now)
+        engine.on_book_update(
+            tok,
+            [(0.48, 20.0)],
+            [(0.52, 100.0)],
+            timestamp=now,
+        )
+    engine.risk_manager.record_heartbeat(now)
+    engine.trading_enabled = True
+
+    def equity() -> float:
+        return float(coord.get_portfolio_telemetry()["equity"])
+
+    baseline = equity()
+    assert baseline == pytest.approx(500.0, abs=0.01)
+
+    # Place both legs, sync the venue balance mid-reservation, replace one leg
+    # (cancel + place), then cancel both. No fill is possible: the books never
+    # trade and the bids sit below the asks.
+    engine._set_quote("YES", "BUY", 0.48, 10.0, now)
+    engine._set_quote("NO", "BUY", 0.48, 10.0, now)
+    assert equity() == pytest.approx(baseline, abs=0.01)
+
+    coord.sync_venue_balance(clob)
+    assert equity() == pytest.approx(baseline, abs=0.01)
+
+    engine._set_quote("YES", "BUY", 0.47, 10.0, now + 1.0)
+    assert equity() == pytest.approx(baseline, abs=0.01)
+
+    coord.sync_venue_balance(clob)
+    assert equity() == pytest.approx(baseline, abs=0.01)
+
+    engine._cancel_quote("BUY_YES")
+    engine._cancel_quote("BUY_NO")
+    assert equity() == pytest.approx(baseline, abs=0.01)
+
+    assert engine.shares_yes == 0.0
+    assert engine.shares_no == 0.0
+    assert engine.total_merges == 0
+    assert coord.get_portfolio_telemetry()["external_flows_usd"] == pytest.approx(0.0)
+
+
+def test_slot_reanchor_does_not_book_an_external_flow(tmp_path):
+    """The 06:01:24 +$2 event: a re-based slice is not capital.
+
+    ``apply_slot_capital_allocation`` rewrites ``engine.initial_equity``; the
+    old flow detector compared anchor-inclusive ledger cash with venue
+    collateral, so a $2 re-anchor was booked as a $2 deposit.
+    """
+    engine, clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    engine.cash = 100.0
+    engine._locked_already_in_balance = False
+    engine.trading_enabled = True
+    coord = _coordinator_for(tmp_path, engine)
+    prime_yes_book(engine)
+    assert coord.get_portfolio_telemetry()["equity"] == pytest.approx(100.0)
+
+    engine.initial_equity += 2.0
+    clob.available = float(coord.venue_free_cash)
+    coord.sync_venue_balance(clob)
+    telemetry = coord.get_portfolio_telemetry()
+    assert telemetry["equity"] == pytest.approx(100.0, abs=0.01)
+    assert telemetry["external_flows_usd"] == pytest.approx(0.0)
 
 
 def test_reservation_view_divergence_is_reported_and_never_published(tmp_path):

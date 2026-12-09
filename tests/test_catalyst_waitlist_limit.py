@@ -1,7 +1,7 @@
 """The catalyst queue is sized to the work its slots can clear, not to a fixed 60.
 
 ``limit = slots x round(horizon / measured_mean_seconds_per_market)``: the
-measured basis is the 2026-12-09 run's ~60 s per Bonsai market, the slot count
+measured basis is the 2026-12-09 G3k run's ~75 s per Bonsai market, the slot count
 and horizon come from the coordinator (or its same env/GPU resolution), and an
 operator can pin the product via ``POLYMARKET_CATALYST_WAITLIST_LIMIT``.
 """
@@ -42,9 +42,9 @@ def test_derived_from_coordinator_slots_horizon_and_basis(monkeypatch) -> None:
     coord = SimpleNamespace(
         max_slots=8,
         queue_horizon_seconds=3600.0,
-        mean_latency_seconds=None,  # no sample yet: measured 60 s/market basis
+        mean_latency_seconds=None,  # no sample yet: measured 75 s/market basis
     )
-    assert resolve_waitlist_catalyst_limit(coord) == 8 * round(3600.0 / 60.0)  # 480
+    assert resolve_waitlist_catalyst_limit(coord) == 8 * round(3600.0 / 75.0)  # 384
 
 
 def test_measured_latency_replaces_the_basis(monkeypatch) -> None:
@@ -67,7 +67,7 @@ def test_resolves_from_the_process_slot_budget_without_the_instance(monkeypatch)
     monkeypatch.delenv("POLYMARKET_CATALYST_SLOTS", raising=False)
     monkeypatch.setenv("POLYMARKET_CATALYST_QUEUE_HORIZON_S", "600")
     monkeypatch.setattr(kkt_cache, "_SLOT_BUDGET_CACHE", (3, "test-budget"))
-    assert resolve_waitlist_catalyst_limit() == 3 * round(600.0 / 60.0)  # 30
+    assert resolve_waitlist_catalyst_limit() == 3 * round(600.0 / 75.0)  # 24
 
 
 def test_build_uses_the_derived_budget_and_logs_its_inputs(monkeypatch) -> None:
@@ -83,13 +83,39 @@ def test_build_uses_the_derived_budget_and_logs_its_inputs(monkeypatch) -> None:
         )
     finally:
         logger.remove(sink)
-    # One active slot first, then the derived 480-market waitlist budget: the
+    # One active slot first, then the derived 384-market waitlist budget: the
     # universe is not pre-filtered, only the queue depth is capacity-sized.
-    assert len(targets) == 1 + 480
+    assert len(targets) == 1 + 384
     assert targets[0][0] == "0xactive"
-    assert any("waitlist limit 480" in m and "8 slot(s)" in m and "3600s horizon" in m for m in messages)
+    assert any("waitlist limit 384" in m and "8 slot(s)" in m and "3600s horizon" in m for m in messages)
 
 
 def test_explicit_limit_still_wins() -> None:
     targets = build_prioritized_catalyst_targets([_slot()], _waitlist(50), waitlist_limit=5)
     assert len(targets) == 6
+
+
+def test_live_coordinator_capacity_is_used_verbatim(monkeypatch) -> None:
+    """The queue is sized to the live coordinator's measured backlog capacity."""
+    from loguru import logger
+
+    monkeypatch.delenv("POLYMARKET_CATALYST_WAITLIST_LIMIT", raising=False)
+    coord = SimpleNamespace(
+        max_slots=4,
+        queue_horizon_seconds=3600.0,
+        mean_latency_seconds=75.0,
+        basis_latency_seconds=75.0,
+        pending_capacity=4 * 48,  # 192 = 4 x round(3600/75)
+    )
+    messages: list[str] = []
+    sink = logger.add(lambda m: messages.append(str(m)), level="INFO")
+    try:
+        assert resolve_waitlist_catalyst_limit(coord) == 192
+        targets = build_prioritized_catalyst_targets([_slot()], _waitlist(600), coordinator=coord)
+    finally:
+        logger.remove(sink)
+    assert len(targets) == 1 + 192
+    assert any(
+        "waitlist limit 192" in m and "3600s horizon" in m and "source=coordinator" in m
+        for m in messages
+    )

@@ -74,10 +74,12 @@ def resolve_waitlist_catalyst_limit(coordinator: Any | None = None) -> int:
     Slots come from the coordinator's resolved budget (or, when the instance is
     not available, the same env/GPU resolution it uses); the horizon is the
     coordinator's re-triage horizon; per-market seconds are the coordinator's
-    measured mean latency, falling back to the measured 2026-12-09 basis of
-    ~60 s/market until the first sample lands (imported from the researcher so
-    a re-measurement moves both caps together). ``POLYMARKET_CATALYST_WAITLIST_LIMIT``
-    overrides the whole product. The derived value is logged with its inputs.
+    planning basis — its measured mean latency, or the measured 2026-12-09 G3k
+    basis of ~75 s/market until the first sample lands. When the live coordinator
+    is handed in its own backlog capacity is used verbatim, so the queue can never
+    be sized deeper than the work the slots can clear in one horizon.
+    ``POLYMARKET_CATALYST_WAITLIST_LIMIT`` overrides the whole product. Either way
+    the value is logged with its inputs and an explicit ``source=`` string.
     """
     from polymarketbot.strategy.reward.catalyst_researcher import (
         _DEFAULT_QUEUE_HORIZON_SECONDS,
@@ -90,6 +92,7 @@ def resolve_waitlist_catalyst_limit(coordinator: Any | None = None) -> int:
         log.info(f"[CATALYST] waitlist limit {limit} from {_WAITLIST_LIMIT_ENV}")
         return limit
 
+    capacity: int | None = None
     measured: float | None = None
     if coordinator is not None:
         slots = max(1, int(getattr(coordinator, "max_slots", 1) or 1))
@@ -98,26 +101,45 @@ def resolve_waitlist_catalyst_limit(coordinator: Any | None = None) -> int:
             or _DEFAULT_QUEUE_HORIZON_SECONDS
         )
         measured = getattr(coordinator, "mean_latency_seconds", None)
+        basis = getattr(coordinator, "basis_latency_seconds", None)
+        seconds_per_market = (
+            float(basis)
+            if basis is not None and float(basis) > 0.0
+            else (
+                float(measured)
+                if measured is not None and float(measured) > 0.0
+                else float(_MEASURED_MARKET_ANALYSIS_SECONDS)
+            )
+        )
         source = "coordinator"
+        capacity = getattr(coordinator, "pending_capacity", None)
     else:
         slots, slot_reason = _resolved_catalyst_slots()
         horizon_s = float(
             os.environ.get("POLYMARKET_CATALYST_QUEUE_HORIZON_S")
             or _DEFAULT_QUEUE_HORIZON_SECONDS
         )
+        seconds_per_market = float(_MEASURED_MARKET_ANALYSIS_SECONDS)
         source = f"resolved slot budget ({slot_reason})"
-    seconds_per_market = (
-        float(measured)
+    basis_note = (
+        "measured mean"
         if measured is not None and float(measured) > 0.0
-        else float(_MEASURED_MARKET_ANALYSIS_SECONDS)
+        else "2026-12-09 G3k basis"
     )
+    if capacity is not None and int(capacity) > 0:
+        limit = max(1, int(capacity))
+        log.info(
+            f"[CATALYST] waitlist limit {limit} = {slots} slot(s) x "
+            f"round({horizon_s:.0f}s horizon / {seconds_per_market:.0f}s per market, "
+            f"{basis_note}) backlog capacity; source={source}"
+        )
+        return limit
     per_slot = max(1, round(horizon_s / seconds_per_market))
     limit = max(1, slots * per_slot)
     log.info(
         f"[CATALYST] waitlist limit {limit} = {slots} slot(s) x "
         f"round({horizon_s:.0f}s horizon / {seconds_per_market:.0f}s per market, "
-        f"{'measured' if measured is not None and float(measured) > 0.0 else '2026-12-09 basis'}); "
-        f"source={source}"
+        f"{basis_note}); source={source}"
     )
     return limit
 

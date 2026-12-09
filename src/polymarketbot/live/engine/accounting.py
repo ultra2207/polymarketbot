@@ -191,33 +191,68 @@ class AccountingMixin:
             - basis
         )
 
-    def _venue_collateral_usd(self) -> float:
-        """Collateral this account holds at the venue: free cash plus its reserve.
-
-        The endpoint reports either net cash (the reserve is deducted locally at
-        placement) or gross cash that already includes the reserve; ``cash``
-        follows whichever calibration is active.
-        """
-        cash = float(getattr(self, "cash", 0.0) or 0.0)
-        if self.dry_run or getattr(self, "_locked_already_in_balance", None) is True:
-            return cash
-        return cash + self.get_locked_cash()
-
     def _external_capital_flow(self) -> float:
         """Capital that entered or left the venue without a fill.
 
         A deposit, withdrawal or reward payout moves the collateral without
         touching ``realized_pnl`` or the cost basis; it is capital, not PnL, and
-        enters equity through this term. A resting or cancelled BUY cannot show
-        up here in a consistent book: the collateral is free cash *plus* the
-        reserve, so moving notional between them cancels.
+        enters equity through this term. It is booked only by
+        :meth:`settle_venue_balance`, from an authoritative settled wallet
+        balance. On-demand free/locked reads are reservation state and churn with
+        every quote reserve/release, so they never move this term.
 
         With a coordinator attached the wallet is shared and the engine's anchor
         is its slice, so wallet-sized moves belong to the portfolio ledger.
         """
         if getattr(self, "_portfolio_coordinator", None) is not None:
             return 0.0
-        return self._venue_collateral_usd() - self._ledger_cash()
+        return float(getattr(self, "external_flows_usd", 0.0) or 0.0)
+
+    def settle_venue_balance(
+        self, available: float | None = None, locked: float | None = None
+    ) -> float:
+        """Book external capital from an authoritative settled wallet balance.
+
+        ``available`` is the venue's free collateral (and ``locked`` its reported
+        reserve, for a venue that publishes one). When omitted, the balance is
+        read once from the client. Returns the flow booked.
+
+        A simulated venue never deposits or withdraws, so nothing is booked for
+        it. With a coordinator attached the wallet is shared and the portfolio
+        books flows instead.
+        """
+        if getattr(self, "_portfolio_coordinator", None) is not None:
+            return 0.0
+        if getattr(self.clob_client, "is_simulated", False):
+            return 0.0
+        if available is None:
+            try:
+                balance = self.clob_client.get_balance()
+                available = float(balance["available"])
+                locked = balance.get("locked")
+            except Exception as exc:  # noqa: BLE001 - telemetry must not break trading
+                logger.warning(
+                    f"Settled balance read failed; external flows unchanged: {exc}"
+                )
+                return 0.0
+        collateral = float(available)
+        if getattr(self, "_locked_already_in_balance", None) is True:
+            # The reported balance already includes the reserve.
+            pass
+        elif locked is not None:
+            collateral += float(locked)
+        else:
+            collateral += float(self.get_locked_cash())
+        booked = float(getattr(self, "external_flows_usd", 0.0) or 0.0)
+        flow = collateral - self._ledger_cash() - booked
+        if abs(flow) > 1e-9:
+            self.external_flows_usd = booked + flow
+            logger.info(  # noqa: PLE1205 - loguru str.format
+                "RealMoneyTradingEngine booked ${:+.4f} external capital "
+                "(settled collateral ${:.2f}); equity moves, trading PnL does not",
+                flow, collateral,
+            )
+        return flow
 
     def _ledger_equity(self) -> float:
         """Equity from the position ledger, never from the reservation ledger.

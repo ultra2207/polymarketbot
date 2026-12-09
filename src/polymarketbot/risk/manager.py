@@ -12,14 +12,11 @@ Enforces:
 
 from __future__ import annotations
 
-import json
 import math
 import time
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, date, datetime
-from functools import lru_cache
-from pathlib import Path
 from typing import Any
 
 from polymarketbot.logs import get_logger
@@ -36,39 +33,30 @@ from polymarketbot.risk.models import (
 logger = get_logger("risk_management")
 
 
-@lru_cache(maxsize=1)
-def _measured_jump_threshold_cents(path: str) -> float | None:
-    """The tape-fitted toxicity drift from the de-skew calibration, in cents.
-
-    ``drift_toxicity_cents`` is the ``1 - alpha`` quantile of the absolute
-    Stoikov micro-price drift measured on traded markets; it is the same
-    measured event tail the de-skew optimizer and the unified risk engine
-    consume. ``None`` when the artifact or the field is absent: the caller keeps
-    its configured value instead of inventing one.
-    """
-    try:
-        payload = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    value = payload.get("drift_toxicity_cents")
-    if not isinstance(value, (int, float)):
-        return None
-    drift = float(value)
-    if not math.isfinite(drift) or drift <= 0.0:
-        return None
-    return drift
-
-
 _JUMP_THRESHOLD_DEFERRAL_LOGGED = False
 
 
-def load_jump_threshold_cents() -> float | None:
-    """Measured price-jump threshold in cents, or ``None`` when unmeasured."""
-    from polymarketbot.strategy.reward.deskew import DESKEW_CALIBRATION_ARTIFACT
+def _record_jump_threshold_deferral(configured_cents: float) -> None:
+    """Log once that the 60 s jump threshold has no measured artifact.
 
-    return _measured_jump_threshold_cents(str(DESKEW_CALIBRATION_ARTIFACT))
+    ``data/derived/`` carries the OFI trigger fit and the de-skew
+    ``drift_toxicity_cents`` (a 10-event micro-price drift tail), neither of
+    which is a 60 s mid-price jump statistic. The closest candidate,
+    ``reserve_calibration.json:jump_shock_factor``, is a 0.99 quantile of
+    fractional mid shocks over a ~409 s bucket horizon (377 assets, 2,853
+    horizon shocks), not cents over 60 s. Until a matching fit exists the
+    configured threshold stands; nothing is borrowed across definitions.
+    """
+    global _JUMP_THRESHOLD_DEFERRAL_LOGGED
+    if _JUMP_THRESHOLD_DEFERRAL_LOGGED:
+        return
+    _JUMP_THRESHOLD_DEFERRAL_LOGGED = True
+    logger.info(
+        "[RISK DEFERRAL] price-jump threshold not fitted: no measured 60 s "
+        "mid-price jump statistic exists in data/derived/ (reserve_calibration's "
+        "jump_shock_factor is a ~409 s fractional shock quantile); keeping the "
+        f"configured {float(configured_cents)}c."
+    )
 
 
 class PriceVolatilityMonitor:
@@ -299,7 +287,7 @@ class RiskManager:
 
     def __init__(self, config: RiskConfig | None = None) -> None:
         self.config = config or RiskConfig()
-        self._apply_measured_jump_threshold()
+        self._note_jump_threshold_deferral()
         self.portfolio_state = PortfolioRiskState(
             bankroll_usd=self.config.total_bankroll_usd,
             peak_equity_usd=self.config.total_bankroll_usd,
@@ -328,27 +316,17 @@ class RiskManager:
         # Unquote callbacks
         self._unquote_callbacks: list[Callable[[str | None, str], None]] = []
 
-    def _apply_measured_jump_threshold(self) -> None:
-        """Price the volatility breaker on the measured drift tail, not a guess.
+    def _note_jump_threshold_deferral(self) -> None:
+        """Keep the configured 60 s jump threshold; record the unfitted gap once.
 
-        ``data/derived/deskew_calibration.json`` carries ``drift_toxicity_cents``
-        fitted from the tape. When it is present it replaces the configured
-        threshold; when it is absent the configured value stands and the
-        deferral is recorded once per process.
+        ``data/derived/deskew_calibration.json`` carries
+        ``drift_toxicity_cents``, the ``1 - alpha`` quantile of the micro-price
+        drift measured over de-skew events. That is a different quantity from a
+        60 s mid-price jump: wiring it in fired the breaker ~60 times in a
+        13-minute run at a 1.17c limit. The configured threshold stands until a
+        genuine 60 s jump statistic is fitted.
         """
-        global _JUMP_THRESHOLD_DEFERRAL_LOGGED
-        measured = load_jump_threshold_cents()
-        if measured is not None:
-            self.config.price_jump_threshold_cents = float(measured)
-            return
-        if not _JUMP_THRESHOLD_DEFERRAL_LOGGED:
-            _JUMP_THRESHOLD_DEFERRAL_LOGGED = True
-            logger.info(
-                "[RISK DEFERRAL] price_jump_threshold_cents kept at the configured "
-                f"{self.config.price_jump_threshold_cents}c: the de-skew calibration "
-                "artifact has no usable drift_toxicity_cents. Re-run the calibration "
-                "fit to replace it with a measured threshold."
-            )
+        _record_jump_threshold_deferral(self.config.price_jump_threshold_cents)
 
     def set_micro_risk(self, engine: Any) -> None:
         """Attach the unified microstructure risk engine used by ``validate_quote``."""

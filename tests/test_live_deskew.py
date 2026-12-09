@@ -185,6 +185,140 @@ def test_portfolio_funds_a_pair_completing_cross_from_free_cash():
     assert engine.get_cash() >= 0.0
 
 
+def test_a_pair_completing_buy_nets_the_matched_shares_out_of_both_caps():
+    """Run evidence: 20 NO @ $0.74 held, inventory $102.22, cap $102.09.
+
+    The old gate charged the whole YES leg ($102.22 + $5.40 = $107.62) and
+    refused 12 times. Those 20 YES shares complete the held NO, so they are a
+    set worth par: the matched basis leaves the measured inventory and only
+    the unhedged remainder adds cost.
+    """
+    cap = 102.09
+    owned_no = 20.0
+    avg_no = 0.74
+    price = 0.27
+    inventory_value = 102.22
+    assert inventory_value + owned_no * price > cap  # the measured refusal
+
+    engine = _CashEngine(cash=100.0, resting_bid=None)
+    engine.shares_no = owned_no
+    engine.avg_cost_no = avg_no
+    engine._inventory_value = lambda: inventory_value
+    cfg = engine.risk_manager.config
+    cfg.max_position_cost_per_market = cap
+    cfg.max_portfolio_inventory_usd = cap
+
+    # Fully paired: the complete set adds no directional inventory.
+    assert (
+        DeskewMixin._taker_risk_refusal(engine, "YES", "BUY", owned_no, price) is None
+    )
+
+    # Half the cross is unhedged; that part, and only that part, is charged.
+    assert (
+        DeskewMixin._taker_risk_refusal(engine, "YES", "BUY", owned_no + 10.0, price)
+        is None
+    )
+
+    # 180 unhedged shares at $0.27 still breach the inventory cap.
+    refusal = DeskewMixin._taker_risk_refusal(
+        engine, "YES", "BUY", owned_no + 180.0, price
+    )
+    assert refusal is not None and "inventory" in refusal
+
+
+def test_a_pair_completing_buy_counts_the_unhedged_remainder_once():
+    """Per-market cost: matched shares are not charged twice, unhedged are."""
+    engine = _CashEngine(cash=100.0, resting_bid=None)
+    engine.shares_yes = 10.0
+    engine.avg_cost_yes = 0.60
+    engine.shares_no = 20.0
+    engine.avg_cost_no = 0.74
+    cfg = engine.risk_manager.config
+    cfg.max_position_cost_per_market = 10.0
+
+    # 25 YES: 20 pair with the held NO, 5 unhedged at $0.50 = $2.50 added to
+    # the already-owned $6.00 YES basis.
+    assert DeskewMixin._taker_risk_refusal(engine, "YES", "BUY", 25.0, 0.50) is None
+    # 60 YES: 40 unhedged at $0.50 = $20.00, taking the cost to $26 above $10.
+    refusal = DeskewMixin._taker_risk_refusal(engine, "YES", "BUY", 60.0, 0.50)
+    assert refusal is not None and "cost" in refusal
+
+
+def test_a_repeated_refusal_logs_once_per_deskew_interval():
+    """The same refused cross fired 12 warnings in 6 seconds; report it once."""
+    calls: list[tuple] = []
+
+    class _Engine(_CashEngine):
+        trading_enabled = True
+        market_closed = False
+        deskew_min_interval_s = 30.0
+        tick_size = 0.01
+        _deskew_order = None
+        _last_deskew_attempt_ts = -1e9
+        _last_clob_rtt_ms = None
+
+        def has_fresh_book(self, token_side, max_age=None):
+            return True
+
+        def _marketable_price(self, token_side, side):
+            return self.price
+
+        def round_quote_price(self, price, token_side):
+            return float(price)
+
+        def _tier2_target_size(self, decision, target_token, target_side):
+            return 20.0
+
+        def _await_tier2_landing(self, pathway):
+            raise AssertionError("a refused cross must not pay the flight")
+
+        def _taker_risk_refusal(self, *args):
+            calls.append(args)
+            return "taker BUY $5.4000 exceeds free cash $0.0000"
+
+    stub = _Engine(cash=0.0, resting_bid=None)
+    stub.price = 0.27
+
+    class _Decision:
+        target_token = "NO"
+        action_side = "BUY"
+        pathway = DeSkewPathway.DIRECT_CROSS
+        target_price = 0.27
+        target_size = 20.0
+        synthetic_savings_cents = 0.0
+        reason = "test"
+
+    messages: list[str] = []
+    from loguru import logger
+
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        assert DeskewMixin._execute_tier2_taker_deskew(stub, _Decision(), 100.0) is True
+        # Same size and book inside the deskew interval: not even re-gated.
+        assert DeskewMixin._execute_tier2_taker_deskew(stub, _Decision(), 105.0) is True
+        assert len(calls) == 1
+        assert len([m for m in messages if "exceeds free cash" in m]) == 1
+
+        # Interval elapsed: one new attempt and one new line.
+        assert DeskewMixin._execute_tier2_taker_deskew(stub, _Decision(), 140.0) is True
+        assert len(calls) == 2
+        assert len([m for m in messages if "exceeds free cash" in m]) == 2
+
+        # A book move is a new decision even inside the interval.
+        stub.price = 0.28
+        assert DeskewMixin._execute_tier2_taker_deskew(stub, _Decision(), 141.0) is True
+        assert len(calls) == 3
+        lines = [m for m in messages if "exceeds free cash" in m]
+        assert len(lines) == 3
+
+        # ... and the new decision is itself deduped until it changes.
+        assert DeskewMixin._execute_tier2_taker_deskew(stub, _Decision(), 142.0) is True
+        assert len(calls) == 3
+        assert len([m for m in messages if "exceeds free cash" in m]) == 3
+    finally:
+        logger.remove(sink)
+
+
 def test_cross_is_refused_before_the_flight_sleep(monkeypatch):
     """A capital refusal must not pay the ~1.6 s flight first."""
 

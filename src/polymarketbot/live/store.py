@@ -840,6 +840,100 @@ def _ensure_catalyst_table(conn: sqlite3.Connection) -> None:
         conn.commit()
 
 
+def default_catalyst_cache_path(db_path: str | Path | None) -> str | None:
+    """Dedicated research-cache DB beside the trading journal.
+
+    ``--fresh`` resets trading state (journal tables, ledger).  Research is not
+    trading state: keeping the catalyst cache in its own file means a fresh run —
+    or an operator deleting ``paper_engine.db`` — cannot discard analyses that
+    cost ~75 s of model time each.
+    """
+    raw = str(db_path or "").strip()
+    if not raw or raw == ":memory:":
+        return None
+    path = Path(raw)
+    return str(path.with_name(f"{path.stem}.catalyst{path.suffix or '.db'}"))
+
+
+def resolve_catalyst_db_path(
+    explicit: str | Path | None,
+    journal_db: str | Path | None,
+) -> str | None:
+    """Resolve the catalyst cache path: explicit override, else the dedicated sibling."""
+    raw = str(explicit or "").strip()
+    if raw:
+        return raw
+    return default_catalyst_cache_path(journal_db)
+
+
+def seed_catalyst_cache(
+    cache_path: str | Path,
+    *,
+    from_db: str | Path | None = None,
+) -> int:
+    """Create the research cache and copy legacy rows into it once.
+
+    Rows used to live in the trading journal; the first run after the split
+    migrates them so the work already paid for is not re-run.  Copying only
+    happens while the cache is empty, so it is one-time and idempotent.
+    """
+    target = Path(str(cache_path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    source = Path(str(from_db)) if from_db else None
+    conn = sqlite3.connect(str(target), check_same_thread=False)
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
+        _ensure_catalyst_table(conn)
+        copied = 0
+        if (
+            source is not None
+            and source.exists()
+            and source.resolve() != target.resolve()
+            and conn.execute("SELECT COUNT(*) FROM market_catalyst_analyses").fetchone()[0] == 0
+        ):
+            conn.execute("ATTACH DATABASE ? AS legacy", (str(source),))
+            try:
+                legacy_tables = {
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT name FROM legacy.sqlite_master WHERE type='table';"
+                    ).fetchall()
+                }
+                if "market_catalyst_analyses" in legacy_tables:
+                    columns = [
+                        str(row[1])
+                        for row in conn.execute(
+                            "PRAGMA main.table_info(market_catalyst_analyses)"
+                        ).fetchall()
+                    ]
+                    legacy_columns = {
+                        str(row[1])
+                        for row in conn.execute(
+                            "PRAGMA legacy.table_info(market_catalyst_analyses)"
+                        ).fetchall()
+                    }
+                    shared = [c for c in columns if c in legacy_columns]
+                    if shared:
+                        listed = ",".join(shared)
+                        conn.execute(
+                            f"INSERT OR IGNORE INTO main.market_catalyst_analyses ({listed}) "
+                            f"SELECT {listed} FROM legacy.market_catalyst_analyses"
+                        )
+                        copied = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM main.market_catalyst_analyses"
+                            ).fetchone()[0]
+                        )
+                    # DETACH refuses while the copy transaction is still open.
+                    conn.commit()
+            finally:
+                conn.execute("DETACH DATABASE legacy")
+        conn.commit()
+        return copied
+    finally:
+        conn.close()
+
+
 def save_catalyst_analysis_to_db(
     conn_or_path: Any,
     condition_id: str,
@@ -1048,8 +1142,18 @@ def get_cached_catalyst_analysis(
     return get_cached_catalyst_analyses_bulk(conn_or_path, [cid], now=now).get(cid)
 
 
-def catalyst_cache_stats(conn_or_path: Any, *, now: float | None = None) -> dict[str, Any]:
-    """Summarise cross-run catalyst cache reuse (rows, still-valid rows, per-model split)."""
+def catalyst_cache_stats(
+    conn_or_path: Any,
+    *,
+    now: float | None = None,
+    model_name: str | None = None,
+    prompt_version: str | None = None,
+) -> dict[str, Any]:
+    """Summarise cross-run catalyst cache reuse (rows, still-valid rows, per-model split).
+
+    ``model_name``/``prompt_version`` restrict the counts to rows the current
+    researcher can actually reuse, which is what the pre-run hit metric reports.
+    """
     now_ts = float(now if now is not None else time.time())
     out: dict[str, Any] = {"rows": 0, "valid": 0, "by_model": {}, "by_prompt_version": {}}
     conn: sqlite3.Connection | None = None
@@ -1069,10 +1173,14 @@ def catalyst_cache_stats(conn_or_path: Any, *, now: float | None = None) -> dict
             "SELECT model_name, prompt_version, next_event_ts, valid_until_ts "
             "FROM market_catalyst_analyses"
         )
-        for model_name, prompt_version, next_event_ts, valid_until_ts in cur.fetchall():
+        for row_model_name, row_prompt_version, next_event_ts, valid_until_ts in cur.fetchall():
+            if model_name is not None and str(row_model_name or "") != str(model_name):
+                continue
+            if prompt_version is not None and str(row_prompt_version or "") != str(prompt_version):
+                continue
             out["rows"] += 1
-            model_key = str(model_name or "<unknown>")
-            prompt_key = str(prompt_version or "<unversioned>")
+            model_key = str(row_model_name or "<unknown>")
+            prompt_key = str(row_prompt_version or "<unversioned>")
             out["by_model"][model_key] = out["by_model"].get(model_key, 0) + 1
             out["by_prompt_version"][prompt_key] = out["by_prompt_version"].get(prompt_key, 0) + 1
             expired = (valid_until_ts is not None and now_ts >= float(valid_until_ts)) or (
