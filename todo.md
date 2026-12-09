@@ -90,11 +90,22 @@ move, no unmeasured parameter introduced, and every deferral recorded here with 
   classification (reward income vs one CRITICAL for unexplained cash), three-sweep flatten to zero and
   closed-store flush; 62 tests pass.
 - [x] **`test_clients`** — session stub gained `mount`; 20/20 pass.
+- [x] **Fill-tail precision** — the calibration now stores the nearest-rank p95 single-print adverse
+  markout rate and the p95 across markets, winsorized at `rate*tau <= 1`; cutoffs and the gate use the
+  larger conservative rate. The scheduled bucket prices `rate_at(tau_now)`, the overstating marginal-
+  yield fallback is removed, and `underlying_measured` flows to the classifier. 383 targeted tests pass;
+  run #18 exits the market that filled in #17 and records zero fills.
 - [ ] **Live-money validation** — requires explicit user authorization; not executed. The live path still
   refuses while the risk calibration is stale. Restoring it needs fresh book tape (the recorder currently
   writes orders/account/latency, not `clob_events`); code-side refit is ready.
 
 ### Run log
+- **#18, $100k, 2026-12-09 22:23:49-22:37:36 IST** (600 s duration, 830 s wall, tail-aware exit gate):
+  90 -> 64 markets; 176 -> 128 quotes; **0 fills, 0 positions, equity flat $100000.00**; max utilisation
+  84.97%; identity delta $0.0000; unexplained $0.0000; unpaired $0.00; no ERROR/CRITICAL;
+  **paper_run_audit GATE PASSED**. The market that filled 5.03 NO in run #17 was excluded by the
+  p95-tail/live-tau gate. Modelled LR accrued $14.26; 12 conservative `band has no P(fill)` quote-
+  distance refusals. Microstructure gate still degraded (stale risk calibration; live refuses).
 - **#17, $100k, 2026-12-09 20:54:26-21:07:47 IST** (600 s duration, 803 s wall): 99 -> 96 markets;
   191-198 quotes; **1 maker fill** NO 5.03 @ $0.80 ($4.02, rebate $0.00201, markouts +1.0c/30 s,
   +0.5c/5 m); equity $100000.00 -> $100000.03; max utilisation 84.92%; identity $0.0028;
