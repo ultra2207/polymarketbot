@@ -192,3 +192,55 @@ def test_yield_noise_is_measured_from_recorded_solves() -> None:
     assert abs(cache._rate_noise("A") - 0.075) < 1e-12
     cost, _ = _book_switch_cost_usd(100.0, _book_candidate("A"), 3600.0 / 86400.0, cache._rate_noise("A"))
     assert abs(cost - (2.25 + 0.075 * 100.0 * 3600.0 / 86400.0)) < 1e-9
+
+
+def _screen_cand(cid: str, *, touch: float = 2.0, depth: float = 1000.0, payout: float = 10.0) -> dict[str, Any]:
+    return {
+        "condition_id": cid,
+        "question": f"q-{cid}",
+        "touch_spread_cents": touch,
+        "qualifying_shares": depth,
+        "real_daily_payout": payout,
+        "max_spread": 5.0,
+        "clears_floor": True,
+    }
+
+
+def test_screen_hysteresis_keeps_an_unchanged_candidate_set() -> None:
+    cache = ContinuousKktCache()
+    suite = [_screen_cand("A"), _screen_cand("B")]
+    first, _ = cache.stabilize_candidates(suite, now=0.0)
+    second, stats = cache.stabilize_candidates(suite, now=60.0)
+    assert {c["condition_id"] for c in first} == {c["condition_id"] for c in second} == {"A", "B"}
+    assert stats["retained"] == 0 and stats["degraded"] == 0
+
+
+def test_screen_hysteresis_retains_through_universe_churn_within_noise() -> None:
+    cache = ContinuousKktCache()
+    cache.stabilize_candidates([_screen_cand("A", touch=2.0)], now=0.0)
+    cache.stabilize_candidates([_screen_cand("A", touch=2.1)], now=60.0)
+    # A is missing from the scanner universe at t=120, but its last snapshot passes and its
+    # 0.1c move is inside the measured solve-to-solve touch noise -> retained.
+    kept, stats = cache.stabilize_candidates([], now=120.0)
+    assert stats["retained"] == 1
+    assert [c["condition_id"] for c in kept] == ["A"]
+    assert kept[0]["_retained_by_screen"] is True
+
+
+def test_screen_hysteresis_drops_a_metric_degradation_beyond_noise() -> None:
+    cache = ContinuousKktCache()
+    cache.stabilize_candidates([_screen_cand("A", touch=2.0)], now=0.0)
+    cache.stabilize_candidates([_screen_cand("A", touch=2.0)], now=30.0)
+    cache.stabilize_candidates([_screen_cand("A", touch=5.0)], now=60.0)  # noise 1.5, delta +3
+    kept, stats = cache.stabilize_candidates([], now=90.0)
+    assert stats["degraded"] == 1
+    assert kept == []
+
+
+def test_screen_metric_noise_is_computed_from_recorded_solves() -> None:
+    cache = ContinuousKktCache()
+    cache.stabilize_candidates([_screen_cand("A", touch=2.0)], now=0.0)
+    cache.stabilize_candidates([_screen_cand("A", touch=3.0)], now=30.0)
+    cache.stabilize_candidates([_screen_cand("A", touch=4.0)], now=60.0)
+    assert cache._metric_noise("A", "touch_spread_cents") == 1.0
+    assert cache._measured_cadence() == 30.0

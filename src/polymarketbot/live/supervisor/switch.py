@@ -643,6 +643,17 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
     excluded = set(getattr(ctx, "switch_excluded_conditions", set())) | cooldown_now
     skip_neg_risk = _skip_neg_risk_for_ctx(ctx)
 
+    cache = getattr(ctx, "kkt_cache", None)
+    if cache is None:
+        cache = ContinuousKktCache()
+        ctx.kkt_cache = cache
+    try:
+        # Keep a candidate across scanner-universe churn until its own screen metrics fail
+        # by more than their measured noise; degradation beyond noise leaves immediately.
+        filtered_cands, _screen_stats = cache.stabilize_candidates(filtered_cands, now=now)
+    except Exception as exc:  # noqa: BLE001 - screen hysteresis must never block a solve
+        log.debug(f"[KKT] Screen hysteresis unavailable: {exc}")
+
     def _solve_bg() -> tuple[Any, list[dict[str, Any]]]:
         enriched_pool: list[dict[str, Any]] = []
         for cand in filtered_cands:

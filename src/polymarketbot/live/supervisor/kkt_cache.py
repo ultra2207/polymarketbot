@@ -200,6 +200,7 @@ class CachedKktBook:
     version: int
     retained_conditions: tuple[str, ...] = ()
     retention_sources: dict[str, str] = field(default_factory=dict)
+    retained_candidates: tuple[str, ...] = ()
 
 
 @dataclass
@@ -211,6 +212,12 @@ class ContinuousKktCache:
     # Observed solve-to-solve yield rate per cid; length is however many solves the run
     # has recorded (no preset N), and the mean absolute successive change is the noise.
     _rate_history: dict[str, list[float]] = field(default_factory=dict)
+    # Screen hysteresis: per-cid metric snapshots + the solve timestamps they came from.
+    _screen_history: dict[str, dict[str, list[float]]] = field(default_factory=dict)
+    _screen_last: dict[str, dict[str, Any]] = field(default_factory=dict)
+    _screen_last_ts: dict[str, float] = field(default_factory=dict)
+    _solve_ts: list[float] = field(default_factory=list)
+    _screen_retained: tuple[str, ...] = ()
     _version: int = 0
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
@@ -222,6 +229,140 @@ class ContinuousKktCache:
             return
         with self._lock:
             self._invalidated_until[cid] = ts + max(5.0, float(ttl_s))
+
+    @staticmethod
+    def _screen_metrics(cand: Mapping[str, Any]) -> dict[str, float]:
+        """The screen metrics whose solve-to-solve noise governs eligibility."""
+        out: dict[str, float] = {}
+        for key in ("touch_spread_cents", "qualifying_shares", "real_daily_payout", "real_mid"):
+            value = cand.get(key)
+            if value is None and key == "real_daily_payout":
+                value = cand.get("conservative_net_daily")
+            try:
+                if value is not None:
+                    out[key] = float(value)
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    @staticmethod
+    def _screen_passes(cand: Mapping[str, Any]) -> bool:
+        touch = cand.get("touch_spread_cents")
+        max_spread = cand.get("max_spread")
+        try:
+            if touch is not None and max_spread is not None and float(touch) > float(max_spread):
+                return False
+            if float(cand.get("qualifying_shares") or 0.0) <= 0.0:
+                return False
+        except (TypeError, ValueError):
+            return False
+        return bool(cand.get("clears_floor", True))
+
+    def _metric_noise(self, cid: str, metric: str) -> float:
+        values = (self._screen_history.get(str(cid)) or {}).get(metric) or []
+        if len(values) < 2:
+            return 0.0
+        deltas = [abs(b - a) for a, b in zip(values, values[1:])]
+        return sum(deltas) / len(deltas)
+
+    def _measured_cadence(self) -> float | None:
+        """Median observed interval between solves; None until at least two are recorded."""
+        ts = self._solve_ts
+        if len(ts) < 2:
+            return None
+        gaps = sorted(b - a for a, b in zip(ts, ts[1:]) if b > a)
+        if not gaps:
+            return None
+        return gaps[len(gaps) // 2]
+
+    def stabilize_candidates(
+        self,
+        candidates: Sequence[Mapping[str, Any]],
+        *,
+        now: float | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Keep recently-eligible candidates across scanner-universe churn.
+
+        A cid that was in the previous enriched pool stays eligible when its last screen
+        snapshot still passes, its age is within the measured solve cadence, and no metric
+        moved adversely by more than that metric's own measured solve-to-solve noise. A cid
+        that degraded beyond noise (or went stale by more than the measured cadence) is
+        dropped immediately. Returns the stabilized list plus the decision counters.
+        """
+        ts = float(now if now is not None else time.time())
+        previous = set(self._screen_last)
+        self._solve_ts.append(ts)
+        new: list[dict[str, Any]] = [dict(c) for c in candidates if isinstance(c, Mapping)]
+        new_cids: set[str] = set()
+        for cand in new:
+            cid = str(cand.get("condition_id") or "")
+            if not cid:
+                continue
+            new_cids.add(cid)
+            metrics = self._screen_metrics(cand)
+            hist = self._screen_history.setdefault(cid, {})
+            for metric, value in metrics.items():
+                hist.setdefault(metric, []).append(value)
+            self._screen_last[cid] = cand
+            self._screen_last_ts[cid] = ts
+
+        cadence = self._measured_cadence()
+        retained: list[str] = []
+        stale = degraded = 0
+        degraded_detail: list[str] = []
+        if cadence is not None:
+            for cid, last in list(self._screen_last.items()):
+                if cid in new_cids or cid not in previous:
+                    continue
+                last_ts = float(self._screen_last_ts.get(cid) or 0.0)
+                if ts - last_ts > 1.5 * cadence:
+                    stale += 1
+                    continue
+                if not self._screen_passes(last):
+                    degraded += 1
+                    degraded_detail.append(f"{cid[:12]}:screen_floor_failed")
+                    continue
+                worsened = False
+                # Direction of "worse" per metric: a wider touch, thinner qualifying depth,
+                # or a lower measured payout beyond that metric's own observed noise.
+                for metric, worsening_sign in (
+                    ("touch_spread_cents", 1.0),
+                    ("qualifying_shares", -1.0),
+                    ("real_daily_payout", -1.0),
+                ):
+                    values = (self._screen_history.get(cid) or {}).get(metric) or []
+                    if len(values) >= 2:
+                        delta = values[-1] - values[-2]
+                        noise = self._metric_noise(cid, metric)
+                        if abs(delta) > noise and delta * worsening_sign > 0.0:
+                            worsened = True
+                            degraded_detail.append(
+                                f"{cid[:12]}:{metric}{delta:+.3f}>noise{noise:.3f}"
+                            )
+                            break
+                if worsened:
+                    degraded += 1
+                    continue
+                retained.append(cid)
+                new.append(dict(last, _retained_by_screen=True))
+        self._screen_retained = tuple(retained)
+        stats = {
+            "retained": len(retained),
+            "stale": stale,
+            "degraded": degraded,
+            "cadence_s": cadence,
+            "universe": len(candidates),
+            "degraded_detail": tuple(degraded_detail[:4]),
+        }
+        if retained or stale or degraded:
+            log.info(
+                f"[KKT] Screen hysteresis retained {len(retained)}/{len(candidates)} "
+                f"candidate(s) (stale={stale}, degraded={degraded}, "
+                f"cadence={'n/a' if cadence is None else f'{cadence:.0f}s'}"
+                + (f", e.g. {'; '.join(degraded_detail[:2])}" if degraded_detail else "")
+                + ")."
+            )
+        return new, stats
 
     def _rate_noise(self, cid: str) -> float:
         """Mean absolute solve-to-solve change in this cid's yield rate (USD/USD/day)."""
@@ -440,6 +581,7 @@ class ContinuousKktCache:
                 version=self._version,
                 retained_conditions=tuple(retained_cids),
                 retention_sources=retained_sources,
+                retained_candidates=self._screen_retained,
             )
             self.latest = book
             return book
