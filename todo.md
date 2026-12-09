@@ -18,6 +18,11 @@ Evidence to collect: (a) distinct selected markets per window, (b) new-vs-cached
 sessions with a check-in every 10 minutes; run **one multi-hour** session to observe the shrink.
 The G100k coverage criterion is capital-weighted on a warm cache, not cold full-universe count.
 
+## Standing decisions / constraints
+
+- **Decode throughput is already maximised** (prior session). Do not spend further effort tuning LLM decode speed or beyond the measured 4-slot VRAM knee; the only remaining un-capped lever would be prompt-token reduction, and even that is secondary.
+- **$100k coverage path: warm the entire market universe.** The 95 % capital-weighted coverage gate will be met by pre-warming all candidate markets into the shared `data/catalyst_analyses.db` (independent of the run's selected set), not by live analysis capacity. Design deferred until the $50k gate passes; do not shrink the tradable universe to fake coverage.
+
 ## Gates (each is a 10-minute run, defaults otherwise; 10 minutes is the gate window)
 
 | Gate | Command | Pass condition |
@@ -67,6 +72,7 @@ move, no unmeasured parameter introduced, and every deferral recorded here with 
   `strategy/reward/catalyst_guard.py`, `live/supervisor/loop.py`, `live/store.py`, `live/supervisor/startup.py`. [E]
 
 ### Run log
+- **#13, $50k, 2026-12-09 13:39:48-13:56:32 IST** (600 s, 1010 s wall, water-filling): 388 -> 278 markets; 8 fills / 1642 sh / $725.42; equity 50022.66 shutdown vs 49996.06 last snapshot. **Catalyst PASSED**: q 112 -> 7, hit 85% -> 95%, capacity 76-96, shadow logged, deferred tail recorded. **Hard audit FAILED: 5 issues** — 4 x SQLite `database is locked` / `SQL statements in progress` (reward epoch), unpaired NO 94 with `book refresh unavailable: venue exposes no REST book read`, YES 1330 refused with bid $0.210 but 0 depth levels, NO mark $624.68 for 94 shares (impossible >par), shutdown/snapshot equity mismatch. **Verdict: G50k FAIL on hard issues only; catalyst criterion met.**
 - **#12, $50k, 2026-12-09 13:17:47-13:34:16 IST** (600 s, 994 s wall): 362 -> 298 markets; 720 -> 594 quotes; **0 fills, 0 positions**, equity flat $50000.00; shutdown clean; **paper_run_audit GATE PASSED** (max utilisation 85.10%). CAT q 125 -> 270, hit 81% -> 66%, rate 7.7/min, mean 31 s, warm 549/884, deferred 0: the queue admits the whole selected-uncached book with no value threshold. **Verdict: G50k FAIL on catalyst or-condition; research-slot water-filling (measured compute budget, logged shadow price) is the next fix.**
 - **#11, $10k, 2026-12-09 13:02:38-13:16:51 IST** (600 s, 870 s wall): 218 -> 195 markets; 9 fills / 230 sh / $110.80 notional, fees $0.2016, rebates $0.056; equity 10000.00 -> 9990.15 (realized -10.15, unrealized +0.30); residual 20 YES documented (depth 0.04 sh @ $0.28 = $0.0112 < $5 min order); zero min-size refusals. **paper_run_audit GATE PASSED.** CAT q 47 -> 31 (/586), hit 91% -> 87%, rate 9.7/min, mean 24.7 s, warm 458/604; queue decreasing. **Verdict: G10k PASSED** (hard audit clean + queue falling). Next: $50k 10-minute gate.
 - **#10, $10k, 2026-12-09 12:44:24-12:58:33 IST** (600 s, 854 s wall): 218 -> 180 markets; 4 fills / 140 sh / $97.35 notional, fees $0.6374, rebates $0.1563; equity 10000.00 -> 9998.87; shutdown Y=0/N=0; **paper_run_audit GATE PASSED**, zero min-size refusals. CAT q 79 -> 109, hit 83% -> 72%, rate 8.6/min; hysteresis `retained 2/223, 3/203, 1/234` (journal=0, book) — churn is in the enriched *candidate set*, not the yield ranking. **Verdict: G10k FAIL on catalyst or-condition only; screen-level stability is the next fix.**

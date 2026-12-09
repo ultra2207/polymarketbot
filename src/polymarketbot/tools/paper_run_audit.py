@@ -186,15 +186,21 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
         ]
         undocumented = [cid for cid in residual_cids if cid[:12] not in documented]
         if undocumented:
-            basis = 0.0
+            unpaired_basis = 0.0
+            holdings_basis = 0.0
             for cid in undocumented:
                 row = latest[cid]
-                basis += abs(float(row["shares_yes"] or 0.0) * float(row["avg_cost_yes"] or 0.0))
-                basis += abs(float(row["shares_no"] or 0.0) * float(row["avg_cost_no"] or 0.0))
+                y = abs(float(row["shares_yes"] or 0.0))
+                n = abs(float(row["shares_no"] or 0.0))
+                cost_y = float(row["avg_cost_yes"] or 0.0)
+                cost_n = float(row["avg_cost_no"] or 0.0)
+                holdings_basis += y * cost_y + n * cost_n
+                unpaired_basis += abs(y - n) * (cost_y if y > n else cost_n)
             ids = ", ".join(cid[:12] for cid in undocumented[:5])
             rep.issue(
                 f"{len(undocumented)} market(s) left unpaired at shutdown with no documented "
-                f"refusal (cost basis ${basis:.2f}, total mark ${unpaired:.2f}): {ids}"
+                f"refusal (unpaired cost ${unpaired_basis:.2f}; all holdings cost "
+                f"${holdings_basis:.2f}): {ids}"
             )
         else:
             rep.fact(
