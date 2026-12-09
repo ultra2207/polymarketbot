@@ -67,6 +67,7 @@ move, no unmeasured parameter introduced, and every deferral recorded here with 
   `strategy/reward/catalyst_guard.py`, `live/supervisor/loop.py`, `live/store.py`, `live/supervisor/startup.py`. [E]
 
 ### Run log
+- **#6, $10k, 2026-12-09 09:44:01-09:58:14 IST** (600 s duration, 853 s wall): 189 markets selected, 376 quotes peak, 8 fills / 970.96 sh / $392.92 notional, fee 0, rebate $0.01218/fill. Equity 10000.00 -> 9979.14 (-20.86: realized -5.29, unrealized -15.57). Shutdown left YES 93 / NO 0, printed net +73, five DIRECT_CROSS flights all logging 0.188 s in the same second, "OPEN INVENTORY REMAINS". CAT q pinned 175-192/192, eta 3.56-3.72 ks all window, hit 58% -> 169%. PRICE JUMP breaker hardcoded 2.0c/300s firing on 2.5-5.0c moves, each event logged twice. Final Pace $0.00/d after LR 7.57. **Verdict: G10k FAIL** (inventory, catalyst coverage, hardcoded breaker, accounting/pace).
 
 - **G3k #1 — 2026-12-09 05:56:32–06:09:23 IST — FAILED.** 79→59 markets, 4 maker fills, 0 fees,
   $0.2535 rebates, end equity 2994.93. Audit: equity identity delta $70.15, no-fill swing $129.78,
