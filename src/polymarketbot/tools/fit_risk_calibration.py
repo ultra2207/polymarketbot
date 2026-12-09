@@ -59,6 +59,26 @@ is started.  The panel of OFI windows is cached at
 ``data/derived/risk_calibration_panel.parquet``; ``--rebuild`` re-reads the
 tape.
 
+``--events-root`` and ``--trades-root`` point the same measurement at another
+tape root (the live bot's rolling tape); ``--panel-path`` and ``--streak-cache``
+move the derived artifacts with it, and a custom root discovers every
+partition present unless ``--hours`` names some.  A custom root never reads or
+writes the published per-hour caches.
+
+``--panel-only`` measures the window panel and writes its distribution sketch
+and measured drift envelope without the fill replay or the pull/widen replay.
+With the cached panel this is a few seconds; pointed at the live artifact, it
+attaches ``sketch``/``drift`` beside the published coefficients without
+changing them.  The callable behind it, :func:`measure_panel`, is what the live
+calibration monitor runs over the rolling root.
+
+The artifact carries a compact sketch of the five model inputs
+(``abs(ofi_sum)``, ``n_events``, ``d_harm``, ``micro0``, ``mid0``) and a drift
+threshold curve by live sample size, measured by bootstrapping the reference
+panel (see ``strategy/reward/risk_calibration_sketch.py``).  The curve is a
+measured null envelope, not a wall-clock age: a live window's sketch is
+compared against the reference sketch at its own ``n``.
+
 The loader refuses a fit whose measured ``window.end`` is more than
 ``live.base.RISK_CALIBRATION_STALENESS_SPANS`` (2) times its own window span
 old, so rewriting ``generated_at`` without new tape cannot reactivate the live
@@ -99,6 +119,10 @@ from polymarketbot.strategy.reward.measurement import (
     MakerMarkout,
     load_maker_markout,
 )
+from polymarketbot.strategy.reward.risk_calibration_sketch import (
+    calibrate_drift_threshold,
+    feature_sketch,
+)
 from polymarketbot.tools.ctf_quote_fill_horizon import DEFAULT_MIN_FLOWS, _as_of
 from polymarketbot.tools.pooling_stats import SCHEMA, linear_histogram
 from polymarketbot.tools.tape_reader import read_tape
@@ -110,7 +134,12 @@ EVENTS_ROOT = _REPO_ROOT / "data" / "tape" / "clob_events"
 TRADES_ROOT = _REPO_ROOT / "data" / "tape" / "clob_trades"
 PANEL_PATH = _REPO_ROOT / "data" / "derived" / "risk_calibration_panel.parquet"
 OUTPUT_PATH = _REPO_ROOT / "data" / "derived" / "risk_calibration.json"
+SKETCH_OUTPUT_PATH = _REPO_ROOT / "data" / "derived" / "risk_calibration_sketch.json"
 QUEUE_FIT_PATH = _REPO_ROOT / "data" / "derived" / "queue_fit.json"
+
+#: The partitions the published artifact was fitted on.  A custom
+#: ``--events-root`` (the rolling tape) discovers its own partitions instead.
+DEFAULT_FIT_HOURS = ("2026-11-06T05", "2026-11-06T09", "2026-11-06T13")
 
 # Per-hour measurements, so a bounded invocation resumes from the last finished
 # hour instead of re-reading the tape: the OFI window panel and the fill replay
@@ -553,31 +582,41 @@ def _append_standardised(ofi: np.ndarray, out: list[float]) -> None:
     out.extend(np.abs(total[usable]) / std[usable])
 
 
-def _panel_cache_path(date: str, hour: str, horizon_s: float) -> tuple[Path, Path]:
+def _panel_cache_path(
+    date: str, hour: str, horizon_s: float, cache_root: Path | None = None
+) -> tuple[Path, Path]:
     """Per-hour window cache, keyed by the window horizon it was measured at."""
-    folder = PANEL_CACHE / f"horizon={horizon_s:g}" / f"date={date}"
+    root = PANEL_CACHE if cache_root is None else Path(cache_root)
+    folder = root / f"horizon={horizon_s:g}" / f"date={date}"
     return folder / f"hour={hour}.parquet", folder / f"hour={hour}.std.parquet"
 
 
 def _panel_hour(
-    job: tuple[str, str, float, float, int | None, float | None],
+    job: tuple[str, str, float, float, int | None, float | None, Path, Path | None],
 ) -> tuple[str, str, list[dict[str, Any]], list[float], bool]:
     """Windows and standardised events of one hour partition (or the first part).
 
     A finished hour is cached at :data:`PANEL_CACHE` so a bounded invocation
     that runs out of time before the fit resumes from the measurement instead
     of re-reading the tape.  A truncated read (``max_files``) is never cached:
-    half an hour is not that hour.
+    half an hour is not that hour.  ``cache_root=None`` disables the cache for
+    a caller measuring a rolling root that must not mix with the published
+    panel.
     """
-    date, hour, horizon_s, stale_s, max_files, deadline = job
-    cache, std_cache = _panel_cache_path(date, hour, horizon_s)
-    if max_files is None and cache.exists() and std_cache.exists():
+    date, hour, horizon_s, stale_s, max_files, deadline, events_root, cache_root = job
+    cache, std_cache = _panel_cache_path(date, hour, horizon_s, cache_root)
+    if (
+        max_files is None
+        and cache_root is not None
+        and cache.exists()
+        and std_cache.exists()
+    ):
         frame = pd.read_parquet(cache)
         events = pd.read_parquet(std_cache)["value"].to_numpy().tolist()
         log.info(f"{date} {hour}: {frame.shape[0]:,} cached windows")
         return date, hour, frame.to_dict("records"), events, True
 
-    parts = _event_parts(date, hour)
+    parts = _event_parts(date, hour, events_root)
     if max_files is not None:
         parts = parts[:max_files]
     log.info(f"{date} {hour}: {len(parts)} event part(s)")
@@ -603,7 +642,7 @@ def _panel_hour(
             f"  {path.name}: {states['ts'].size:,} states -> "
             f"{len(part_rows):,} windows in {time.time() - started:.1f}s"
         )
-    if max_files is None:
+    if max_files is None and cache_root is not None:
         cache.parent.mkdir(parents=True, exist_ok=True)
         for path, frame in (
             (cache, pd.DataFrame(rows, columns=_WINDOW_COLUMNS)),
@@ -624,9 +663,20 @@ def _collect_panel(
     standardised: list[float],
     workers: int = 1,
     deadline: float | None = None,
+    events_root: Path = EVENTS_ROOT,
+    panel_cache: Path | None = PANEL_CACHE,
 ) -> tuple[list[dict[str, Any]], bool]:
     jobs = [
-        (date, hour, float(horizon_s), float(stale_s), max_files, deadline)
+        (
+            date,
+            hour,
+            float(horizon_s),
+            float(stale_s),
+            max_files,
+            deadline,
+            Path(events_root),
+            None if panel_cache is None else Path(panel_cache),
+        )
         for date, hour in hours
     ]
     rows: list[dict[str, Any]] = []
@@ -648,20 +698,83 @@ def _collect_panel(
     return rows, complete
 
 
-def _event_parts(date: str, hour: str) -> list[Path]:
-    folder = EVENTS_ROOT / f"date={date}" / f"hour={hour}"
+def _event_parts(date: str, hour: str, events_root: Path = EVENTS_ROOT) -> list[Path]:
+    folder = Path(events_root) / f"date={date}" / f"hour={hour}"
     if not folder.is_dir():
         raise FileNotFoundError(f"no event partition at {folder}")
     return sorted(folder.glob("*.parquet"))
 
 
+def _discover_hours(events_root: Path = EVENTS_ROOT) -> list[tuple[str, str]]:
+    """Every ``date=/hour=`` partition with at least one part under a root."""
+    out: list[tuple[str, str]] = []
+    for date_dir in sorted(Path(events_root).glob("date=*")):
+        date = date_dir.name.split("=", 1)[1]
+        for hour_dir in sorted(date_dir.glob("hour=*")):
+            hour = hour_dir.name.split("=", 1)[1]
+            if any(hour_dir.glob("*.parquet")):
+                out.append((date, hour))
+    return out
+
+
+def measure_panel(
+    events_root: str | Path = EVENTS_ROOT,
+    trades_root: str | Path = TRADES_ROOT,
+    hours: Sequence[tuple[str, str]] | None = None,
+    *,
+    horizon_s: float = DEFAULT_HORIZON_S,
+    workers: int = 1,
+    max_files: int | None = None,
+    panel_cache: str | Path | None = None,
+) -> tuple[pd.DataFrame, list[float]]:
+    """Measure the OFI window panel from a tape root.
+
+    This is the callable the calibration monitor runs over the rolling tape:
+    ``events_root`` and ``trades_root`` are the writer's roots, ``hours``
+    defaults to every partition present under ``events_root``, and the panel is
+    returned together with the standardised 10-event OFI values ``z_score`` is
+    read from.  Per-hour caches are used only for the published default root;
+    a rolling root is measured fresh so it cannot inherit the published panel.
+    """
+    events = Path(events_root)
+    selected = list(hours) if hours is not None else _discover_hours(events)
+    if not selected:
+        raise RuntimeError(f"no event partitions under {events}")
+    cache = panel_cache
+    if cache is None and events.resolve() == EVENTS_ROOT.resolve():
+        cache = PANEL_CACHE
+    standardised: list[float] = []
+    rows, complete = _collect_panel(
+        selected,
+        horizon_s=horizon_s,
+        stale_s=horizon_s,
+        max_files=max_files,
+        standardised=standardised,
+        workers=workers,
+        events_root=events,
+        panel_cache=None if cache is None else Path(cache),
+    )
+    if not complete:
+        raise RuntimeError(
+            "the panel measurement did not finish every requested partition; "
+            "rerun without a budget or pass fewer hours"
+        )
+    hourly = _hourly_volume(Path(trades_root))
+    return _panel_frame(rows, hourly, selected), standardised
+
+
+def _panel_sketch(panel: pd.DataFrame) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The compact sketch and its measured drift envelope for one panel."""
+    return feature_sketch(panel), calibrate_drift_threshold(panel)
+
+
 # ---------------------------------------------------------------------------
 # 24 h traded volume
 # ---------------------------------------------------------------------------
-def _hourly_volume() -> dict[tuple[str, str, str], float]:
+def _hourly_volume(trades_root: Path = TRADES_ROOT) -> dict[tuple[str, str, str], float]:
     """Recorded share volume per ``(asset, date, hour)`` from the print tape."""
     out: dict[tuple[str, str, str], float] = {}
-    for date_dir in sorted(TRADES_ROOT.glob("date=*")):
+    for date_dir in sorted(Path(trades_root).glob("date=*")):
         date = date_dir.name.split("=", 1)[1]
         for hour_dir in sorted(date_dir.glob("hour=*")):
             hour = hour_dir.name.split("=", 1)[1]
@@ -1233,9 +1346,11 @@ def _tob_mid_series(part: Path) -> dict[str, tuple[np.ndarray, np.ndarray, np.nd
     return out
 
 
-def _sell_prints(date: str, hour: str) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
+def _sell_prints(
+    date: str, hour: str, trades_root: Path = TRADES_ROOT
+) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Per-token ``(ts, price, size)`` of every SELL print in one hour."""
-    folder = TRADES_ROOT / f"date={date}" / f"hour={hour}"
+    folder = Path(trades_root) / f"date={date}" / f"hour={hour}"
     files = sorted(folder.glob("*.parquet")) if folder.is_dir() else []
     if not files:
         return {}
@@ -1262,10 +1377,16 @@ def _sell_prints(date: str, hour: str) -> dict[str, tuple[np.ndarray, np.ndarray
     return series
 
 
-def _streak_cache_path(date: str, hour: str, grid_s: float, horizon_s: float) -> Path:
+def _streak_cache_path(
+    date: str,
+    hour: str,
+    grid_s: float,
+    horizon_s: float,
+    cache_root: Path = STREAK_CACHE,
+) -> Path:
     """Per-hour fill replay cache, keyed by the placement grid it was measured at."""
     folder = (
-        STREAK_CACHE
+        Path(cache_root)
         / f"grid={grid_s:g}-horizon={horizon_s:g}"
         / f"date={date}"
     )
@@ -1273,11 +1394,22 @@ def _streak_cache_path(date: str, hour: str, grid_s: float, horizon_s: float) ->
 
 
 def _fill_hour(
-    job: tuple[str, str, float, float, float, float, float | None],
+    job: tuple[str, str, float, float, float, float, float | None, Path, Path, Path],
 ) -> tuple[list[dict[str, Any]], bool]:
     """Fills of one hour partition (the unit a worker can run alone)."""
-    date, hour, grid_s, horizon_s, min_flow, stale_s, deadline = job
-    cache = _streak_cache_path(date, hour, grid_s, horizon_s)
+    (
+        date,
+        hour,
+        grid_s,
+        horizon_s,
+        min_flow,
+        stale_s,
+        deadline,
+        events_root,
+        trades_root,
+        streak_cache,
+    ) = job
+    cache = _streak_cache_path(date, hour, grid_s, horizon_s, streak_cache)
     if cache.exists():
         frame = pd.read_parquet(cache)
         log.info(f"  {date} {hour}: {frame.shape[0]:,} cached fills")
@@ -1286,8 +1418,8 @@ def _fill_hour(
         log.warning(f"  {date} {hour}: budget exhausted before the fill replay")
         return [], False
     records: list[dict[str, Any]] = []
-    prints = _sell_prints(date, hour)
-    folder = EVENTS_ROOT / f"date={date}" / f"hour={hour}"
+    prints = _sell_prints(date, hour, trades_root)
+    folder = Path(events_root) / f"date={date}" / f"hour={hour}"
     if not folder.is_dir() or not prints:
         log.info(f"  {date} {hour}: no prints, no streak sample")
         return records, True
@@ -1370,6 +1502,9 @@ def fill_sequences(
     stale_s: float = 60.0,
     workers: int = 1,
     deadline: float | None = None,
+    events_root: Path = EVENTS_ROOT,
+    trades_root: Path = TRADES_ROOT,
+    streak_cache: Path = STREAK_CACHE,
 ) -> tuple[list[dict[str, Any]], bool]:
     """Per-token fills of a resting buy at ``best_bid + tick``, in time order.
 
@@ -1393,6 +1528,9 @@ def fill_sequences(
             float(min_flow),
             float(stale_s),
             deadline,
+            Path(events_root),
+            Path(trades_root),
+            Path(streak_cache),
         )
         for date, hour in hours
     ]
@@ -1563,6 +1701,8 @@ def _write_partial(
     hours: Sequence[tuple[str, str]],
     detail: str,
     windows: int,
+    events_root: Path = EVENTS_ROOT,
+    trades_root: Path = TRADES_ROOT,
 ) -> int:
     """Record an unfinished bounded run without publishing a measurement.
 
@@ -1583,7 +1723,7 @@ def _write_partial(
             "partitions": [f"{date}T{hour}" for date, hour in hours],
         },
         "sample_size": {"windows": int(windows), "hours": len(hours)},
-        "source": {"events": str(EVENTS_ROOT), "trades": str(TRADES_ROOT)},
+        "source": {"events": str(events_root), "trades": str(trades_root)},
         "definition": {"partial": detail},
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1606,13 +1746,122 @@ def _parse_hours(values: Sequence[str]) -> list[tuple[str, str]]:
     return out
 
 
+def _write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(_jsonable(payload), indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    temporary.replace(path)
+
+
+def _load_panel(
+    args: argparse.Namespace,
+    hours: Sequence[tuple[str, str]],
+    deadline: float | None,
+) -> tuple[pd.DataFrame | None, list[float], list[dict[str, Any]]]:
+    """The cached panel when it is current, else measure it from the roots.
+
+    ``None`` panel means the invocation budget ended inside the measurement;
+    the caller writes its partial artifact and the finished hours are cached.
+    """
+    std_path = args.panel.with_suffix(".std.parquet")
+    if (
+        args.panel.exists()
+        and std_path.exists()
+        and not args.rebuild
+        and args.max_files is None
+    ):
+        panel = pd.read_parquet(args.panel)
+        standardised = pd.read_parquet(std_path)["value"].to_numpy().tolist()
+        log.info(
+            f"panel: {panel.shape[0]:,} cached windows, "
+            f"{len(standardised):,} standardised events from {args.panel}"
+        )
+        return panel, standardised, []
+    standardised = []
+    rows, complete = _collect_panel(
+        hours,
+        horizon_s=args.horizon,
+        stale_s=args.horizon,
+        max_files=args.max_files,
+        standardised=standardised,
+        workers=args.workers,
+        deadline=deadline,
+        events_root=args.events_root,
+        panel_cache=args.panel_cache,
+    )
+    if not complete:
+        return None, standardised, rows
+    hourly = _hourly_volume(args.trades_root)
+    panel = _panel_frame(rows, hourly, hours)
+    if args.max_files is None:
+        args.panel.parent.mkdir(parents=True, exist_ok=True)
+        panel.to_parquet(args.panel, index=False)
+        pd.DataFrame({"value": standardised}).to_parquet(std_path, index=False)
+    log.info(f"panel: {panel.shape[0]:,} windows -> {args.panel}")
+    return panel, standardised, []
+
+
+def _panel_only_payload(
+    panel: pd.DataFrame,
+    hours: Sequence[tuple[str, str]],
+    args: argparse.Namespace,
+    started: float,
+) -> dict[str, Any]:
+    """The sketch artifact: the panel's measured distribution and drift envelope."""
+    sketch, drift = _panel_sketch(panel)
+    window_start = pd.Timestamp(int(panel["ts_ns"].min()), unit="ns", tz="UTC")
+    window_end = pd.Timestamp(
+        int(panel["ts_ns"].max()) + int(args.horizon * 1e9), unit="ns", tz="UTC"
+    )
+    return {
+        "generated_at": pd.Timestamp.now(tz="UTC").isoformat(),
+        "elapsed_s": round(time.time() - started, 1),
+        "panel_only": True,
+        "window": {"start": window_start.isoformat(), "end": window_end.isoformat()},
+        "sample_size": {
+            "windows": int(panel.shape[0]),
+            "tokens": int(panel["asset"].nunique()),
+            "hours": [f"{date}T{hour}" for date, hour in hours],
+        },
+        "source": {
+            "events": str(args.events_root),
+            "trades": str(args.trades_root),
+            "panel": str(args.panel),
+            "horizon_s": args.horizon,
+            "ofi_window_events": OFI_WINDOW_EVENTS,
+            "trigger_budget": TRIGGER_BUDGET,
+        },
+        "sketch": sketch,
+        "drift": drift,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--hours",
         nargs="+",
-        default=["2026-11-06T05", "2026-11-06T09", "2026-11-06T13"],
-        help="event partitions (YYYY-MM-DDTHH) to fit from",
+        default=None,
+        help=(
+            "event partitions (YYYY-MM-DDTHH) to fit from; default is the "
+            "published partitions for the default root and every partition "
+            "present for a custom --events-root"
+        ),
+    )
+    parser.add_argument(
+        "--events-root",
+        type=Path,
+        default=None,
+        help=f"clob_events tape root (default: {EVENTS_ROOT})",
+    )
+    parser.add_argument(
+        "--trades-root",
+        type=Path,
+        default=None,
+        help=f"clob_trades tape root (default: {TRADES_ROOT})",
     )
     parser.add_argument("--horizon", type=float, default=DEFAULT_HORIZON_S)
     parser.add_argument("--max-files", type=int, default=None)
@@ -1638,8 +1887,38 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="processes for the per-hour panel and streak replay",
     )
     parser.add_argument("--probe", action="store_true", help="one part, count only")
-    parser.add_argument("--panel", type=Path, default=PANEL_PATH)
-    parser.add_argument("--output", type=Path, default=OUTPUT_PATH)
+    parser.add_argument(
+        "--panel",
+        "--panel-path",
+        dest="panel",
+        type=Path,
+        default=None,
+        help=f"window panel parquet (default: {PANEL_PATH})",
+    )
+    parser.add_argument(
+        "--streak-cache",
+        type=Path,
+        default=None,
+        help=f"per-hour fill replay cache root (default: {STREAK_CACHE})",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help=(
+            f"artifact path (default: {OUTPUT_PATH}, or "
+            f"{SKETCH_OUTPUT_PATH} with --panel-only)"
+        ),
+    )
+    parser.add_argument(
+        "--panel-only",
+        action="store_true",
+        help=(
+            "measure the window panel and write its sketch and measured drift "
+            "envelope without the fill replay; an existing complete artifact at "
+            "--output keeps its coefficients and gains the sketch"
+        ),
+    )
     parser.add_argument(
         "--max-seconds",
         type=float,
@@ -1653,13 +1932,82 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     started = time.time()
     deadline = started + args.max_seconds if args.max_seconds > 0.0 else None
-    hours = _parse_hours(args.hours)
-    if args.rebuild:
+    default_root = args.events_root is None or (
+        Path(args.events_root).resolve() == EVENTS_ROOT.resolve()
+    )
+    args.events_root = Path(args.events_root or EVENTS_ROOT)
+    args.trades_root = Path(args.trades_root or TRADES_ROOT)
+    args.panel = Path(
+        args.panel
+        or (
+            PANEL_PATH
+            if default_root
+            else args.events_root.parent / "risk_calibration_panel.parquet"
+        )
+    )
+    args.streak_cache = Path(
+        args.streak_cache
+        or (STREAK_CACHE if default_root else args.events_root.parent / "risk_streak")
+    )
+    # The per-hour panel cache is only safe for the published root and panel:
+    # a rolling root or a custom panel path must never inherit it.
+    args.panel_cache = (
+        PANEL_CACHE
+        if default_root and args.panel.resolve() == PANEL_PATH.resolve()
+        else None
+    )
+    output = Path(
+        args.output
+        or (SKETCH_OUTPUT_PATH if args.panel_only else OUTPUT_PATH)
+    )
+    if args.hours is None:
+        hours = (
+            _parse_hours(DEFAULT_FIT_HOURS)
+            if default_root
+            else _discover_hours(args.events_root)
+        )
+    else:
+        hours = _parse_hours(args.hours)
+    if not hours:
+        print(f"no event partitions under {args.events_root}")
+        return 1
+    if args.rebuild and args.panel_cache is not None:
         # `--rebuild` means re-read the tape: drop the per-hour caches this run
         # would otherwise resume from.
         for date, hour in hours:
-            for path in _panel_cache_path(date, hour, args.horizon):
+            for path in _panel_cache_path(
+                date, hour, args.horizon, args.panel_cache
+            ):
                 path.unlink(missing_ok=True)
+
+    if args.panel_only:
+        panel, _standardised, _rows = _load_panel(args, hours, deadline)
+        if panel is None:
+            print(
+                "panel-only: the invocation budget ended before the panel was "
+                "measured; the finished hours are cached"
+            )
+            return 1
+        payload = _panel_only_payload(panel, hours, args, started)
+        existing = _read_json(output)
+        if existing and existing.get("ofi") and not existing.get("partial"):
+            # A published artifact keeps its coefficients and measured window;
+            # the sketch is attached beside them so a panel-only run cannot
+            # launder a stale fit into a fresh one.
+            existing["sketch"] = payload["sketch"]
+            existing["drift"] = payload["drift"]
+            existing["panel_measurement"] = {
+                key: payload[key]
+                for key in ("generated_at", "window", "sample_size", "source")
+            }
+            payload = existing
+        _write_json(output, payload)
+        print(
+            f"sketch n={payload['sketch']['n']} drift threshold="
+            f"{payload['drift']['threshold']:.4g} -> {output} in "
+            f"{time.time() - started:.1f}s"
+        )
+        return 0
     markout = load_maker_markout(DEFAULT_MAKER_MARKOUT_PATH)
     markout_horizon = _nearest_horizon(markout)
     action_horizon = _deepest_horizon(markout)
@@ -1693,7 +2041,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.probe:
         date, hour = hours[0]
-        part = _event_parts(date, hour)[0]
+        part = _event_parts(date, hour, args.events_root)[0]
         probe_started = time.time()
         states = _ofi_events(_tob_states(part))
         known = np.isfinite(states["qb"]) & np.isfinite(states["qa"])
@@ -1721,9 +2069,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     streak_horizon = float(args.streak_horizon or streak_grid)
     if args.rebuild:
         for date, hour in streak_hours:
-            _streak_cache_path(date, hour, streak_grid, streak_horizon).unlink(
-                missing_ok=True
-            )
+            _streak_cache_path(
+                date, hour, streak_grid, streak_horizon, args.streak_cache
+            ).unlink(missing_ok=True)
     # The fill replay runs first: it is the other full read of the hour, it is
     # cached per hour, and running it before the panel means a bounded
     # invocation always advances the measurement instead of repeating the
@@ -1735,80 +2083,70 @@ def main(argv: Sequence[str] | None = None) -> int:
         min_flow=min_flow,
         workers=args.workers,
         deadline=deadline,
+        events_root=args.events_root,
+        trades_root=args.trades_root,
+        streak_cache=args.streak_cache,
     )
     if not streak_complete:
         return _write_partial(
-            args.output,
+            output,
             started=started,
             stage="streak",
             hours=hours,
             detail=(
                 "the invocation budget ended before every hour's fill replay; "
-                f"the finished hours are cached under {STREAK_CACHE} and the "
-                "next invocation resumes from them"
+                f"the finished hours are cached under {args.streak_cache} and "
+                "the next invocation resumes from them"
             ),
             windows=len(records),
+            events_root=args.events_root,
+            trades_root=args.trades_root,
         )
     streak = streak_analysis(records)
     print(f"streak fill sample: {streak.get('fills')}")
 
-    std_path = args.panel.with_suffix(".std.parquet")
-    if (
-        args.panel.exists()
-        and std_path.exists()
-        and not args.rebuild
-        and args.max_files is None
-    ):
-        panel = pd.read_parquet(args.panel)
-        standardised = pd.read_parquet(std_path)["value"].to_numpy().tolist()
-        log.info(
-            f"panel: {panel.shape[0]:,} cached windows, "
-            f"{len(standardised):,} standardised events from {args.panel}"
+    panel, standardised, rows = _load_panel(args, hours, deadline)
+    if panel is None:
+        cache_note = (
+            f"the finished hours are cached under {args.panel_cache}"
+            if args.panel_cache is not None
+            else "a custom root is not cached and the next invocation rereads it"
         )
-    else:
-        standardised = []
-        rows, panel_complete = _collect_panel(
-            hours,
-            horizon_s=args.horizon,
-            stale_s=args.horizon,
-            max_files=args.max_files,
-            standardised=standardised,
-            deadline=deadline,
+        return _write_partial(
+            output,
+            started=started,
+            stage="panel",
+            hours=hours,
+            detail=(
+                "the invocation budget ended before every hour partition was "
+                f"measured; {cache_note}"
+            ),
+            windows=len(rows),
+            events_root=args.events_root,
+            trades_root=args.trades_root,
         )
-        if not panel_complete:
-            return _write_partial(
-                args.output,
-                started=started,
-                stage="panel",
-                hours=hours,
-                detail=(
-                    "the invocation budget ended before every hour partition was "
-                    "measured; the finished hours are cached under "
-                    f"{PANEL_CACHE} and the next invocation resumes from them"
-                ),
-                windows=len(rows),
-            )
-        hourly = _hourly_volume()
-        panel = _panel_frame(rows, hourly, hours)
-        if args.max_files is None:
-            args.panel.parent.mkdir(parents=True, exist_ok=True)
-            panel.to_parquet(args.panel, index=False)
-            pd.DataFrame({"value": standardised}).to_parquet(std_path, index=False)
-        log.info(f"panel: {panel.shape[0]:,} windows -> {args.panel}")
 
     if deadline is not None and time.time() > deadline:
+        cache_note = (
+            f"the panel is cached under {args.panel_cache}"
+            if args.panel_cache is not None
+            else "a custom root is not cached"
+        )
         return _write_partial(
-            args.output,
+            output,
             started=started,
             stage="fit",
             hours=hours,
             detail=(
                 "the invocation budget ended once the window panel was measured; "
-                f"the panel is cached under {PANEL_CACHE} and the next invocation "
-                "fits and replays from it"
+                f"{cache_note} and the next invocation fits and replays from it"
             ),
             windows=int(panel.shape[0]),
+            events_root=args.events_root,
+            trades_root=args.trades_root,
         )
+
+    sketch, drift = _panel_sketch(panel)
 
     z_score = standardised_quantile(standardised, TRIGGER_BUDGET)
     if z_score is None:
@@ -1855,7 +2193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if deadline is not None and time.time() > deadline:
         return _write_partial(
-            args.output,
+            output,
             started=started,
             stage="replay",
             hours=hours,
@@ -1865,6 +2203,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "panel, so the next invocation starts at the replay"
             ),
             windows=int(panel.shape[0]),
+            events_root=args.events_root,
+            trades_root=args.trades_root,
         )
 
     prints: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
@@ -1872,7 +2212,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not events.empty:
         prints = {}
         for date, hour in hours:
-            for asset, series in _sell_prints(date, hour).items():
+            for asset, series in _sell_prints(
+                date, hour, args.trades_root
+            ).items():
                 prints.setdefault(asset, series)
         event_threshold = events["threshold"].to_numpy()
         action_fit = replay_actions(
@@ -1962,8 +2304,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "window": {"start": window_start.isoformat(), "end": window_end.isoformat()},
         "sample_size": sample,
         "source": {
-            "events": str(EVENTS_ROOT),
-            "trades": str(TRADES_ROOT),
+            "events": str(args.events_root),
+            "trades": str(args.trades_root),
+            "panel": str(args.panel),
             "markout": str(DEFAULT_MAKER_MARKOUT_PATH),
             "horizon_s": args.horizon,
             "markout_horizon_s": markout_horizon,
@@ -2182,6 +2525,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "ofi_model": ofi_fit,
         "action_replay": action_fit,
         "adverse_streak": streak,
+        # The measured distribution of the model inputs this fit read, and the
+        # measured null envelope a live window's sketch is compared against.
+        # ``drift.threshold_curve`` is by live sample size because a smaller
+        # window's statistic is noisier; the monitor reads it at its own n.
+        "sketch": sketch,
+        "drift": drift,
         # Raw sufficient statistics for the two quantiles the artifact's
         # fields are.  ``z_score`` is read off this histogram's merged CDF
         # (0.05 per bin) and the streak threshold off the additive sums in
@@ -2194,14 +2543,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "streak_min_cell": streak.get("min_cell"),
         },
     }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = args.output.with_suffix(args.output.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(_jsonable(artifact), indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(args.output)
-    print(f"wrote {args.output} in {time.time() - started:.1f}s")
+    _write_json(output, artifact)
+    print(f"wrote {output} in {time.time() - started:.1f}s")
     return 0
 
 

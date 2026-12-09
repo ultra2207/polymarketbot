@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from polymarketbot.fees import FeeSchedule, FeeScheduleUnreadable, schedule_for_market
@@ -30,6 +31,207 @@ if TYPE_CHECKING:  # the run record only appears in annotations
     from polymarketbot.live.supervisor.context import RunContext
 
 log = get_logger("real_money_trader")
+
+#: The fitter's tape roots are the writer's hourly parts. The live bot is the
+#: permanent collector, so these are the same layout the batch harvester wrote.
+TAPE_ROOT: Path | None = None
+CALIBRATION_WINDOW_HOURS = 1.0
+CALIBRATION_REFIT_HOURS = 12.0
+CALIBRATION_POLL_INTERVAL_S = 60.0
+
+
+def _tape_root() -> Any:
+    """The rolling tape root (``data/tape`` unless a test overrides it)."""
+    if TAPE_ROOT is not None:
+        return TAPE_ROOT
+    from polymarketbot.live.rolling_tape import DEFAULT_ROOT
+
+    return DEFAULT_ROOT
+
+
+def _risk_calibration_path() -> Any:
+    from polymarketbot.live.base import RISK_CALIBRATION_PATH
+
+    return RISK_CALIBRATION_PATH
+
+
+def _rolling_tape_classes() -> tuple[Any, Any]:
+    from polymarketbot.live.rolling_tape import RollingTapeWriter, attach
+
+    return RollingTapeWriter, attach
+
+
+def _calibration_monitor_cls() -> Any:
+    from polymarketbot.live.calibration_monitor import CalibrationMonitor
+
+    return CalibrationMonitor
+
+
+def _asset_condition_ids(ctx: RunContext) -> dict[str, str]:
+    """``asset_id -> condition_id`` for every traded token, without the feed."""
+    mapping: dict[str, str] = {}
+    slots = getattr(ctx, "slots", None) or []
+    if slots:
+        for slot in slots:
+            cid = str(getattr(slot, "condition_id", "") or "")
+            engine = getattr(slot, "engine", None)
+            if not cid or engine is None:
+                continue
+            for attr in ("asset_id_yes", "asset_id_no"):
+                asset = getattr(engine, attr, None)
+                if asset:
+                    mapping[str(asset)] = cid
+        return mapping
+    cid = str(getattr(ctx, "market", {}).get("condition_id", "") or "")
+    engine = getattr(ctx, "engine", None)
+    if cid and engine is not None:
+        for attr in ("asset_id_yes", "asset_id_no"):
+            asset = getattr(engine, attr, None)
+            if asset:
+                mapping[str(asset)] = cid
+    return mapping
+
+
+class _GuardedTapeWriter:
+    """Keep a malformed feed frame from escaping into the feed's dispatch.
+
+    The writer is deliberately passive, but it parses snapshots; a venue frame
+    the feed's own router tolerates must not kill a listener because the tape
+    is stricter. Dropped rows are counted and logged, not raised.
+    """
+
+    def __init__(self, writer: Any) -> None:
+        self.writer = writer
+        self.book_errors = 0
+        self.trade_errors = 0
+
+    def on_book(self, snapshot: Any) -> None:
+        try:
+            self.writer.on_book(snapshot)
+        except Exception as exc:  # noqa: BLE001 - the feed must keep dispatching
+            self.book_errors += 1
+            if self.book_errors == 1 or self.book_errors % 1000 == 0:
+                log.warning(
+                    f"Rolling tape dropped a book frame ({self.book_errors:,} total): {exc}"
+                )
+
+    def on_trade(self, trade: Any, condition_id: str | None) -> None:
+        try:
+            self.writer.on_trade(trade, condition_id)
+        except Exception as exc:  # noqa: BLE001 - the feed must keep dispatching
+            self.trade_errors += 1
+            if self.trade_errors == 1 or self.trade_errors % 1000 == 0:
+                log.warning(
+                    f"Rolling tape dropped a trade frame ({self.trade_errors:,} total): {exc}"
+                )
+
+
+def _monitor_state_text(monitor: Any) -> str:
+    try:
+        state = monitor.snapshot()
+    except Exception as exc:  # noqa: BLE001 - a log field must not stop startup
+        return f"state unavailable ({exc})"
+    fields = (
+        ("pull", getattr(state, "pull", None)),
+        ("validated", getattr(state, "validated", None)),
+        ("n", getattr(state, "live_n", None)),
+        ("statistic", getattr(state, "statistic", None)),
+        ("threshold", getattr(state, "threshold", None)),
+        ("error", getattr(state, "last_error", None)),
+    )
+    return " ".join(f"{name}={value}" for name, value in fields)
+
+
+async def start_calibration_collection(ctx: RunContext) -> None:
+    """Attach the rolling tape and start the calibration monitor.
+
+    Both are evidence collection, not trading: any failure is logged and the
+    run continues. The monitor is the only component that decides whether the
+    loaded coefficients still match the live regime.
+    """
+    root = None
+    ctx.rolling_tape = None
+    ctx.rolling_tape_attachment = None
+    try:
+        root = _tape_root()
+        writer_cls, attach = _rolling_tape_classes()
+        writer = writer_cls(root)
+        writer.start()
+        try:
+            attachment = attach(
+                ctx.feed, _GuardedTapeWriter(writer), condition_ids=_asset_condition_ids(ctx)
+            )
+        except BaseException:
+            stop = getattr(writer, "stop", None)
+            if callable(stop):
+                await asyncio.to_thread(stop)
+            raise
+        ctx.rolling_tape = writer
+        ctx.rolling_tape_attachment = attachment
+        log.info(f"[CALIBRATION] Rolling tape writing {root} while the bot runs.")
+    except Exception as exc:  # noqa: BLE001 - the bot must run without its collector
+        ctx.rolling_tape = None
+        ctx.rolling_tape_attachment = None
+        log.error(
+            "Rolling tape failed to attach; the bot keeps trading without a permanent "
+            f"collector: {exc}"
+        )
+
+    ctx.calibration_monitor = None
+    try:
+        monitor_cls = _calibration_monitor_cls()
+        monitor = monitor_cls(
+            artifact_path=str(_risk_calibration_path()),
+            events_root=str(Path(root) / "clob_events"),
+            trades_root=str(Path(root) / "clob_trades"),
+            window_hours=CALIBRATION_WINDOW_HOURS,
+            refit_hours=CALIBRATION_REFIT_HOURS,
+            poll_interval_s=CALIBRATION_POLL_INTERVAL_S,
+        )
+        started = monitor.start()
+        if inspect.isawaitable(started):
+            await started
+        ctx.calibration_monitor = monitor
+        log.info(
+            "[CALIBRATION] Monitor started: validates the fitted gate against the "
+            f"last {CALIBRATION_WINDOW_HOURS:g}h of live tape and refits at most every "
+            f"{CALIBRATION_REFIT_HOURS:g}h ({_monitor_state_text(monitor)})."
+        )
+    except Exception as exc:  # noqa: BLE001 - the bot must run without its monitor
+        ctx.calibration_monitor = None
+        log.error(
+            "Calibration monitor failed to start; the loaded gate stays as-is and no "
+            f"live refit will be attempted: {exc}"
+        )
+
+
+async def stop_calibration_collection(ctx: RunContext) -> None:
+    """Stop the monitor, then flush the rolling tape; never mask the exit code."""
+    monitor = ctx.calibration_monitor
+    ctx.calibration_monitor = None
+    if monitor is not None:
+        try:
+            stop = monitor.stop
+            result = stop()
+            if inspect.isawaitable(result):
+                await result
+        except Exception as exc:  # noqa: BLE001 - shutdown must continue
+            log.error(f"Calibration monitor stop failed: {exc}")
+
+    writer = ctx.rolling_tape
+    attachment = ctx.rolling_tape_attachment
+    ctx.rolling_tape = None
+    ctx.rolling_tape_attachment = None
+    if attachment is not None:
+        try:
+            attachment.detach()
+        except Exception as exc:  # noqa: BLE001 - the feed may already be stopped
+            log.debug(f"Rolling tape listener detach failed: {exc}")
+    if writer is not None:
+        try:
+            await asyncio.to_thread(writer.stop)
+        except Exception as exc:  # noqa: BLE001 - shutdown must continue
+            log.error(f"Rolling tape flush failed: {exc}")
 
 
 async def prepare_venue(ctx: RunContext) -> int | None:
@@ -392,6 +594,23 @@ async def run_startup_check(ctx: RunContext) -> int | None:
             await _close_engine_quietly(eng)
 
     degraded = [eng for eng in engines if not bool(getattr(eng, "micro_gate_active", True))]
+    provisional = [
+        eng
+        for eng in engines
+        if bool(getattr(eng, "micro_gate_active", False))
+        and bool(getattr(eng, "micro_gate_provisional", False))
+    ]
+    if provisional:
+        # A stale artifact is loaded provisionally: the coefficients were a
+        # measured fit, only their age is unproven. The monitor validates them
+        # against the live rolling window and pulls every quote if they drift.
+        log.warning(
+            f"Microstructure gate is PROVISIONAL on {len(provisional)} slot(s): "
+            "the risk calibration is older than its measured window. Trading "
+            "continues with the gate on; the calibration monitor must validate it "
+            "against the live rolling tape and refit data/derived/risk_calibration.json "
+            "if the regime has drifted."
+        )
     if degraded and not ctx.dry_run:
         if bool(getattr(ctx.args, "paper", False)):
             # Paper mode simulates the venue; a stale fit must not block the

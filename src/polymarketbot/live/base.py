@@ -185,6 +185,11 @@ class RiskCalibration:
     #: ``False`` when the measured policy is "do not widen" (multiplier 0):
     #: non-extreme toxicity MAINTAINS instead of widening by an invented floor.
     widen_action_enabled: bool = True
+    #: ``True`` when the coefficients were loaded only because the caller passed
+    #: ``allow_stale=True``.  The gate is then PROVISIONAL: it keeps quoting on
+    #: the old measurement while the calibration monitor validates it against
+    #: the live rolling tape, and it is pulled if that validation fails.
+    stale: bool = False
 
     def flow_factory(self) -> Callable[[], MicrostructureEngine]:
         """Build one flow engine per token from exactly these fitted values."""
@@ -258,7 +263,9 @@ def risk_calibration_freshness(
     )
 
 
-def load_risk_calibration(path: str | Path | None = None) -> RiskCalibration | None:
+def load_risk_calibration(
+    path: str | Path | None = None, *, allow_stale: bool = False
+) -> RiskCalibration | None:
     """The OFI/pull/widen fit, or ``None`` when it is absent or stale.
 
     ``consecutive_fills_threshold`` is part of the artifact on purpose: the
@@ -266,9 +273,14 @@ def load_risk_calibration(path: str | Path | None = None) -> RiskCalibration | N
     same measured fit rather than from a constant in the engine.
 
     A fit whose measured ``window.end`` is older than
-    ``RISK_CALIBRATION_STALENESS_SPANS`` times its own window span disables the
-    gate with a logged refusal; it is never silently used.  Refit from the
-    latest complete hourly tape partitions, for example::
+    ``RISK_CALIBRATION_STALENESS_SPANS`` times its own window span is refused
+    with a logged warning.  ``allow_stale=True`` loads it anyway as a
+    PROVISIONAL gate (``RiskCalibration.stale`` is set): age alone is not
+    evidence that the regime moved, so the live monitor validates the
+    coefficients against the rolling tape and the loop pulls every quote if it
+    cannot.  The default stays strict so a batch or startup caller can never
+    silently trade an old fit.  Refit from the latest complete hourly tape
+    partitions, for example::
 
         python -m polymarketbot.tools.fit_risk_calibration \\
             --hours 2026-12-06T20 2026-12-06T21 2026-12-06T22 \\
@@ -311,16 +323,28 @@ def load_risk_calibration(path: str | Path | None = None) -> RiskCalibration | N
     if freshness.stale:
         span_s = (freshness.window_end - freshness.window_start).total_seconds()
         generated = _utc_timestamp(payload.get("generated_at"))
-        _log_calibration_once(
-            "stale", target,
-            f"Risk calibration {target} is STALE: measured window ended "
-            f"{freshness.window_end.isoformat()} ({freshness.age_s / 3600.0:.1f} h ago, "
+        detail = (
+            f"measured window ended {freshness.window_end.isoformat()} "
+            f"({freshness.age_s / 3600.0:.1f} h ago, "
             f"generated_at {generated.isoformat() if generated else 'unknown'}), "
             f"past the {freshness.max_age_s / 3600.0:.1f} h bound "
             f"({RISK_CALIBRATION_STALENESS_SPANS:g} x its {span_s / 3600.0:.1f} h "
-            "window); the microstructure gate is disabled until it is refit"
+            "window)"
         )
-        return None
+        if not allow_stale:
+            _log_calibration_once(
+                "stale", target,
+                f"Risk calibration {target} is STALE: {detail}; the microstructure "
+                "gate is disabled until it is refit",
+            )
+            return None
+        _log_calibration_once(
+            "provisional", target,
+            f"Risk calibration {target} is PROVISIONAL: {detail}. The coefficients "
+            "stay loaded while the live calibration monitor validates them against "
+            "the rolling tape; the loop pulls every quote if they cannot be "
+            "validated or refit",
+        )
     ofi = payload.get("ofi") if isinstance(payload.get("ofi"), dict) else payload
     keys = (
         "c_depth",
@@ -380,7 +404,29 @@ def load_risk_calibration(path: str | Path | None = None) -> RiskCalibration | N
         widen_offset_multiplier=values["widen_offset_multiplier"],
         consecutive_fills_threshold=int(values["consecutive_fills_threshold"]),
         widen_action_enabled=widen_enabled,
+        stale=bool(freshness.stale),
     )
+
+
+def install_risk_calibration(
+    engine: "BaseMarketMakingEngine", calibration: RiskCalibration
+) -> None:
+    """Build the unified gate from ``calibration`` and wire the risk manager.
+
+    One place for the constructor and every hot swap, so a reloaded fit always
+    sets the same engine state, including the provisional flag that tells the
+    loop whether the measurement still has to be validated by the monitor.
+    """
+    engine.micro_risk = UnifiedRiskEngine(
+        tick_size=float(getattr(engine, "tick_size", 0.001) or 0.001),
+        flow_factory=calibration.flow_factory(),
+        horizon_seconds=float(getattr(engine, "min_reprice_interval_s", 2.0)),
+        consecutive_fills_threshold=calibration.consecutive_fills_threshold,
+        config=engine.risk_manager.config,
+    )
+    engine.micro_gate_active = True
+    engine.micro_gate_provisional = bool(calibration.stale)
+    engine.risk_manager.set_micro_risk(engine.micro_risk)
 
 
 def _artifact_window(path: Path) -> tuple[str | None, str | None, int | None]:
@@ -438,6 +484,13 @@ def reload_fit_artifacts(
             for name, path in targets.items()
             if path.exists()
         }
+        # The constructor loaded the risk calibration before this call, so its
+        # stamp is the construction-time one.  Recording the current mtime
+        # instead would silently skip a refit the live monitor published
+        # between construction and the first tick.
+        construction_stamp = getattr(engine, "_risk_calibration_stamp", None)
+        if construction_stamp is not None:
+            engine._fit_artifact_stamps["risk_calibration"] = construction_stamp
         return []
 
     reloaded: list[str] = []
@@ -461,17 +514,7 @@ def reload_fit_artifacts(
         elif name == "risk_calibration":
             calibration = load_risk_calibration(path)
             if calibration is not None:
-                engine.micro_risk = UnifiedRiskEngine(
-                    tick_size=float(getattr(engine, "tick_size", 0.001) or 0.001),
-                    flow_factory=calibration.flow_factory(),
-                    horizon_seconds=float(
-                        getattr(engine, "min_reprice_interval_s", 2.0)
-                    ),
-                    consecutive_fills_threshold=calibration.consecutive_fills_threshold,
-                    config=engine.risk_manager.config,
-                )
-                engine.micro_gate_active = True
-                engine.risk_manager.set_micro_risk(engine.micro_risk)
+                install_risk_calibration(engine, calibration)
                 stamp_stored = True
         elif name == "deskew_calibration":
             # Drop the cached optimizer; the next evaluation rebuilds it from
@@ -558,6 +601,41 @@ class DisabledMicrostructureGate:
         """Telemetry shape matching ``UnifiedRiskEngine.snapshot``."""
         return {"orders": 0, "tokens": {}, "degraded": True}
 
+
+class PullAllMicrostructureGate(DisabledMicrostructureGate):
+    """Deliberate pull-everything authority for an unvalidated calibration.
+
+    The live monitor sets this when the loaded coefficients cannot be shown to
+    match the live regime and cannot be refit from the rolling tape.  It is not
+    a degraded placeholder: every quote decision is a measured refusal to rest
+    an order on a gate whose inputs are not currently trustworthy, so
+    ``RiskManager.validate_quote`` refuses each quote with this reason.
+    """
+
+    pull_all = True
+    degraded = False
+
+    def __init__(self, reason: str | None = None) -> None:
+        self.reason = reason or (
+            "microstructure gate pulled: the risk calibration could not be "
+            "validated against the live tape and the rolling refit failed"
+        )
+
+    def evaluate(
+        self, token_id: str, side: str, price: float, mid: float, ts: float
+    ) -> RiskDecision:
+        """Pull the quote: no calibration is trusted to judge toxicity."""
+        return RiskDecision(
+            action=RiskAction.PULL,
+            side=str(side).upper(),
+            reason=self.reason,
+            measured=False,
+            ts=float(ts),
+        )
+
+    def snapshot(self) -> dict[str, Any]:
+        """Telemetry shape matching ``UnifiedRiskEngine.snapshot``."""
+        return {"orders": 0, "tokens": {}, "degraded": False, "pull_all": True}
 
 
 # Kept for import compatibility. There is deliberately no fabricated price:
@@ -741,17 +819,15 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         self.min_reprice_interval_s: float = 2.0
         self.min_reprice_ticks: int = 1
 
-        calibration = load_risk_calibration()
+        # Age alone is not a regime change: a stale fit loads PROVISIONALLY and
+        # keeps the measured gate on while the live calibration monitor checks
+        # it against the rolling tape.  A missing artifact still disables it.
+        construction_stamp = _calibration_stamp(Path(RISK_CALIBRATION_PATH))
+        calibration = load_risk_calibration(allow_stale=True)
+        self._risk_calibration_stamp = construction_stamp
+        self.micro_gate_provisional = bool(calibration is not None and calibration.stale)
         if calibration is not None:
-            self.micro_risk = UnifiedRiskEngine(
-                tick_size=float(getattr(self, "tick_size", 0.001) or 0.001),
-                flow_factory=calibration.flow_factory(),
-                horizon_seconds=self.min_reprice_interval_s,
-                consecutive_fills_threshold=calibration.consecutive_fills_threshold,
-                config=self.risk_manager.config,
-            )
-            self.micro_gate_active = True
-            self.risk_manager.set_micro_risk(self.micro_risk)
+            install_risk_calibration(self, calibration)
         else:
             # Gate disabled (no fitted coefficients). The hard breakers
             # (daily loss, drawdown, kill switch, price-jump cooldown) stay on;

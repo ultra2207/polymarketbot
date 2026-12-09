@@ -261,6 +261,14 @@ async def run_live_runner_async(args: argparse.Namespace) -> int:
 
 
 async def _run_phases(ctx: RunContext) -> int:
+    """Run the startup phases and stop the evidence collectors on every exit."""
+    try:
+        return await _run_supervision(ctx)
+    finally:
+        await _startup.stop_calibration_collection(ctx)
+
+
+async def _run_supervision(ctx: RunContext) -> int:
     """Startup phases in order, each timed when ``--profile`` is on."""
     phase = _profiling.phase
     startup_t0 = time.perf_counter()
@@ -296,6 +304,8 @@ async def _run_phases(ctx: RunContext) -> int:
             return abort
         with phase("start_recorder"):
             await _startup.start_recorder(ctx)
+        with phase("start_calibration_collection"):
+            await _startup.start_calibration_collection(ctx)
         with phase("resolve_order_version"):
             await _startup.resolve_order_version(ctx)
         _startup.write_run_banner(ctx)

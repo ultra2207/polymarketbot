@@ -82,6 +82,13 @@ class RunContext:
     recorder: Any = None
     order_version: int | None = None
 
+    # Rolling evidence collection. The tape is the bot's permanent collector;
+    # the monitor validates the loaded coefficients against it and refits.
+    rolling_tape: Any = None
+    rolling_tape_attachment: Any = None
+    calibration_monitor: Any = None
+    _micro_pulled: bool = False
+
     # Loop bookkeeping.
     l2_session: Any = None
     start_time: float = 0.0

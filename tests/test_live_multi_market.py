@@ -702,10 +702,14 @@ def test_run_live_runner_async_multi_market_end_to_end(monkeypatch, tmp_path):
     feed = _MultiFakeFeed.instances[0]
     assert set(feed.subscribed) == {"111", "112", "211", "212"}
 
-    # Route a book frame for market 2 YES token ("211") -> reaches only engine 2
+    # Route a book frame for market 2 YES token ("211") -> reaches only engine 2.
+    # The rolling tape also listens, so the frame goes through every listener
+    # the feed registered (the tape tolerates the fake snapshot's missing touch).
     eng1, eng2 = _SlotRecordingEngine.instances
     before_1, before_2 = len(eng1.book_updates), len(eng2.book_updates)
-    feed._book_listeners[0](SimpleNamespace(asset_id="211", bids=[], asks=[]))
+    frame = SimpleNamespace(asset_id="211", bids=[], asks=[])
+    for listener in feed._book_listeners:
+        listener(frame)
     assert len(eng1.book_updates) == before_1
     assert len(eng2.book_updates) == before_2 + 1
 
