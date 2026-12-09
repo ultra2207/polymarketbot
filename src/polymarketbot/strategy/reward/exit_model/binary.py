@@ -97,6 +97,72 @@ def _standard_normal_pdf(x: float) -> float:
     return math.exp(-0.5 * x * x) * _INV_SQRT_TWO_PI
 
 
+def _d2(
+    *,
+    tau_hours: float | None,
+    spot: float | None,
+    strike: float | None,
+    iv: float | None,
+) -> tuple[float, float] | None:
+    """``(d2, tau_hours)`` for the digital, or ``None`` outside the domain."""
+    raw = (tau_hours, spot, strike, iv)
+    if any(value is None for value in raw):
+        return None
+    tau, spot_price, strike_price, vol = (float(v) for v in raw)
+    if not all(
+        math.isfinite(value)
+        for value in (tau, spot_price, strike_price, vol)
+    ):
+        return None
+    if tau <= 0.0 or spot_price <= 0.0 or strike_price <= 0.0 or vol <= 0.0:
+        return None
+    tau_years = tau / HOURS_PER_YEAR
+    vol_time = vol * math.sqrt(tau_years)
+    if not math.isfinite(vol_time) or vol_time <= 0.0:
+        return None
+    d2 = (
+        math.log(spot_price / strike_price)
+        + (RISK_FREE_RATE - 0.5 * vol * vol) * tau_years
+    ) / vol_time
+    if not math.isfinite(d2):
+        return None
+    return float(d2), tau
+
+
+def contract_sigma_hour(
+    *,
+    mid: float | None,
+    tau_hours: float | None,
+    spot: float | None,
+    strike: float | None,
+    iv: float | None,
+) -> float | None:
+    """Contract price standard deviation per hour: ``phi(d2) / sqrt(tau_hours)``.
+
+    This is the surviving term of the digital's sensitivity after the
+    underlying's annual volatility cancels (see the module derivation): the
+    price of a cash-or-nothing contract has bounded support but unbounded
+    sensitivity as ``tau -> 0``.  ``mid`` is validated to be a live contract
+    probability and is not substituted for the model-implied probability.
+
+    Returns ``None`` for missing/non-finite/degenerate inputs, never a
+    fabricated zero.
+    """
+    if mid is None or any(value is None for value in (tau_hours, spot, strike, iv)):
+        return None
+    price = float(mid)
+    if not math.isfinite(price) or not 0.0 < price < 1.0:
+        return None
+    solved = _d2(tau_hours=tau_hours, spot=spot, strike=strike, iv=iv)
+    if solved is None:
+        return None
+    d2, tau = solved
+    sigma = _standard_normal_pdf(d2) / math.sqrt(tau)
+    if not math.isfinite(sigma) or sigma < 0.0:
+        return None
+    return float(sigma)
+
+
 def expected_hourly_adverse_usd(
     *,
     mid: float | None,
@@ -146,26 +212,19 @@ def expected_hourly_adverse_usd(
     if notional == 0.0:
         return 0.0
 
-    tau_years = tau / HOURS_PER_YEAR
-    vol_time = vol * math.sqrt(tau_years)
-    if not math.isfinite(vol_time) or vol_time <= 0.0:
-        return None
-
-    d2 = (
-        math.log(spot_price / strike_price)
-        + (RISK_FREE_RATE - 0.5 * vol * vol) * tau_years
-    ) / vol_time
-    if not math.isfinite(d2):
-        return None
-
-    # sigma_contract_per_hour = phi(d2) / sqrt(tau_hours), then expected
-    # absolute move, then dollar exposure at the mark.
-    loss = (
-        notional
-        * _MEAN_ABS_STANDARD_NORMAL
-        * _standard_normal_pdf(d2)
-        / math.sqrt(tau)
+    sigma = contract_sigma_hour(
+        mid=price,
+        tau_hours=tau,
+        spot=spot_price,
+        strike=strike_price,
+        iv=vol,
     )
+    if sigma is None:
+        return None
+
+    # Expected absolute move of a one-hour contract-price move, then dollar
+    # exposure at the mark.
+    loss = notional * _MEAN_ABS_STANDARD_NORMAL * sigma
     if not math.isfinite(loss):
         return None
     return float(loss)

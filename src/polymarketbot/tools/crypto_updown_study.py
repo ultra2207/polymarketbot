@@ -413,10 +413,17 @@ def cmd_markets(args) -> None:
 # 3. outcomes (Binance kline cross-check, hourly markets only)
 # --------------------------------------------------------------------------
 
-def fetch_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> list[list]:
+def fetch_klines(symbol: str, interval: str, start_ms: int, end_ms: int,
+                 *, fresh: bool = False) -> list[list]:
+    """Hourly klines from Binance, memoised to one JSON file per (symbol, day).
+
+    ``fresh=True`` skips the on-disk memo and does not overwrite it.  The live
+    exit gate needs the current spot and trailing window on every cache
+    expiry; the study pipeline wants the historical file untouched.
+    """
     day = datetime.fromtimestamp(start_ms / 1000, UTC).strftime("%Y-%m-%d")
     path = KLINES / f"{symbol}_{interval}_{day}.json"
-    if path.exists():
+    if not fresh and path.exists():
         return json.loads(path.read_text())
     out, cursor = [], start_ms
     while cursor <= end_ms:
@@ -430,8 +437,9 @@ def fetch_klines(symbol: str, interval: str, start_ms: int, end_ms: int) -> list
         out.extend(batch)
         cursor = batch[-1][0] + 1
         time.sleep(0.12)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(out))
+    if not fresh:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(out))
     return out
 
 

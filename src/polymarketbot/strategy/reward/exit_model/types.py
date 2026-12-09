@@ -50,6 +50,16 @@ class MarketExitInputs:
     pool_share: float | None = None
     pool_share_baseline: float | None = None
 
+    # Inventory variance inputs.  ``inventory_shares`` is the *held* share
+    # count (each share pays $1), not the planned quote.  ``sigma_p_hour`` is
+    # the contract price standard deviation per hour from the matching payoff
+    # model (binary/deadline/schedule); ``gamma_per_usd`` is the dollar
+    # risk-aversion coefficient in 1/$.  Both stay ``None`` when unmeasured:
+    # the kernel exits conservatively instead of assuming zero risk.
+    inventory_shares: float = 0.0
+    sigma_p_hour: float | None = None
+    gamma_per_usd: float | None = None
+
     @property
     def tau_hours(self) -> float:
         """Hours until the resolution deadline, derived from the two epochs."""
@@ -63,10 +73,12 @@ class ExitDecision:
     ``reason`` is a stable, greppable token: ``override:<name>``,
     ``past_resolution``, ``missing_time_to_flatten``,
     ``time_to_flatten_exceeds_resolution``, ``no_components``,
-    ``missing_component_inputs``, ``adverse_loss_exceeds_yield`` or
-    ``below_breakeven``.  ``lead_seconds`` is the flatten lead the verdict was
-    gated on.  ``components`` carries the computed hourly loss per component and
-    the threshold for post-hoc analysis; it is diagnostics only.
+    ``missing_component_inputs``, ``missing_inventory_variance_inputs``,
+    ``adverse_loss_exceeds_yield`` or ``below_breakeven``.  ``lead_seconds``
+    is the flatten lead the verdict was gated on.  ``components`` carries the
+    computed hourly loss per component, the adverse max, the inventory
+    variance term, the total and the threshold for post-hoc analysis; it is
+    diagnostics only.
     """
 
     exit: bool

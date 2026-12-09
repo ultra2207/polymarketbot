@@ -27,6 +27,7 @@ from polymarketbot.strategy.reward.scanner import (
     find_optimal_lp_markets,
     validate_market_for_live,
 )
+from polymarketbot.strategy.reward.scanner.candidates import enrich_underlying_market
 from polymarketbot.strategy.reward.switching import (
     OpportunisticSwitchingEngine,
     SwitchingConfig,
@@ -944,7 +945,7 @@ def resolve_market_details(
     ):
         clob.mark_v3_tokens((token_yes, token_no))
 
-    return {
+    market = {
         "condition_id": cid,
         "question": question,
         "token_yes": token_yes,
@@ -973,6 +974,10 @@ def resolve_market_details(
         "settlement_meta": raw_market.pop("_settlement_meta", None),
         "raw_market": validated_payload,
     }
+    # Bucket-A inputs for the exit gate: a clean crypto strike (from the
+    # question/tags) plus one cached public kline measurement per ticker.
+    enrich_underlying_market(market, now_utc.timestamp())
+    return market
 
 
 def resolve_candidate_market_details(

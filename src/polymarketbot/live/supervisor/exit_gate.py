@@ -35,6 +35,25 @@ loop already has:
   168h, politics 24h, sports 4h; earnings/other null).  A null or unknown
   category means the schedule bucket has no measured cutoff and the kernel
   fails safe; the pooled curve is never substituted for a category.
+* ``inventory_shares`` - the engine's *net* held shares (``abs(yes - no)``),
+  not the planned quote: an equal YES/NO pair carries no midpoint variance, so
+  only the directional residual enters the variance term. Flat inventory
+  contributes zero and needs no coefficients.
+* ``sigma_p_hour`` - the contract price standard deviation per hour from the
+  classified payoff model: ``binary.contract_sigma_hour`` =
+  ``phi(d2)/sqrt(tau)`` for a diffusive underlying (spot/strike/IV enriched by
+  ``exit_model/underlying.py``), the measured realised variance of the current
+  schedule bucket for a scheduled catalyst, and the first-passage jump variance
+  ``lambda (1-P)^2`` for deadline/open-ended markets.
+* ``gamma_per_usd`` - the dollar risk-aversion coefficient.  First the measured
+  allocator-KKT inversion persisted by
+  ``polymarketbot.tools.derive_exit_gamma`` in
+  ``data/derived/exit_gamma.json`` (marginal reward per share at the allocated
+  size divided by ``sigma_p_hour^2 * q*``); if that artifact is absent, a live
+  inversion on the candidate's own measured marginal yield and held size; if
+  still unidentifiable, the explicitly labeled ``configs/risk.yaml`` appetite
+  preference.  A held position with no sigma/gamma exits conservatively with
+  ``missing_inventory_variance_inputs`` rather than pricing the risk at zero.
 
 Every threshold is measured or derived; this module never substitutes a
 default for a missing measurement.  Microstructure breakers need calibrated
@@ -60,6 +79,11 @@ from polymarketbot.strategy.reward.exit_model import (
     decide,
 )
 from polymarketbot.strategy.reward.exit_model import binary, deadline, schedule
+from polymarketbot.strategy.reward.exit_model.inventory import (
+    gamma_per_usd_from_kkt,
+    marginal_reward_per_share_usd_hour,
+    risk_appetite_gamma_per_usd,
+)
 from polymarketbot.strategy.reward.exit_model.microstructure import (
     MicrostructureThresholds,
     override_reason,
@@ -67,6 +91,7 @@ from polymarketbot.strategy.reward.exit_model.microstructure import (
 from polymarketbot.strategy.reward.marginal import (
     calculate_alpha,
     evaluate_market_payout,
+    marginal_total_yield,
 )
 from polymarketbot.strategy.reward.scanner.candidates import infer_market_category
 
@@ -74,11 +99,14 @@ log = get_logger("exit_gate")
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _CALIBRATION_PATH = _REPO_ROOT / "data" / "derived" / "exit_calibration.json"
+_GAMMA_PATH = _REPO_ROOT / "data" / "derived" / "exit_gamma.json"
+_RISK_CONFIG_PATH = _REPO_ROOT / "configs" / "risk.yaml"
 _SECONDS_PER_HOUR = 3600.0
 _NAN = float("nan")
 
 _MICRO_WARNED = False
 _RESOLUTION_LOGGED: set[str] = set()
+_GAMMA_LOGGED: set[str] = set()
 
 
 # ---------------------------------------------------------------------------
@@ -314,8 +342,14 @@ def _mid_of(market: dict[str, Any]) -> float:
     return mid if mid is not None and 0.0 < mid < 1.0 else _NAN
 
 
-def _held_notional(engine: Any, mid: float) -> tuple[float, float] | None:
-    """``(gross held notional, gross shares)`` from the engine's inventory."""
+def _held_notional(engine: Any, mid: float) -> tuple[float, float, float] | None:
+    """``(gross held notional, total shares, net directional shares)``.
+
+    Variance risk is the *net* inventory: an equal YES/NO pair is worth $1 at
+    resolution regardless of the midpoint, so only ``abs(yes - no)`` carries
+    price variance.  Total shares remain available for gross exposure, but the
+    exit gate's variance and flatten sizing use the net directional residual.
+    """
     if engine is None or not math.isfinite(mid):
         return None
     yes = _num(getattr(engine, "shares_yes", None))
@@ -334,7 +368,7 @@ def _held_notional(engine: Any, mid: float) -> tuple[float, float] | None:
         return None
     yes = max(0.0, yes)
     no = max(0.0, no)
-    return yes * mid + no * (1.0 - mid), yes + no
+    return yes * mid + no * (1.0 - mid), yes + no, abs(yes - no)
 
 
 def _planned_notional(source: Any, market: dict[str, Any], mid: float) -> float | None:
@@ -574,6 +608,220 @@ def _live_kyle_lambda(engine: Any, market: dict[str, Any]) -> float | None:
     return None
 
 
+@lru_cache(maxsize=1)
+def _derived_gamma_record() -> dict[str, Any] | None:
+    """Load the measured allocator-implied risk aversion, once per process.
+
+    ``data/derived/exit_gamma.json`` is written by
+    ``polymarketbot.tools.derive_exit_gamma`` by inverting the allocator's KKT
+    condition at the size it actually allocated.  The provenance (market, size,
+    marginal reward, sigma model and formula) is logged here and carried in
+    the artifact; an unreadable/invalid artifact is treated as missing so the
+    gate falls through to the labeled preference or a conservative exit.
+    """
+    try:
+        payload = json.loads(_GAMMA_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    gamma = _num(payload.get("gamma_per_usd"))
+    if gamma is None or gamma <= 0.0:
+        log.warning(
+            f"[EXIT GATE] invalid gamma in {_GAMMA_PATH}: "
+            f"{payload.get('gamma_per_usd')!r}"
+        )
+        return None
+    log.info(
+        f"[EXIT GATE] inventory variance gamma={gamma:.6g} 1/$ "
+        f"from {_GAMMA_PATH}: {payload.get('basis') or payload.get('definition') or 'no basis'}"
+    )
+    return payload
+
+
+@lru_cache(maxsize=1)
+def _risk_appetite_usd() -> float | None:
+    """Documented risk appetite from ``configs/risk.yaml``, or ``None``.
+
+    This is an explicit human preference, not a measurement; the caller labels
+    any coefficient derived from it.  A missing config value is missing data.
+    """
+    try:
+        import yaml
+    except ImportError:  # pragma: no cover - PyYAML is a project dependency
+        return None
+    try:
+        payload = yaml.safe_load(_RISK_CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    section = payload.get("settlement_harvester")
+    if not isinstance(section, dict):
+        return None
+    appetite = _num(section.get("risk_appetite_usd"))
+    if appetite is None or appetite <= 0.0:
+        return None
+    log.info(
+        f"[EXIT GATE] inventory variance fallback gamma from documented risk "
+        f"appetite ${appetite:.2f} ({_RISK_CONFIG_PATH})"
+    )
+    return appetite
+
+
+def _modelled_marginal_yield_per_dollar_day(
+    market: dict[str, Any], capital: float | None
+) -> float | None:
+    """Allocator marginal reward at ``capital``: dR/dc * stay + fill, per day.
+
+    Uses the measured pool, competing score and score-per-dollar the allocator
+    itself consumes.  Missing pieces return ``None``; nothing is defaulted to a
+    fabricated yield.
+    """
+    if capital is None or capital <= 0.0:
+        return None
+    pool = _first_num(market, ("daily_pool", "daily_reward", "rate_per_day", "daily_reward_rate"))
+    competing = _first_num(
+        market, ("conservative_competing_score", "competing_score", "competing_depth")
+    )
+    max_spread = _first_num(market, ("max_spread", "rewards_max_spread", "max_spread_cents"))
+    offset = _first_num(market, ("spread_offset_cents",))
+    tick = _first_num(market, ("tick_size",))
+    if offset is None and tick is not None:
+        offset = tick * 100.0 / 2.0
+    if pool is None or competing is None or max_spread is None or offset is None:
+        return None
+    score_per_usd = _first_num(market, ("score_per_usd",))
+    if score_per_usd is None:
+        pair_cost = _first_num(market, ("capital_per_share", "pair_cost"))
+        if pair_cost is None or pair_cost <= 0.0:
+            return None
+        score_per_usd = 1.0 / pair_cost
+    alpha = calculate_alpha(max_spread, offset) * score_per_usd
+    if alpha <= 0.0:
+        return None
+    stay = _first_num(market, ("stay_fraction",))
+    fill = _first_num(market, ("fill_yield_usd_per_usd_per_day",))
+    try:
+        marginal = marginal_total_yield(
+            capital,
+            pool,
+            competing,
+            alpha,
+            stay if stay is not None else 1.0,
+            fill if fill is not None else 0.0,
+        )
+    except (TypeError, ValueError):
+        return None
+    return marginal if math.isfinite(marginal) and marginal > 0.0 else None
+
+
+def _gamma_per_usd(
+    market: dict[str, Any],
+    *,
+    tau_hours: float,
+    sigma_p_hour: float | None,
+    inventory_shares: float,
+) -> tuple[float | None, str]:
+    """Risk-aversion coefficient and its provenance label.
+
+    Priority: a live inversion on this candidate's own measured marginal
+    reward at the *held* size (the allocator's KKT condition at the inventory
+    actually carried), then the persisted allocator-KKT inversion
+    (``data/derived/exit_gamma.json``, a measured default for candidates that
+    lack the live inputs), then the explicitly labeled ``configs/risk.yaml``
+    appetite.  ``(None, "")`` means unidentifiable; the kernel then exits
+    conservatively when inventory is held.
+
+    The live inversion is first on purpose: the persisted artifact was fitted
+    at one measured allocation, and a fixed gamma applied to a much larger
+    inventory overstates the variance term by the size ratio.  Inverting at the
+    held size keeps ``1/2 * gamma * sigma^2 * q^2`` equal to half the marginal
+    reward at that size, which is the scale-consistent KKT condition.
+    """
+    if sigma_p_hour is not None and inventory_shares > 0.0:
+        allocated = _first_num(
+            market, ("allocated_capital_usd", "existing_capital_usd", "current_invested_usd")
+        )
+        capital_per_share = _first_num(market, ("capital_per_share", "pair_cost"))
+        if allocated is None and capital_per_share is not None and capital_per_share > 0.0:
+            allocated = inventory_shares * capital_per_share
+        marginal_day = _first_num(market, ("marginal_yield_per_dollar_day",))
+        if marginal_day is None:
+            marginal_day = _modelled_marginal_yield_per_dollar_day(market, allocated)
+        if marginal_day is not None and capital_per_share is not None:
+            marginal_share_hour = marginal_reward_per_share_usd_hour(
+                marginal_yield_per_dollar_day=marginal_day,
+                capital_per_share=capital_per_share,
+            )
+            gamma = gamma_per_usd_from_kkt(
+                marginal_reward_per_share_usd_hour=marginal_share_hour,
+                sigma_p_hour=sigma_p_hour,
+                inventory_shares=inventory_shares,
+            )
+            if gamma is not None:
+                return gamma, "candidate_marginal_kkt"
+
+    record = _derived_gamma_record()
+    if record is not None:
+        gamma = _num(record.get("gamma_per_usd"))
+        if gamma is not None and gamma > 0.0:
+            return gamma, str(record.get("source") or "data/derived/exit_gamma.json")
+
+    if sigma_p_hour is None or inventory_shares <= 0.0:
+        return None, ""
+
+    appetite = _risk_appetite_usd()
+    if appetite is not None:
+        gamma = risk_appetite_gamma_per_usd(
+            risk_appetite_usd=appetite,
+            sigma_p_hour=sigma_p_hour,
+            inventory_shares=inventory_shares,
+            tau_hours=tau_hours,
+        )
+        if gamma is not None:
+            return gamma, "risk_appetite_usd_preference"
+    return None, ""
+
+
+def _sigma_p_hour(
+    classification: str,
+    *,
+    market: dict[str, Any],
+    mid: float,
+    tau_hours: float,
+    category: str,
+    question: str,
+    tags: tuple[str, ...],
+) -> float | None:
+    """Model-implied contract price standard deviation per hour.
+
+    The bucket that classifies the payoff supplies the sigma: the digital's
+    ``phi(d2)/sqrt(tau)`` for a diffusive underlying, the measured realised
+    variance of the schedule bucket, and the first-passage jump variance for
+    deadline/open-ended markets.  A missing measurement returns ``None``.
+    """
+    if classification == "diffusive":
+        return binary.contract_sigma_hour(
+            mid=mid,
+            tau_hours=tau_hours,
+            spot=_first_num(market, ("underlying_spot", "spot", "index_price")),
+            strike=_first_num(market, ("underlying_strike", "strike", "threshold")),
+            iv=_first_num(market, ("underlying_iv", "iv", "implied_volatility")),
+        )
+    if classification == "scheduled":
+        schedule_category = _schedule_category(category, question, tags)
+        variance = schedule.realized_var_per_hour(
+            category=schedule_category, tau_hours=tau_hours
+        )
+    else:
+        variance = deadline.jump_variance_per_hour(mid=mid, tau_hours=tau_hours)
+    if variance is None or variance <= 0.0:
+        return None
+    sigma = math.sqrt(variance)
+    return sigma if math.isfinite(sigma) and sigma > 0.0 else None
+
+
 def build_inputs(
     candidate_or_slot: Any,
     now: float,
@@ -591,9 +839,12 @@ def build_inputs(
     class_cutoff = _class_cutoff_hours(classification, category, question, tags)
     resolution_ts = _resolution_ts(market, question, now, condition_id)
     mid = _mid_of(market)
+    tau_hours = (resolution_ts - float(now)) / _SECONDS_PER_HOUR
 
     held = _held_notional(engine, mid) if engine is not None else None
-    held_notional, held_shares = held if held is not None else (None, 0.0)
+    held_notional, _held_total_shares, held_net_shares = (
+        held if held is not None else (None, 0.0, 0.0)
+    )
     planned = _planned_notional(candidate_or_slot, market, mid)
     if held_notional is not None and planned is not None:
         position_notional = max(held_notional, planned)
@@ -602,10 +853,49 @@ def build_inputs(
     if position_notional is None:
         position_notional = _NAN
 
-    shares = _share_count(held_shares, position_notional, mid)
+    shares = _share_count(held_net_shares, position_notional, mid)
     time_to_flatten = _time_to_flatten_s(
-        candidate_or_slot, market, shares, mid, held_shares=held_shares
+        candidate_or_slot, market, shares, mid, held_shares=held_net_shares
     )
+
+    # The variance term prices *held* inventory, not the planned quote: a flat
+    # book contributes zero, so gamma/sigma are only required once shares are
+    # actually held.
+    inventory_shares = max(0.0, float(held_net_shares))
+    sigma_p_hour = _sigma_p_hour(
+        classification,
+        market=market,
+        mid=mid,
+        tau_hours=tau_hours,
+        category=category,
+        question=question,
+        tags=tags,
+    )
+    gamma_per_usd, gamma_basis = _gamma_per_usd(
+        market,
+        tau_hours=tau_hours,
+        sigma_p_hour=sigma_p_hour,
+        inventory_shares=inventory_shares,
+    )
+    if inventory_shares > 0.0:
+        key = f"{condition_id}:{gamma_basis}"
+        if key not in _GAMMA_LOGGED:
+            _GAMMA_LOGGED.add(key)
+            if gamma_per_usd is not None:
+                log.info(
+                    f"[EXIT GATE] {condition_id[:12] or question[:12]} inventory variance: "
+                    f"shares={inventory_shares:.2f} sigma_p_hour="
+                    f"{sigma_p_hour if sigma_p_hour is not None else 'missing'} "
+                    f"gamma={gamma_per_usd:.6g} 1/$ basis={gamma_basis or 'missing'}"
+                )
+            else:
+                log.warning(
+                    f"[EXIT GATE] {condition_id[:12] or question[:12]} holds "
+                    f"{inventory_shares:.2f} shares but sigma_p_hour="
+                    f"{sigma_p_hour if sigma_p_hour is not None else 'missing'} and "
+                    f"gamma={gamma_per_usd if gamma_per_usd is not None else 'missing'}: "
+                    "inventory variance unquantified, exiting conservatively"
+                )
 
     spread_cents = _live_spread_cents(engine, market)
     spread_baseline = _num(_stored(candidate_or_slot, "_exit_spread_baseline_cents"))
@@ -654,6 +944,9 @@ def build_inputs(
         spread_baseline_cents=spread_baseline,
         pool_share=pool_share,
         pool_share_baseline=pool_baseline,
+        inventory_shares=inventory_shares,
+        sigma_p_hour=sigma_p_hour,
+        gamma_per_usd=gamma_per_usd,
     )
 
 

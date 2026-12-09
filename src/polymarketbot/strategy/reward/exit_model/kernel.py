@@ -8,8 +8,9 @@ The exit gate has three parts:
   hourly adverse-selection loss for that archetype; each is passed in as a
   callable so the kernel never imports one bucket into another.
 * :func:`decide` turns the losses into one exit verdict against the measured
-  hourly liquidity-reward yield, with live microstructure overrides taking
-  precedence.
+  hourly liquidity-reward yield, adding the inventory-variance penalty
+  ``0.5*gamma*sigma_p_hour^2*q^2`` when held inventory needs it, with live
+  microstructure overrides taking precedence.
 
 No language model is consulted: exit timing is the point where expected
 marginal adverse-selection loss exceeds marginal reward yield.
@@ -22,6 +23,9 @@ import re
 from collections.abc import Callable, Sequence
 from typing import Literal
 
+from polymarketbot.strategy.reward.exit_model.inventory import (
+    inventory_variance_usd_per_hour,
+)
 from polymarketbot.strategy.reward.exit_model.types import ExitDecision, MarketExitInputs
 
 PayoffClass = Literal["diffusive", "deadline", "scheduled", "open_ended"]
@@ -161,18 +165,26 @@ def decide(
     3. A resolution at or behind ``now_ts`` forces an exit.
     4. ``tau <= lead`` forces an exit: there is no time left to flatten before
        the payoff fixes.
-    5. Otherwise ``loss = max(non-None component losses)``.  No component
+    5. Otherwise ``adverse = max(non-None component losses)``.  No component
        producing a number is a missing required input (the caller passed no
        usable estimate for the classified bucket) and forces an exit.
-    6. Exit when ``loss > hourly_lr_yield_usd * (safety_margin or 1.0)``.
+    6. ``inventory_variance = 0.5 * gamma * sigma_p_hour^2 * inventory_shares^2``
+       (USD/hour).  A flat inventory contributes zero without needing gamma or
+       sigma.  When inventory is held and either coefficient is missing, the
+       term is unquantifiable: the kernel exits conservatively with
+       ``missing_inventory_variance_inputs`` rather than pricing it at zero.
+    7. Exit when ``adverse + inventory_variance > hourly_lr_yield_usd *
+       (safety_margin or 1.0)``.
 
     ``lead_seconds`` is the measured flatten time plus ``flatten_buffer_s``
     (a caller-measured latency/slippage buffer; zero means the caller folded
     it into ``time_to_flatten_s``).  ``components`` in the returned decision
-    holds the per-component hourly losses, the max loss, the threshold and the
-    derived time quantities for observability.  The function reads no clock,
-    does no I/O and allocates nothing beyond the returned decision and its
-    diagnostics dict.
+    holds the per-component hourly losses, the adverse max, the variance term,
+    the total and the threshold for observability.  ``loss_usd_per_hour`` is
+    the total (adverse + variance) so existing callers keep reading the
+    quantity the verdict compares; ``adverse_loss_usd_per_hour`` is the max
+    alone.  The function reads no clock, does no I/O and allocates nothing
+    beyond the returned decision and its diagnostics dict.
     """
     tau_hours = inputs.tau_hours
     tau_seconds = tau_hours * 3600.0
@@ -224,11 +236,34 @@ def decide(
     if loss is None:
         return ExitDecision(True, "missing_component_inputs", lead_seconds, diagnostics)
 
+    shares = inputs.inventory_shares
+    variance = inventory_variance_usd_per_hour(
+        gamma_per_usd=inputs.gamma_per_usd,
+        sigma_p_hour=inputs.sigma_p_hour,
+        inventory_shares=shares,
+    )
+    if variance is None:
+        diagnostics["inventory_shares"] = float(shares) if shares is not None else float("nan")
+        if inputs.gamma_per_usd is not None:
+            diagnostics["gamma_per_usd"] = float(inputs.gamma_per_usd)
+        if inputs.sigma_p_hour is not None:
+            diagnostics["sigma_p_hour"] = float(inputs.sigma_p_hour)
+        # Held inventory whose variance coefficient or per-hour sigma was not
+        # measured: the risk is real but unquantified, so the conservative
+        # direction is to exit (drain the inventory), never to assume zero.
+        return ExitDecision(
+            True, "missing_inventory_variance_inputs", lead_seconds, diagnostics
+        )
+
+    total = loss + variance
     margin = float(safety_margin) if safety_margin else 1.0
     threshold = float(inputs.hourly_lr_yield_usd) * margin
-    diagnostics["loss_usd_per_hour"] = loss
+    diagnostics["adverse_loss_usd_per_hour"] = loss
+    diagnostics["inventory_variance_usd_per_hour"] = variance
+    diagnostics["inventory_shares"] = float(shares) if shares is not None else float("nan")
+    diagnostics["loss_usd_per_hour"] = total
     diagnostics["threshold_usd_per_hour"] = threshold
-    exit_now = loss > threshold
+    exit_now = total > threshold
     return ExitDecision(
         exit_now,
         "adverse_loss_exceeds_yield" if exit_now else "below_breakeven",

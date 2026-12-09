@@ -81,3 +81,39 @@ def expected_hourly_adverse_usd(
         return 0.0
     hazard_per_hour = -math.log1p(-p) / tau
     return notional * hazard_per_hour * (1.0 - p)
+
+
+def jump_variance_per_hour(*, mid: float | None, tau_hours: float | None) -> float | None:
+    """Contract-price variance per hour implied by the first-passage hazard.
+
+    Under the same constant-hazard arrival used by
+    :func:`expected_hourly_adverse_usd`, the contract sits at ``P`` and jumps to
+    the adverse resolution value when the event arrives, a move of ``1 - P``.
+    A Poisson arrival with intensity ``lambda = -ln(1-P) / tau`` produces the
+    variance rate of that compound jump::
+
+        var_per_hour = lambda * (1 - P)^2
+
+    (the jump's second moment; its mean rate is ``lambda * (1 - P)``, which is
+    exactly the adverse loss per dollar).  The assumption is that the price
+    path is the marked probability plus this single jump - no continuous
+    diffusion is added, because the archetype is a discrete event whose only
+    measured intensity is the market-implied arrival rate.
+
+    Returns ``None`` outside the formula's domain (``P`` not strictly inside
+    ``(0, 1)``, non-positive ``tau``, non-finite input), never a fabricated
+    zero.
+    """
+    if mid is None or tau_hours is None:
+        return None
+    p = float(mid)
+    tau = float(tau_hours)
+    if not (math.isfinite(p) and math.isfinite(tau)):
+        return None
+    if not 0.0 < p < 1.0 or tau <= 0.0:
+        return None
+    hazard_per_hour = -math.log1p(-p) / tau
+    variance = hazard_per_hour * (1.0 - p) * (1.0 - p)
+    if not math.isfinite(variance) or variance <= 0.0:
+        return None
+    return float(variance)

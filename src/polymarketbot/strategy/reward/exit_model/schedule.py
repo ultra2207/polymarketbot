@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +67,23 @@ class ToxicityPoint:
 
 
 @dataclass(frozen=True)
+class VariancePoint:
+    """One measured bucket of contract-price realised variance.
+
+    ``realized_var_per_hour`` is the median across markets of
+    ``sum(dP^2) / elapsed_hours`` on the bucket's price series (the same
+    measurement the toxicity curve uses), or ``None`` when that bucket had no
+    usable price series.  The bucket still spans
+    ``(tau_low_hours, tau_high_hours]`` so a missing measurement inside a
+    measured bucket is distinguishable from time beyond the measured horizon.
+    """
+
+    tau_high_hours: float
+    tau_low_hours: float
+    realized_var_per_hour: float | None
+
+
+@dataclass(frozen=True)
 class ExitCalibration:
     """Parsed calibration artifact: the pooled curve plus provenance."""
 
@@ -74,6 +91,7 @@ class ExitCalibration:
     measured_ts: str | None
     n_markets: int
     months_covered: tuple[str, ...]
+    category_variances: dict[str, tuple[VariancePoint, ...]] = field(default_factory=dict)
 
     def rate_at(self, cutoff_hours: float) -> float | None:
         """Measured loss rate at ``cutoff_hours``, log-interpolated.
@@ -99,6 +117,28 @@ class ExitCalibration:
                 return left.loss_rate_per_usd_hour + weight * (
                     right.loss_rate_per_usd_hour - left.loss_rate_per_usd_hour
                 )
+        return None
+
+    def variance_at(self, category: str, tau_hours: float) -> float | None:
+        """Measured realised contract variance per hour at ``tau_hours``.
+
+        The bucket is the measured interval containing ``tau_hours``
+        (``tau_low < tau <= tau_high``); beyond the farthest measured edge the
+        edge bucket is held, matching :meth:`rate_at`'s no-extrapolation rule.
+        Missing category, missing bucket or a bucket whose variance was not
+        measured returns ``None`` - never a substituted zero.
+        """
+        if not math.isfinite(tau_hours) or tau_hours <= 0.0:
+            return None
+        points = self.category_variances.get(str(category))
+        if not points:
+            return None
+        ordered = sorted(points, key=lambda point: point.tau_high_hours)
+        for point in ordered:
+            if point.tau_low_hours < tau_hours <= point.tau_high_hours:
+                return point.realized_var_per_hour
+        if tau_hours > ordered[-1].tau_high_hours:
+            return ordered[-1].realized_var_per_hour
         return None
 
 
@@ -152,11 +192,50 @@ def load_exit_calibration(
         points.append(ToxicityPoint(tau, rate))
     points.sort(key=lambda point: point.tau_high_hours)
     months = payload.get("months_covered") or []
+    category_variances: dict[str, tuple[VariancePoint, ...]] = {}
+    raw_categories = payload.get("categories")
+    if isinstance(raw_categories, dict):
+        for name, row in raw_categories.items():
+            if not isinstance(row, dict):
+                continue
+            raw_buckets = row.get("buckets")
+            if not isinstance(raw_buckets, list):
+                continue
+            parsed: list[VariancePoint] = []
+            for bucket in raw_buckets:
+                if not isinstance(bucket, dict):
+                    continue
+                try:
+                    tau_high = float(bucket["tau_high_hours"])
+                    tau_low = float(bucket.get("tau_low_hours") or 0.0)
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not (
+                    math.isfinite(tau_high)
+                    and math.isfinite(tau_low)
+                    and tau_high > tau_low >= 0.0
+                ):
+                    continue
+                variance: float | None = None
+                raw_var = bucket.get("realized_var_per_hour")
+                if raw_var is not None:
+                    try:
+                        value = float(raw_var)
+                    except (TypeError, ValueError):
+                        value = None
+                    if value is not None and math.isfinite(value) and value > 0.0:
+                        variance = value
+                parsed.append(VariancePoint(tau_high, tau_low, variance))
+            if parsed:
+                category_variances[str(name)] = tuple(
+                    sorted(parsed, key=lambda point: point.tau_high_hours)
+                )
     calibration = ExitCalibration(
         points=tuple(points),
         measured_ts=payload.get("measured_ts"),
         n_markets=int(payload.get("n_markets") or 0),
         months_covered=tuple(str(month) for month in months),
+        category_variances=category_variances,
     )
     _CACHE[key] = calibration
     return calibration
@@ -200,6 +279,29 @@ def expected_hourly_adverse_usd(
     # P=0.10/0.90, 0.04 at P=0.01/0.99.
     variance_ratio = 4.0 * p * (1.0 - p)
     return notional * rate * variance_ratio
+
+
+def realized_var_per_hour(
+    *,
+    category: str | None,
+    tau_hours: float | None,
+    path: str | Path = CALIBRATION_ARTIFACT,
+) -> float | None:
+    """Measured realised contract-price variance per hour at the current bucket.
+
+    ``category`` is the schedule category the gate resolved (crypto, macro,
+    politics, sports, ...).  The artifact carries one measured variance per
+    bucket and category; the bucket containing ``tau_hours`` is returned
+    without interpolation, because variance is a measured within-bucket
+    statistic rather than a smooth curve.  A missing category/bucket/variance
+    returns ``None``: the caller fails safe instead of assuming calm.
+    """
+    if category is None or tau_hours is None:
+        return None
+    calibration = load_exit_calibration(path)
+    if calibration is None:
+        return None
+    return calibration.variance_at(str(category), float(tau_hours))
 
 
 def calibration_summary(path: str | Path = CALIBRATION_ARTIFACT) -> dict[str, Any]:

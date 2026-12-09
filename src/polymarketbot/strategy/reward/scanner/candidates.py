@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Callable, Sequence
 from zoneinfo import ZoneInfo
 
 from polymarketbot.logs import get_logger
 from polymarketbot.market import MarketConfig, TokenConfig
 from polymarketbot.strategy.reward.allocator import PROTOCOL_MIN_DAILY_PAYOUT_USD
+from polymarketbot.strategy.reward.exit_model.underlying import (
+    DEFAULT_VOL_WINDOW_HOURS,
+    UnderlyingSnapshot,
+    parse_underlying_target,
+    snapshot_from_klines,
+)
 from polymarketbot.strategy.reward.scoring import quadratic_order_score
 
 from .payload import (
@@ -129,6 +137,137 @@ def infer_market_category(question: str) -> str:
     elif any(re.search(rf"\b{re.escape(k)}\b", q) for k in ["nba", "nfl", "champion", "cup", "game", "match"]):
         return "sports"
     return "default"
+
+
+# ---------------------------------------------------------------------------
+# Underlying spot / realized-vol enrichment for the bucket-A exit model
+# ---------------------------------------------------------------------------
+UNDERLYING_CACHE_TTL_S: float = 300.0
+"""How long one ticker's kline snapshot serves every market quoting it."""
+
+UNDERLYING_KLINE_INTERVAL: str = "1h"
+
+
+def _fetch_binance_klines(
+    symbol: str, interval: str, start_ms: int, end_ms: int
+) -> list[list]:
+    """Public Binance klines, bypassing the study pipeline's day-file memo.
+
+    The import is lazy so the scanner does not pull duckdb/pandas at module
+    import time, and ``fresh=True`` keeps the snapshot current: a stale day
+    file would silently price spot and vol from an old window.
+    """
+    from polymarketbot.tools.crypto_updown_study import fetch_klines
+
+    return fetch_klines(symbol, interval, start_ms, end_ms, fresh=True)
+
+
+class UnderlyingFeed:
+    """Cached Binance spot/vol snapshots, one fetch per ticker per TTL.
+
+    The cache (and its lock) is per instance so tests can inject a fake
+    ``fetch`` and assert reuse.  A failed fetch is cached for the TTL too: an
+    outage must not make every candidate in the same scan retry the network.
+    A missing snapshot stays missing; nothing here invents spot or vol.
+    """
+
+    def __init__(
+        self,
+        fetch: Callable[[str, str, int, int], list[list]] | None = None,
+        *,
+        cache_ttl_s: float = UNDERLYING_CACHE_TTL_S,
+        window_hours: float = DEFAULT_VOL_WINDOW_HOURS,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self._fetch = fetch or _fetch_binance_klines
+        self._cache_ttl_s = float(cache_ttl_s)
+        self._window_hours = float(window_hours)
+        self._clock = clock
+        self._cache: dict[str, tuple[float, UnderlyingSnapshot | None]] = {}
+        self._lock = threading.Lock()
+
+    def snapshot(
+        self, binance_symbol: str, now_ts: float | None = None
+    ) -> UnderlyingSnapshot | None:
+        now = self._clock() if now_ts is None else float(now_ts)
+        with self._lock:
+            cached = self._cache.get(binance_symbol)
+            if cached is not None and now < cached[0]:
+                return cached[1]
+            snapshot = self._measure(binance_symbol, now)
+            self._cache[binance_symbol] = (now + self._cache_ttl_s, snapshot)
+            return snapshot
+
+    def _measure(
+        self, binance_symbol: str, now_ts: float
+    ) -> UnderlyingSnapshot | None:
+        end_ms = int(now_ts * 1000.0)
+        start_ms = end_ms - int(self._window_hours * 3_600_000.0)
+        try:
+            klines = self._fetch(
+                binance_symbol, UNDERLYING_KLINE_INTERVAL, start_ms, end_ms
+            )
+        except Exception as exc:  # noqa: BLE001 - a feed outage is missing data
+            logger.warning(
+                f"underlying feed unavailable for {binance_symbol}: {exc}"
+            )
+            return None
+        return snapshot_from_klines(
+            binance_symbol,
+            klines,
+            now_ts=now_ts,
+            window_hours=self._window_hours,
+        )
+
+
+_UNDERLYING_FEED = UnderlyingFeed()
+
+
+def _underlying_tags(market: dict[str, Any]) -> tuple[Any, ...]:
+    tags = market.get("tags")
+    if tags is None:
+        raw_market = market.get("raw_market")
+        tags = raw_market.get("tags") if isinstance(raw_market, dict) else None
+    if tags is None:
+        return ()
+    if isinstance(tags, str):
+        return (tags,)
+    return tuple(tags) if isinstance(tags, Sequence) else ()
+
+
+def enrich_underlying_market(
+    market: dict[str, Any],
+    now_ts: float,
+    *,
+    feed: UnderlyingFeed | None = None,
+) -> dict[str, Any]:
+    """Add ``underlying_spot``/``underlying_strike``/``underlying_iv`` in place.
+
+    Only a clean single-strike crypto digital whose kline snapshot measured
+    successfully is enriched.  A ``between`` range, an equity/index/FX
+    question, an unparseable question or a failed feed leaves the dict
+    untouched, so ``exit_gate.build_inputs`` keeps the bucket-A inputs missing
+    and the kernel exits conservatively instead of pricing a fabricated spot.
+    """
+    if not isinstance(market, dict):
+        return market
+    target = parse_underlying_target(
+        question=str(market.get("question") or ""),
+        tags=_underlying_tags(market),
+    )
+    if target is None or not target.single_strike:
+        return market
+    snapshot = (feed or _UNDERLYING_FEED).snapshot(target.binance_symbol, now_ts)
+    if snapshot is None:
+        return market
+    market["underlying_symbol"] = target.symbol
+    market["underlying_spot"] = snapshot.spot
+    market["underlying_strike"] = target.strike
+    market["underlying_iv"] = snapshot.annualized_volatility
+    market["underlying_direction"] = target.direction
+    market["underlying_vol_source"] = snapshot.source
+    market["underlying_as_of"] = snapshot.as_of_ts
+    return market
 
 
 _CATALYST_QUESTION_RE = re.compile(
@@ -372,7 +511,7 @@ def _screen_lp_candidate(
 
     metadata = _extract_market_metadata(raw_market)
     tick_size = metadata["tick_size"]
-    return {
+    candidate = {
         "condition_id": condition_id,
         "question": question,
         "daily_pool": daily_pool,
@@ -427,4 +566,9 @@ def _screen_lp_candidate(
         "end_date_iso": metadata["end_date_iso"],
         "accepting_orders": metadata["accepting_orders"],
         "raw_market": raw_market,
-    }, ""
+    }
+    # Bucket-A inputs: only a clean crypto strike plus a successful public
+    # kline measurement adds spot/strike/vol.  Everything else stays missing so
+    # the exit kernel exits conservatively instead of pricing a guess.
+    enrich_underlying_market(candidate, now_utc.timestamp())
+    return candidate, ""
