@@ -340,10 +340,29 @@ class PortfolioCoordinator:
         cancels them first (``_cancel_replaced_tier2_quotes``), which returns
         their collateral to the venue free balance this reads.
         """
+        parts = self.pair_completion_headroom_parts(engine, target_token, size, price)
+        if parts is None:
+            # Not one of this portfolio's slots: the engine's own cash is the
+            # only bound, exactly as before the breakdown existed.
+            return max(0.0, float(getattr(engine, "cash", 0.0) or 0.0))
+        return float(parts["headroom"])
+
+    def pair_completion_headroom_parts(
+        self, engine: Any, target_token: str, size: float, price: float
+    ) -> dict[str, float] | None:
+        """Each bound :meth:`pair_completion_headroom` takes the minimum of.
+
+        A refusal has to name the bound that actually bound it. Run evidence
+        (2026-12-09 04:40-04:53, $3k): ``taker BUY $5.4000 exceeds free cash
+        $0.0000`` was logged while the wallet held ~$500 of free collateral —
+        the number was an exhausted *slice*, reported as if it were the venue
+        balance. ``None`` means the engine holds no slot here (its own cash is
+        then the only bound).
+        """
         with self._lock:
             slot = next((s for s in self.slots if s.engine is engine), None)
             if slot is None:
-                return max(0.0, float(getattr(engine, "cash", 0.0) or 0.0))
+                return None
             size = max(0.0, float(size))
             price = max(0.0, min(1.0, float(price)))
             target = str(target_token).upper()
@@ -385,7 +404,14 @@ class PortfolioCoordinator:
                 + paired * avg_opposite,
             )
             venue_free = self._current_venue_free_locked()
-            return max(0.0, min(slice_allowed, portfolio_remaining, venue_free))
+            return {
+                "headroom": max(
+                    0.0, min(slice_allowed, portfolio_remaining, venue_free)
+                ),
+                "slice": slice_allowed,
+                "portfolio": portfolio_remaining,
+                "venue_free": venue_free,
+            }
 
     def available_cash_for_engine(self, engine: Any) -> float:
         """Return spendable cash for ``engine`` within its slice, cap and wallet."""
@@ -669,6 +695,7 @@ class PortfolioCoordinator:
             actual_day_rew = 0.0
             actual_total_rew = 0.0
             actual_rebates = 0.0
+            rebates_credited = 0.0
 
             for s in slots:
                 eng = s.engine
@@ -694,6 +721,7 @@ class PortfolioCoordinator:
                 actual_day_rew = max(actual_day_rew, float(t.get("actual_daily_rewards_usd") or 0.0))
                 actual_total_rew = max(actual_total_rew, float(t.get("actual_rewards_usd") or 0.0))
                 actual_rebates = max(actual_rebates, float(t.get("actual_rebates_usd") or 0.0))
+                rebates_credited += float(t.get("rebates_credited_usd") or 0.0)
                 for q in t.get("active_quotes") or []:
                     if isinstance(q, dict):
                         all_quotes.append({**q, "condition_id": s.condition_id})
@@ -760,6 +788,12 @@ class PortfolioCoordinator:
                 timestamp=time.time(),
             )
             primary_t = slots[0].engine.get_telemetry()
+            # Net exposure and complete sets are properties of the *portfolio*
+            # inventory, so they are recomputed from the aggregate below. The
+            # primary slot's own market position cannot describe them: the run
+            # of 2026-12-09 09:58 printed "YES 93.00 / NO 0.00 | net exposure
+            # +73.00" because +73 was slots[0]'s single-market net while 93 was
+            # the aggregate (73 + 20 shares held in two different markets).
             return {
                 **primary_t,
                 "equity": round(equity, 2),
@@ -777,6 +811,8 @@ class PortfolioCoordinator:
                 "total_pnl": round(ledger_pnl - self._baseline_pnl_usd, 4),
                 "shares_yes": round(total_shares_y, 2),
                 "shares_no": round(total_shares_n, 2),
+                "net_exposure": round(total_shares_y - total_shares_n, 2),
+                "complete_sets": round(min(total_shares_y, total_shares_n), 2),
                 "active_quotes": all_quotes,
                 "total_merges": total_merges,
                 "total_splits": total_splits,
@@ -786,6 +822,7 @@ class PortfolioCoordinator:
                 "actual_rewards": round(actual_total_rew, 4),
                 "actual_rewards_usd": round(actual_total_rew, 4),
                 "actual_rebates_usd": round(actual_rebates, 4),
+                "rebates_credited_usd": round(rebates_credited, 4),
                 "actual_daily_rewards_usd": round(actual_day_rew, 4),
                 "actual_market_reward_usd": round(total_rew_mkt, 4),
                 "fees_paid": round(total_fees, 6),
@@ -822,7 +859,15 @@ class PortfolioCoordinator:
                             float(t.get("unrealized_pnl") or 0.0),
                             float(t.get("realized_pnl") or 0.0),
                             float(t.get("total_pnl") or 0.0),
-                            float(t.get("modelled_rewards") or 0.0),
+                            # Reward income credited this run: modelled epoch
+                            # payouts plus the maker rebates actually booked.
+                            # Rebates are already inside realized_pnl, so this
+                            # column reports income and never feeds total_pnl;
+                            # leaving them out made every snapshot read
+                            # total_rewards=0.0 while $0.3656 of rebates had
+                            # been credited (run 2026-12-09 09:44-09:58).
+                            float(t.get("modelled_rewards") or 0.0)
+                            + float(t.get("rebates_credited_usd") or 0.0),
                             float(t.get("total_gas_fees") or 0.0),
                             # Total paid: taker fees plus merge gas.
                             float(t.get("fees_paid") or 0.0)

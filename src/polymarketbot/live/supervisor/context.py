@@ -119,4 +119,7 @@ class RunContext:
 
     # Outcome.
     final_telemetry: dict[str, Any] | None = None
+    # Per-market shutdown-flatten reports, so the final summary can print why a
+    # residual stayed open (reasons carry the book evidence).
+    flatten_reports: list[dict[str, Any]] = field(default_factory=list)
     exit_code: int = 0

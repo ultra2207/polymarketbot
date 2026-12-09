@@ -201,7 +201,7 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
             )
         else:
             rep.fact(
-                "unpaired residual is documented by shutdown flatten spread refusals; "
+                "unpaired residual is documented by shutdown flatten exit refusals; "
                 "holding was cost-justified"
             )
 
@@ -229,12 +229,18 @@ def _iter_log_lines(path: Path):
             yield from fh
 
 
-def _shutdown_spread_refusals(path: Path, start: str, end: str) -> set[str]:
-    """12-char market prefixes whose shutdown flatten refused to cross a wide spread."""
+def _shutdown_exit_refusals(path: Path, start: str, end: str) -> set[str]:
+    """12-char market prefixes whose shutdown flatten refused an exit on the book.
+
+    The refusal reason carries the venue book it refused on (bid/ask/depth), so
+    a residual it accounts for is documented rather than unexplained. A wide
+    displayed spread is no longer a refusal: the flatten sells into the
+    displayed bid and reports the spread it paid.
+    """
     documented: set[str] = set()
     if not path.exists():
         return documented
-    match = re.compile(r"\[SHUTDOWN\] Flatten (0x[0-9a-fA-F]+): .*?exit refused: spread")
+    match = re.compile(r"\[SHUTDOWN\] Flatten (0x[0-9a-fA-F]+): .*?exit refused:")
     for line in _iter_log_lines(path):
         m = TS.match(line)
         if not m or not (start <= m.group(1) <= end):
@@ -324,7 +330,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     rep = Report()
-    documented = _shutdown_spread_refusals(Path(args.log), args.start, args.end)
+    documented = _shutdown_exit_refusals(Path(args.log), args.start, args.end)
     audit_db(Path(args.db), args.capital, rep, documented)
     audit_log(
         Path(args.log),

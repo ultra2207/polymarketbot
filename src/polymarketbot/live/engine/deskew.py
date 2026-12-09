@@ -165,8 +165,14 @@ class DeskewMixin:
         if block > 0.0:
             time.sleep(block)
         flight = Tier2Flight(clob_rtt_s=float(rtt), taker_delay_s=hold, block_s=block)
+        # This is the pause paid *before* anything is sent, so the line must not
+        # read as a submission. Run 2026-12-09 09:57:57 logged five of these in
+        # one second (five engines flattening in parallel, one 0.188 s pause
+        # each) and the wording made them look like five simultaneous orders;
+        # the actual submit/fill is logged by the caller after ``place_order``.
         logger.warning(
-            f"Tier 2 flight ({pathway.value}): submitted -> landing {flight.total_s:.3f}s "
+            f"Tier 2 flight ({pathway.value}): paying {flight.total_s:.3f}s measured "
+            f"landing time before the cross is priced "
             f"(clob rtt {flight.clob_rtt_s:.3f}s + taker delay {flight.taker_delay_s:.3f}s "
             f"+ block {flight.block_s:.3f}s = {flight.total_s:.3f}s)"
         )
@@ -404,6 +410,19 @@ class DeskewMixin:
             return float(headroom(self, target_token, target_size, target_price))
         return float(self.get_cash())
 
+    def _taker_buy_headroom_parts(
+        self, target_token: str, target_size: float, target_price: float
+    ) -> dict[str, float] | None:
+        """Each bound behind :meth:`_taker_buy_headroom`, or ``None`` if unmeasured."""
+        coordinator = getattr(self, "_portfolio_coordinator", None)
+        parts = getattr(coordinator, "pair_completion_headroom_parts", None)
+        if not callable(parts):
+            return None
+        try:
+            return parts(self, target_token, target_size, target_price)
+        except (AttributeError, TypeError, ValueError):
+            return None
+
     def _taker_risk_refusal(
         self, target_token: str, target_side: str, target_size: float, target_price: float
     ) -> str | None:
@@ -431,6 +450,18 @@ class DeskewMixin:
         notional = float(target_size) * float(target_price)
         free_cash = self._taker_buy_headroom(target_token, target_size, target_price)
         if notional > free_cash + 1e-9:
+            parts = self._taker_buy_headroom_parts(target_token, target_size, target_price)
+            if parts is not None:
+                # Say which bound actually bound it. Run 2026-12-09 04:40-04:53
+                # logged "exceeds free cash $0.0000" while the wallet held ~$500
+                # of free collateral: the zero was an exhausted slice, and the
+                # venue balance was never read.
+                return (
+                    f"taker BUY ${notional:.4f} exceeds slice headroom "
+                    f"${free_cash:.4f} (slice ${parts['slice']:.4f}, portfolio "
+                    f"${parts['portfolio']:.4f}, venue free cash "
+                    f"${parts['venue_free']:.4f})"
+                )
             return f"taker BUY ${notional:.4f} exceeds free cash ${free_cash:.4f}"
         cfg = self.risk_manager.config
         owned = float(getattr(self, "shares_yes" if target_token == "YES" else "shares_no", 0.0) or 0.0)
@@ -757,9 +788,9 @@ class DeskewMixin:
         )
         self._last_clob_rtt_ms = (time.perf_counter() - place_started) * 1000.0
         logger.warning(
-            f"Tier 2 landing: submitted -> landed {flight_s:.3f}s | executed "
-            f"{target_side} {target_size:.2f} {target_token} @ ${target_price:.3f} | "
-            f"place rtt {self._last_clob_rtt_ms:.1f}ms"
+            f"Tier 2 landing: venue accepted {target_side} {target_size:.2f} "
+            f"{target_token} @ ${target_price:.3f} after the {flight_s:.3f}s flight | "
+            f"place rtt {self._last_clob_rtt_ms:.1f}ms | order {res.order_id}"
         )
         self._last_deskew_attempt_ts = landing_ts
         if not res.success:

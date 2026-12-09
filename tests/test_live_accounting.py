@@ -1819,3 +1819,91 @@ def test_live_merge_refuses_unencodable_condition(tmp_path, monkeypatch):
         assert ctf.merge_calls == []
     finally:
         engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Maker rebate credit: exactly once per fill
+# ---------------------------------------------------------------------------
+
+
+def test_maker_rebate_is_credited_to_cash_and_equity_exactly_once(tmp_path):
+    """Run 2026-12-09 09:44-09:58: five maker fills credited $0.3656 of rebates.
+
+    The rebate is income the venue pays on a maker fill. Cash must carry it, and
+    realized PnL (which equity is built from) must carry it, but only once: a
+    second credit to either side breaks ``equity - capital == realized +
+    unrealized``, which is the identity every snapshot asserts.
+    """
+    from polymarketbot.fees import FeeSchedule
+
+    engine, _clob, _ctf = make_engine(tmp_path)
+    # Live collateral contract: a resting BUY's notional was reserved at
+    # placement, so the fill moves only the fee and the rebate.
+    go_live(engine)
+    engine.fee_schedule = FeeSchedule(
+        rate=0.25, exponent=2.0, rebate_rate=0.20, source="test"
+    )
+    try:
+        size, price = 20.0, 0.50
+        rebate = engine._maker_rebate(size, price)
+        assert rebate > 0.0
+        cash_before = engine.cash
+
+        engine._apply_fill("YES", "BUY", size, price, maker_rebate_usd=rebate)
+
+        assert engine.cash == pytest.approx(cash_before + rebate)
+        assert engine.realized_pnl == pytest.approx(rebate)
+        assert engine.actual_rebates_usd == pytest.approx(rebate)
+        assert engine.rebates_credited_usd == pytest.approx(rebate)
+        telemetry = engine.get_telemetry()
+        assert telemetry["rebates_credited_usd"] == pytest.approx(round(rebate, 4))
+
+        # A second fill credits its own rebate once; nothing accumulates twice.
+        engine._apply_fill("YES", "BUY", size, price, maker_rebate_usd=rebate)
+        assert engine.realized_pnl == pytest.approx(2.0 * rebate)
+        assert engine.rebates_credited_usd == pytest.approx(2.0 * rebate)
+    finally:
+        engine.close()
+
+
+def test_portfolio_snapshot_reports_rebates_as_reward_income(tmp_path):
+    """A snapshot row must not read total_rewards=0.0 after rebates were credited."""
+    from polymarketbot.fees import FeeSchedule
+
+    engine, _clob, _ctf = make_engine(tmp_path)
+    engine.fee_schedule = FeeSchedule(
+        rate=0.25, exponent=2.0, rebate_rate=0.20, source="test"
+    )
+    try:
+        rebate = engine._maker_rebate(20.0, 0.50)
+        engine._apply_fill("YES", "BUY", 20.0, 0.50, maker_rebate_usd=rebate)
+        coord = PortfolioCoordinator(
+            budget_cap_usd=100.0,
+            total_wallet_usd=100.0,
+            venue_free_cash=100.0,
+            dry_run=False,
+        )
+        coord.attach_slot(
+            MarketSlot(
+                market={"condition_id": "0xCOND", "question": "Rebate"},
+                engine=engine,
+                allocated_capital_usd=100.0,
+                quote_sz=20.0,
+                spread_off=1.0,
+            )
+        )
+        engine._portfolio_coordinator = coord
+
+        coord.flush_portfolio_ledger()
+
+        row = engine._conn.execute(
+            "SELECT total_rewards, realized_pnl "
+            "FROM portfolio_snapshots ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert row[0] == pytest.approx(rebate, abs=1e-6)
+        # Equity is still driven by realized PnL: the rebate is not added twice.
+        assert row[1] == pytest.approx(engine.realized_pnl, abs=1e-6)
+        assert engine.realized_pnl == pytest.approx(rebate, abs=1e-6)
+    finally:
+        engine._portfolio_coordinator = None
+        engine.close()

@@ -2409,3 +2409,47 @@ def test_http_pools_gamma_batch_prefetch_and_preseeded_settlement_meta(tmp_path)
             assert eng._settlement_route_cache is not None
         finally:
             eng.close()
+
+
+def test_portfolio_net_exposure_is_the_aggregate_not_the_primary_slot(tmp_path):
+    """Run 2026-12-09 09:58: "Positions: YES 93.00 / NO 0.00 | net exposure +73.00".
+
+    The +73 was slots[0]'s own market (73 YES) while the 93 was the aggregate of
+    that market plus 20 YES held in another. Net exposure and complete sets now
+    come from the same aggregate as the share counts they are printed beside.
+    """
+    eng1 = _make_engine(
+        tmp_path, condition_id="0xm1", yes_tok="101", no_tok="102", initial_cash=50.0
+    )
+    eng2 = _make_engine(
+        tmp_path, condition_id="0xm2", yes_tok="201", no_tok="202", initial_cash=50.0
+    )
+    try:
+        eng1.shares_yes = 73.0
+        eng2.shares_yes = 20.0
+        coord = PortfolioCoordinator(
+            budget_cap_usd=100.0,
+            total_wallet_usd=100.0,
+            venue_free_cash=7.0,
+            dry_run=False,
+        )
+        for index, eng in enumerate((eng1, eng2), start=1):
+            coord.attach_slot(
+                MarketSlot(
+                    market={"condition_id": eng.condition_id, "question": f"M{index}"},
+                    engine=eng,
+                    allocated_capital_usd=50.0,
+                    quote_sz=20.0,
+                    spread_off=1.0,
+                )
+            )
+
+        tel = coord.get_portfolio_telemetry()
+
+        assert tel["shares_yes"] == 93.0
+        assert tel["shares_no"] == 0.0
+        assert tel["net_exposure"] == 93.0
+        assert tel["complete_sets"] == 0.0
+    finally:
+        eng1.close()
+        eng2.close()

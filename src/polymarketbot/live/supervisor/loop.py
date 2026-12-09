@@ -678,13 +678,22 @@ async def render_tick(ctx: RunContext, now: float) -> None:
             # fall back to the venue daily accrual and measured wallet pace when
             # no epoch has been measured yet.
             epoch_accrued = float(telemetry.get("accrued_daily_usd") or 0.0)
-            epoch_pace = float(telemetry.get("projected_daily_usd") or 0.0)
-            if epoch_pace > 0.0 or epoch_accrued > 0.0:
+            epoch_pace = float(
+                telemetry.get("accrued_pace_usd")
+                or telemetry.get("projected_daily_usd")
+                or 0.0
+            )
+            if wallet_proj is not None:
+                # Prefer the measured wallet pace: it integrates every market
+                # and the real elapsed window. The epoch figures are one
+                # market's, so on 2026-12-09 the epoch branch printed
+                # "Accrued=$0.05 | Pace $0.00/d" after the wallet had already
+                # measured $28.69/d for the same window.
+                reset_str = f" Accrued=${rew_day:.2f} | Pace ${wallet_proj[2]:.2f}/d"
+            elif epoch_pace > 0.0 or epoch_accrued > 0.0:
                 reset_str = (
                     f" Accrued=${epoch_accrued:.2f} | Pace ${epoch_pace:.2f}/d"
                 )
-            elif wallet_proj is not None:
-                reset_str = f" Accrued=${rew_day:.2f} | Pace ${wallet_proj[2]:.2f}/d"
             else:
                 reset_str = ""
             settled_str = f" Settled=${rew_settled:.2f}" if rew_settled > 0.0 else ""
@@ -994,6 +1003,8 @@ async def shutdown_trading_and_flatten(
 
     phase_started = time.monotonic()
     _shutdown_phase_begin("flatten")
+    reports: list[dict[str, Any]] = []
+    ctx.flatten_reports = reports
     try:
         flatten_targets: list[tuple[Any, Any]] = []
         for eng in shutdown_engines:
@@ -1038,6 +1049,11 @@ async def shutdown_trading_and_flatten(
                     except Exception as exc:  # noqa: BLE001 - shutdown must continue
                         log.error(f"[SHUTDOWN] Inventory flatten failed: {exc}")
                         return
+                    if isinstance(report, dict):
+                        reports.append(report)
+                        emit = log.info if report.get("flat") else log.warning
+                        for reason in report.get("reasons") or []:
+                            emit(f"[SHUTDOWN] Residual held: {reason}")
                     log.info(
                         "[SHUTDOWN] Inventory flatten: merged "
                         f"{float(report.get('merged_sets') or 0.0):.2f} sets | "
@@ -1330,6 +1346,23 @@ async def run_loop(ctx: RunContext) -> int:
                 ctx.final_telemetry = await asyncio.to_thread(ctx.engine.get_telemetry)
             except Exception as exc:  # noqa: BLE001 - shutdown must continue without telemetry
                 log.warning(f"Final telemetry read failed: {exc}")
+        flatten_reports_local = list(getattr(ctx, "flatten_reports", None) or [])
+        if isinstance(ctx.final_telemetry, dict) and flatten_reports_local:
+            # Why each residual stayed open, with the book evidence the flatten
+            # recorded. The summary prints these instead of a bare warning.
+            ctx.final_telemetry["flatten"] = {
+                "flat": all(bool(r.get("flat")) for r in flatten_reports_local),
+                "residuals": [
+                    {
+                        "condition_id": str(r.get("condition_id") or ""),
+                        "residual_yes": float(r.get("residual_yes") or 0.0),
+                        "residual_no": float(r.get("residual_no") or 0.0),
+                        "reasons": [str(x) for x in (r.get("reasons") or [])],
+                    }
+                    for r in flatten_reports_local
+                    if not r.get("flat")
+                ],
+            }
 
         if shutdown_slots:
             for slot in shutdown_slots:

@@ -58,8 +58,15 @@ class FillMixin:
             avg = float(getattr(self, avg_attr))
             realized = rebate
             if rebate > 0.0:
+                # Exactly one credit per fill: cash carries the rebate, and the
+                # same amount lands in realized PnL (equity is ledger-based, so
+                # a second cash-only or realized-only credit would break
+                # ``equity - capital == realized + unrealized``).
                 self.cash += rebate
                 self.actual_rebates_usd += rebate
+                self.rebates_credited_usd = (
+                    float(getattr(self, "rebates_credited_usd", 0.0)) + rebate
+                )
             allow_short = bool(getattr(self.risk_manager.config, "allow_short", False))
 
             if side == "BUY":

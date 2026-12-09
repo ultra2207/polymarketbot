@@ -44,7 +44,10 @@ from polymarketbot.risk.contracts import RiskAction, RiskDecision
 from polymarketbot.risk.manager import RiskManager
 from polymarketbot.risk.models import RiskConfig
 from polymarketbot.risk.unified import UnifiedRiskEngine
-from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
+from polymarketbot.strategy.reward.accrual import (
+    REWARD_ELIGIBILITY_SECONDS,
+    SECONDS_PER_DAY,
+)
 from polymarketbot.strategy.reward.allocator import ContinuousOptimizationGovernor
 from polymarketbot.strategy.reward.deskew import (
     DeSkewDecision,
@@ -1175,6 +1178,22 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             self.total_rewards_credited += actual_epoch_payout
 
         accrued_daily_usd = accrual.pending_utc_day(today)
+        # Projection over the *measured* window, not the instantaneous epoch
+        # sample: a single epoch whose resting size is momentarily below the
+        # reward minimum projects 0.0/day even though the day has already
+        # accrued, which is how the 2026-12-09 status line showed
+        # "Accrued=$0.05 | Pace $0.00/d" while the wallet was pacing $28.69/d.
+        # The window starts at the venue's payout boundary (00:00 UTC, i.e. the
+        # 05:30 IST reset) and the divisor is the elapsed time of that window.
+        day_start_ts = datetime.fromtimestamp(ts, UTC).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ).timestamp()
+        elapsed_today = max(0.0, float(ts) - day_start_ts)
+        accrued_pace_usd = (
+            accrued_daily_usd * SECONDS_PER_DAY / elapsed_today
+            if elapsed_today > 0.0
+            else 0.0
+        )
         # The venue pays the day's accrued rewards only once the aggregate
         # reaches the protocol minimum; a positive sub-$1 accrual is not a met
         # floor. Payment behaviour above is unchanged: only this flag's meaning
@@ -1277,6 +1296,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             "epoch_payout_usd": round(actual_epoch_payout, 6),
             "projected_daily_usd": round(projected_daily_usd, 2),
             "accrued_daily_usd": round(accrued_daily_usd, 4),
+            "accrued_pace_usd": round(accrued_pace_usd, 2),
             "floor_met": floor_met,
             "total_rewards_usd": round(self.total_rewards_credited, 4),
             "quote_size": self.quote_size,

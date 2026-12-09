@@ -767,3 +767,38 @@ def test_a_negative_savings_cross_never_reaches_the_venue():
     assert engine.placed == []
     assert engine._deskew_order is None
     assert any("negative versus holding" in line for line in messages)
+
+
+def test_slice_starved_cross_names_the_bound_that_refused_it():
+    """Run #5 (04:40-04:53): "exceeds free cash $0.0000" while ~$500 was free.
+
+    The zero was the exhausted KKT slice, not the wallet's free collateral, and
+    the line never said which bound bound it. The refusal now reports every
+    bound the headroom is the minimum of.
+    """
+    # The slice is already spent: $19.60 of resting bids on $19.60 allocated.
+    engine = _CashEngine(cash=5.0, resting_bid=(0.50, 39.20))
+    coord = PortfolioCoordinator(
+        budget_cap_usd=19.60,
+        total_wallet_usd=19.60,
+        venue_free_cash=500.0,
+        dry_run=False,
+    )
+    coord.attach_slot(
+        MarketSlot(
+            market={"condition_id": engine.condition_id, "question": "Starved"},
+            engine=engine,
+            allocated_capital_usd=19.60,
+            quote_sz=20.0,
+            spread_off=1.0,
+        )
+    )
+    engine._portfolio_coordinator = coord
+
+    # A $6.00 unpaired YES cross against an exhausted slice, with cash free.
+    refusal = DeskewMixin._taker_risk_refusal(engine, "YES", "BUY", 20.0, 0.30)
+
+    assert refusal is not None
+    assert "slice headroom" in refusal
+    assert "venue free cash $500.00" in refusal
+    assert "portfolio $" in refusal and "slice $" in refusal

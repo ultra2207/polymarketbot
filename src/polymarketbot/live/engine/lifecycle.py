@@ -316,7 +316,7 @@ class LifecycleMixin:
                     f"{remaining:.2f} shares left"
                 )
                 return
-            plan, reason = self._displayed_exit_plan(tok, remaining)
+            plan, reason = self._displayed_exit_plan(tok, remaining, report)
             if plan is None:
                 report["reasons"].append(f"{reason}; {remaining:.2f} shares left")
                 return
@@ -420,13 +420,22 @@ class LifecycleMixin:
         return None
 
     def _displayed_exit_plan(
-        self, token_side: str, max_size: float
+        self, token_side: str, max_size: float, report: dict[str, Any] | None = None
     ) -> tuple[tuple[float, float, float] | None, str | None]:
         """Live-book exit plan: ``((limit_price, size, mid), reason_or_None)``.
 
         The limit price is the deepest displayed bid level needed to absorb
-        ``max_size`` and never goes below the market's own spread bound, so no
-        price is invented and the order cannot dump through an empty vacuum.
+        ``max_size`` and never walks further than one measured reward-band width
+        below the best bid, so no price is invented and the exit cannot dump
+        through an empty vacuum.
+
+        A wide displayed spread is *not* a refusal here. Run evidence
+        (2026-12-09 09:57:57): ``YES exit refused: spread $0.247 > $0.050``
+        left 73 YES plus 20 YES of another market open at shutdown — the band
+        is the market's *reward-eligibility* width, not an execution limit, and
+        refusing to liquidate an exit-level position to protect it is the wrong
+        trade. The exit still only sells into displayed bids, at displayed
+        prices, and the spread it pays is reported as realized cost.
         """
         tok = str(token_side).upper()
         bid, ask = self.get_best_bid_ask(tok)
@@ -445,12 +454,14 @@ class LifecycleMixin:
                     f"(bid ${best_bid:.3f} >= ask ${best_ask:.3f})"
                 )
             spread = best_ask - best_bid
-            if spread > max_cross_spread + 1e-9:
-                return None, (
-                    f"{tok} exit refused: spread ${spread:.3f} > "
-                    f"${max_cross_spread:.3f}"
-                )
             mid = (best_bid + best_ask) / 2.0
+            if spread > max_cross_spread + 1e-9 and report is not None:
+                report["reasons"].append(
+                    f"{tok} exit crosses a displayed spread ${spread:.3f} "
+                    f"(bid ${best_bid:.3f} / ask ${best_ask:.3f}) wider than the "
+                    f"${max_cross_spread:.3f} depth band; selling into the "
+                    "displayed bid instead"
+                )
 
         floor_price = max(0.0, best_bid - max_cross_spread)
         levels = self._book_depth.get(tok, ([], []))[0]
@@ -474,9 +485,11 @@ class LifecycleMixin:
                 break
         size = min(float(max_size), cumulative)
         if size <= 1e-9:
+            ask_text = "absent" if ask is None else f"${float(ask):.3f}"
             return None, (
                 f"{tok} exit refused: no displayed bid depth at/above "
-                f"${floor_price:.3f}"
+                f"${floor_price:.3f} (book: bid ${best_bid:.3f} / ask {ask_text}, "
+                f"{len(levels)} displayed bid level(s), 0 shares inside the band)"
             )
         # The venue floors order size to 2 dp; check the notional on the size
         # that will actually be emitted, not the raw displayed depth.
@@ -522,6 +535,10 @@ class LifecycleMixin:
             return size, limit_price, fee
 
         token_id = self.asset_id_yes if tok == "YES" else self.asset_id_no
+        logger.warning(
+            f"[SHUTDOWN] Flatten {self.condition_id[:12]}: submitting SELL "
+            f"{size:.2f} {tok} @ ${limit_price:.3f} (book bid at plan)"
+        )
         res = self.clob_client.place_order(
             token_id=token_id,
             side="SELL",
@@ -534,7 +551,11 @@ class LifecycleMixin:
             post_only=False,
         )
         if not res.success:
-            logger.warning(f"Shutdown flatten exit rejected: {res.error_message}")
+            logger.warning(
+                f"[SHUTDOWN] Flatten {self.condition_id[:12]}: exit order "
+                f"{size:.2f} {tok} @ ${limit_price:.3f} rejected by the venue: "
+                f"{res.error_message}"
+            )
             return 0.0, 0.0, 0.0
 
         qid = f"SHUTDOWN_FLAT_{tok}_{time.time_ns()}"
@@ -568,6 +589,11 @@ class LifecycleMixin:
         ]
         filled = sum(float(record.fill_size) for record in records)
         if filled <= 0.0:
+            logger.warning(
+                f"[SHUTDOWN] Flatten {self.condition_id[:12]}: exit order "
+                f"{res.order_id} landed with no venue-reported fill at "
+                f"${limit_price:.3f} (requested {size:.2f} {tok})"
+            )
             return 0.0, 0.0, 0.0
         proceeds = sum(
             float(record.fill_size) * float(record.fill_price) for record in records
@@ -575,6 +601,11 @@ class LifecycleMixin:
         fee = sum(
             self._taker_fee(float(record.fill_size), float(record.fill_price))
             for record in records
+        )
+        logger.warning(
+            f"[SHUTDOWN] Flatten {self.condition_id[:12]}: exit order "
+            f"{res.order_id} landed — venue filled {filled:.2f} {tok} @ "
+            f"${proceeds / filled:.4f} for ${proceeds:.4f}, fee ${fee:.4f}"
         )
         if qid in self.active_quotes:
             report["reasons"].append(

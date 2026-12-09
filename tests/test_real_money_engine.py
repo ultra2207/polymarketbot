@@ -887,6 +887,46 @@ class TestRealMoneyTradingEngine:
         assert "nominal_apr_pct" in telemetry
         assert "compounding_apr_pct" in telemetry
 
+    def test_reward_pace_uses_the_measured_window_not_a_zero_epoch_sample(self, engine):
+        """Run 2026-12-09 09:54-09:58: "Pace $0.00/d" after $7.57 had accrued.
+
+        The status line's pace came from one epoch's instantaneous projection,
+        which is 0.0 whenever that epoch's resting size happens to be below the
+        reward minimum. The pace now comes from what the day has accrued over
+        the measured window since the venue reset (00:00 UTC / 05:30 IST).
+        """
+        wall = time.time()
+        bids = [{"price": 0.49, "size": 100.0}]
+        asks = [{"price": 0.51, "size": 100.0}]
+        engine.on_book_update("YES", bids=bids, asks=asks, timestamp=wall)
+        engine.on_book_update("NO", bids=bids, asks=asks, timestamp=wall)
+        assert {"BUY_YES", "BUY_NO"} <= set(engine.active_quotes)
+
+        reset_ts = (int(wall // 86_400.0) + 1) * 86_400.0
+        engine.process_reward_epoch(timestamp=reset_ts)  # anchors the accrual clock
+        accruing = engine.process_reward_epoch(timestamp=reset_ts + 60.0)
+
+        assert accruing["accrued_daily_usd"] > 0.0
+        # 60 measured seconds into the venue's payout day.
+        assert accruing["accrued_pace_usd"] == pytest.approx(
+            accruing["accrued_daily_usd"] * 86_400.0 / 60.0, rel=0.02
+        )
+        assert accruing["accrued_pace_usd"] == pytest.approx(
+            accruing["projected_daily_usd"], rel=0.02
+        )
+
+        # Nothing resting: the instantaneous sample projects 0.0/day, but the
+        # day has already accrued, so the pace must not read "$0.00/d".
+        engine.active_quotes.clear()
+        idle = engine.process_reward_epoch(timestamp=reset_ts + 120.0)
+        assert idle["user_score"] == 0.0
+        assert idle["projected_daily_usd"] == 0.0
+        assert idle["accrued_daily_usd"] > 0.0
+        assert idle["accrued_pace_usd"] > 0.0
+        assert engine.get_telemetry()["accrued_pace_usd"] == pytest.approx(
+            idle["accrued_pace_usd"], abs=0.01
+        )
+
     def test_actual_rewards_telemetry_integration(self, engine):
         """Verify engine telemetry displays authentic on-chain/API reward balance alongside local formulas."""
         engine.actual_rewards_usd = 125.50

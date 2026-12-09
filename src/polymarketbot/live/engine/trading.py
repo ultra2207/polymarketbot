@@ -324,6 +324,12 @@ class RealMoneyTradingEngine(
         # Ground-truth Polymarket Reward State
         self.actual_rewards_usd: float = 0.0
         self.actual_rebates_usd: float = 0.0
+        # Maker rebates this engine itself credited to cash (cumulative). Unlike
+        # ``actual_rebates_usd`` — which ``sync_rewards`` overwrites with the
+        # venue's account-wide figure for reconciliation — this stays the sum of
+        # the credits booked here, so the snapshot can report reward income
+        # without double counting another session's rebates.
+        self.rebates_credited_usd: float = 0.0
         self.actual_daily_rewards_usd: float = 0.0
         self.actual_market_reward_usd: float = 0.0
         self.actual_market_rewards_by_condition: dict[str, float] = {}

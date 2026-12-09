@@ -29,7 +29,10 @@ for rewards is 3.5 seconds" (``data/raw/docs/llms-full.txt:53855``). Time
 before that is not accruable, whatever the order's quoted rate says.
 """
 
-_SECONDS_PER_DAY = 86_400.0
+SECONDS_PER_DAY = 86_400.0
+"""Length of the venue's payout period (one UTC day, i.e. the 05:30 IST reset)."""
+
+_SECONDS_PER_DAY = SECONDS_PER_DAY
 
 
 class RewardDayAccrual:

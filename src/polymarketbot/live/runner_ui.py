@@ -115,6 +115,11 @@ def build_dashboard_lines(
     modelled_rewards = t.get("modelled_rewards", t.get("total_rewards"))
     modelled_value = _fmt_value(modelled_rewards, ".4f")
     run_rate = t.get("projected_daily_usd")
+    if not (isinstance(run_rate, (int, float)) and run_rate > 0.0):
+        # An epoch sample of 0.0 is not "no run rate": it is one minute whose
+        # resting size happened to miss the reward minimum. Fall back to the
+        # accrued-since-reset pace over the measured window.
+        run_rate = t.get("accrued_pace_usd")
     if isinstance(run_rate, (int, float)) and run_rate > 0.0:
         proj_daily_str = f"${float(run_rate):,.2f} (run-rate)"
     else:
@@ -389,6 +394,17 @@ def write_final_summary(telemetry: dict[str, Any] | None) -> None:
             "It was NOT liquidated. Exit manually by selling on the CLOB, or redeem "
             "after resolution if on-chain settlement is available."
         )
+        flatten = telemetry.get("flatten") or {}
+        for row in flatten.get("residuals") or []:
+            cid = str(row.get("condition_id") or "")[:12]
+            lines.append(
+                f"    {cid}: YES {float(row.get('residual_yes') or 0.0):.2f} / "
+                f"NO {float(row.get('residual_no') or 0.0):.2f} held because:"
+            )
+            for reason in row.get("reasons") or []:
+                lines.append(f"      - {reason}")
+            if not row.get("reasons"):
+                lines.append("      - no refusal reason recorded by the flatten phase")
     elif not isinstance(shares_yes, (int, float)) or not isinstance(shares_no, (int, float)):
         lines.append(
             "  Position figures are n/a; the account is NOT confirmed flat."

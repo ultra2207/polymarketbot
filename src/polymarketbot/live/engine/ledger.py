@@ -87,7 +87,10 @@ class LedgerMixin:
                     self._unrealized_pnl(),
                     pos.realized_pnl,
                     total_pnl_val,
-                    self.total_rewards_credited,
+                    # Reward income credited: modelled payouts plus the maker
+                    # rebates actually booked (already inside realized_pnl).
+                    self.total_rewards_credited
+                    + float(getattr(self, "rebates_credited_usd", 0.0)),
                     self.total_gas_fees,
                     # Total paid: taker fees plus merge gas.
                     self.fees_paid_usd + self.total_gas_fees,
@@ -239,6 +242,10 @@ class LedgerMixin:
             "actual_rewards": round(self.actual_rewards_usd, 4),
             "actual_rewards_usd": round(self.actual_rewards_usd, 4),
             "actual_rebates_usd": round(self.actual_rebates_usd, 4),
+            # This session's own rebate credits (already inside realized PnL).
+            "rebates_credited_usd": round(
+                float(getattr(self, "rebates_credited_usd", 0.0)), 4
+            ),
             "actual_daily_rewards_usd": round(self.actual_daily_rewards_usd, 4),
             "actual_market_reward_usd": round(float(getattr(self, "actual_market_reward_usd", 0.0)), 4),
             "actual_market_rewards_by_condition": dict(getattr(self, "actual_market_rewards_by_condition", {})),
@@ -253,6 +260,12 @@ class LedgerMixin:
             ),
             "accrued_daily_usd": float(
                 self._last_reward_epoch.get("accrued_daily_usd", 0.0) or 0.0
+            ),
+            # Accrued-since-reset scaled to a day over the measured window; the
+            # instantaneous epoch sample above is 0.0 whenever this epoch's
+            # resting size happened to be below the reward minimum.
+            "accrued_pace_usd": float(
+                self._last_reward_epoch.get("accrued_pace_usd", 0.0) or 0.0
             ),
             "latest_deskew": asdict(self.latest_deskew_decision) if self.latest_deskew_decision else None,
             "reserve_cash_usd": round(cash_val, 2),

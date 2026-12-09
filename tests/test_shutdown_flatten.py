@@ -293,7 +293,14 @@ def test_flatten_refuses_exit_below_min_order_notional(tmp_path) -> None:
         engine.close()
 
 
-def test_flatten_refuses_wide_spread_residual(tmp_path) -> None:
+def test_flatten_exits_through_a_wide_displayed_spread(tmp_path) -> None:
+    """Run 2026-12-09 09:57:57: a 24.7c-wide book refused a shutdown exit.
+
+    Two YES positions (73 + 20 shares) stayed open because the displayed spread
+    exceeded the market's reward band. The band bounds how far down the book the
+    exit may walk, not whether an exit-level position may be sold: the exit now
+    sells into the displayed bid and reports the spread it paid.
+    """
     state, _clob, engine = _build(tmp_path)
     try:
         _seed_inventory(engine, state, yes=1024.0, no=0.0, yes_cost=0.50)
@@ -302,14 +309,78 @@ def test_flatten_refuses_wide_spread_residual(tmp_path) -> None:
 
         report = engine.flatten_inventory()
 
-        assert report["filled_yes"] == pytest.approx(0.0)
-        assert report["residual_yes"] == pytest.approx(1024.0)
-        assert engine.shares_yes == pytest.approx(1024.0)
+        assert report["flat"] is True
+        assert report["filled_yes"] == pytest.approx(1024.0)
+        assert engine.shares_yes == pytest.approx(0.0)
+        # Sold into the displayed bid, not below it.
+        assert report["proceeds_usd"] == pytest.approx(1024.0 * 0.20)
+        # Half the displayed spread is the realized cost against mid.
+        assert report["spread_cost_usd"] == pytest.approx(1024.0 * (0.247 - 0.20))
         assert any(
-            "spread $0.094 > $0.050" in reason for reason in report["reasons"]
+            "displayed spread $0.094" in reason for reason in report["reasons"]
         )
     finally:
         engine.close()
+
+
+def test_flatten_reports_the_book_that_blocks_an_empty_band(tmp_path) -> None:
+    """A refusal must carry the venue book, not just a threshold."""
+    state, _clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
+        # Best bid 0.26 but every displayed level sits below the depth band.
+        now = time.time()
+        bids = [{"price": 0.10, "size": 500.0}]
+        asks = [{"price": 0.30, "size": 500.0}]
+        state.on_book(YES_TOKEN, bids=bids, asks=asks, ts=now)
+        engine.on_book_update("YES", bids, asks, timestamp=now)
+        engine._best_bids["YES"] = 0.26
+
+        report = engine.flatten_inventory(attempts=1)
+
+        assert report["filled_yes"] == pytest.approx(0.0)
+        assert report["residual_yes"] == pytest.approx(190.0)
+        reason = next(
+            r for r in report["reasons"] if "no displayed bid depth" in r
+        )
+        assert "bid $0.260" in reason and "ask $0.300" in reason
+    finally:
+        engine.close()
+
+
+def test_shutdown_flatten_books_one_refused_and_one_accepted_exit(tmp_path) -> None:
+    """One venue refusal leaves a reported residual; the other exit fills."""
+    from types import SimpleNamespace
+
+    state_a, clob_a, engine_a = _build(tmp_path / "refused")
+    state_b, _clob_b, engine_b = _build(tmp_path / "accepted")
+    try:
+        _seed_inventory(engine_a, state_a, yes=190.0, no=0.0, yes_cost=0.26)
+        _seed_book(engine_a, state_a, bid=0.26, ask=0.28)
+        clob_a.place_order = lambda **_kwargs: SimpleNamespace(
+            success=False, order_id="", error_message="venue refused the exit"
+        )
+        report_a = engine_a.flatten_inventory(attempts=1)
+
+        _seed_inventory(engine_b, state_b, yes=190.0, no=0.0, yes_cost=0.26)
+        _seed_book(engine_b, state_b, bid=0.26, ask=0.28)
+        report_b = engine_b.flatten_inventory(attempts=1)
+
+        # Refused: no phantom fill, the residual is reported, nothing booked.
+        assert report_a["flat"] is False
+        assert report_a["filled_yes"] == pytest.approx(0.0)
+        assert report_a["residual_yes"] == pytest.approx(190.0)
+        assert engine_a.shares_yes == pytest.approx(190.0)
+        assert state_a.erc1155_balances[YES_TOKEN] == pytest.approx(190.0)
+        assert any("filled nothing" in r for r in report_a["reasons"])
+
+        # Accepted: flat, with the venue-reported proceeds.
+        assert report_b["flat"] is True
+        assert engine_b.shares_yes == pytest.approx(0.0)
+        assert report_b["proceeds_usd"] == pytest.approx(190.0 * 0.26)
+    finally:
+        engine_a.close()
+        engine_b.close()
 
 
 def test_flatten_deadline_already_passed_starts_no_exit(tmp_path) -> None:

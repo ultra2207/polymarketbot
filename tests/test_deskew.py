@@ -632,6 +632,9 @@ def _taker_engine(*, cash: float, halted: bool = False, kill: bool = False):
     # The production headroom reads the engine's own free cash when no
     # coordinator is bound; run it unmodified so the cash bound is the real one.
     engine._taker_buy_headroom = MethodType(DeskewMixin._taker_buy_headroom, engine)
+    engine._taker_buy_headroom_parts = MethodType(
+        DeskewMixin._taker_buy_headroom_parts, engine
+    )
     return DeskewMixin, engine
 
 
