@@ -56,9 +56,12 @@ loop already has:
   ``missing_inventory_variance_inputs`` rather than pricing the risk at zero.
 
 Every threshold is measured or derived; this module never substitutes a
-default for a missing measurement.  Microstructure breakers need calibrated
-ratio thresholds; when ``data/derived/exit_calibration.json`` carries none the
-breakers are logged once as disabled rather than invented.
+default for a missing measurement.  The live microstructure breakers read
+their measured ratio thresholds from ``data/derived/exit_microstructure.json``
+(written by ``polymarketbot.tools.fit_exit_microstructure``).  A breaker whose
+ratio is missing, or whose live input the engine does not publish, stays
+disabled and the active/disabled set is logged once; an absent artifact is an
+honest disable, a malformed one is an error.
 """
 
 from __future__ import annotations
@@ -99,14 +102,27 @@ log = get_logger("exit_gate")
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _CALIBRATION_PATH = _REPO_ROOT / "data" / "derived" / "exit_calibration.json"
+_MICRO_ARTIFACT_PATH = _REPO_ROOT / "data" / "derived" / "exit_microstructure.json"
 _GAMMA_PATH = _REPO_ROOT / "data" / "derived" / "exit_gamma.json"
 _RISK_CONFIG_PATH = _REPO_ROOT / "configs" / "risk.yaml"
 _SECONDS_PER_HOUR = 3600.0
 _NAN = float("nan")
 
-_MICRO_WARNED = False
+_MICRO_SCHEMA_VERSION = 1
+#: (threshold field, live-input availability flag) for each breaker.
+_MICRO_BREAKERS = (
+    ("kyle_lambda_ratio", "kyle_lambda_available"),
+    ("spread_expansion_ratio", "spread_expansion_available"),
+    ("pool_share_ratio", "pool_share_available"),
+)
+_MICRO_CACHE_KEY: tuple[str, int | None, int | None] | None = None
+_MICRO_CACHE_VALUE: MicrostructureThresholds | None = None
+_MICRO_LOGGED: tuple[Any, ...] | None = None
 _RESOLUTION_LOGGED: set[str] = set()
 _GAMMA_LOGGED: set[str] = set()
+#: Last logged Kyle-unavailable reason per condition id; a quiet market must
+#: not emit the same line on every gate tick.
+_KYLE_LOGGED: dict[str, str] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -599,13 +615,64 @@ def _live_pool_share(engine: Any) -> float | None:
     return pct / 100.0
 
 
-def _live_kyle_lambda(engine: Any, market: dict[str, Any]) -> float | None:
-    # The live engine does not publish a tape-fitted Kyle lambda yet; a missing
-    # measurement stays missing and the breaker is skipped.
-    value = _first_num(market, ("kyle_lambda",))
-    if value is not None:
-        return value
-    return None
+def _live_kyle_lambda(
+    engine: Any, market: dict[str, Any], now: float
+) -> tuple[float | None, float | None]:
+    """The engine's live ``(lambda, baseline)``, or a logged missing pair.
+
+    The engine measures the lambda from its own book and trade stream
+    (``live.kyle.KyleLambdaTracker``) with the fitter's through-origin slope per
+    market-hour window.  A scanner-provided ``kyle_lambda`` field is not a live
+    producer and is deliberately not read.  Without two completed windows the
+    fitter's baseline does not exist, so the breaker is skipped and the reason
+    is logged instead of comparing the reading with itself.
+    """
+    condition_id = str(market.get("condition_id") or "")
+    engine_cid = str(getattr(engine, "condition_id", "") or "")
+    getter = getattr(engine, "kyle_lambda_reading", None) if engine is not None else None
+    value: float | None = None
+    baseline: float | None = None
+    reason = ""
+    if getter is None:
+        reason = "engine publishes no live Kyle lambda"
+    elif engine_cid and condition_id and engine_cid != condition_id:
+        reason = (
+            f"engine trades {engine_cid[:12]}, not {condition_id[:12]}"
+        )
+    else:
+        reading: Any = None
+        try:
+            reading = getter("YES", now=now)
+        except TypeError:
+            try:
+                reading = getter("YES")
+            except Exception:  # noqa: BLE001 - an unreadable reading is missing data
+                reading = None
+        except Exception:  # noqa: BLE001 - telemetry must not block the gate
+            reading = None
+        windows = reading.get("kyle_windows") if isinstance(reading, dict) else None
+        if isinstance(reading, dict):
+            value = _num(reading.get("kyle_lambda"))
+            baseline = _num(reading.get("kyle_lambda_baseline"))
+        if value is None:
+            reason = (
+                f"no completed hour window with signed flow yet (windows={windows})"
+            )
+        elif baseline is None:
+            reason = f"baseline needs >=2 completed hour windows (windows={windows})"
+        elif baseline <= 0.0:
+            reason = f"measured baseline {baseline:.6g} is not positive"
+
+    if reason:
+        if _KYLE_LOGGED.get(condition_id) != reason:
+            _KYLE_LOGGED[condition_id] = reason
+            log.info(
+                f"[EXIT GATE] {condition_id[:12] or 'market'} Kyle breaker "
+                f"disabled: {reason}"
+            )
+    else:
+        _KYLE_LOGGED.pop(condition_id, None)
+    return value, baseline
 
 
 @lru_cache(maxsize=1)
@@ -911,11 +978,7 @@ def build_inputs(
             _store(candidate_or_slot, "_exit_pool_share_baseline", modelled)
             pool_baseline = modelled
 
-    kyle_lambda = _live_kyle_lambda(engine, market)
-    kyle_baseline = _num(_stored(candidate_or_slot, "_exit_kyle_lambda_baseline"))
-    if kyle_baseline is None and kyle_lambda is not None:
-        _store(candidate_or_slot, "_exit_kyle_lambda_baseline", kyle_lambda)
-        kyle_baseline = kyle_lambda
+    kyle_lambda, kyle_baseline = _live_kyle_lambda(engine, market, float(now))
 
     return MarketExitInputs(
         condition_id=condition_id,
@@ -962,35 +1025,99 @@ def _calibration_payload() -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
-@lru_cache(maxsize=1)
+def _read_micro_artifact(path: Path) -> dict[str, Any] | None:
+    """Load the measured breaker artifact; ``None`` only when it is absent.
+
+    An unreadable, non-JSON or schema-invalid artifact is an error: a run that
+    looks calibrated when it is not must not silently disable the breakers.
+    """
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ValueError(f"exit microstructure artifact unreadable: {path}: {exc}") from exc
+    try:
+        payload = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"exit microstructure artifact is not valid JSON: {path}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ValueError(f"exit microstructure artifact is not an object: {path}")
+    version = payload.get("schema_version")
+    if version != _MICRO_SCHEMA_VERSION:
+        raise ValueError(
+            f"exit microstructure artifact schema_version={version!r}, "
+            f"expected {_MICRO_SCHEMA_VERSION}: {path}"
+        )
+    if not isinstance(payload.get("thresholds"), dict) or not isinstance(
+        payload.get("live_inputs"), dict
+    ):
+        raise ValueError(
+            f"exit microstructure artifact lacks thresholds/live_inputs objects: {path}"
+        )
+    return payload
+
+
 def _micro_thresholds() -> MicrostructureThresholds | None:
-    global _MICRO_WARNED
-    payload = _calibration_payload()
-    raw = None
-    if payload is not None:
-        raw = payload.get("microstructure_thresholds") or payload.get("microstructure")
-    thresholds = None
-    if isinstance(raw, dict):
-        thresholds = MicrostructureThresholds(
-            kyle_lambda_ratio=_num(raw.get("kyle_lambda_ratio")),
-            spread_expansion_ratio=_num(raw.get("spread_expansion_ratio")),
-            pool_share_ratio=_num(raw.get("pool_share_ratio")),
-        )
-        if all(
-            getattr(thresholds, field) is None
-            for field in (
-                "kyle_lambda_ratio",
-                "spread_expansion_ratio",
-                "pool_share_ratio",
+    """Measured, live-available breaker ratios; reloaded when the file changes.
+
+    Only breakers with a positive measured ratio *and* a live reading the
+    production engine publishes are passed through.  The loaded set is logged
+    once per artifact state; an absent artifact returns ``None`` (disabled),
+    while a malformed one raises ``ValueError``.
+    """
+    global _MICRO_CACHE_KEY, _MICRO_CACHE_VALUE, _MICRO_LOGGED
+    path = _MICRO_ARTIFACT_PATH
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        key: tuple[str, int | None, int | None] = (str(path), None, None)
+    except OSError as exc:
+        raise ValueError(f"exit microstructure artifact unreadable: {path}: {exc}") from exc
+    else:
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+    if _MICRO_CACHE_KEY == key:
+        return _MICRO_CACHE_VALUE
+
+    payload = _read_micro_artifact(path) if key[1] is not None else None
+    active: list[str] = []
+    disabled: list[str] = []
+    if payload is None:
+        thresholds = None
+        disabled = [f"{field}: artifact absent" for field, _ in _MICRO_BREAKERS]
+    else:
+        raw = payload["thresholds"]
+        live = payload["live_inputs"]
+        values: dict[str, float | None] = {}
+        for field, live_key in _MICRO_BREAKERS:
+            ratio = _num(raw.get(field))
+            available = live.get(live_key) is True
+            if ratio is None or ratio <= 0.0:
+                values[field] = None
+                disabled.append(f"{field}: no measured ratio")
+            elif not available:
+                values[field] = None
+                disabled.append(f"{field}: live input not published")
+            else:
+                values[field] = ratio
+                active.append(field)
+        thresholds = MicrostructureThresholds(**values)
+
+    _MICRO_CACHE_KEY = key
+    _MICRO_CACHE_VALUE = thresholds
+    signature = (str(path), tuple(active), tuple(disabled))
+    if signature != _MICRO_LOGGED:
+        _MICRO_LOGGED = signature
+        if active:
+            log.info(
+                f"exit gate microstructure breakers active={active} "
+                f"disabled={disabled}"
             )
-        ):
-            thresholds = None
-    if thresholds is None and not _MICRO_WARNED:
-        _MICRO_WARNED = True
-        log.info(
-            "exit gate microstructure breakers disabled: no calibrated ratio "
-            f"thresholds in {_CALIBRATION_PATH}"
-        )
+        else:
+            log.info(
+                "exit gate microstructure breakers disabled (no measured, "
+                f"live-published breaker): {disabled}"
+            )
     return thresholds
 
 

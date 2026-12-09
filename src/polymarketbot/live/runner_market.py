@@ -470,6 +470,10 @@ def rebind_engine_to_market(
 
     engine._best_bids.clear()
     engine._best_asks.clear()
+    tape = getattr(engine, "kyle_tape", None)
+    if tape is not None:
+        # The old market's prints and mid path must not price the new one.
+        tape.reset()
     engine._book_ts = {"YES": 0.0, "NO": 0.0}
     engine._rolling_price_ticks.clear()
     engine._volatility_cooldown_until = 0.0

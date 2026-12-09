@@ -36,6 +36,7 @@ from polymarketbot.live.economics import (  # noqa: F401
     MARKET_ECONOMICS_PATH,
     MarketEconomics,
 )
+from polymarketbot.live.kyle import KyleLambdaTracker
 from polymarketbot.live.quoting import QuotingMixin
 from polymarketbot.live.store import StoreMixin
 from polymarketbot.live.yield_accounting import YieldMixin
@@ -643,6 +644,12 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         self._best_bids: dict[str, float] = {}
         self._best_asks: dict[str, float] = {}
 
+        # Live Kyle lambda: signed prints against the book mid, aggregated per
+        # market-hour window on this engine's own stream (``live.kyle``).  The
+        # exit gate's ``kyle_lambda_spike`` breaker reads it through
+        # ``kyle_lambda_reading``; a market with too little tape has none.
+        self.kyle_tape = KyleLambdaTracker()
+
         # Quote Registry: quote_id -> dict
         self.active_quotes: dict[str, dict[str, Any]] = {}
 
@@ -956,6 +963,31 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         ):
             return round(1.0 - a_comp, 4), round(1.0 - b_comp, 4)
         return None, None
+
+    def kyle_lambda_reading(
+        self, token_side: str = "YES", now: float | None = None
+    ) -> dict[str, float | int | None] | None:
+        """This market's live Kyle lambda and its measured baseline.
+
+        ``kyle_lambda`` is the most recently completed market-hour window's
+        through-origin slope ``sum(flow * dmid) / sum(flow * flow)`` over the
+        token's 60 s signed-notional/mid-change buckets, ``kyle_lambda_baseline``
+        the mean of the completed window lambdas (missing until two exist, as in
+        ``fit_exit_microstructure.fit_kyle_ratio``), and ``kyle_windows`` the
+        completed-window count.  The numbers come from this engine's own book
+        and trade stream; a market that has not produced enough tape returns
+        ``None`` fields rather than a substituted value.
+        """
+        tok = str(token_side).upper()
+        token_id = self.asset_id_yes if tok == "YES" else self.asset_id_no
+        reading = self.kyle_tape.reading(token_id, now=now)
+        if reading is None:
+            return None
+        return {
+            "kyle_lambda": reading.value,
+            "kyle_lambda_baseline": reading.baseline,
+            "kyle_windows": reading.windows,
+        }
 
     def credit_reward(self, amount: float, condition_id: str, note: str = "") -> None:
         """Hook for crediting settled liquidity rewards to portfolio cash."""

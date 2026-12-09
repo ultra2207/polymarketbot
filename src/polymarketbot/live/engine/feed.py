@@ -73,6 +73,16 @@ class FeedMixin:
         ]
         self._book_depth[tok] = (bids_depth, asks_depth)
         token_id = self.asset_id_yes if tok == "YES" else self.asset_id_no
+        tape = getattr(self, "kyle_tape", None)
+        if tape is not None:
+            # The impact regression's mid is the observed touch; a one-sided
+            # book stays out of it, exactly like a missing mid on the tape.
+            tape.on_book(
+                token_id,
+                self._best_bids.get(tok),
+                self._best_asks.get(tok),
+                float(ts),
+            )
         try:
             self.micro_risk.on_book(token_id, bids_depth, asks_depth, float(ts))
         except Exception as e:  # noqa: BLE001 - risk telemetry must never block the book
@@ -208,6 +218,11 @@ class FeedMixin:
         # live mode they are the only evidence of how much of the queue ahead of
         # us has traded, and they never fill our resting orders themselves.
         token_id = self.asset_id_yes if tok == "YES" else self.asset_id_no
+        tape = getattr(self, "kyle_tape", None)
+        if tape is not None:
+            # Signed notional of the public print: ``trade_side`` is the taker's
+            # side, so BUY lifts the offer (+) and SELL hits the bid (-).
+            tape.on_trade(token_id, trade_price, trade_size, trade_side, float(ts))
         try:
             self.micro_risk.on_trade(
                 token_id,

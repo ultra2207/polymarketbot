@@ -6,6 +6,8 @@ measures that crossing from public market history:
 
 1. **discover** - Gamma's closed-market list, filtered to markets that ended
    inside the sampling window, classified into the six catalyst categories.
+   The earnings/macro tag pages and a bounded keyword search supplement the
+   relevance-ordered listing, which otherwise misses scheduled catalysts.
 2. **pull** - for each sampled market: the resolution timestamp and outcome
    tokens (Data API), the 7-day price series at 300 s plus the final 4 h at
    60 s, and the taker prints over the same window.  One raw JSON per market;
@@ -25,8 +27,8 @@ granularity is marked in ``granularity`` and its rows are omitted.
 
 Usage::
 
-    uv run python -m polymarketbot.tools.exit_calibration all --pages 12 --per-category 4
-    uv run python -m polymarketbot.tools.exit_calibration pull --limit 24
+    uv run python -m polymarketbot.tools.exit_calibration all --pages 12 --per-category 12 --days 45
+    uv run python -m polymarketbot.tools.exit_calibration pull --categories earnings,other --limit 24
     uv run python -m polymarketbot.tools.exit_calibration analyze
 """
 
@@ -35,6 +37,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import statistics
 import sys
 import time
@@ -92,48 +95,111 @@ PRICE_CEIL = 0.95
 # A bucket's rate is a cohort median; with fewer than three measured markets it
 # is one market's print, not a category property, so it cannot set a cutoff.
 MIN_RATES_PER_BUCKET = 3
+# Bumped whenever the classifier or measurement changes; a cached partial from
+# an older build would otherwise keep a market in the wrong category.
+ANALYSIS_VERSION = 2
 
 CATEGORIES = ("earnings", "macro", "politics", "sports", "crypto", "other")
 
+# Gamma tags that name a scheduled catalyst.  The closed-market listing is
+# relevance-ordered and a 45-day window is dominated by sports/politics, so
+# earnings and macro markets are also pulled through their own tag pages.
+# Measured 2026-12-09: tag 102451 returned 22 closed earnings events inside a
+# 45-day end-date window that the generic listing did not surface.
+DISCOVERY_TAGS: dict[str, tuple[str, ...]] = {
+    "earnings": ("102451",),  # earnings calls
+    "macro": (
+        "100478",  # fomc
+        "101701",  # cpi
+        "102965",  # nonfarm payroll
+        "370",  # gdp
+        "102000",  # macro indicators
+        "101249",  # macro inflation
+        "101800",  # economic policy
+        "100196",  # fed rates
+    ),
+}
+# Keyword search ("/public-search") for events the tags miss (an issuer's
+# revenue/guidance market is not always filed under earnings-calls).
+DISCOVERY_QUERIES: dict[str, tuple[str, ...]] = {
+    "earnings": (
+        "earnings",
+        "EPS",
+        "quarterly earnings",
+        "beat earnings",
+        "revenue",
+        "guidance",
+    ),
+    "macro": ("CPI", "FOMC", "GDP", "payrolls", "inflation", "nonfarm payroll"),
+}
+# Each tag/search page is one request; two pages of 100 events is enough to
+# cover a 45-day catalyst calendar without turning discovery into a scan.
+TAG_EVENT_PAGES = 2
+
 _CATEGORY_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
-    ("earnings", ("earnings", "eps", "guidance", "quarterly")),
+    (
+        "earnings",
+        (
+            "earnings",
+            "earnings call",
+            "eps",
+            "quarterly earnings",
+            "quarterly results",
+            "guidance",
+            "revenue",
+            "beat estimates",
+            "beat quarterly",
+            "fiscal quarter",
+        ),
+    ),
     (
         "macro",
         (
             "fomc",
-            "fed ",
+            "fed",
             "federal reserve",
             "rate decision",
             "rate hike",
             "rate cut",
-            " cpi",
+            "cpi",
             "inflation",
             "nonfarm",
             "non-farm",
+            "nonfarm payroll",
             "payroll",
+            "payrolls",
             "unemployment",
-            " gdp",
-            " pce",
+            "gdp",
+            "pce",
             "retail sales",
             "jobless",
+            "interest rate",
+            "ecb",
         ),
     ),
     (
         "politics",
         (
             "election",
+            "elections",
             "senate",
             "house",
             "president",
+            "presidential",
             "congress",
             "governor",
+            "governors",
             "mayor",
+            "mayors",
             "primary",
+            "primaries",
             "referendum",
             "parliament",
+            "parliamentary",
             "prime minister",
             "government",
             "midterm",
+            "midterms",
         ),
     ),
     (
@@ -151,8 +217,11 @@ _CATEGORY_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "super bowl",
             "world cup",
             "playoff",
+            "playoffs",
             " game",
+            "games",
             " match",
+            "matches",
             " vs",
             "win the",
         ),
@@ -178,25 +247,39 @@ _CRYPTO_RE = (
     "bitcoin",
     "btc",
     "ethereum",
-    " eth ",
+    "eth",
     "solana",
-    " xrp",
+    "xrp",
     "doge",
     "crypto",
 )
-_PRICE_CONTEXT_RE = ("reach", "above", "below", "price", " up or down", "etf", "$")
+_PRICE_CONTEXT_RE = ("reach", "above", "below", "price", "up or down", "etf", "$")
+
+
+def _matches(text: str, needles: tuple[str, ...]) -> bool:
+    """Token/phrase match, not a substring match.
+
+    ``"eps" in "DeepSeek"`` is true and used to file AI-release markets under
+    earnings; the same class of bug matched "eth" inside unrelated words.
+    Every needle is anchored on non-alphanumeric edges so only the word or the
+    phrase counts.
+    """
+    return any(
+        ("$" in text)
+        if needle == "$"
+        else re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", text)
+        for needle in needles
+    )
 
 
 def classify_category(question: str) -> str:
-    text = " " + str(question or "").lower()
+    text = " " + str(question or "").lower() + " "
     # A crypto strike must carry a price level; "Solana Sierra" is a tennis
     # player, not a token, so the bare name is not enough.
-    if any(needle in text for needle in _CRYPTO_RE) and any(
-        needle in text for needle in _PRICE_CONTEXT_RE
-    ):
+    if _matches(text, _CRYPTO_RE) and _matches(text, _PRICE_CONTEXT_RE):
         return "crypto"
     for category, needles in _CATEGORY_PATTERNS:
-        if any(needle in text for needle in needles):
+        if _matches(text, needles):
             return category
     return "other"
 
@@ -223,19 +306,130 @@ def _load_json(path: Path) -> Any:
 
 
 # --------------------------------------------------------------------- discover
+def _event_markets(
+    event: dict[str, Any],
+    seen: dict[str, dict[str, Any]],
+    *,
+    source: str,
+    category_hint: str | None = None,
+) -> int:
+    """Files an event's child markets into ``seen``; returns newly added count."""
+    added = 0
+    for row in event.get("markets") or []:
+        cid = str(row.get("conditionId") or "").lower()
+        if not cid or cid in seen:
+            continue
+        question = row.get("question") or ""
+        category = classify_category(question)
+        if category == "other" and category_hint:
+            # A curated tag (earnings-calls, nonfarm-payroll) is authoritative
+            # for the event family; the question alone can miss the keyword
+            # ("How many jobs added in October?").
+            category = category_hint
+        seen[cid] = {
+            "condition_id": cid,
+            "question": question,
+            "end_date": row.get("endDate") or event.get("endDate"),
+            "closed_time": row.get("closedTime"),
+            "category": category,
+            "volume": row.get("volume"),
+            "source": source,
+        }
+        added += 1
+    return added
+
+
+def _discover_tagged(
+    gamma: GammaClient,
+    seen: dict[str, dict[str, Any]],
+    *,
+    now: float,
+    days: int,
+) -> None:
+    window = {
+        "end_date_min": datetime.fromtimestamp(now - days * 86_400, UTC).date().isoformat(),
+        "end_date_max": datetime.fromtimestamp(now, UTC).date().isoformat(),
+    }
+    for category, tag_ids in DISCOVERY_TAGS.items():
+        for tag_id in tag_ids:
+            added = 0
+            for page in range(TAG_EVENT_PAGES):
+                params = {
+                    "closed": "true",
+                    "tag_id": tag_id,
+                    "limit": "100",
+                    "offset": str(page * 100),
+                    **window,
+                }
+                rows = gamma.get("/events", params)
+                if not isinstance(rows, list) or not rows:
+                    break
+                for event in rows:
+                    added += _event_markets(
+                        event,
+                        seen,
+                        source=f"gamma_tag:{tag_id}",
+                        category_hint=category,
+                    )
+            print(
+                f"discover: tag {tag_id} ({category}) added={added} total={len(seen)}"
+            )
+
+
+def _discover_search(
+    gamma: GammaClient,
+    seen: dict[str, dict[str, Any]],
+    *,
+    now: float,
+    days: int,
+) -> None:
+    for category, queries in DISCOVERY_QUERIES.items():
+        for query in queries:
+            payload = gamma.get(
+                "/public-search", {"q": query, "limit_per_type": "100"}
+            )
+            events = payload.get("events") if isinstance(payload, dict) else None
+            added = 0
+            for event in events or []:
+                if not event.get("closed"):
+                    continue
+                end_ts = _parse_ts(event.get("endDate"))
+                if end_ts is None or not (now - days * 86_400 < end_ts <= now):
+                    continue
+                # The search index is relevance-ordered and can return an
+                # event whose title matches but whose markets do not; the
+                # question classifier, not the query string, assigns them.
+                added += _event_markets(event, seen, source=f"search:{query}")
+            print(
+                f"discover: search {query!r} ({category}) added={added} total={len(seen)}"
+            )
+
+
+def _end_ts(value: Any) -> float | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def discover(*, pages: int, per_category: int, days: int) -> list[dict[str, Any]]:
     """Closed markets inside the window, sampled evenly across categories.
 
     Gamma's closed listing is ordered by its own relevance, not chronology, and
     a single 90-day window is dominated by politics and sports.  Five narrow
-    end-date windows are scanned instead, and the census snapshot (113k open
-    markets) supplies crypto strikes whose end date has passed.  Unresolved
-    candidates are dropped later by :func:`pull_market` (no resolution time).
+    end-date windows are scanned instead, the earnings/macro tag pages and
+    keyword search add the scheduled-catalyst families the listing misses, and
+    the census snapshot (113k open markets) supplies crypto strikes whose end
+    date has passed.  Unresolved candidates are dropped later by
+    :func:`pull_market` (no resolution time).
     """
     if CANDIDATES.exists():
         cached = _load_json(CANDIDATES)
         if (
-            cached.get("per_category") == per_category
+            cached.get("version") == 2
+            and cached.get("per_category") == per_category
             and cached.get("days") == days
             and cached.get("pages") == pages
         ):
@@ -284,6 +478,9 @@ def discover(*, pages: int, per_category: int, days: int) -> list[dict[str, Any]
             f"t={time.time() - t0:.1f}s"
         )
 
+    _discover_tagged(gamma, seen, now=now, days=days)
+    _discover_search(gamma, seen, now=now, days=days)
+
     census = _ROOT / "data" / "derived" / "ctf_census" / "universe.jsonl"
     if census.exists():
         added = 0
@@ -327,10 +524,18 @@ def discover(*, pages: int, per_category: int, days: int) -> list[dict[str, Any]
     chosen: list[dict[str, Any]] = []
     for category in CATEGORIES:
         pool = by_category.get(category, [])
-        # Top cumulative volume first: a random draw from the closed list is
-        # dominated by 0.001 long-shot races that never trade inside the
-        # reward band.  Volume is the venue's own activity measure and is the
-        # cheapest available proxy for a market that could be farmed.
+        # Only candidates whose end date is inside the requested window and
+        # already in the past: the Data API serves the 7-day price history only
+        # for recently resolved markets, and an unresolved market cannot be
+        # measured.  Volume still orders the pool (a random closed-list draw is
+        # dominated by 0.001 long shots that never trade inside the band).
+        recent = [
+            row
+            for row in pool
+            if (ts := _end_ts(row.get("end_date"))) is not None
+            and now - days * 86_400 < ts <= now
+        ]
+        pool = recent or pool
         pool = sorted(
             pool,
             key=lambda row: (-float(row.get("volume") or 0.0), row["condition_id"]),
@@ -339,6 +544,7 @@ def discover(*, pages: int, per_category: int, days: int) -> list[dict[str, Any]
     _write_json(
         CANDIDATES,
         {
+            "version": 2,
             "generated_ts": _iso(now),
             "days": days,
             "pages": pages,
@@ -469,6 +675,7 @@ def pull_market(
         "condition_id": cid,
         "question": market.get("question") or yes.get("title"),
         "category": market.get("category"),
+        "source": market.get("source"),
         "end_date": market.get("end_date"),
         "resolution_ts": resolution_ts,
         "resolution_row": resolution_row,
@@ -499,10 +706,14 @@ def pull_market(
     return payload
 
 
-def pull_all(*, limit: int | None) -> list[dict[str, Any]]:
+def pull_all(
+    *, limit: int | None, categories: set[str] | None = None
+) -> list[dict[str, Any]]:
     if not CANDIDATES.exists():
         raise SystemExit("no candidates: run discover first")
     candidates = _load_json(CANDIDATES)["markets"]
+    if categories:
+        candidates = [row for row in candidates if row.get("category") in categories]
     client = DataAPIClient()
     pulled: list[dict[str, Any]] = []
     t0 = time.time()
@@ -727,7 +938,14 @@ def analyze(*, refresh: bool = False) -> dict[str, Any]:
             continue
         if float(raw.get("resolution_ts") or 0.0) < _now_ts() - MAX_HISTORY_DAYS * 86_400:
             continue
-        by_category[str(raw.get("category") or "other")].append(raw)
+        # Classify from the question at analyze time: the raw cache can outlive
+        # a classifier fix (an "eps" substring once filed DeepSeek releases as
+        # earnings).  A curated discovery tag remains authoritative only when
+        # the question has no keyword of its own.
+        category = classify_category(raw.get("question") or "")
+        if category == "other" and str(raw.get("source") or "").startswith("gamma_tag:"):
+            category = str(raw.get("category") or "other")
+        by_category[category].append(raw)
     print(
         "analyze: raw markets="
         + str(sum(len(rows) for rows in by_category.values()))
@@ -745,6 +963,7 @@ def analyze(*, refresh: bool = False) -> dict[str, Any]:
             partial_path.exists()
             and not refresh
             and partial_path.stat().st_mtime >= newest_raw
+            and _load_json(partial_path).get("version") == ANALYSIS_VERSION
         ):
             partial = _load_json(partial_path)
             print(f"analyze: {category} cached n_markets={partial.get('n_markets')}")
@@ -767,6 +986,7 @@ def analyze(*, refresh: bool = False) -> dict[str, Any]:
                 {datetime.fromtimestamp(ts, UTC).strftime("%Y-%m") for ts in resolutions}
             )
             partial = {
+                "version": ANALYSIS_VERSION,
                 "category": category,
                 "n_markets": len(measured),
                 "months_covered": months,
@@ -1041,12 +1261,22 @@ def main() -> None:
     parser.add_argument("--per-category", type=int, default=4)
     parser.add_argument("--days", type=int, default=90, help="market end-date window")
     parser.add_argument("--limit", type=int, default=None, help="max markets to pull this run")
+    parser.add_argument(
+        "--categories",
+        default=None,
+        help="comma-separated categories to pull (default: every discovered category)",
+    )
     parser.add_argument("--refresh", action="store_true", help="redo analysis partials")
     args = parser.parse_args()
+    categories = (
+        {value.strip() for value in args.categories.split(",") if value.strip()}
+        if args.categories
+        else None
+    )
     if args.phase in ("discover", "all"):
         discover(pages=args.pages, per_category=args.per_category, days=args.days)
     if args.phase in ("pull", "all"):
-        pull_all(limit=args.limit)
+        pull_all(limit=args.limit, categories=categories)
     if args.phase in ("analyze", "build", "all"):
         partials = analyze(refresh=args.refresh)
         if args.phase in ("build", "all"):
