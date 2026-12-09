@@ -74,8 +74,19 @@ def _dict_rows(cursor: sqlite3.Cursor) -> list[dict[str, Any]]:
 class PendingSettlementStore:
     """Idempotent, hash-keyed record of signed settlement transactions."""
 
-    def __init__(self, conn: sqlite3.Connection | None = None) -> None:
-        self._lock = threading.Lock()
+    def __init__(
+        self,
+        conn: sqlite3.Connection | None = None,
+        write_lock: threading.RLock | None = None,
+    ) -> None:
+        # A caller-supplied connection belongs to a shared engine database, so the
+        # caller hands over that database's process-wide writer lock: reusing the
+        # one lock (instead of a private one) keeps the settlement writer from
+        # interleaving with the epoch/snapshot writers, and rules out lock-order
+        # inversions. A private in-memory store keeps its own lock.
+        self._lock: threading.RLock | threading.Lock = (
+            write_lock if write_lock is not None else threading.Lock()
+        )
         self._owns_conn = conn is None
         self._conn = conn or sqlite3.connect(":memory:", check_same_thread=False)
         with self._lock:
@@ -113,7 +124,7 @@ class PendingSettlementStore:
             ).fetchone():
                 return False
             try:
-                self._conn.execute(
+                cur = self._conn.execute(
                     "INSERT INTO pending_settlements "
                     "(tx_hash, raw_tx, nonce, condition_id, kind, amount, created_ts, status, receipt_json) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)",
@@ -128,6 +139,7 @@ class PendingSettlementStore:
                         PENDING,
                     ),
                 )
+                cur.close()
                 self._conn.commit()
                 return True
             except sqlite3.IntegrityError:
@@ -156,8 +168,10 @@ class PendingSettlementStore:
                 "WHERE tx_hash = ? AND status = ?",
                 (status, payload, str(tx_hash).lower(), PENDING),
             )
+            updated = cur.rowcount > 0
+            cur.close()
             self._conn.commit()
-            return cur.rowcount > 0
+            return updated
 
     # -- reads -------------------------------------------------------------
     def get(self, tx_hash: str) -> dict[str, Any] | None:

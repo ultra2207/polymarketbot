@@ -40,17 +40,17 @@ class LedgerMixin:
         if self._conn is None or not quote_id:
             return
         try:
-            self._conn.execute(
-                """
-                UPDATE active_quotes SET status = ?
-                WHERE rowid = (
-                    SELECT rowid FROM active_quotes
-                    WHERE quote_id = ? ORDER BY rowid DESC LIMIT 1
+            with self._write_transaction() as cur:
+                cur.execute(
+                    """
+                    UPDATE active_quotes SET status = ?
+                    WHERE rowid = (
+                        SELECT rowid FROM active_quotes
+                        WHERE quote_id = ? ORDER BY rowid DESC LIMIT 1
+                    )
+                    """,
+                    (str(status), str(quote_id)),
                 )
-                """,
-                (str(status), str(quote_id)),
-            )
-            self._conn.commit()
         except Exception as exc:  # noqa: BLE001 - telemetry must never block an order
             logger.warning(f"Could not mark quote row {quote_id} as {status}: {exc}")
 
@@ -70,55 +70,54 @@ class LedgerMixin:
 
         coord = getattr(self, "_portfolio_coordinator", None)
         should_write_portfolio = write_snapshot and coord is None
-        cur = self._conn.cursor()
-        if should_write_portfolio:
+        with self._write_transaction() as cur:
+            if should_write_portfolio:
+                cur.execute(
+                    """
+                    INSERT INTO portfolio_snapshots (
+                        timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
+                        total_pnl, total_rewards, fees_paid, total_merges, total_splits, total_volume
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        time.time(),
+                        cash_val,
+                        inventory_val,
+                        equity_val,
+                        self._unrealized_pnl(),
+                        pos.realized_pnl,
+                        total_pnl_val,
+                        # Reward income credited: modelled payouts plus the maker
+                        # rebates actually booked (already inside realized_pnl).
+                        self.total_rewards_credited
+                        + float(getattr(self, "rebates_credited_usd", 0.0)),
+                        # Total paid: taker fees only.
+                        self.fees_paid_usd,
+                        self.total_merges,
+                        self.total_splits,
+                        self.total_volume_traded_usd,
+                    ),
+                )
+
             cur.execute(
                 """
-                INSERT INTO portfolio_snapshots (
-                    timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
-                    total_pnl, total_rewards, fees_paid, total_merges, total_splits, total_volume
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO positions (
+                    timestamp, condition_id, shares_yes, shares_no, avg_cost_yes,
+                    avg_cost_no, net_exposure, complete_sets, realized_pnl
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     time.time(),
-                    cash_val,
-                    inventory_val,
-                    equity_val,
-                    self._unrealized_pnl(),
+                    self.condition_id,
+                    pos.shares_yes,
+                    pos.shares_no,
+                    pos.avg_cost_yes,
+                    pos.avg_cost_no,
+                    pos.net_exposure,
+                    pos.complete_sets,
                     pos.realized_pnl,
-                    total_pnl_val,
-                    # Reward income credited: modelled payouts plus the maker
-                    # rebates actually booked (already inside realized_pnl).
-                    self.total_rewards_credited
-                    + float(getattr(self, "rebates_credited_usd", 0.0)),
-                    # Total paid: taker fees only.
-                    self.fees_paid_usd,
-                    self.total_merges,
-                    self.total_splits,
-                    self.total_volume_traded_usd,
                 ),
             )
-
-        cur.execute(
-            """
-            INSERT INTO positions (
-                timestamp, condition_id, shares_yes, shares_no, avg_cost_yes,
-                avg_cost_no, net_exposure, complete_sets, realized_pnl
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                time.time(),
-                self.condition_id,
-                pos.shares_yes,
-                pos.shares_no,
-                pos.avg_cost_yes,
-                pos.avg_cost_no,
-                pos.net_exposure,
-                pos.complete_sets,
-                pos.realized_pnl,
-            ),
-        )
-        self._conn.commit()
         if not should_write_portfolio:
             if coord is not None and write_snapshot:
                 coord.flush_portfolio_ledger()

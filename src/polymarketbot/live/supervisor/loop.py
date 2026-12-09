@@ -14,7 +14,7 @@ import requests
 from polymarketbot import profiling as _profiling
 from polymarketbot.live.base import reload_fit_artifacts
 from polymarketbot.live.runner_ui import render_dashboard, write_final_summary
-from polymarketbot.live.store import resolve_catalyst_db_path
+from polymarketbot.live.store import database_write_lock, resolve_catalyst_db_path
 from polymarketbot.live.supervisor import feed, lifecycle, refit, switch
 from polymarketbot.live.supervisor.kkt_cache import (
     DEFAULT_KKT_CACHE_REFRESH_INTERVAL_S,
@@ -235,6 +235,24 @@ async def sync_balances(ctx: RunContext, now: float) -> None:
         ctx.last_balance_sync = now
 
 
+def _process_reward_epoch(
+    engine: Any, *, timestamp: float, competing_score: float
+) -> dict[str, Any]:
+    """Run one reward-epoch write under the database's process-wide writer lock.
+
+    ``process_reward_epoch`` commits the epoch row on the engine's shared SQLite
+    connection. The snapshot/flush writer commits on that same connection from
+    another thread, and sibling slots commit on their own connections to the same
+    file, so both writers must hold the one writer lock. That is what removes the
+    2026-12-09 13:46:55 ``database is locked`` and ``SQL statements in progress``
+    failures without swallowing the error.
+    """
+    with database_write_lock(getattr(engine, "db_path", None)):
+        return engine.process_reward_epoch(
+            timestamp=timestamp, competing_score=competing_score
+        )
+
+
 async def refresh_rewards(ctx: RunContext, now: float) -> None:
     """Refresh competing scores and book reward epochs concurrently across active slots."""
     # -- Rewards + competing score ---------------------------------------
@@ -261,7 +279,8 @@ async def refresh_rewards(ctx: RunContext, now: float) -> None:
                                 slot.engine.competing_score_override = refreshed
                     try:
                         await asyncio.to_thread(
-                            slot.engine.process_reward_epoch,
+                            _process_reward_epoch,
+                            slot.engine,
                             timestamp=now,
                             competing_score=float(slot.comp_score or 0.0),
                         )
@@ -284,7 +303,8 @@ async def refresh_rewards(ctx: RunContext, now: float) -> None:
                         ctx.engine.competing_score_override = refreshed
             try:
                 await asyncio.to_thread(
-                    ctx.engine.process_reward_epoch,
+                    _process_reward_epoch,
+                    ctx.engine,
                     timestamp=now,
                     competing_score=float(ctx.comp_score or 0.0),
                 )

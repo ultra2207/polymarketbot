@@ -10,6 +10,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from polymarketbot.live.store import database_write_lock, write_transaction
 from polymarketbot.logs import get_logger
 
 logger = get_logger("real_money_engine")
@@ -63,10 +64,17 @@ class MarkoutTracker:
         lock: threading.RLock | None = None,
         clock: Callable[[], float] | None = None,
         autostart: bool = True,
+        db_path: Any | None = None,
     ) -> None:
         self._conn = conn
         self._mid_getter = mid_getter
         self._lock = lock or threading.RLock()
+        # The database's process-wide writer lock: markout rows live in the
+        # engine's shared database, so this write must not interleave with the
+        # epoch/snapshot writers (see StoreMixin._write_transaction).
+        self._db_lock = (
+            database_write_lock(db_path) if db_path is not None else threading.RLock()
+        )
         self._clock = clock or time.time
         self._autostart = bool(autostart)
         self._heap: list[tuple[float, int, str, str, float, str, str]] = []
@@ -180,15 +188,14 @@ class MarkoutTracker:
                 return
             markout = (float(mid) - fill_price) if side == "BUY" else (fill_price - float(mid))
             try:
-                cur = self._conn.cursor()
-                cur.execute(
-                    f"UPDATE fills SET {column} = ? "
-                    f"WHERE fill_key = ? AND {column} IS NULL",
-                    (float(markout), fill_key),
-                )
-                if cur.rowcount and cur.rowcount > 0:
-                    self._written += 1
-                self._conn.commit()
+                with write_transaction(self._conn, self._db_lock) as cur:
+                    cur.execute(
+                        f"UPDATE fills SET {column} = ? "
+                        f"WHERE fill_key = ? AND {column} IS NULL",
+                        (float(markout), fill_key),
+                    )
+                    if cur.rowcount and cur.rowcount > 0:
+                        self._written += 1
             except sqlite3.Error as e:
                 logger.warning(f"Markout write failed for {fill_key} {column}: {e}")
 

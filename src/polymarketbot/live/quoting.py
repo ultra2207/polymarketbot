@@ -939,25 +939,24 @@ class QuotingMixin:
 
     def _record_deskew_event(self, decision: DeSkewDecision, ts: float) -> None:
         """Persist dynamic de-skew decision to SQLite."""
-        cur = self._conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO deskew_events (
-                timestamp, condition_id, pathway, urgency, target_token,
-                action_side, price, size, savings_cents, reason
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                ts,
-                self.condition_id,
-                decision.pathway.value,
-                decision.urgency_level,
-                decision.target_token,
-                decision.action_side,
-                decision.target_price,
-                decision.target_size,
-                decision.synthetic_savings_cents,
-                decision.reason,
-            ),
-        )
-        self._conn.commit()
+        with self._write_transaction() as cur:
+            cur.execute(
+                """
+                INSERT INTO deskew_events (
+                    timestamp, condition_id, pathway, urgency, target_token,
+                    action_side, price, size, savings_cents, reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    self.condition_id,
+                    decision.pathway.value,
+                    decision.urgency_level,
+                    decision.target_token,
+                    decision.action_side,
+                    decision.target_price,
+                    decision.target_size,
+                    decision.synthetic_savings_cents,
+                    decision.reason,
+                ),
+            )

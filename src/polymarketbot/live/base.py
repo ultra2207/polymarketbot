@@ -1183,30 +1183,30 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         # is corrected.
         floor_met = accrued_daily_usd >= PROTOCOL_MIN_DAILY_PAYOUT_USD
 
-        # Record to SQLite
-        cur = self._conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO reward_epochs (
-                epoch_index, timestamp, condition_id, user_score, competing_score,
-                pool_share_pct, epoch_payout_usd, projected_daily_usd, floor_met,
-                cumulative_rewards_usd
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                self.epoch_index,
-                ts,
-                self.condition_id,
-                total_user_score,
-                competing_score,
-                pool_share_pct,
-                actual_epoch_payout,
-                projected_daily_usd,
-                1 if floor_met else 0,
-                self.total_rewards_credited,
-            ),
-        )
-        self._conn.commit()
+        # Record to SQLite under the database's one-writer lock. The cursor is
+        # closed before COMMIT (see StoreMixin._write_transaction).
+        with self._write_transaction() as cur:
+            cur.execute(
+                """
+                INSERT INTO reward_epochs (
+                    epoch_index, timestamp, condition_id, user_score, competing_score,
+                    pool_share_pct, epoch_payout_usd, projected_daily_usd, floor_met,
+                    cumulative_rewards_usd
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    self.epoch_index,
+                    ts,
+                    self.condition_id,
+                    total_user_score,
+                    competing_score,
+                    pool_share_pct,
+                    actual_epoch_payout,
+                    projected_daily_usd,
+                    1 if floor_met else 0,
+                    self.total_rewards_credited,
+                ),
+            )
 
         # Update Risk Manager PnL & Check Daily Loss / Drawdown Breakers
         cash_val = self.get_cash()
@@ -1293,9 +1293,8 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         """Explicitly checkpoint WAL journal to primary SQLite database file."""
         if self._conn:
             try:
-                cur = self._conn.cursor()
-                cur.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-                self._conn.commit()
+                with self._write_transaction() as cur:
+                    cur.execute("PRAGMA wal_checkpoint(TRUNCATE);")
             except sqlite3.Error as e:
                 logger.warning(f"Error executing WAL checkpoint: {e}")
 

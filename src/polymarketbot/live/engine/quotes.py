@@ -407,27 +407,26 @@ class QuoteMixin:
         )
 
         # Persist quote to SQLite
-        cur = self._conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO active_quotes (
-                timestamp, quote_id, condition_id, token_side, side, price, size, queue_ahead, score, status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                ts,
-                qid,
-                self.condition_id,
-                tok,
-                side,
-                price,
-                requested_size,
-                round(measured_queue_ahead, 6),
-                score,
-                "LIVE",
-            ),
-        )
-        self._conn.commit()
+        with self._write_transaction() as cur:
+            cur.execute(
+                """
+                INSERT INTO active_quotes (
+                    timestamp, quote_id, condition_id, token_side, side, price, size, queue_ahead, score, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    qid,
+                    self.condition_id,
+                    tok,
+                    side,
+                    price,
+                    requested_size,
+                    round(measured_queue_ahead, 6),
+                    score,
+                    "LIVE",
+                ),
+            )
 
     def _should_requeue_to_back(
         self,

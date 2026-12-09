@@ -502,6 +502,7 @@ def rebind_engine_to_market(
         conn=engine._conn,
         mid_getter=engine._fresh_mid,
         lock=engine._lock,
+        db_path=getattr(engine, "db_path", None),
     )
     venue_state = getattr(getattr(engine, "clob_client", None), "state", None)
     if venue_state is not None and hasattr(venue_state, "register_market"):

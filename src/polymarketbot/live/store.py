@@ -10,7 +10,10 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,6 +27,66 @@ from polymarketbot.strategy.onchain.pending import (
 )
 
 log = get_logger(__name__)
+
+#: One write lock per database file, shared by every engine/thread in the process.
+#: SQLite allows one writer at a time; without this, the reward-epoch writer, the
+#: ledger/snapshot writer and the fill writer race each other into
+#: ``database is locked`` (cross-connection) and, on a shared connection,
+#: ``cannot commit transaction - SQL statements in progress``.
+_WRITE_LOCKS: dict[str, threading.RLock] = {}
+_WRITE_LOCKS_GUARD = threading.Lock()
+
+
+def _write_lock_key(db_or_path: Any) -> str:
+    """Canonical registry key for a database path (stable across relative forms)."""
+    try:
+        return str(Path(db_or_path).resolve())
+    except (TypeError, OSError):
+        return str(db_or_path)
+
+
+def database_write_lock(db_or_path: Any) -> threading.RLock:
+    """Return the process-wide re-entrant write lock for the database at ``db_or_path``.
+
+    Every writer that commits on a connection to this database must hold it, so a
+    ``COMMIT`` can never run while another thread's statement is in progress.
+    Re-entrant so a writer already holding the lock (e.g. the reward-epoch path)
+    can call helpers that take it again.
+    """
+    key = _write_lock_key(db_or_path)
+    with _WRITE_LOCKS_GUARD:
+        lock = _WRITE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _WRITE_LOCKS[key] = lock
+        return lock
+
+
+@contextmanager
+def write_transaction(
+    conn: sqlite3.Connection, lock: threading.RLock
+) -> Iterator[sqlite3.Cursor]:
+    """Yield a write cursor on ``conn`` with ``lock`` held, then COMMIT.
+
+    The cursor is closed *before* ``COMMIT``: CPython/SQLite refuse to commit
+    while a statement on the connection is still in progress. The caller's lock
+    is the database's process-wide writer lock, so no other thread's statement
+    can be active either.
+    """
+    with lock:
+        cur = conn.cursor()
+        try:
+            yield cur
+        except BaseException:
+            cur.close()
+            conn.rollback()
+            raise
+        cur.close()
+        try:
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
 
 
 def _merge_interval_seconds(intervals: list[tuple[float, float]]) -> float:
@@ -88,7 +151,68 @@ def _drop_legacy_measurement_columns(cur: sqlite3.Cursor, table: str) -> None:
 class StoreMixin:
     """Schema creation and row inserts for the engine's SQLite database."""
 
+    def _db_write_lock(self) -> threading.RLock:
+        """This database's process-wide writer lock (created lazily if needed)."""
+        lock = getattr(self, "_write_lock", None)
+        if lock is None:
+            lock = database_write_lock(getattr(self, "db_path", "default"))
+            self._write_lock = lock
+        return lock
+
+    def _read_handle(self) -> Any:
+        """Handle for a read on an independent connection (the shared one for ``:memory:``)."""
+        if str(getattr(self, "db_path", "")) == ":memory:":
+            return self._conn
+        return str(self.db_path)
+
+    @contextmanager
+    def _write_transaction(self) -> Iterator[sqlite3.Cursor]:
+        """Yield a write cursor with the database's writer lock held.
+
+        The cursor is closed *before* ``COMMIT``: CPython/SQLite refuse to commit
+        while a statement on the connection is still in progress, which is the
+        ``SQL statements in progress`` half of the 2026-12-09 13:46:55 failure.
+        Serialising every writer on the same lock removes the other half
+        (``database is locked``) between the epoch, snapshot and fill writers.
+        """
+        with write_transaction(self._conn, self._db_write_lock()) as cur:
+            yield cur
+
+    @contextmanager
+    def _read_cursor(self) -> Iterator[sqlite3.Cursor]:
+        """Yield a read cursor on a connection of its own.
+
+        Reads must not borrow the writer connection: a statement stepped by a
+        dashboard read would make a concurrent writer's ``COMMIT`` fail. WAL
+        keeps these read connections concurrent with writers.
+        """
+        if str(getattr(self, "db_path", "")) == ":memory:":
+            cur = self._conn.cursor()
+            try:
+                yield cur
+            finally:
+                cur.close()
+            return
+        conn = sqlite3.connect(
+            str(self.db_path), timeout=BUSY_TIMEOUT_MS / 1000.0, check_same_thread=False
+        )
+        try:
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
+            cur = conn.cursor()
+            try:
+                yield cur
+            finally:
+                cur.close()
+        finally:
+            conn.close()
+
     def _init_sqlite(self) -> None:
+        """Create the schema once, under the database's process-wide write lock."""
+        self._write_lock = database_write_lock(self.db_path)
+        with self._write_lock:
+            self._create_sqlite_schema()
+
+    def _create_sqlite_schema(self) -> None:
         """Create high-performance SQLite schema with WAL journal mode."""
         cur = self._conn.cursor()
         cur.execute("PRAGMA journal_mode = WAL;")
@@ -258,6 +382,7 @@ class StoreMixin:
         cur.execute("CREATE INDEX IF NOT EXISTS idx_positions_cond ON positions(condition_id);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_migrations_ts ON market_migrations(timestamp);")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_deskew_ts ON deskew_events(timestamp);")
+        cur.close()
         self._conn.commit()
 
     def _init_yield_measurement_schema(self, cur: sqlite3.Cursor) -> None:
@@ -433,12 +558,11 @@ class StoreMixin:
             return
         names = ", ".join(payload)
         placeholders = ", ".join("?" for _ in payload)
-        cur = self._conn.cursor()
-        cur.execute(
-            f"INSERT OR IGNORE INTO fills ({names}) VALUES ({placeholders})",
-            tuple(payload.values()),
-        )
-        self._conn.commit()
+        with self._write_transaction() as cur:
+            cur.execute(
+                f"INSERT OR IGNORE INTO fills ({names}) VALUES ({placeholders})",
+                tuple(payload.values()),
+            )
 
     def _insert_rebalance_row(
         self,
@@ -454,27 +578,26 @@ class StoreMixin:
         condition_id: str | None = None,
     ) -> None:
         """Record one inventory-rebalancing cost observation (append-only)."""
-        cur = self._conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO rebalances (
-                ts, condition_id, pathway, crossed_cents, taker_fee_usd,
-                reward_score_lost, inventory_before, inventory_after, note
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                float(ts if ts is not None else time.time()),
-                str(condition_id or self.condition_id),
-                str(pathway),
-                float(crossed_cents),
-                float(taker_fee_usd),
-                float(reward_score_lost),
-                None if inventory_before is None else float(inventory_before),
-                None if inventory_after is None else float(inventory_after),
-                note or None,
-            ),
-        )
-        self._conn.commit()
+        with self._write_transaction() as cur:
+            cur.execute(
+                """
+                INSERT INTO rebalances (
+                    ts, condition_id, pathway, crossed_cents, taker_fee_usd,
+                    reward_score_lost, inventory_before, inventory_after, note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    float(ts if ts is not None else time.time()),
+                    str(condition_id or self.condition_id),
+                    str(pathway),
+                    float(crossed_cents),
+                    float(taker_fee_usd),
+                    float(reward_score_lost),
+                    None if inventory_before is None else float(inventory_before),
+                    None if inventory_after is None else float(inventory_after),
+                    note or None,
+                ),
+            )
 
     def _insert_reward_payout(
         self,
@@ -488,22 +611,21 @@ class StoreMixin:
         """Idempotently upsert one venue-reported daily reward payout."""
         if not date or not condition_id or not source:
             return
-        cur = self._conn.cursor()
-        cur.execute(
-            """
-            INSERT OR IGNORE INTO reward_payouts (
-                date, condition_id, usd, source, observed_ts
-            ) VALUES (?, ?, ?, ?, ?)
-            """,
-            (
-                str(date),
-                str(condition_id),
-                float(usd),
-                str(source),
-                float(observed_ts if observed_ts is not None else time.time()),
-            ),
-        )
-        self._conn.commit()
+        with self._write_transaction() as cur:
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO reward_payouts (
+                    date, condition_id, usd, source, observed_ts
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    str(date),
+                    str(condition_id),
+                    float(usd),
+                    str(source),
+                    float(observed_ts if observed_ts is not None else time.time()),
+                ),
+            )
 
     def record_reward_market_session_start(
         self,
@@ -526,40 +648,39 @@ class StoreMixin:
         ts = float(started_ts if started_ts is not None else time.time())
         dt_utc = datetime.fromtimestamp(ts, tz=UTC)
         dt_ist = dt_utc + timedelta(hours=5, minutes=30)
-        cur = self._conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO reward_market_sessions (
-                utc_day, ist_day, condition_id, question, selection_reason,
-                daily_reward, expected_payout_usd, quote_size, spread_offset_cents,
-                native_daily_rate, sponsored_daily_rate, sponsored_share, sponsors_count,
-                started_ts, mode
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                dt_utc.strftime("%Y-%m-%d"),
-                dt_ist.strftime("%Y-%m-%d"),
-                str(condition_id),
-                str(question),
-                str(selection_reason),
-                None if daily_reward is None else float(daily_reward),
-                None if expected_payout_usd is None else float(expected_payout_usd),
-                None if quote_size is None else float(quote_size),
-                None if spread_offset_cents is None else float(spread_offset_cents),
-                None if native_daily_rate is None else float(native_daily_rate),
-                None if sponsored_daily_rate is None else float(sponsored_daily_rate),
-                None if sponsored_share is None else float(sponsored_share),
-                None if sponsors_count is None else int(sponsors_count),
-                ts,
-                str(mode),
-            ),
-        )
-        self._conn.commit()
-        return cur.lastrowid
+        with self._write_transaction() as cur:
+            cur.execute(
+                """
+                INSERT INTO reward_market_sessions (
+                    utc_day, ist_day, condition_id, question, selection_reason,
+                    daily_reward, expected_payout_usd, quote_size, spread_offset_cents,
+                    native_daily_rate, sponsored_daily_rate, sponsored_share, sponsors_count,
+                    started_ts, mode
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dt_utc.strftime("%Y-%m-%d"),
+                    dt_ist.strftime("%Y-%m-%d"),
+                    str(condition_id),
+                    str(question),
+                    str(selection_reason),
+                    None if daily_reward is None else float(daily_reward),
+                    None if expected_payout_usd is None else float(expected_payout_usd),
+                    None if quote_size is None else float(quote_size),
+                    None if spread_offset_cents is None else float(spread_offset_cents),
+                    None if native_daily_rate is None else float(native_daily_rate),
+                    None if sponsored_daily_rate is None else float(sponsored_daily_rate),
+                    None if sponsored_share is None else float(sponsored_share),
+                    None if sponsors_count is None else int(sponsors_count),
+                    ts,
+                    str(mode),
+                ),
+            )
+            return cur.lastrowid
 
     def get_markout_by_sponsorship_cohort(self) -> dict[str, Any]:
         """Aggregate realized 5m/30m markout by sponsorship cohort and condition."""
-        return query_sponsorship_cohort_markouts(self._conn)
+        return query_sponsorship_cohort_markouts(self._read_handle())
 
     def save_catalyst_analysis(
         self,
@@ -575,18 +696,19 @@ class StoreMixin:
         valid_until_ts: float | None = None,
     ) -> None:
         """Persist a completed market catalyst analysis in SQLite for reuse."""
-        save_catalyst_analysis_to_db(
-            self._conn,
-            condition_id,
-            question=question,
-            regime=regime,
-            next_event_utc=next_event_utc,
-            intermediate_swing_risks=intermediate_swing_risks,
-            summary=summary,
-            model_name=model_name,
-            analyzed_ts=analyzed_ts,
-            valid_until_ts=valid_until_ts,
-        )
+        with self._db_write_lock():
+            save_catalyst_analysis_to_db(
+                self._conn,
+                condition_id,
+                question=question,
+                regime=regime,
+                next_event_utc=next_event_utc,
+                intermediate_swing_risks=intermediate_swing_risks,
+                summary=summary,
+                model_name=model_name,
+                analyzed_ts=analyzed_ts,
+                valid_until_ts=valid_until_ts,
+            )
 
     def get_catalyst_analysis(
         self,
@@ -595,7 +717,7 @@ class StoreMixin:
         now: float | None = None,
     ) -> dict[str, Any] | None:
         """Return a non-expired cached catalyst analysis for ``condition_id``, if any."""
-        return get_cached_catalyst_analysis(self._conn, condition_id, now=now)
+        return get_cached_catalyst_analysis(self._read_handle(), condition_id, now=now)
 
     def update_reward_market_session_accrued(
         self,
@@ -606,16 +728,15 @@ class StoreMixin:
         """Update live accrued reward USD on an open reward-harvesting session."""
         if session_id is None:
             return
-        cur = self._conn.cursor()
-        cur.execute(
-            """
-            UPDATE reward_market_sessions
-               SET accrued_reward_usd = ?
-             WHERE id = ?
-            """,
-            (float(accrued_reward_usd), int(session_id)),
-        )
-        self._conn.commit()
+        with self._write_transaction() as cur:
+            cur.execute(
+                """
+                UPDATE reward_market_sessions
+                   SET accrued_reward_usd = ?
+                 WHERE id = ?
+                """,
+                (float(accrued_reward_usd), int(session_id)),
+            )
 
     def close_reward_market_session(
         self,
@@ -629,25 +750,24 @@ class StoreMixin:
         if session_id is None:
             return
         ts = float(ended_ts if ended_ts is not None else time.time())
-        cur = self._conn.cursor()
-        cur.execute(
-            """
-            UPDATE reward_market_sessions
-               SET ended_ts = ?,
-                   duration_seconds = MAX(0.0, ? - started_ts),
-                   end_reason = ?,
-                   accrued_reward_usd = COALESCE(?, accrued_reward_usd)
-             WHERE id = ? AND ended_ts IS NULL
-            """,
-            (
-                ts,
-                ts,
-                str(end_reason),
-                None if accrued_reward_usd is None else float(accrued_reward_usd),
-                int(session_id),
-            ),
-        )
-        self._conn.commit()
+        with self._write_transaction() as cur:
+            cur.execute(
+                """
+                UPDATE reward_market_sessions
+                   SET ended_ts = ?,
+                       duration_seconds = MAX(0.0, ? - started_ts),
+                       end_reason = ?,
+                       accrued_reward_usd = COALESCE(?, accrued_reward_usd)
+                 WHERE id = ? AND ended_ts IS NULL
+                """,
+                (
+                    ts,
+                    ts,
+                    str(end_reason),
+                    None if accrued_reward_usd is None else float(accrued_reward_usd),
+                    int(session_id),
+                ),
+            )
 
     def get_utc_day_reward_summary(
         self,
@@ -660,6 +780,28 @@ class StoreMixin:
         session_start_ts: float | None = None,
     ) -> dict[str, Any]:
         """Summarise same-UTC-day active session durations and prior trading net."""
+        with self._read_cursor() as cur:
+            return self._utc_day_reward_summary_rows(
+                cur,
+                condition_id,
+                condition_ids=condition_ids,
+                utc_day=utc_day,
+                mode=mode,
+                now_ts=now_ts,
+                session_start_ts=session_start_ts,
+            )
+
+    def _utc_day_reward_summary_rows(
+        self,
+        cur: sqlite3.Cursor,
+        condition_id: str,
+        *,
+        condition_ids: Any = None,
+        utc_day: str | None = None,
+        mode: str | None = None,
+        now_ts: float | None = None,
+        session_start_ts: float | None = None,
+    ) -> dict[str, Any]:
         target_cids = (
             {str(cid) for cid in condition_ids}
             if condition_ids
@@ -683,7 +825,6 @@ class StoreMixin:
         expected_payout_usd: float | None = None
         prior_trading_net_usd = 0.0
 
-        cur = self._conn.cursor()
         try:
             if sess_mode is not None:
                 cur.execute(
@@ -790,6 +931,7 @@ def query_sponsorship_cohort_markouts(conn_or_path: Any) -> dict[str, Any]:
             if not path.exists():
                 return empty
             conn = sqlite3.connect(str(path), check_same_thread=False)
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
             owns_conn = True
 
         cur = conn.cursor()
@@ -887,8 +1029,11 @@ def _ensure_catalyst_table(conn: sqlite3.Connection) -> None:
     # Cache key is (model_name, prompt_version): rows written before prompt versioning existed
     # carry NULL and are therefore treated as stale by versioned readers.
     existing = {row[1] for row in cur.execute("PRAGMA table_info(market_catalyst_analyses)")}
-    if "prompt_version" not in existing:
+    migrated = "prompt_version" not in existing
+    if migrated:
         cur.execute("ALTER TABLE market_catalyst_analyses ADD COLUMN prompt_version TEXT")
+    cur.close()
+    if migrated:
         conn.commit()
 
 
@@ -1042,6 +1187,15 @@ def save_catalyst_analysis_to_db(
         return
     owns_conn = False
     conn: sqlite3.Connection | None = None
+    # A caller-supplied connection is already covered by its owner's writer lock
+    # (``StoreMixin.save_catalyst_analysis``); a path we open ourselves is not.
+    lock = (
+        None
+        if isinstance(conn_or_path, sqlite3.Connection)
+        else database_write_lock(conn_or_path)
+    )
+    if lock is not None:
+        lock.acquire()
     try:
         if isinstance(conn_or_path, sqlite3.Connection):
             conn = conn_or_path
@@ -1064,7 +1218,8 @@ def save_catalyst_analysis_to_db(
             "next_event_utc": next_event_utc,
             "intermediate_swing_risks": risks_list,
         })
-        conn.execute(
+        cur = conn.cursor()
+        cur.execute(
             """
             INSERT OR REPLACE INTO market_catalyst_analyses (
                 condition_id, question, regime, next_event_utc, next_event_ts,
@@ -1086,10 +1241,13 @@ def save_catalyst_analysis_to_db(
                 None if prompt_version is None else str(prompt_version),
             ),
         )
+        cur.close()
         conn.commit()
     finally:
         if owns_conn and conn is not None:
             conn.close()
+        if lock is not None:
+            lock.release()
 
 
 def ensure_catalyst_schema(conn_or_path: Any) -> None:

@@ -230,7 +230,9 @@ class RealMoneyTradingEngine(
         # database before it is broadcast, so a timed-out settlement survives a
         # restart and is resolved by hash instead of being merged again.
         if hasattr(self.ctf_client, "settlement_store"):
-            self.ctf_client.settlement_store = PendingSettlementStore(self._conn)
+            self.ctf_client.settlement_store = PendingSettlementStore(
+                self._conn, write_lock=self._db_write_lock()
+            )
 
         if self.dry_run and hasattr(self.clob_client, "_mock_balance_usd"):
             self.clob_client._mock_balance_usd = self.total_wallet_balance
@@ -332,6 +334,7 @@ class RealMoneyTradingEngine(
             conn=self._conn,
             mid_getter=self._fresh_mid,
             lock=self._lock,
+            db_path=self.db_path,
         )
 
         if settlement_meta is not None:

@@ -34,7 +34,9 @@ class OnchainMixin:
         if self._conn is None:
             return None
         try:
-            return PendingSettlementStore(self._conn).pending_for(self.condition_id)
+            return PendingSettlementStore(
+                self._conn, write_lock=self._db_write_lock()
+            ).pending_for(self.condition_id)
         except Exception as exc:  # noqa: BLE001 - an unreadable ledger is a refusal
             logger.error(f"Pending settlement lookup failed: {exc}")
             return None
@@ -50,7 +52,7 @@ class OnchainMixin:
         """
         if self._conn is None:
             return {"checked": 0, "resolved": 0, "pending": 0}
-        store = PendingSettlementStore(self._conn)
+        store = PendingSettlementStore(self._conn, write_lock=self._db_write_lock())
         rows = store.unresolved()
         resolved = 0
         chain = getattr(self.ctf_client, "chain_client", None)
@@ -234,26 +236,25 @@ class OnchainMixin:
                         f"keeping the local decrement (YES {self.shares_yes:.4f}, NO {self.shares_no:.4f})"
                     )
 
-                # Persist to SQLite
-                cur = self._conn.cursor()
-                cur.execute(
-                    """
-                    INSERT INTO ctf_merges (
-                        timestamp, condition_id, complete_sets, usdc_gross,
-                        net_cash, realized_gain, cash_after
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        now,
-                        self.condition_id,
-                        sets_to_merge,
-                        res.usdc_unlocked,
-                        res.usdc_unlocked,
-                        realized_gain,
-                        self.cash,
-                    ),
-                )
-                self._conn.commit()
+                # Persist to SQLite under the one-writer lock.
+                with self._write_transaction() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO ctf_merges (
+                            timestamp, condition_id, complete_sets, usdc_gross,
+                            net_cash, realized_gain, cash_after
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            now,
+                            self.condition_id,
+                            sets_to_merge,
+                            res.usdc_unlocked,
+                            res.usdc_unlocked,
+                            realized_gain,
+                            self.cash,
+                        ),
+                    )
                 self.flush_ledger()
 
                 # Measurement: one row per confirmed merge, keyed by tx hash so a
@@ -267,10 +268,11 @@ class OnchainMixin:
                         f"merge key={dedupe_key} sets={sets_to_merge:.4f} "
                         f"{'dry-run' if preflight.dry_run else 'live'}"
                     )
-                    existing = self._conn.execute(
-                        "SELECT 1 FROM rebalances WHERE pathway = 'MERGE' AND note = ? LIMIT 1",
-                        (note,),
-                    ).fetchone()
+                    with self._read_cursor() as read_cur:
+                        existing = read_cur.execute(
+                            "SELECT 1 FROM rebalances WHERE pathway = 'MERGE' AND note = ? LIMIT 1",
+                            (note,),
+                        ).fetchone()
                     if existing is None:
                         self._insert_rebalance_row(
                             pathway="MERGE",
@@ -310,14 +312,13 @@ class OnchainMixin:
         self.shares_no += amt
         self.total_splits += 1
 
-        cur = self._conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO ctf_splits (timestamp, condition_id, amount_split, cash_after)
-            VALUES (?, ?, ?, ?)
-            """,
-            (time.time(), self.condition_id, amt, self.cash),
-        )
-        self._conn.commit()
+        with self._write_transaction() as cur:
+            cur.execute(
+                """
+                INSERT INTO ctf_splits (timestamp, condition_id, amount_split, cash_after)
+                VALUES (?, ?, ?, ?)
+                """,
+                (time.time(), self.condition_id, amt, self.cash),
+            )
         self.flush_ledger()
         return {"success": True, "amount_split": amt, "cash_after": self.cash}
