@@ -85,6 +85,98 @@ def test_loader_reads_curve_and_provenance(tmp_path):
     assert calibration.rate_at(1.0) == pytest.approx(0.5)
 
 
+def test_loader_reads_p95_and_selects_quantile(tmp_path):
+    payload = _artifact([(24.0, 0.004), (1.0, 0.5)])
+    payload["toxicity_curve"][0].update(
+        {
+            "loss_rate_p95_per_usd_hour": 0.01,
+            "loss_rate_p95_markout_per_usd_hour": 0.012,
+            "loss_rate_p95_market_per_usd_hour": 0.008,
+        }
+    )
+    payload["categories"] = {
+        "earnings": {
+            "buckets": [
+                {
+                    "tau_high_hours": 24.0,
+                    "tau_low_hours": 12.0,
+                    "loss_rate_per_usd_hour": 0.02,
+                    "loss_rate_p95_per_usd_hour": 0.05,
+                    "n_rates": 5,
+                    "thin": False,
+                },
+                {
+                    "tau_high_hours": 12.0,
+                    "tau_low_hours": 4.0,
+                    "loss_rate_per_usd_hour": 0.04,
+                    "n_rates": 5,
+                    "thin": False,
+                },
+            ]
+        }
+    }
+    calibration = schedule.load_exit_calibration(_write(tmp_path, payload))
+    assert calibration is not None
+    point_24h = next(
+        point for point in calibration.points if point.tau_high_hours == 24.0
+    )
+    assert point_24h.loss_rate_p95_per_usd_hour == pytest.approx(0.01)
+    # Median stays the default; p95 is opt-in.
+    assert calibration.rate_at(24.0) == pytest.approx(0.004)
+    assert calibration.rate_at(24.0, quantile="p95") == pytest.approx(0.01)
+    # A bucket measured without a p95 falls back to its median.
+    assert calibration.rate_at(1.0, quantile="p95") == pytest.approx(0.5)
+    assert calibration.category_curves["earnings"][-1].loss_rate_p95_per_usd_hour == (
+        pytest.approx(0.05)
+    )
+    assert calibration.rate_at(24.0, category="earnings") == pytest.approx(0.02)
+    assert calibration.rate_at(24.0, category="earnings", quantile="p95") == (
+        pytest.approx(0.05)
+    )
+
+
+def test_p95_quantile_falls_back_to_median_without_measurement(curve):
+    assert curve.rate_at(24.0, quantile="p95") == pytest.approx(
+        curve.rate_at(24.0, quantile="median")
+    )
+
+
+def test_expected_loss_prices_p95_when_present(monkeypatch):
+    calibration = schedule.ExitCalibration(
+        points=(
+            schedule.ToxicityPoint(
+                24.0, 0.004, loss_rate_p95_per_usd_hour=0.010
+            ),
+        ),
+        measured_ts=None,
+        n_markets=1,
+        months_covered=(),
+    )
+    monkeypatch.setattr(schedule, "load_exit_calibration", lambda path=None: calibration)
+    kwargs = dict(
+        mid=0.5,
+        tau_hours=24.0,
+        class_cutoff_hours=24.0,
+        position_notional_usd=1_000.0,
+    )
+    assert schedule.expected_hourly_adverse_usd(**kwargs) == pytest.approx(10.0)
+    assert schedule.expected_hourly_adverse_usd(**kwargs, quantile="median") == (
+        pytest.approx(4.0)
+    )
+
+
+def test_loss_prices_the_live_tau_not_the_cutoff_edge(with_curve):
+    kwargs = dict(mid=0.5, class_cutoff_hours=24.0, position_notional_usd=1_000.0)
+    at_cutoff = schedule.expected_hourly_adverse_usd(tau_hours=24.0, **kwargs)
+    at_live_tau = schedule.expected_hourly_adverse_usd(tau_hours=12.0, **kwargs)
+    # The curve doubles from 24h to 12h; the cutoff is only the gate.
+    assert at_cutoff == pytest.approx(1_000.0 * 0.004)
+    assert at_live_tau == pytest.approx(1_000.0 * 0.008)
+    # A yield between the two prices: the cutoff-edge price keeps, the live
+    # tau at the same measured curve exits.
+    assert at_cutoff < 6.0 < at_live_tau
+
+
 def test_loader_returns_none_when_artifact_absent(tmp_path):
     assert schedule.load_exit_calibration(tmp_path / "missing.json") is None
 
@@ -115,7 +207,7 @@ def test_rate_interpolates_log_linearly_between_measured_edges(curve):
 
 
 def test_loss_peaks_at_half_and_scales_as_bernoulli_variance(with_curve):
-    kwargs = dict(mid=0.5, tau_hours=20.0, class_cutoff_hours=24.0, position_notional_usd=1000.0)
+    kwargs = dict(mid=0.5, tau_hours=24.0, class_cutoff_hours=24.0, position_notional_usd=1000.0)
     at_half = schedule.expected_hourly_adverse_usd(**kwargs)
     at_ninety = schedule.expected_hourly_adverse_usd(**{**kwargs, "mid": 0.9})
     at_ten = schedule.expected_hourly_adverse_usd(**{**kwargs, "mid": 0.1})
@@ -127,10 +219,10 @@ def test_loss_peaks_at_half_and_scales_as_bernoulli_variance(with_curve):
 
 def test_loss_scales_linearly_with_notional(with_curve):
     base = schedule.expected_hourly_adverse_usd(
-        mid=0.5, tau_hours=20.0, class_cutoff_hours=24.0, position_notional_usd=250.0
+        mid=0.5, tau_hours=24.0, class_cutoff_hours=24.0, position_notional_usd=250.0
     )
     doubled = schedule.expected_hourly_adverse_usd(
-        mid=0.5, tau_hours=20.0, class_cutoff_hours=24.0, position_notional_usd=500.0
+        mid=0.5, tau_hours=24.0, class_cutoff_hours=24.0, position_notional_usd=500.0
     )
     assert doubled == pytest.approx(2.0 * base)
 
@@ -224,13 +316,13 @@ def test_loader_reads_per_category_curves_and_drops_thin_buckets(tmp_path):
 
 
 def test_category_curve_differs_from_pooled_and_is_used(with_curve):
-    # Geometric midpoint of 12h/24h: both curves interpolate at weight 0.5.
-    cutoff = math.sqrt(24.0 * 12.0)
-    tau, notional = 16.0, 1_000.0
+    # At the measured 24h edge the pooled and category curves are 10x apart.
+    cutoff = 24.0
+    tau, notional = cutoff, 1_000.0
     pooled = with_curve.rate_at(cutoff)
     categorised = with_curve.rate_at(cutoff, category="earnings")
-    assert pooled == pytest.approx(0.006)  # midpoint of 0.008 and 0.004
-    assert categorised == pytest.approx(0.060)  # midpoint of 0.08 and 0.04
+    assert pooled == pytest.approx(0.004)
+    assert categorised == pytest.approx(0.040)
     assert categorised != pytest.approx(pooled)
 
     kwargs = dict(
@@ -241,14 +333,14 @@ def test_category_curve_differs_from_pooled_and_is_used(with_curve):
     )
     pooled_loss = schedule.expected_hourly_adverse_usd(**kwargs)
     category_loss = schedule.expected_hourly_adverse_usd(**kwargs, category="earnings")
-    assert pooled_loss == pytest.approx(notional * 0.006)
-    assert category_loss == pytest.approx(notional * 0.060)
+    assert pooled_loss == pytest.approx(notional * 0.004)
+    assert category_loss == pytest.approx(notional * 0.040)
     assert category_loss > pooled_loss
 
 
 def test_missing_category_falls_back_to_pooled(with_curve):
     kwargs = dict(
-        mid=0.5, tau_hours=20.0, class_cutoff_hours=24.0, position_notional_usd=1000.0
+        mid=0.5, tau_hours=24.0, class_cutoff_hours=24.0, position_notional_usd=1000.0
     )
     pooled = schedule.expected_hourly_adverse_usd(**kwargs)
     assert schedule.expected_hourly_adverse_usd(**kwargs, category=None) == pooled
@@ -273,7 +365,7 @@ def test_all_thin_category_falls_back_to_pooled(monkeypatch, with_curve):
     assert (
         schedule.expected_hourly_adverse_usd(
             mid=0.5,
-            tau_hours=20.0,
+            tau_hours=24.0,
             class_cutoff_hours=24.0,
             position_notional_usd=1000.0,
             category="other",

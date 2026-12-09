@@ -43,6 +43,11 @@ class MarketExitInputs:
     underlying_spot: float | None = None
     underlying_strike: float | None = None
     underlying_iv: float | None = None
+    #: ``True`` when spot, strike and IV were all enriched (the market is a
+    #: price target on a diffusive underlying); ``False`` when only some are
+    #: present (wording must not claim diffusive); ``None`` when the caller ran
+    #: no enrichment at all (legacy wording-only classification).
+    underlying_measured: bool | None = None
     kyle_lambda: float | None = None
     kyle_lambda_baseline: float | None = None
     spread_cents: float | None = None

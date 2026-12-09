@@ -240,6 +240,17 @@ def test_classify_payoff_rules(question, tags, expected):
     assert classify_payoff(question=question, tags=tags) == expected
 
 
+def test_underlying_measured_precedence():
+    no_ticker = "Will the announcement happen by 2027?"
+    ticker = "Will BTC be above $100000?"
+    # A fully enriched market is diffusive even when wording lacks a ticker.
+    assert classify_payoff(question=no_ticker, underlying_measured=True) == "diffusive"
+    # A partial feed can never claim diffusive from wording alone.
+    assert classify_payoff(question=ticker, underlying_measured=False) != "diffusive"
+    # No enrichment keeps the legacy wording-only rule.
+    assert classify_payoff(question=ticker, underlying_measured=None) == "diffusive"
+
+
 def test_equal_tau_high_probability_market_is_farmed_longer():
     """P=0.5 must exit while P=0.9 at the same tau and yield stays put."""
 

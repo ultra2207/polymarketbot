@@ -82,6 +82,10 @@ class ToxicityPoint:
 
     ``tau_high_hours`` is the bucket's far edge: the bucket covers
     ``(tau_low_hours, tau_high_hours]`` and the measured rate is quoted there.
+    ``loss_rate_per_usd_hour`` is the median across markets (the historical
+    point estimate); ``loss_rate_p95_per_usd_hour`` is the conservative
+    cross-market 95th percentile the exit gate prices a single fill's tail
+    with, ``None`` on artifacts (and buckets) that predate the measurement.
     ``n_rates``/``thin`` carry the cohort size the builder measured; a thin
     bucket is never admitted to a category curve.
     """
@@ -90,6 +94,19 @@ class ToxicityPoint:
     loss_rate_per_usd_hour: float
     n_rates: int | None = None
     thin: bool | None = None
+    loss_rate_p95_per_usd_hour: float | None = None
+
+
+def _point_rate(point: ToxicityPoint, quantile: str) -> float:
+    """Rate carried by one point at the requested quantile.
+
+    ``p95`` is the gate's conservative rate; a bucket an older artifact
+    measured without it falls back to the median rather than inventing a
+    multiplier.
+    """
+    if quantile == "p95" and point.loss_rate_p95_per_usd_hour is not None:
+        return point.loss_rate_p95_per_usd_hour
+    return point.loss_rate_per_usd_hour
 
 
 @dataclass(frozen=True)
@@ -110,25 +127,26 @@ class VariancePoint:
 
 
 def _interpolate_rate(
-    points: tuple[ToxicityPoint, ...], cutoff_hours: float
+    points: tuple[ToxicityPoint, ...],
+    cutoff_hours: float,
+    quantile: str = "median",
 ) -> float | None:
     """Log-tau interpolation over one measured curve, clamped at both edges."""
     if not math.isfinite(cutoff_hours) or cutoff_hours <= 0.0 or not points:
         return None
     ordered = sorted(points, key=lambda point: point.tau_high_hours)
     if cutoff_hours <= ordered[0].tau_high_hours:
-        return ordered[0].loss_rate_per_usd_hour
+        return _point_rate(ordered[0], quantile)
     if cutoff_hours >= ordered[-1].tau_high_hours:
-        return ordered[-1].loss_rate_per_usd_hour
+        return _point_rate(ordered[-1], quantile)
     for left, right in zip(ordered, ordered[1:]):
         if left.tau_high_hours <= cutoff_hours <= right.tau_high_hours:
             span = math.log(right.tau_high_hours / left.tau_high_hours)
+            left_rate = _point_rate(left, quantile)
             if span <= 0.0:
-                return left.loss_rate_per_usd_hour
+                return left_rate
             weight = math.log(cutoff_hours / left.tau_high_hours) / span
-            return left.loss_rate_per_usd_hour + weight * (
-                right.loss_rate_per_usd_hour - left.loss_rate_per_usd_hour
-            )
+            return left_rate + weight * (_point_rate(right, quantile) - left_rate)
     return None
 
 
@@ -153,7 +171,13 @@ class ExitCalibration:
     category_curves: dict[str, tuple[ToxicityPoint, ...]] = field(default_factory=dict)
     minimum_cohort_markets: int = DEFAULT_MIN_COHORT_MARKETS
 
-    def rate_at(self, cutoff_hours: float, category: str | None = None) -> float | None:
+    def rate_at(
+        self,
+        cutoff_hours: float,
+        category: str | None = None,
+        *,
+        quantile: str = "median",
+    ) -> float | None:
         """Measured loss rate at ``cutoff_hours``, log-interpolated.
 
         The buckets are geometric in tau (7d -> 48h -> 24h -> 12h -> 4h -> 1h),
@@ -161,16 +185,24 @@ class ExitCalibration:
         ``log(tau)``.  Outside the measured range the nearest edge is held: the
         curve is never extrapolated into a toxicity that was not observed.
 
+        ``quantile="median"`` (the default) is the historical point estimate;
+        ``quantile="p95"`` is the conservative cross-market tail rate the exit
+        gate prices a single fill with.  A bucket measured without a p95 falls
+        back to its median, so an older artifact never gains an invented
+        multiplier.
+
         With ``category`` the market's measured category curve is used when it
         has at least one non-thin bucket.  ``None``, an unknown category, or a
         category whose every bucket is thin falls back to the pooled curve; the
         thin fallback is logged once per category.
         """
+        if quantile not in ("median", "p95"):
+            raise ValueError(f"quantile must be 'median' or 'p95', got {quantile!r}")
         if category is not None:
             name = str(category)
             points = self.category_curves.get(name)
             if points:
-                return _interpolate_rate(points, cutoff_hours)
+                return _interpolate_rate(points, cutoff_hours, quantile)
             if name in self.category_curves and name not in _THIN_FALLBACK_LOGGED:
                 _THIN_FALLBACK_LOGGED.add(name)
                 log.warning(
@@ -178,7 +210,7 @@ class ExitCalibration:
                     f"cohort of at least {self.minimum_cohort_markets} markets; "
                     "falling back to the pooled toxicity curve"
                 )
-        return _interpolate_rate(self.points, cutoff_hours)
+        return _interpolate_rate(self.points, cutoff_hours, quantile)
 
     def variance_at(self, category: str, tau_hours: float) -> float | None:
         """Measured realised contract variance per hour at ``tau_hours``.
@@ -204,6 +236,23 @@ class ExitCalibration:
 
 
 _CACHE: dict[tuple[str, int, int], ExitCalibration | None] = {}
+
+
+def _p95_rate(raw: Any, target: Path, context: str) -> float | None:
+    """Optional measured p95 rate: absent is fine, malformed is an error."""
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"exit calibration {target} {context} has a non-numeric p95 rate: {raw!r}"
+        ) from exc
+    if not (math.isfinite(value) and value >= 0.0):
+        raise ValueError(
+            f"exit calibration {target} {context} p95 rate out of range: {value!r}"
+        )
+    return value
 
 
 def load_exit_calibration(
@@ -250,7 +299,15 @@ def load_exit_calibration(
             raise ValueError(
                 f"exit calibration {target} curve row out of range: tau={tau!r} rate={rate!r}"
             )
-        points.append(ToxicityPoint(tau, rate))
+        points.append(
+            ToxicityPoint(
+                tau,
+                rate,
+                loss_rate_p95_per_usd_hour=_p95_rate(
+                    row.get("loss_rate_p95_per_usd_hour"), target, "curve row"
+                ),
+            )
+        )
     points.sort(key=lambda point: point.tau_high_hours)
     months = payload.get("months_covered") or []
     definition = payload.get("definition")
@@ -323,7 +380,17 @@ def load_exit_calibration(
                     # print as if it were the cohort's rate.
                     if thin is not True:
                         measured_rates.append(
-                            ToxicityPoint(tau_high, rate, n_rates, thin)
+                            ToxicityPoint(
+                                tau_high,
+                                rate,
+                                n_rates,
+                                thin,
+                                _p95_rate(
+                                    bucket.get("loss_rate_p95_per_usd_hour"),
+                                    target,
+                                    f"category {name!r} bucket {bucket.get('label')!r}",
+                                ),
+                            )
                         )
                 variance: float | None = None
                 raw_var = bucket.get("realized_var_per_hour")
@@ -365,18 +432,27 @@ def expected_hourly_adverse_usd(
     class_cutoff_hours: float | None,
     position_notional_usd: float,
     category: str | None = None,
+    quantile: str = "p95",
 ) -> float | None:
-    """Bernoulli-scaled hourly adverse cost at the category cutoff, in USD.
+    """Bernoulli-scaled hourly adverse cost at the current tau, in USD.
 
     ``class_cutoff_hours`` is the measured per-category cutoff; ``None`` (a
     category with no bucket above the reward yield) returns ``None`` rather
-    than substituting a default.  ``category`` selects the measured
-    per-category curve when it has a non-thin bucket; ``None``, an unknown
-    category or an all-thin category falls back to the pooled curve (logged
-    once for the thin case).  The effective rate is clipped at ``1 / tau`` so
-    the loss over the remaining window cannot exceed the notional.  ``mid``
-    must be strictly inside ``(0, 1)`` and ``tau_hours`` positive; a flat
-    position costs zero.
+    than substituting a default.  It also gates the component: the caller must
+    not price a market outside the toxic pre-resolution window.  Inside the
+    window the rate is read at the **current** ``tau_hours``, not at the
+    cutoff, because the term structure is the market's hazard now.
+
+    ``quantile`` selects the curve: the conservative ``p95`` (default) prices a
+    single fill's tail; ``median`` is the historical point estimate.  A bucket
+    measured without a p95 falls back to its median.
+
+    ``category`` selects the measured per-category curve when it has a
+    non-thin bucket; ``None``, an unknown category or an all-thin category
+    falls back to the pooled curve (logged once for the thin case).  The
+    effective rate is clipped at ``1 / tau`` so the loss over the remaining
+    window cannot exceed the notional.  ``mid`` must be strictly inside
+    ``(0, 1)`` and ``tau_hours`` positive; a flat position costs zero.
     """
     if mid is None or tau_hours is None or class_cutoff_hours is None:
         return None
@@ -395,7 +471,7 @@ def expected_hourly_adverse_usd(
     calibration = load_exit_calibration()
     if calibration is None:
         return None
-    rate = calibration.rate_at(cutoff, category=category)
+    rate = calibration.rate_at(tau, category=category, quantile=quantile)
     if rate is None:
         return None
     # Economic bound applied to the actual remaining window: a binary position
@@ -448,6 +524,7 @@ def calibration_summary(path: str | Path = CALIBRATION_ARTIFACT) -> dict[str, An
             {
                 "tau_high_hours": point.tau_high_hours,
                 "loss_rate_per_usd_hour": point.loss_rate_per_usd_hour,
+                "loss_rate_p95_per_usd_hour": point.loss_rate_p95_per_usd_hour,
             }
             for point in calibration.points
         ],
@@ -456,6 +533,7 @@ def calibration_summary(path: str | Path = CALIBRATION_ARTIFACT) -> dict[str, An
                 {
                     "tau_high_hours": point.tau_high_hours,
                     "loss_rate_per_usd_hour": point.loss_rate_per_usd_hour,
+                    "loss_rate_p95_per_usd_hour": point.loss_rate_p95_per_usd_hour,
                 }
                 for point in points
             ]

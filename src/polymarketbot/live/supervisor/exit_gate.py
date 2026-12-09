@@ -582,12 +582,6 @@ def _hourly_lr_yield_usd(
         stay = _first_num(market, ("stay_fraction",))
         if payout is not None and stay is not None and stay >= 0.0:
             return payout * stay / 24.0
-        # The allocator's own next-dollar derivative is the last measured
-        # fallback; it is marginal, so it intentionally overstates the average
-        # yield the breakeven is tested against (a conservative keep).
-        marginal = _first_num(market, ("marginal_yield_per_dollar_day",))
-        if marginal is not None and marginal > 0.0 and notional > 0.0:
-            return marginal * notional / 24.0
     return _NAN
 
 
@@ -904,7 +898,19 @@ def build_inputs(
     condition_id = str(market.get("condition_id") or "")
     tags = _tags(market)
     category = _category(market, question)
-    classification = classify_payoff(question=question, tags=tags)
+    underlying_spot = _first_num(market, ("underlying_spot", "spot", "index_price"))
+    underlying_strike = _first_num(market, ("underlying_strike", "strike", "threshold"))
+    underlying_iv = _first_num(market, ("underlying_iv", "iv", "implied_volatility"))
+    underlying_values = (underlying_spot, underlying_strike, underlying_iv)
+    if all(value is not None and value > 0.0 for value in underlying_values):
+        underlying_measured: bool | None = True
+    elif any(value is not None for value in underlying_values):
+        underlying_measured = False
+    else:
+        underlying_measured = None
+    classification = classify_payoff(
+        question=question, tags=tags, underlying_measured=underlying_measured
+    )
     class_cutoff = _class_cutoff_hours(classification, category, question, tags)
     resolution_ts = _resolution_ts(market, question, now, condition_id)
     mid = _mid_of(market)
@@ -1000,9 +1006,10 @@ def build_inputs(
             if market.get("class_cutoff_hours") is not None
             else class_cutoff
         ),
-        underlying_spot=_first_num(market, ("underlying_spot", "spot", "index_price")),
-        underlying_strike=_first_num(market, ("underlying_strike", "strike", "threshold")),
-        underlying_iv=_first_num(market, ("underlying_iv", "iv", "implied_volatility")),
+        underlying_spot=underlying_spot,
+        underlying_strike=underlying_strike,
+        underlying_iv=underlying_iv,
+        underlying_measured=underlying_measured,
         kyle_lambda=kyle_lambda,
         kyle_lambda_baseline=kyle_baseline,
         spread_cents=spread_cents,
@@ -1237,10 +1244,11 @@ def _binary_component(inputs: MarketExitInputs) -> float | None:
 
 def _schedule_component(inputs: MarketExitInputs) -> float | None:
     cutoff = inputs.class_cutoff_hours
-    # The empirical curve is quoted at the measured cutoff (the far edge of the
-    # toxic pre-resolution window).  Outside that window the measured loss rate
-    # is not the market's current hazard; holding the nearest bucket would price
-    # a distant market as if it were inside the event window.
+    # The class cutoff is the far edge of the toxic pre-resolution window: it
+    # gates the component to zero outside that window (the measured loss rate
+    # there is not the market's current hazard).  Inside the window the rate
+    # is priced at the live tau, so a market already deep in the steep part of
+    # the curve exits earlier than the cutoff-edge price would.
     if cutoff is not None and math.isfinite(inputs.tau_hours) and inputs.tau_hours > cutoff:
         return 0.0
     return schedule.expected_hourly_adverse_usd(
@@ -1297,7 +1305,11 @@ def gate_decision(
     class_cutoff_hours: float | None = None,
 ) -> ExitDecision:
     """Classify the payoff, assemble its bucket + overrides, and decide."""
-    classification = classify_payoff(question=inputs.question, tags=inputs.tags)
+    classification = classify_payoff(
+        question=inputs.question,
+        tags=inputs.tags,
+        underlying_measured=inputs.underlying_measured,
+    )
     cutoff = class_cutoff_hours if class_cutoff_hours is not None else inputs.class_cutoff_hours
     if cutoff is None:
         cutoff = _class_cutoff_hours(

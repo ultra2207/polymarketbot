@@ -99,8 +99,9 @@ MIN_RATES_PER_BUCKET = 3
 # an older build would otherwise keep a market in the wrong category.  v3 added
 # the per-bucket ``thin`` marker; v4 caps each market's hourly loss at the
 # economic bound ``1 / tau_high`` because a binary position cannot lose more
-# than its notional over the bucket window.
-ANALYSIS_VERSION = 4
+# than its notional over the bucket window; v5 adds the single-fill p95
+# markout rate and the conservative p95 cohort rate.
+ANALYSIS_VERSION = 5
 
 CATEGORIES = ("earnings", "macro", "politics", "sports", "crypto", "other")
 
@@ -790,6 +791,19 @@ def _yes_equivalent(trade: dict[str, Any], yes_token: str) -> tuple[float, int] 
     return 1.0 - price, int(-sign)
 
 
+def _nearest_rank(values: list[float], quantile: float) -> float | None:
+    """Nearest-rank quantile with the ``ceil(q * n)``-th order statistic.
+
+    A single observation is returned unchanged: there is no sample to rank, and
+    a thin bucket must keep its measured value rather than snap to an extreme.
+    """
+    if not values:
+        return None
+    ordered = sorted(float(value) for value in values)
+    rank = max(1, math.ceil(quantile * len(ordered)))
+    return ordered[min(rank, len(ordered)) - 1]
+
+
 def measure_market(raw: dict[str, Any], *, markout_s: float = MARKOUT_HORIZON_S) -> dict[str, Any]:
     """Per-market bucket statistics: variance rate and toxic markout cost."""
     resolution_ts = float(raw["resolution_ts"])
@@ -846,10 +860,10 @@ def measure_market(raw: dict[str, Any], *, markout_s: float = MARKOUT_HORIZON_S)
         n_trades = len(bucket_trades)
         active_hours = (points[-1][0] - points[0][0]) / 3600.0
         active_hours = min(high - low, max(active_hours, 1.0 / 60.0))
+        prints_per_hour = (n_trades / active_hours) if active_hours > 0 else None
         mean_adverse = statistics.fmean(bucket_trades) if bucket_trades else None
         loss_rate = None
-        if mean_adverse is not None and 0.0 < mean_price < 1.0:
-            prints_per_hour = n_trades / active_hours
+        if mean_adverse is not None and 0.0 < mean_price < 1.0 and prints_per_hour is not None:
             loss_rate = prints_per_hour * mean_adverse / mean_price
         # Economic bound: a binary position held from ``tau_high`` cannot lose
         # more than its whole notional before resolution, so the hourly rate is
@@ -861,16 +875,29 @@ def measure_market(raw: dict[str, Any], *, markout_s: float = MARKOUT_HORIZON_S)
         winsorized = loss_rate is not None and loss_rate > rate_cap
         if winsorized:
             loss_rate = rate_cap
+        # The median-rate gate prices a typical fill; a single fill's tail is
+        # what actually bleeds a resting quote, so the 95th percentile of the
+        # per-print adverse markout is priced with the same print rate.
+        p95_adverse = _nearest_rank(bucket_trades, 0.95)
+        p95_loss_rate = None
+        if p95_adverse is not None and 0.0 < mean_price < 1.0 and prints_per_hour is not None:
+            p95_loss_rate = prints_per_hour * p95_adverse / mean_price
+        p95_winsorized = p95_loss_rate is not None and p95_loss_rate > rate_cap
+        if p95_winsorized:
+            p95_loss_rate = rate_cap
         out["buckets"][label] = {
             "tau_high_hours": high,
             "n_trades": n_trades,
             "active_hours": active_hours,
             "mean_price": mean_price,
             "mean_adverse_usd_per_share": mean_adverse,
-            "prints_per_hour": (n_trades / active_hours) if active_hours > 0 else None,
+            "p95_adverse_usd_per_share": p95_adverse,
+            "prints_per_hour": prints_per_hour,
             "loss_rate_per_usd_hour": loss_rate,
+            "loss_rate_p95_markout_per_usd_hour": p95_loss_rate,
             "loss_rate_cap_per_usd_hour": rate_cap,
             "winsorized": winsorized,
+            "p95_winsorized": p95_winsorized,
             "realized_var_per_hour": var_per_hour,
             "n_price_points": len(points),
         }
@@ -893,9 +920,11 @@ def _aggregate(per_market: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     pooled: dict[str, dict[str, Any]] = {}
     for label, high, low in BUCKETS:
         rates: list[float] = []
+        rates_p95_markout: list[float] = []
         var_rates: list[float] = []
         n_trades = 0
         n_winsorized = 0
+        n_p95_winsorized = 0
         prices: list[float] = []
         markets = 0
         exposure = 0.0
@@ -906,12 +935,30 @@ def _aggregate(per_market: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             markets += 1
             n_trades += int(bucket["n_trades"])
             n_winsorized += int(bool(bucket.get("winsorized")))
+            n_p95_winsorized += int(bool(bucket.get("p95_winsorized")))
             exposure += float(bucket["active_hours"])
             if bucket["loss_rate_per_usd_hour"] is not None:
                 rates.append(float(bucket["loss_rate_per_usd_hour"]))
                 prices.append(float(bucket["mean_price"]))
+            if bucket.get("loss_rate_p95_markout_per_usd_hour") is not None:
+                rates_p95_markout.append(
+                    float(bucket["loss_rate_p95_markout_per_usd_hour"])
+                )
             if bucket["realized_var_per_hour"] is not None:
                 var_rates.append(float(bucket["realized_var_per_hour"]))
+        # Conservative cohort rate: the 95th percentile across markets of both
+        # the single-fill tail rate and the median rate.  Nearest-rank, so a
+        # thin bucket keeps its one measured print instead of extrapolating.
+        p95_markout = _nearest_rank(rates_p95_markout, 0.95)
+        p95_market = _nearest_rank(rates, 0.95)
+        p95_candidates = [
+            value for value in (p95_markout, p95_market) if value is not None
+        ]
+        p95_rate = max(p95_candidates) if p95_candidates else None
+        rate_cap = 1.0 / high
+        p95_winsorized = p95_rate is not None and p95_rate > rate_cap
+        if p95_winsorized:
+            p95_rate = rate_cap
         pooled[label] = {
             "label": label,
             "tau_high_hours": high,
@@ -924,6 +971,7 @@ def _aggregate(per_market: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             "thin": len(rates) < MIN_RATES_PER_BUCKET,
             "n_trades": n_trades,
             "n_winsorized": n_winsorized,
+            "n_p95_winsorized": n_p95_winsorized,
             "exposure_hours": exposure,
             "loss_rate_per_usd_hour": (
                 statistics.median(rates) if rates else None
@@ -931,6 +979,10 @@ def _aggregate(per_market: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
             "mean_loss_rate_per_usd_hour": (
                 statistics.fmean(rates) if rates else None
             ),
+            "loss_rate_p95_markout_per_usd_hour": p95_markout,
+            "loss_rate_p95_market_per_usd_hour": p95_market,
+            "loss_rate_p95_per_usd_hour": p95_rate,
+            "p95_winsorized": p95_winsorized,
             "realized_var_per_hour": (
                 statistics.median(var_rates) if var_rates else None
             ),
@@ -1040,6 +1092,22 @@ def analyze(*, refresh: bool = False) -> dict[str, Any]:
                     ]
                     for label, _, _ in BUCKETS
                 },
+                "market_rates_p95_markout": {
+                    label: [
+                        float(
+                            market["buckets"][label][
+                                "loss_rate_p95_markout_per_usd_hour"
+                            ]
+                        )
+                        for market in measured
+                        if market["buckets"].get(label)
+                        and market["buckets"][label].get(
+                            "loss_rate_p95_markout_per_usd_hour"
+                        )
+                        is not None
+                    ]
+                    for label, _, _ in BUCKETS
+                },
                 "built_ts": _now_ts(),
             }
             _write_json(partial_path, partial)
@@ -1094,15 +1162,26 @@ def _hourly_yield() -> dict[str, Any] | None:
     }
 
 
+def _cutoff_rate(row: dict[str, Any]) -> float | None:
+    """Conservative bucket rate for the cutoff: p95, falling back to median."""
+    value = row.get("loss_rate_p95_per_usd_hour")
+    if value is None:
+        value = row.get("loss_rate_per_usd_hour")
+    return None if value is None else float(value)
+
+
 def _cutoff(buckets: list[dict[str, Any]], hourly_yield: float | None) -> tuple[float | None, str]:
     if hourly_yield is None:
         return None, "no measured reward yield"
-    crossing = [
-        row for row in buckets
-        if row.get("loss_rate_per_usd_hour") is not None
-        and int(row.get("n_rates") or 0) >= MIN_RATES_PER_BUCKET
-        and row["loss_rate_per_usd_hour"] > hourly_yield
-    ]
+    crossing: list[dict[str, Any]] = []
+    for row in buckets:
+        rate = _cutoff_rate(row)
+        if (
+            rate is not None
+            and int(row.get("n_rates") or 0) >= MIN_RATES_PER_BUCKET
+            and rate > hourly_yield
+        ):
+            crossing.append(row)
     if not crossing:
         return None, (
             "no bucket with at least "
@@ -1120,6 +1199,8 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
         categories[category] = {
             "cutoff_hours": cutoff,
             "cutoff_basis": basis,
+            "cutoff_quantile": 0.95,
+            "cutoff_rate_field": "loss_rate_p95_per_usd_hour",
             "insufficient_data": cutoff is None,
             "insufficient_reason": (
                 None
@@ -1137,9 +1218,9 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
             "resolution_ts_max": partial.get("resolution_ts_max"),
             "buckets": partial["buckets"],
         }
-    # Pooled curve used by schedule.expected_hourly_adverse_usd: median of the
-    # per-market rates over every measured market, the same representative
-    # statistic as the category curves (not an average of category medians).
+    # Pooled curve used by schedule.expected_hourly_adverse_usd: the median of
+    # the per-market rates is kept for the legacy median curve, and the
+    # conservative p95 of the per-market rates is what the gate prices.
     all_ids: set[str] = set()
     all_months: set[str] = set()
     raw_count = 0
@@ -1150,13 +1231,21 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
     pooled_buckets: list[dict[str, Any]] = []
     for label, high, low in BUCKETS:
         rates: list[float] = []
+        rates_p95_markout: list[float] = []
         n_trades = 0
         n_winsorized = 0
+        n_p95_winsorized = 0
         markets = 0
         for partial in partials.values():
             rates.extend(
                 float(value)
                 for value in (partial.get("market_rates") or {}).get(label, [])
+            )
+            rates_p95_markout.extend(
+                float(value)
+                for value in (partial.get("market_rates_p95_markout") or {}).get(
+                    label, []
+                )
             )
             row = next(
                 (candidate for candidate in partial["buckets"] if candidate["label"] == label),
@@ -1166,6 +1255,17 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
                 markets += int(row["n_markets"])
                 n_trades += int(row["n_trades"])
                 n_winsorized += int(row.get("n_winsorized") or 0)
+                n_p95_winsorized += int(row.get("n_p95_winsorized") or 0)
+        p95_markout = _nearest_rank(rates_p95_markout, 0.95)
+        p95_market = _nearest_rank(rates, 0.95)
+        p95_candidates = [
+            value for value in (p95_markout, p95_market) if value is not None
+        ]
+        p95_rate = max(p95_candidates) if p95_candidates else None
+        rate_cap = 1.0 / high
+        p95_winsorized = p95_rate is not None and p95_rate > rate_cap
+        if p95_winsorized:
+            p95_rate = rate_cap
         pooled_buckets.append(
             {
                 "label": label,
@@ -1176,12 +1276,17 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
                 "thin": len(rates) < MIN_RATES_PER_BUCKET,
                 "n_trades": n_trades,
                 "n_winsorized": n_winsorized,
+                "n_p95_winsorized": n_p95_winsorized,
                 "loss_rate_per_usd_hour": (
                     statistics.median(rates) if rates else None
                 ),
                 "mean_loss_rate_per_usd_hour": (
                     statistics.fmean(rates) if rates else None
                 ),
+                "loss_rate_p95_markout_per_usd_hour": p95_markout,
+                "loss_rate_p95_market_per_usd_hour": p95_market,
+                "loss_rate_p95_per_usd_hour": p95_rate,
+                "p95_winsorized": p95_winsorized,
             }
         )
     artifact = {
@@ -1207,14 +1312,38 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
         },
         "definition": {
             "category_cutoff": (
-                "farthest bucket (largest tau) whose measured toxic loss per USD "
-                "per hour exceeds the measured hourly reward yield"
+                "farthest bucket (largest tau) whose conservative p95 toxic loss "
+                "per USD per hour (median fallback) exceeds the measured hourly "
+                "reward yield"
+            ),
+            "category_cutoff_quantile": 0.95,
+            "category_cutoff_rate_field": (
+                "loss_rate_p95_per_usd_hour, falling back to "
+                "loss_rate_per_usd_hour when the p95 field is absent"
             ),
             "loss_rate_per_usd_hour": (
                 "median across markets of print_rate_per_hour * "
                 "mean_adverse_markout_usd_per_share / mean_price; each print is "
                 "assumed to fill a resting quote of any size at the touch (size "
                 "cancels against inventory priced at the mark)"
+            ),
+            "loss_rate_p95_per_usd_hour": (
+                "conservative cohort rate: max of the p95 across markets of each "
+                "market's p95-markout rate and the p95 across markets of each "
+                "market's median rate; winsorized at 1 / tau_high_hours"
+            ),
+            "loss_rate_p95_markout_per_usd_hour": (
+                "p95 across markets of print_rate_per_hour * "
+                "p95_adverse_markout_usd_per_share / mean_price, where the "
+                "markout percentile is the nearest-rank p95 of the positive-part "
+                "per-print adverse markouts"
+            ),
+            "loss_rate_p95_market_per_usd_hour": (
+                "p95 across markets of each market's median hourly loss rate"
+            ),
+            "p95_method": (
+                "nearest-rank, ceil(0.95 * n)-th ascending observation; a single "
+                "observation returns its measured value (thin semantics unchanged)"
             ),
             "markout": (
                 "taker-side signed drift: sign(side) * (price(t+300s) - trade_price) "
@@ -1232,7 +1361,8 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
                 "binary position held from the bucket's quoted time to resolution "
                 "cannot lose more than its notional, so rate * tau_high <= 1. "
                 "Measured sums of overlapping 5-minute markouts can exceed this "
-                "bound; the per-market clip is counted in n_winsorized"
+                "bound; per-market mean-rate clips are counted in n_winsorized "
+                "and single-fill p95 clips in n_p95_winsorized"
             ),
             "minimum_cohort_markets": MIN_RATES_PER_BUCKET,
             "thin_bucket": (
