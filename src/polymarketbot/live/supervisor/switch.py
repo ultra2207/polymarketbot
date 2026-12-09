@@ -17,6 +17,7 @@ from polymarketbot.live.runner_market import (
     MarketSwitchBlocked,
     build_switching_engine,
     market_opportunity,
+    neg_risk_settlement_available,
     rebind_engine_to_market,
     resolve_candidate_market_details,
 )
@@ -105,12 +106,16 @@ def _candidate_to_opportunity(c: dict[str, Any]) -> Any:
 
 
 def _skip_neg_risk_for_ctx(ctx: RunContext) -> bool:
+    """True only when no settlement path can close a neg-risk pair.
+
+    A v1 neg-risk pair settles through ``NegRiskAdapter.mergePositions`` from an
+    EOA (``ctf_client.is_settlement_enabled``) or through the relayer's CTF
+    collateral adapter, so the market is admissible whenever either exists.
+    """
     live = not bool(getattr(ctx.clob_client, "dry_run", True))
-    creds = getattr(ctx.clob_client, "credentials", None)
-    relayer_ok = bool(
-        getattr(creds, "signature_type", 0) != 0 and getattr(creds, "relayer_api_key", "")
+    return live and not neg_risk_settlement_available(
+        ctx.clob_client, getattr(ctx, "ctf_client", None)
     )
-    return live and not relayer_ok
 
 
 def _supported_scan_kwargs(fn: Any, raw_kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -637,11 +642,7 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
     active_cids = {s.condition_id for s in ctx.slots}
     cooldown_now = active_cooldown_cids(ctx, now)
     excluded = set(getattr(ctx, "switch_excluded_conditions", set())) | cooldown_now
-    creds = getattr(ctx.clob_client, "credentials", None)
-    relayer_ok = bool(
-        getattr(creds, "signature_type", 0) != 0 and getattr(creds, "relayer_api_key", "")
-    )
-    skip_neg_risk = (not ctx.dry_run) and (not relayer_ok)
+    skip_neg_risk = _skip_neg_risk_for_ctx(ctx)
 
     def _solve_bg() -> tuple[Any, list[dict[str, Any]]]:
         enriched_pool: list[dict[str, Any]] = []
@@ -965,11 +966,7 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
 
     active_slots = [s for s in ctx.slots if not s.draining and not s.market_halt_done]
     committed_cap = sum(float(s.allocated_capital_usd) for s in active_slots)
-    creds = getattr(ctx.clob_client, "credentials", None)
-    relayer_ok = bool(
-        getattr(creds, "signature_type", 0) != 0 and getattr(creds, "relayer_api_key", "")
-    )
-    skip_neg_risk = (not ctx.dry_run) and (not relayer_ok)
+    skip_neg_risk = _skip_neg_risk_for_ctx(ctx)
 
     # Fast drawdown path: cut two-sidedly immediately without waiting on a universe scan.
     if committed_cap > float(ctx.trading_bankroll) + 1e-6:
@@ -1195,6 +1192,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                             candidate.condition_id,
                             ctx.trading_bankroll,
                             candidate,
+                            ctf_client=getattr(ctx, "ctf_client", None),
                         )
                     except SystemExit as exc:
                         new_details = None
@@ -1209,24 +1207,15 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                             f"[MARKET SWITCH] Candidate resolution failed; keeping "
                             f"the current market: {exc}"
                         )
-                    creds = getattr(ctx.clob_client, "credentials", None)
-                    relayer_negrisk_ok = bool(
-                        (
-                            getattr(getattr(ctx, "ctf_client", None), "uses_relayer", False)
-                            or getattr(creds, "relayer_api_key", "")
-                        )
-                        and getattr(creds, "signature_type", 0) != 0
-                    )
                     if (
                         new_details is not None
                         and new_details["neg_risk"]
-                        and not ctx.dry_run
-                        and not relayer_negrisk_ok
+                        and _skip_neg_risk_for_ctx(ctx)
                     ):
                         log.warning(
                             "[MARKET SWITCH] Candidate "
-                            f"{new_details['condition_id'][:12]} is neg-risk and the "
-                            "live engine cannot settle it; keeping the current market."
+                            f"{new_details['condition_id'][:12]} is neg-risk and no "
+                            "settlement path is available; keeping the current market."
                         )
                         ctx.switch_excluded_conditions.add(candidate.condition_id)
                         new_details = None

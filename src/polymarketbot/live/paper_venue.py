@@ -24,6 +24,13 @@ from polymarketbot.execution.self_trade import STPAction, SelfTradeGuard
 from polymarketbot.fees import FeeSchedule, maker_fee_rebate, taker_fee
 from polymarketbot.gamma import GammaClient
 from polymarketbot.logs import get_logger
+from polymarketbot.net import (
+    FailureSummary,
+    LastKnownGood,
+    RetryPolicy,
+    call_with_retries,
+    default_read_retry_policy,
+)
 from polymarketbot.risk.queue_position import QueuePositionTracker
 from polymarketbot.strategy.latency import RttProbe
 from polymarketbot.strategy.onchain.ctf import (
@@ -49,10 +56,17 @@ from polymarketbot.strategy.venue.clob.common import (
     ClobAPIError,
     OrderPlacementResult,
 )
+from polymarketbot.strategy.venue.clob.http import (
+    LAST_KNOWN_GOOD_AGE_KEY,
+    MARKET_STATUS_STALE_AFTER_S,
+)
 from polymarketbot.strategy.venue.clob.ticks import _quantize, round_price_to_tick
 from polymarketbot.strategy.venue.reads import Market
 
 log = get_logger("paper_venue")
+
+_STATUS_FAILURES = FailureSummary(log)
+_STATUS_CACHE_LOCK = threading.Lock()
 
 PAPER_MAKER_ADDRESS = "0xPAPER000000000000000000000000000000000001"
 
@@ -814,18 +828,72 @@ class PaperClobClient:
         self._taker_delay_cache[cid] = res
         return res
 
+    def _read_retry_policy(self) -> RetryPolicy:
+        """Retry policy for the idempotent status GET (overridable in tests)."""
+        return default_read_retry_policy()
+
+    def _market_status_lkg(self) -> LastKnownGood:
+        cache = getattr(self, "_status_lkg", None)
+        if cache is None:
+            with _STATUS_CACHE_LOCK:
+                cache = getattr(self, "_status_lkg", None)
+                if cache is None:
+                    cache = LastKnownGood(max_age_s=MARKET_STATUS_STALE_AFTER_S)
+                    self._status_lkg = cache
+        return cache
+
+    def _last_known_market(self, condition_id: str, label: str) -> dict[str, Any] | None:
+        """A fresh-enough last-known status, stamped with the age it was served at."""
+        cached = self._market_status_lkg().get(str(condition_id))
+        if cached is None or cached.stale or not isinstance(cached.value, dict):
+            return None
+        payload = dict(cached.value)
+        payload[LAST_KNOWN_GOOD_AGE_KEY] = round(cached.age_s, 3)
+        _STATUS_FAILURES.record(f"{label} last-known-good")
+        return payload
+
     def get_market(self, condition_id: str) -> dict[str, Any] | None:
+        """Fetch market status with bounded retries and a last-known-good fallback.
+
+        The lifecycle reads ``closed``/``accepting_orders`` from this payload. A
+        read that never completes must not silently look like "still open", so
+        a fresh-enough last-known status is returned with its age stamped under
+        ``LAST_KNOWN_GOOD_AGE_KEY``; past the staleness bound the failure is
+        raised and the lifecycle reports an unknown status instead.
+        """
+        url = f"{self.state.base_url.rstrip('/')}/markets/{condition_id}"
+        label = "GET /markets"
+
+        def attempt() -> requests.Response:
+            return self.state.http_session.get(url, timeout=4.0)
+
         try:
-            resp = self.state.http_session.get(
-                f"{self.state.base_url.rstrip('/')}/markets/{condition_id}",
-                timeout=4.0,
+            resp, _retries = call_with_retries(
+                attempt,
+                policy=self._read_retry_policy(),
+                label=label,
             )
-            if resp.status_code == 200:
-                body = resp.json()
-                return body if isinstance(body, dict) else None
-        except Exception as exc:  # noqa: BLE001 - lifecycle treats None cleanly
+        except requests.RequestException as exc:
+            _STATUS_FAILURES.record(label)
+            fallback = self._last_known_market(condition_id, label)
+            if fallback is not None:
+                return fallback
             raise ClobAPIError(str(exc)) from exc
-        return None
+
+        if resp.status_code != 200:
+            if resp.status_code >= 500:
+                fallback = self._last_known_market(condition_id, label)
+                if fallback is not None:
+                    return fallback
+            return None
+        try:
+            body = resp.json()
+        except ValueError as exc:
+            raise ClobAPIError(f"GET {url} returned an unparseable body: {exc}") from exc
+        if not isinstance(body, dict):
+            return None
+        self._market_status_lkg().put(str(condition_id), dict(body))
+        return body
 
 
 class PaperCtfClient:

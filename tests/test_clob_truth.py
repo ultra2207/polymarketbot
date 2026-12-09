@@ -185,11 +185,13 @@ def test_open_orders_http_error_raises_not_empty_list():
 
 
 def test_open_orders_network_error_raises():
-    fake = FakeSession(requests.ConnectionError("connection reset"))
+    # GET reads retry twice (bounded, measured backoff) before the error surfaces.
+    fake = FakeSession(*(requests.ConnectionError("connection reset") for _ in range(3)))
     client = make_client(fake)
     with pytest.raises(ClobAPIError) as excinfo:
         client.get_open_orders()
     assert excinfo.value.status_code == 0
+    assert len(fake.calls) == 3
 
 
 def test_open_orders_unparseable_body_raises():

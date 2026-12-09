@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from dataclasses import dataclass
 from pathlib import Path
 
 from polymarketbot.fees import FeeScheduleUnreadable, maker_fee_rebate, taker_fee
@@ -42,6 +43,25 @@ def persisted_clob_rtt_s() -> float | None:
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     return None
+
+
+@dataclass(frozen=True)
+class Tier2Flight:
+    """The measured intervals a Tier-2 order is in flight for, in seconds.
+
+    ``total_s`` is exactly what was slept: the CLOB round trip, the venue's
+    published taker hold, and (for a synthetic merge) the Polygon block
+    interval. Keeping the parts is what lets the flight log be checked against
+    the sleeps instead of restating a single number.
+    """
+
+    clob_rtt_s: float
+    taker_delay_s: float
+    block_s: float = 0.0
+
+    @property
+    def total_s(self) -> float:
+        return self.clob_rtt_s + self.taker_delay_s + self.block_s
 
 
 class DeskewMixin:
@@ -107,7 +127,7 @@ class DeskewMixin:
             raise ValueError("taker delay applies but is unmeasured")
         return float(delay_s or 0.0)
 
-    def _await_tier2_landing(self, pathway: DeSkewPathway) -> float | None:
+    def _await_tier2_landing(self, pathway: DeSkewPathway) -> Tier2Flight | None:
         """Pay the measured flight before the cross can land; ``None`` = refused.
 
         A taker order changes nothing at decision time: it first travels the
@@ -122,28 +142,32 @@ class DeskewMixin:
                 f"({CLOB_RTT_PATH} / {LOCAL_LATENCY_PATH} carry no p50)"
             )
             return None
-        flight = float(rtt)
-        time.sleep(flight)
         try:
             hold = self._taker_delay_s()
         except ValueError:
             return None
-        if hold > 0.0:
-            time.sleep(hold)
-            flight += hold
+        block = 0.0
         if pathway == DeSkewPathway.SYNTHETIC_MERGE:
-            block = load_measured_block_interval_s()
-            if block is None:
+            measured_block = load_measured_block_interval_s()
+            if measured_block is None:
                 logger.error(
                     "Tier 2 synthetic merge refused: the Polygon block interval is "
                     "unmeasured, so the merge cannot be given a landing time"
                 )
                 return None
-            time.sleep(float(block))
-            flight += float(block)
+            block = float(measured_block)
+        # Every interval was measured before the first sleep, so a refused
+        # cross never pays part of a flight it will not take.
+        time.sleep(float(rtt))
+        if hold > 0.0:
+            time.sleep(hold)
+        if block > 0.0:
+            time.sleep(block)
+        flight = Tier2Flight(clob_rtt_s=float(rtt), taker_delay_s=hold, block_s=block)
         logger.warning(
-            f"Tier 2 flight ({pathway.value}): submitted -> landing {flight:.3f}s "
-            f"(clob rtt {rtt:.3f}s + taker delay {hold:.3f}s)"
+            f"Tier 2 flight ({pathway.value}): submitted -> landing {flight.total_s:.3f}s "
+            f"(clob rtt {flight.clob_rtt_s:.3f}s + taker delay {flight.taker_delay_s:.3f}s "
+            f"+ block {flight.block_s:.3f}s = {flight.total_s:.3f}s)"
         )
         return flight
 
@@ -175,6 +199,64 @@ class DeskewMixin:
             target_size = min(target_size, max(0.0, owned))
         return target_size
 
+    def _cancel_replaced_tier2_quotes(self, target_token: str, target_side: str) -> float:
+        """Cancel the resting BUY quotes a Tier-2 BUY cross replaces on this market.
+
+        The cross takes the place of this engine's own bids on the market - the
+        same-token bid and the opposite-leg bid the cross completes - so the
+        collateral those bids reserve is capital the cross recycles, not new
+        capital. Only a confirmed cancellation releases it (``_cancel_quote``
+        leaves an unconfirmed order tracked), and the caller must re-read the
+        buy headroom afterwards. Returns the notional released.
+        """
+        if str(target_side).upper() != "BUY":
+            return 0.0
+        market = str(getattr(self, "condition_id", "") or "")
+        replaced: list[str] = []
+        for qid, qdata in list(self.active_quotes.items()):
+            if str(qdata.get("side", "")).upper() != "BUY":
+                continue
+            if bool(qdata.get("is_taker", False)):
+                continue
+            quote_market = str(qdata.get("market", market) or "")
+            if market and quote_market and quote_market != market:
+                continue
+            replaced.append(str(qid))
+        released = 0.0
+        for qid in replaced:
+            qdata = self.active_quotes.get(qid) or {}
+            remaining = max(
+                0.0, float(qdata.get("size", 0.0) or 0.0) - float(qdata.get("size_matched", 0.0) or 0.0)
+            )
+            price = float(qdata.get("price", 0.0) or 0.0)
+            self._cancel_quote(qid)
+            if qid not in self.active_quotes and remaining > 0.0 and 0.0 < price < 1.0:
+                released += remaining * price
+        if replaced:
+            logger.warning(
+                f"Tier 2 {target_side} {target_token} cross replaces {len(replaced)} "
+                f"resting BUY quote(s) on {market[:12]}: ${released:.4f} collateral released"
+            )
+        return released
+
+    def _taker_buy_headroom(
+        self, target_token: str, target_size: float, target_price: float
+    ) -> float:
+        """Spendable notional for a taker BUY, pair completion included.
+
+        The coordinator charges a slice for inventory already spent *and* for
+        the new leg; a cross that completes a one-sided pair must instead be
+        funded like what it is: it releases the basis of the shares it pairs
+        and only the unhedged remainder consumes slice cash, still capped by
+        the venue's free collateral and the portfolio cap. Without a
+        coordinator, the engine's own free cash is the bound.
+        """
+        coordinator = getattr(self, "_portfolio_coordinator", None)
+        headroom = getattr(coordinator, "pair_completion_headroom", None)
+        if callable(headroom):
+            return float(headroom(self, target_token, target_size, target_price))
+        return float(self.get_cash())
+
     def _taker_risk_refusal(
         self, target_token: str, target_side: str, target_size: float, target_price: float
     ) -> str | None:
@@ -195,7 +277,7 @@ class DeskewMixin:
         if target_side != "BUY":
             return None
         notional = float(target_size) * float(target_price)
-        free_cash = float(self.get_cash())
+        free_cash = self._taker_buy_headroom(target_token, target_size, target_price)
         if notional > free_cash + 1e-9:
             return f"taker BUY ${notional:.4f} exceeds free cash ${free_cash:.4f}"
         cfg = self.risk_manager.config
@@ -282,12 +364,42 @@ class DeskewMixin:
         if marketable is None:
             logger.warning(f"Tier 2 de-skew skipped: no valid {target_side} price for {target_token}")
             return True
+        target_price = self.round_quote_price(marketable, target_token)
+
+        target_size = self._tier2_target_size(decision, target_token, target_side)
+        if target_size <= 0.0:
+            logger.warning(
+                f"Tier 2 de-skew skipped: size after caps is {target_size:.4f} for {target_token}"
+            )
+            return True
+
+        # Approve the cross before paying the measured flight. Sleeping the
+        # ~1.6 s flight first meant every capital refusal still cost that sleep
+        # on every quote tick. When the only thing standing between the cross
+        # and the cash gate is the engine's own resting bids on this market
+        # (the same-token bid and the opposite leg it completes), those bids are
+        # cancelled first: their reserved collateral is recycled capital, not
+        # new capital. The headroom is recomputed by the gate below, after the
+        # cancellations have released into the venue free balance.
+        if target_side == "BUY" and (
+            target_size * target_price
+            > self._taker_buy_headroom(target_token, target_size, target_price) + 1e-9
+        ):
+            self._cancel_replaced_tier2_quotes(target_token, target_side)
+        refusal = self._taker_risk_refusal(
+            target_token, target_side, target_size, target_price
+        )
+        if refusal is not None:
+            logger.warning(f"Tier 2 de-skew refused: {refusal}")
+            return True
 
         # The taker leg cannot land at decision time: pay the measured flight,
-        # then price against the book that exists on arrival.
-        flight_s = self._await_tier2_landing(decision.pathway)
-        if flight_s is None:
+        # then price against the book that exists on arrival. The approval is
+        # re-taken at that landing price and size; it never re-sleeps.
+        flight = self._await_tier2_landing(decision.pathway)
+        if flight is None:
             return True
+        flight_s = flight.total_s
         landing_ts = ts + flight_s
         landing_price = self._marketable_price(target_token, target_side)
         if landing_price is None:
@@ -311,19 +423,20 @@ class DeskewMixin:
                     return False
         target_price = self.round_quote_price(landing_price, target_token)
 
-        target_size = self._tier2_target_size(decision, target_token, target_side)
-        if target_size <= 0.0:
+        landing_size = self._tier2_target_size(decision, target_token, target_side)
+        if landing_size <= 0.0:
             logger.warning(
-                f"Tier 2 de-skew skipped: size after caps is {target_size:.4f} for {target_token}"
+                f"Tier 2 de-skew skipped: size after caps at landing is "
+                f"{landing_size:.4f} for {target_token}"
             )
             return True
-
         refusal = self._taker_risk_refusal(
-            target_token, target_side, target_size, target_price
+            target_token, target_side, landing_size, target_price
         )
         if refusal is not None:
-            logger.warning(f"Tier 2 de-skew refused: {refusal}")
+            logger.warning(f"Tier 2 de-skew refused at landing: {refusal}")
             return True
+        target_size = landing_size
 
         self._record_deskew_event(decision, landing_ts)
         taker_fee = self._taker_fee(target_size, target_price)
@@ -402,9 +515,10 @@ class DeskewMixin:
             return
         # Simulated or not, the cross has to travel: pay the same measured
         # flight and re-read the book that exists on arrival.
-        flight_s = self._await_tier2_landing(decision.pathway)
-        if flight_s is None:
+        flight = self._await_tier2_landing(decision.pathway)
+        if flight is None:
             return
+        flight_s = flight.total_s
         landing_ts = ts + flight_s
         landing_price = self._marketable_price(target_token, target_side)
         price = landing_price if landing_price is not None else float(decision.target_price)

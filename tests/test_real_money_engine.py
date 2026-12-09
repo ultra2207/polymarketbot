@@ -820,15 +820,18 @@ class TestRealMoneyTradingEngine:
         engine.on_book_update("NO", bids=[{"price": 0.49, "size": 100.0}], asks=[{"price": 0.51, "size": 100.0}])
         assert len(engine.active_quotes) > 0
 
-        # Simulate heavy daily loss of $20.00
-        engine.initial_cash = 100.0
-        engine.cash = 80.0  # $20 loss > $15 limit
-        engine.shares_yes = 0.0
-        engine.shares_no = 0.0
+        # A $20.00 realized loss, booked the way a fill books it: buy 100 at
+        # 0.50 (cash -50, basis 50), then sell 100 at 0.30 (cash +30,
+        # realized -20, flat). A bare cash change is a capital flow, not PnL,
+        # and no longer moves equity.
+        engine._apply_fill("YES", "BUY", 100.0, 0.50, ts=time.time())
+        engine._apply_fill("YES", "SELL", 100.0, 0.30, ts=time.time())
+        assert engine.realized_pnl == pytest.approx(-20.0)
+        assert engine.get_equity() == pytest.approx(80.0)
 
         engine.process_reward_epoch()
 
-        # Engine should trip DAILY_LOSS_LIMIT
+        # Engine should trip DAILY_LOSS_LIMIT on the ledger equity.
         assert engine.risk_manager.portfolio_state.is_halted is True
         events = engine.risk_manager.portfolio_state.circuit_breaker_events
         assert any(e.reason == CircuitBreakerReason.DAILY_LOSS_LIMIT for e in events)

@@ -55,9 +55,14 @@ class LedgerMixin:
             logger.warning(f"Could not mark quote row {quote_id} as {status}: {exc}")
 
     def flush_ledger(self, *, write_snapshot: bool = True) -> None:
-        """Write atomic state snapshot to SQLite and JSON ledger."""
+        """Write atomic state snapshot to SQLite and JSON ledger.
+
+        ``cash``/``locked_cash``/``market_value`` are display fields; equity and
+        PnL come from the position ledger so a reservation moving between free
+        and locked collateral cannot show up as trading PnL.
+        """
         cash_val, locked_val, inventory_val = self._accounting_snapshot()
-        equity_val = cash_val + locked_val + inventory_val
+        equity_val = self._ledger_equity()
         pos = self.get_position(self.condition_id)
         total_pnl_val = equity_val - self.initial_equity
 
@@ -171,7 +176,7 @@ class LedgerMixin:
         equity_val = self.get_equity()
         pos = self.get_position(self.condition_id)
         locked_val = self.get_locked_cash()
-        inventory_val = equity_val - cash_val - locked_val
+        inventory_val = self._inventory_value()
 
         v_queue_total = self.compute_resting_queue_value()
         reserve_ratio_pct = (cash_val / max(1e-4, equity_val)) * 100.0
@@ -187,7 +192,7 @@ class LedgerMixin:
             )
         except (OverflowError, ValueError):
             compounding_apr = 99999.9
-        total_wb = cash_val + locked_val + inventory_val
+        total_wb = equity_val
         b_pct = getattr(self, "budget_pct", 1.0) * 100.0
         t_bankroll = getattr(self, "trading_bankroll", self.initial_cash)
         book_stale = not (self.has_fresh_book("YES") and self.has_fresh_book("NO"))

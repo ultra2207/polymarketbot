@@ -71,6 +71,8 @@ def _pair_legs(
                 "token_id": token_id,
                 "book": book,
                 "mid": leg_mid,
+                "ask": ask,
+                "bid": bid,
                 "price": price,
                 "distance_cents": distance_cents,
             }
@@ -248,6 +250,13 @@ def reward_candidates(
             for fill_yield in fill_yields:
                 stay_fraction *= fill_yield.stay_fraction
         cheap_leg = min(legs, key=lambda leg: float(leg["price"]))
+        best_ask_yes = float(legs[0]["ask"])
+        best_ask_no = float(legs[1]["ask"])
+        # The USD below which this pair cannot be quoted: ``min_size`` shares
+        # on each leg at the live touch. A resting bid is always at or below
+        # its ask, so the ask sum is the largest combined cost after a
+        # one-tick adverse move and therefore the conservative lot capital.
+        min_pair_notional = min_size * (best_ask_yes + best_ask_no)
         candidates.append(
             {
                 "condition_id": market.condition_id,
@@ -268,6 +277,11 @@ def reward_candidates(
                 "max_spread": market.reward_max_spread_cents,
                 "min_size": min_size,
                 "real_mid": mid_yes,
+                # Live pair touch: the two best asks and the resulting
+                # minimum-quotable USD lot (``min_size`` shares per leg).
+                "best_ask_yes": best_ask_yes,
+                "best_ask_no": best_ask_no,
+                "min_pair_notional": min_pair_notional,
                 # The pair's binding (worse) leg distance: the distance the
                 # optimizer's alpha is measured at.
                 "spread_offset_cents": binding_distance,

@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
-import time
+import threading
 from typing import Any
 from urllib.parse import urlsplit
 
 import requests
 
 from polymarketbot.logs import get_logger
-from polymarketbot.net import configure_http_pool, invalidate_host
+from polymarketbot.net import (
+    FailureSummary,
+    LastKnownGood,
+    RetryPolicy,
+    call_with_retries,
+    configure_http_pool,
+    default_read_retry_policy,
+    invalidate_host,
+)
 from polymarketbot.strategy.venue.clob.common import (
     END_CURSOR,
     USER_AGENT,
@@ -17,6 +25,28 @@ from polymarketbot.strategy.venue.clob.common import (
 )
 
 logger = get_logger("clob_client")
+
+# The lifecycle polls GET /markets/{id} every 60 s (MARKET_STATUS_INTERVAL in
+# live.runner_market). Three missed polls is the longest a last-known status
+# may stand in for a fresh one; past that the read must fail loudly instead of
+# trading a dead market. Kept as a literal because importing the runner here
+# would close an import cycle (runner -> clob -> runner).
+MARKET_STATUS_STALE_AFTER_S = 180.0
+
+LAST_KNOWN_GOOD_AGE_KEY = "_last_known_good_age_s"
+"""Age (seconds) stamped on a market payload served from the last-known-good cache."""
+
+_READ_FAILURES = FailureSummary(logger)
+_STATUS_FALLBACKS = FailureSummary(logger)
+_STATUS_CACHE_LOCK = threading.Lock()
+
+
+def _read_label(method: str, path: str) -> str:
+    """Collapse per-condition-id paths so a summary counts one endpoint."""
+    clean = path.split("?", 1)[0]
+    if clean.startswith("/markets/"):
+        return f"{method} /markets"
+    return f"{method} {clean}"
 
 
 class HttpMixin:
@@ -102,36 +132,56 @@ class HttpMixin:
             kwargs["data"] = body
 
         url = f"{self.base_url}{path}"
-        max_attempts = 3 if method == "GET" else 1
-        resp = None
-        for attempt in range(max_attempts):
+        # Only idempotent GETs retry. POST /order and DELETE /order are writes:
+        # a timeout after the venue accepted one must surface, not be replayed.
+        policy = self._read_retry_policy() if method == "GET" else RetryPolicy()
+        label = _read_label(method, path)
+        cacheable = method == "GET" and path.startswith("/markets/")
+
+        def attempt() -> requests.Response:
             session = self._get_session()
-            try:
-                if method == "GET":
-                    resp = session.get(url, **kwargs)
-                elif method == "POST":
-                    resp = session.post(url, **kwargs)
-                elif method == "DELETE":
-                    resp = session.delete(url, **kwargs)
-                else:
-                    resp = session.request(method, url, **kwargs)
-                break
-            except requests.RequestException as e:
-                self._reset_thread_session()
-                if attempt + 1 >= max_attempts:
-                    raise ClobAPIError(
-                        f"{method} {path} transport error: {e}",
-                        status_code=0,
-                        path=path,
-                    ) from e
-                if attempt >= 1:
-                    host = urlsplit(self.base_url).hostname
-                    if host:
-                        invalidate_host(host)
-                time.sleep(0.15 * (attempt + 1))
+            if method == "GET":
+                return session.get(url, **kwargs)
+            if method == "POST":
+                return session.post(url, **kwargs)
+            if method == "DELETE":
+                return session.delete(url, **kwargs)
+            return session.request(method, url, **kwargs)
+
+        def on_retry(_exc: BaseException, retry_index: int) -> None:
+            # A dead pooled socket is the common timeout cause; drop it. Only a
+            # second consecutive failure indicts the resolution, so re-probe DNS
+            # then rather than on every blip.
+            self._reset_thread_session()
+            if retry_index >= 1:
+                host = urlsplit(self.base_url).hostname
+                if host:
+                    invalidate_host(host)
+
+        try:
+            resp, _retries = call_with_retries(
+                attempt,
+                policy=policy,
+                label=label,
+                on_retry=on_retry,
+            )
+        except requests.RequestException as e:
+            _READ_FAILURES.record(label)
+            fallback = self._last_known_market_status(path, cacheable, label)
+            if fallback is not None:
+                return fallback
+            raise ClobAPIError(
+                f"{method} {path} transport error: {e}",
+                status_code=0,
+                path=path,
+            ) from e
 
         text = getattr(resp, "text", "") or ""
         if not 200 <= resp.status_code < 300:
+            if cacheable and resp.status_code >= 500:
+                fallback = self._last_known_market_status(path, cacheable, label)
+                if fallback is not None:
+                    return fallback
             raise ClobAPIError(
                 f"{method} {path} returned HTTP {resp.status_code}: {text[:300]}",
                 status_code=resp.status_code,
@@ -139,7 +189,7 @@ class HttpMixin:
                 response_text=text,
             )
         try:
-            return resp.json()
+            payload = resp.json()
         except ValueError as e:
             raise ClobAPIError(
                 f"{method} {path} returned an unparseable body: {text[:300]}",
@@ -147,6 +197,52 @@ class HttpMixin:
                 path=path,
                 response_text=text,
             ) from e
+        if cacheable and isinstance(payload, dict):
+            self._market_status_lkg().put(path, dict(payload))
+        return payload
+
+    def _read_retry_policy(self) -> RetryPolicy:
+        """Retry policy for an idempotent read (overridable in tests)."""
+        return default_read_retry_policy()
+
+    def _market_status_lkg(self) -> LastKnownGood:
+        cache = getattr(self, "_status_lkg", None)
+        if cache is None:
+            with _STATUS_CACHE_LOCK:
+                cache = getattr(self, "_status_lkg", None)
+                if cache is None:
+                    cache = LastKnownGood(max_age_s=MARKET_STATUS_STALE_AFTER_S)
+                    self._status_lkg = cache
+        return cache
+
+    def _last_known_market_status(
+        self, path: str, cacheable: bool, label: str
+    ) -> dict[str, Any] | None:
+        """A fresh-enough last-known market payload, stamped with its age.
+
+        Returning a stale status silently would keep quoting a market that may
+        have closed, so the age travels in the payload (telemetry reads
+        ``LAST_KNOWN_GOOD_AGE_KEY``) and the fallback is summarized once per
+        window. Past the staleness bound this returns ``None`` and the caller
+        raises, which the lifecycle reports as an unknown status.
+        """
+        if not cacheable:
+            return None
+        cached = self._market_status_lkg().get(path)
+        if cached is None:
+            return None
+        if cached.stale:
+            logger.warning(
+                f"GET {path}: last-known market status is {cached.age_s:.1f}s old, "
+                f"past the {MARKET_STATUS_STALE_AFTER_S:.0f}s bound; refusing it"
+            )
+            return None
+        if not isinstance(cached.value, dict):
+            return None
+        payload = dict(cached.value)
+        payload[LAST_KNOWN_GOOD_AGE_KEY] = round(cached.age_s, 3)
+        _STATUS_FALLBACKS.record(f"{label} last-known-good")
+        return payload
 
     def _paginate(
         self,

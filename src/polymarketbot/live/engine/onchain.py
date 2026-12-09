@@ -182,24 +182,37 @@ class OnchainMixin:
             meta = GammaClient().market_meta(self.condition_id)
         except Exception as exc:  # noqa: BLE001 - the balance preflight is the guard
             logger.warning(
-                f"Settlement route lookup failed ({exc}); defaulting to v1 CTF, "
-                "which the on-chain balance preflight will refuse if wrong"
+                f"Settlement route lookup failed ({exc}); using the market's "
+                f"neg_risk flag ({self._fallback_settlement_route().value})"
             )
-            return SettlementRoute.CTF_MERGE, None
+            return self._fallback_settlement_route(), None
         if meta is None:
             # Gamma could not confirm the ledger (unknown condition or a
-            # transient outage). Fall back to the legacy CTF path: its on-chain
-            # balance preflight refuses when the positions actually live on the
-            # Router or NegRisk ledger, so this cannot merge the wrong ledger.
+            # transient outage). The market payload's neg_risk flag still says
+            # whether the pair merge must go through the NegRiskAdapter.
             logger.warning(
                 f"Gamma returned no metadata for {self.condition_id[:14]}; "
-                "settling as v1 CTF (balance preflight still applies)"
+                f"settling as {self._fallback_settlement_route().value} from the "
+                "market's neg_risk flag (balance preflight still applies)"
             )
-            return SettlementRoute.CTF_MERGE, None
+            return self._fallback_settlement_route(), None
         route = classify_merge_route(meta)
         if route is not SettlementRoute.UNSUPPORTED:
             self._settlement_route_cache = (route, meta)
         return route, meta
+
+    def _fallback_settlement_route(self) -> SettlementRoute:
+        """Route from the resolved market payload when Gamma metadata is absent.
+
+        A neg-risk pair is only mergeable through the adapter, and the plain CTF
+        condition id differs from the adapter's question id, so assuming
+        ``CTF_MERGE`` for a known neg-risk market would broadcast a reverting
+        call. The engine constructor receives ``neg_risk`` from the CLOB payload,
+        which is independent of this Gamma lookup.
+        """
+        if bool(getattr(self, "neg_risk", False)):
+            return SettlementRoute.NEGRISK_MERGE
+        return SettlementRoute.CTF_MERGE
 
     def _apply_ctf_merge(
         self, preflight: _CtfMergePreflight, outcome: _CtfMergeOutcome

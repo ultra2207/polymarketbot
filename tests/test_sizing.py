@@ -172,20 +172,19 @@ class TestDynamicQuoteSizing:
         assert size_override == 50.0
 
     def test_derive_quote_size_handles_oversized_pool_min(self):
-        # Bankroll $100, min_size 200
-        # Cannot afford 200 without leverage; caps to affordable size
-        size = derive_quote_size(initial_cash=100.0, mid_price=0.75, min_size=200.0)
-        assert 0.0 < size < 200.0
-        # Collateral is $1 per complete set, so the affordable cap is the cash
-        # left after the measured reserve divided by the binding side's price.
-        assert size <= 100.0 / 0.75 + 1e-6
+        # Bankroll $100, min_size 200: the venue would refuse any size below
+        # the pool minimum, so a sub-minimum order is not a fallback. The
+        # function returns zero and the caller refuses the market deliberately
+        # rather than quoting a size that is silently suppressed at the venue.
+        assert derive_quote_size(initial_cash=100.0, mid_price=0.75, min_size=200.0) == 0.0
 
         size_default = derive_quote_size(initial_cash=100.0, mid_price=0.75, min_size=200.0)
-        assert 0.0 < size_default <= 100.0 / 0.75 + 1e-6
+        assert size_default == 0.0
 
-        # With explicit 0.25 reserve: 75.0 / 0.75 = 100.0
+        # With an explicit 0.25 reserve the bankroll is still $75, below the
+        # 200-share minimum: still a deliberate refusal.
         size_legacy = derive_quote_size(initial_cash=100.0, mid_price=0.75, min_size=200.0, reserve_pct=0.25)
-        assert size_legacy == 100.0
+        assert size_legacy == 0.0
 
     def test_derive_quote_size_deploys_full_budget_by_default(self):
         # Without explicit reserve/cycles limits, derive_quote_size deploys

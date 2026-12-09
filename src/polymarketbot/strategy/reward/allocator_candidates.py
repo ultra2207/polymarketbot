@@ -25,6 +25,47 @@ from polymarketbot.strategy.reward.marginal import (
 log = get_logger("rewards_allocator")
 
 
+def candidate_min_pair_notional(cand: dict[str, Any]) -> tuple[float, bool]:
+    """USD needed to post ``min_size`` shares on **each** leg of a matched pair.
+
+    The venue qualifies a two-sided quote per share count, so the slice that
+    funds it is ``min_size`` shares times the pair's combined price, not
+    ``min_size`` times one leg. The combined price is measured on the live
+    book: the two best asks bound the resting bids from above (a bid is
+    ``min(best_bid + tick, best_ask - tick)``), so ``ask_yes + ask_no`` is the
+    largest combined cost the pair can pay after a one-tick adverse move and
+    is therefore the capital below which a slice cannot be quoted.
+
+    A binary pair's two mids sum to exactly ``$1.00``, which is also the
+    pair's redemption value; when either side's live ask is missing the
+    mid-based combined cost falls back to that definitional dollar and the
+    second return value is ``True`` so the caller logs the fallback once per
+    scan instead of pricing a missing measurement as zero.
+
+    Units: ``min_size`` is shares, asks are USDC per share, the result is USDC.
+    """
+    try:
+        min_sz = float(cand.get("min_size", 0.0))
+    except (TypeError, ValueError):
+        return 0.0, False
+    if not math.isfinite(min_sz) or min_sz <= 0.0:
+        return 0.0, False
+    asks: list[float] = []
+    for key in ("best_ask_yes", "best_ask_no"):
+        raw = cand.get(key)
+        try:
+            ask = float(raw) if raw is not None else float("nan")
+        except (TypeError, ValueError):
+            ask = float("nan")
+        if not math.isfinite(ask) or not 0.0 < ask < 1.0:
+            break
+        asks.append(ask)
+    if len(asks) != 2:
+        # Definitional fallback: a binary pair costs exactly $1.00 to redeem.
+        return min_sz, True
+    return min_sz * (asks[0] + asks[1]), False
+
+
 def activation_lot_capital(cand: dict[str, Any]) -> float | None:
     """USD capital for the venue's binding minimum order, one or two legs.
 
@@ -70,15 +111,25 @@ def activation_lot_capital(cand: dict[str, Any]) -> float | None:
 
 
 def parse_candidates(
-    candidates: list[dict[str, Any]], usable_capital: float, floor_target: float
+    candidates: list[dict[str, Any]],
+    usable_capital: float,
+    floor_target: float,
+    *,
+    log_summary: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
     """The solver's market records that can be funded, and the unmeasured count.
 
     ``unmeasured`` counts candidates refused for a missing or non-positive pool
     or competing denominator, so the caller can state why the set is empty.
+    ``log_summary`` is the scan-level aggregate (set count + ids, one line per
+    rescan); a caller re-parsing single candidates for book-keeping passes
+    ``False`` so the aggregate stays one line per rescan rather than one per
+    market.
     """
     parsed_candidates: list[dict[str, Any]] = []
     unmeasured = 0
+    floor_estimated = 0
+    reward_floor_blocked: list[tuple[str, float]] = []
     for cand in candidates:
         # The pool and the competing score are measurements: a missing one
         # is missing data, not zero. Reading a missing competing score as
@@ -138,6 +189,7 @@ def parse_candidates(
 
         already_active = bool(cand.get("already_active"))
         existing_cap = max(0.0, float(cand.get("existing_capital_usd") or 0.0)) if already_active else 0.0
+        reward_floor = 0.0
         if already_active and existing_cap > 0.0:
             # Exact shifted marginal pool curve for incremental capital delta >= 0
             # above existing_cap: R(c0 + delta) - R(c0) == P_eff * alpha * delta / (D_eff + alpha * delta).
@@ -161,8 +213,22 @@ def parse_candidates(
             )
             if lot_capital is None:
                 continue
-            c_min = max(lot_capital, c_floor)
+            # A slice below ``min_size`` shares on each leg cannot be quoted:
+            # the venue refuses sub-minimum orders, so the constraint belongs
+            # in the optimizer rather than in a post-hoc rejection. The
+            # measured live asks (or the definitional $1.00 binary pair) bound
+            # the combined pair cost, so no funded slice can later turn out
+            # unplaceable after the book ticks against the resting bids.
+            reward_floor, estimated = candidate_min_pair_notional(
+                {**cand, "min_size": min_sz}
+            )
+            if estimated:
+                floor_estimated += 1
+            c_min = max(lot_capital, c_floor, reward_floor)
         if not math.isfinite(c_min) or c_min > usable_capital:
+            if reward_floor > usable_capital:
+                cid = str(cand.get("condition_id") or "")
+                reward_floor_blocked.append((cid, reward_floor))
             continue
 
         raw_max_cap = cand.get("max_capital_usd")
@@ -188,6 +254,8 @@ def parse_candidates(
             "capital_per_share": capital_per_share,
             "fill_side": fill_side(cand),
         })
+    if not log_summary:
+        return parsed_candidates, unmeasured
     unpriced = sum(1 for m in parsed_candidates if m["fill_side"] is None)
     if unpriced:
         # The accrual half alone is what this module priced before the fill
@@ -229,6 +297,26 @@ def parse_candidates(
         log.info(
             f"allocator: dropped {dropped}/{len(candidates)} candidates that could "
             f"not be scored or funded at this capital {drop_detail}"
+        )
+    if floor_estimated:
+        # One line per scan, not one per market per tick: the estimate is a
+        # property of the whole candidate set, and repeating it drowns the
+        # signal it exists to give.
+        log.info(
+            f"allocator: {floor_estimated} candidate(s) had no live best-ask pair; "
+            "the rewards floor uses the definitional $1.00 mid-based combined pair "
+            "cost (a binary pair redeems for exactly $1.00)"
+        )
+    if reward_floor_blocked:
+        ids = ",".join(cid or "?" for cid, _ in reward_floor_blocked[:16])
+        if len(reward_floor_blocked) > 16:
+            ids += f",+{len(reward_floor_blocked) - 16}"
+        floors = sorted({round(floor, 2) for _, floor in reward_floor_blocked})
+        log.info(
+            f"allocator: refused {len(reward_floor_blocked)} candidate(s): the "
+            f"rewards minimum pair notional ${floors[0]:.2f}"
+            + (f"-${floors[-1]:.2f}" if len(floors) > 1 else "")
+            + f" exceeds ${usable_capital:.2f} usable capital; ids={ids}"
         )
     return parsed_candidates, unmeasured
 

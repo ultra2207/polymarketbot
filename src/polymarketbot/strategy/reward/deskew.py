@@ -693,6 +693,58 @@ class DynamicDeSkewOptimizer:
                     reason=f"Tier 1 Passive Skew: q={net_q:.1f} (long NO). Pulling NO bid, tightening YES bid to complete pairs.",
                 )
 
+        # 4b. HOLD / COMPLETE INSTEAD OF CROSSING
+        # A Tier-2 cross pays the half-spread plus the taker fee on every share
+        # it moves. It only beats holding the position when the adverse move it
+        # avoids is larger than that friction, and it never happens before the
+        # measured round-trip holding time: a position opened fractions of a
+        # second ago has not aged, it is the pair the maker leg is still
+        # completing. Crossing it locks in the spread and the fee.
+        holding_floor_s = float(self.calibration.holding_min_seconds)
+        if holding_time_seconds < holding_floor_s:
+            return DeSkewDecision(
+                pathway=DeSkewPathway.HOLD_STABLE,
+                urgency_level="LOW",
+                target_token="NONE",
+                action_side="NONE",
+                order_type="NONE",
+                target_price=0.0,
+                target_size=0.0,
+                expected_cost_bps=0.0,
+                synthetic_savings_cents=0.0,
+                reason=(
+                    f"Tier 2 hold: position held {holding_time_seconds:.2f}s < fitted "
+                    f"minimum round-trip holding {holding_floor_s:.2f}s; letting the "
+                    "passive leg complete instead of crossing"
+                ),
+            )
+
+        # The adverse loss the cross avoids, in cents per share: the measured
+        # micro-price drift, floored at the fitted toxicity quantile the tape
+        # says a toxic print implies. Below the crossing friction, holding the
+        # pair is cheaper than paying the spread plus the fee to leave it.
+        cross_friction_cents = (spread_yes_cents / 2.0) + (self.taker_fee * 100.0)
+        expected_adverse_cents = max(
+            abs(micro_price_drift_cents), float(self.drift_thresh_cents)
+        )
+        if is_toxic_flow and expected_adverse_cents <= cross_friction_cents:
+            return DeSkewDecision(
+                pathway=DeSkewPathway.HOLD_STABLE,
+                urgency_level="LOW",
+                target_token="NONE",
+                action_side="NONE",
+                order_type="NONE",
+                target_price=0.0,
+                target_size=0.0,
+                expected_cost_bps=0.0,
+                synthetic_savings_cents=0.0,
+                reason=(
+                    f"Tier 2 hold: fitted adverse loss {expected_adverse_cents:.2f}c/sh "
+                    f"<= crossing friction {cross_friction_cents:.2f}c/sh "
+                    "(half-spread + taker fee); holding the pair instead"
+                ),
+            )
+
         # 5. TIER 2: ACTIVE TAKER ROUTING (Synthetic Merge vs Direct Cross)
         urgency = "CRITICAL_PANIC" if (is_toxic_flow or abs_q >= eff_q_hard) else "HIGH"
 

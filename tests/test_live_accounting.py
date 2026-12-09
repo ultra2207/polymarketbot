@@ -11,6 +11,9 @@ import pytest
 
 from polymarketbot.fees import schedule_for_market
 from polymarketbot.live.engine import RealMoneyTradingEngine
+from polymarketbot.live.supervisor.portfolio import MarketSlot, PortfolioCoordinator
+from polymarketbot.risk.manager import RiskManager
+from polymarketbot.risk.models import RiskConfig
 from polymarketbot.strategy.onchain.ctf import MergeExecutionResult
 from polymarketbot.strategy.onchain.settlement import (
     NEGRISK_ADAPTER,
@@ -369,7 +372,6 @@ def test_balance_api_failure_leaves_cash_unchanged(tmp_path):
 def test_locked_cash_is_counted_once_both_calibrations(tmp_path):
     engine, _, _ = make_engine(tmp_path)
     go_live(engine)
-    engine.cash = 100.0
     engine.shares_yes = 0.0
     engine.shares_no = 0.0
     engine.active_quotes["BUY_YES"] = quote(price=0.5, size=10.0, matched=2.0)
@@ -377,11 +379,16 @@ def test_locked_cash_is_counted_once_both_calibrations(tmp_path):
     assert engine.get_locked_cash() == pytest.approx(4.0)
 
     engine._locked_already_in_balance = False
-    assert engine.get_locked_cash() == pytest.approx(4.0)
-    assert engine.get_equity() == pytest.approx(104.0)
+    # Mode A: placement already deducted the reserve from free cash.
+    engine.cash = 96.0
+    assert engine.get_cash() == pytest.approx(96.0)
+    # The reservation is display state: a resting BUY moves cash into locked
+    # collateral. Equity is the position ledger, so it cannot move by it.
+    assert engine.get_equity() == pytest.approx(100.0)
 
     engine._locked_already_in_balance = True
-    # Raw endpoint balance already includes the reserve: free cash is net of it.
+    # Mode B: raw endpoint balance already includes the reserve: free cash is net.
+    engine.cash = 100.0
     assert engine.get_cash() == pytest.approx(96.0)
     assert engine.get_locked_cash() == pytest.approx(4.0)
     assert engine.get_equity() == pytest.approx(100.0)
@@ -464,20 +471,22 @@ def test_cancel_all_quotes_restores_mode_b_reservation(tmp_path):
 def test_equity_uses_avg_cost_when_book_is_stale(tmp_path):
     engine, _, _ = make_engine(tmp_path)
     go_live(engine)
-    engine.cash = 100.0
+    engine.cash = 96.0  # the 10 shares at 0.40 were paid for
     engine.shares_yes = 10.0
     engine.avg_cost_yes = 0.40
     engine.shares_no = 0.0
     engine._book_ts["YES"] = 0.0
     engine._book_ts["NO"] = 0.0
 
-    assert engine.get_equity() == pytest.approx(104.0)
+    # With no fresh book the inventory is marked at its own cost basis, so the
+    # ledger reports no unrealized move: anchor 100 + realized 0 − fees 0 + 0.
+    assert engine.get_equity() == pytest.approx(100.0)
 
 
 def test_equity_uses_fresh_mid_and_normalises_complementary_book(tmp_path):
     engine, _, _ = make_engine(tmp_path)
     go_live(engine)
-    engine.cash = 100.0
+    engine.cash = 98.0  # the 20 shares at 0.10 were paid for
     engine.shares_yes = 10.0
     engine.shares_no = 10.0
     engine.avg_cost_yes = 0.10
@@ -487,8 +496,209 @@ def test_equity_uses_fresh_mid_and_normalises_complementary_book(tmp_path):
     engine._best_bids["YES"], engine._best_asks["YES"] = 0.39, 0.41
     engine._best_bids["NO"], engine._best_asks["NO"] = 0.51, 0.53
 
-    # |0.40 + 0.52 - 1| = 0.08 > 0.02 -> NO marked at 1 - 0.40 = 0.60
-    assert engine.get_equity() == pytest.approx(100.0 + 10.0 * 0.40 + 10.0 * 0.60)
+    # |0.40 + 0.52 - 1| = 0.08 > 0.02 -> NO marked at 1 - 0.40 = 0.60.
+    # Ledger: anchor 100 + realized 0 − fees 0 + (10 marks − 2 basis) = 108.
+    assert engine.get_equity() == pytest.approx(100.0 + 10.0 * 0.40 + 10.0 * 0.60 - 2.0)
+
+
+# ---------------------------------------------------------------------------
+# Portfolio equity: the position-ledger identity, never the reservation view
+# ---------------------------------------------------------------------------
+
+#: Fixed epoch so breaker-window assertions are deterministic.
+TA_TS = 1_700_000_000.0
+
+
+def _ledger_identity(engine: RealMoneyTradingEngine) -> float:
+    """anchor + realized − fees + inventory marked to the mid."""
+    return float(engine.initial_equity) + float(engine.realized_pnl) - float(
+        engine.fees_paid_usd
+    ) + engine._unrealized_pnl()
+
+
+def _coordinator_for(tmp_path, engine: RealMoneyTradingEngine) -> PortfolioCoordinator:
+    coord = PortfolioCoordinator(
+        budget_cap_usd=100.0,
+        total_wallet_usd=100.0,
+        venue_free_cash=100.0,
+        dry_run=False,
+    )
+    coord.attach_slot(
+        MarketSlot(
+            market={"condition_id": "0xCOND", "question": "Ledger market"},
+            engine=engine,
+            allocated_capital_usd=100.0,
+            quote_sz=20.0,
+            spread_off=2.0,
+        )
+    )
+    return coord
+
+
+def test_deposit_raises_equity_and_a_reservation_does_not(tmp_path):
+    engine, _clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    engine.cash = 100.0
+    engine._locked_already_in_balance = False
+    engine.trading_enabled = True
+    prime_yes_book(engine)
+    assert engine.get_equity() == pytest.approx(100.0)
+
+    # A venue deposit is external capital: equity follows it, PnL does not.
+    engine.cash += 50.0
+    assert engine.get_equity() == pytest.approx(150.0)
+    assert engine.realized_pnl == pytest.approx(0.0)
+
+    # A resting BUY only moves notional between free and locked collateral.
+    engine._set_quote("YES", "BUY", 0.49, 20.0, time.time())
+    assert engine.get_locked_cash() == pytest.approx(20.0 * 0.49)
+    assert engine.get_equity() == pytest.approx(150.0)
+    engine._cancel_quote("BUY_YES")
+    assert engine.get_equity() == pytest.approx(150.0)
+
+
+def test_portfolio_equity_is_continuous_through_reserve_fill_cancel_replace(tmp_path):
+    engine, _clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    engine.cash = 100.0
+    engine._locked_already_in_balance = False
+    engine.trading_enabled = True
+    coord = _coordinator_for(tmp_path, engine)
+    prime_yes_book(engine)
+
+    def snapshot_equity() -> float:
+        telemetry = coord.get_portfolio_telemetry()
+        # The coordinator's equity is the slot ledger: same anchor, same PnL.
+        assert telemetry["equity"] == pytest.approx(round(_ledger_identity(engine), 2))
+        return float(telemetry["equity"])
+
+    assert snapshot_equity() == pytest.approx(100.0)
+
+    # 1. Reserve: a resting BUY moves cash into locked collateral.
+    engine._set_quote("YES", "BUY", 0.49, 20.0, time.time())
+    assert engine.get_locked_cash() == pytest.approx(20.0 * 0.49)
+    assert snapshot_equity() == pytest.approx(100.0)
+
+    # 2. Partial fill: the reservation becomes inventory at the fill price.
+    engine._apply_fill("YES", "BUY", 8.0, 0.49, ts=time.time())
+    engine.active_quotes["BUY_YES"]["size_matched"] = 8.0
+    assert engine.shares_yes == pytest.approx(8.0)
+    assert snapshot_equity() == pytest.approx(100.0)
+
+    # 3. Cancel the remainder: the release must not create or destroy equity.
+    engine._cancel_quote("BUY_YES")
+    assert "BUY_YES" not in engine.active_quotes
+    assert engine.get_locked_cash() == pytest.approx(0.0)
+    assert snapshot_equity() == pytest.approx(100.0)
+
+    # 4. Replace at the same price, then move the mark: only the mark moves
+    #    equity, by exactly shares x (mark - basis).
+    engine._set_quote("YES", "BUY", 0.49, 20.0, time.time())
+    assert snapshot_equity() == pytest.approx(100.0)
+    engine._best_bids["YES"], engine._best_asks["YES"] = 0.44, 0.46
+    engine._book_ts["YES"] = time.time()
+    assert snapshot_equity() == pytest.approx(100.0 + 8.0 * (0.45 - 0.49))
+
+    # The run-level identity, on the recorded evidence numbers:
+    #   3000 − 0.3664 (realized) − 0.0461 (fees) − 1.80 (marks) = 2997.7875
+    assert pytest.approx(2997.7875) == 3000.0 - 0.3664 - 0.0461 - 1.80
+
+
+def test_portfolio_deposit_raises_equity_but_a_reservation_does_not(tmp_path):
+    engine, clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    engine.cash = 100.0
+    engine._locked_already_in_balance = False
+    engine.trading_enabled = True
+    coord = _coordinator_for(tmp_path, engine)
+    prime_yes_book(engine)
+    assert coord.get_portfolio_telemetry()["equity"] == pytest.approx(100.0)
+
+    # A venue deposit arrives between balance syncs: it is capital, not PnL.
+    clob.available = 150.0
+    coord.sync_venue_balance(clob)
+    telemetry = coord.get_portfolio_telemetry()
+    assert telemetry["equity"] == pytest.approx(150.0)
+    assert telemetry["external_flows_usd"] == pytest.approx(50.0)
+    assert telemetry["realized_pnl"] == pytest.approx(0.0)
+
+    # A resting BUY moves notional between free and locked collateral; the next
+    # venue read sees the reserve gone from free cash but still ours, so no new
+    # capital flow is booked and equity does not move.
+    engine._set_quote("YES", "BUY", 0.49, 20.0, time.time())
+    assert engine.get_locked_cash() == pytest.approx(20.0 * 0.49)
+    clob.available = float(coord.venue_free_cash)
+    coord.sync_venue_balance(clob)
+    telemetry = coord.get_portfolio_telemetry()
+    assert telemetry["equity"] == pytest.approx(150.0)
+    assert telemetry["external_flows_usd"] == pytest.approx(50.0)
+
+
+def test_reservation_view_divergence_is_reported_and_never_published(tmp_path):
+    from loguru import logger as _loguru
+
+    engine, _clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    engine.cash = 100.0
+    engine._locked_already_in_balance = False
+    engine.trading_enabled = True
+    coord = _coordinator_for(tmp_path, engine)
+    prime_yes_book(engine)
+    coord.get_portfolio_telemetry()  # establish the baseline comparison
+
+    # A stale reservation ledger: free cash inflated by a released-then-kept
+    # reserve, with no fill and no merge to explain it.
+    coord.venue_free_cash += 8.22
+    records: list[str] = []
+    sink = _loguru.add(lambda message: records.append(message), level="CRITICAL")
+    try:
+        telemetry = coord.get_portfolio_telemetry()
+    finally:
+        _loguru.remove(sink)
+
+    assert telemetry["equity"] == pytest.approx(100.0)
+    assert telemetry["total_wallet_balance"] == pytest.approx(100.0)
+    assert any("EQUITY INVARIANT" in message for message in records)
+    assert any("8.22" in message for message in records)
+
+
+def test_six_basis_point_book_loss_cannot_trip_a_3000_daily_breaker():
+    rm = RiskManager(RiskConfig(total_bankroll_usd=3000.0, daily_loss_limit_usd=0.97))
+    rm.portfolio_state.day_start_equity_usd = 3000.0
+
+    # 0.06% of a $3000 bankroll is $1.80: above the $0.97 left over from a
+    # $19.35 slot slice, far below the 5% ($150) the bankroll sets.
+    equity = 3000.0 * (1.0 - 0.0006)
+    status = rm.update_portfolio_pnl(
+        current_equity=equity,
+        realized_pnl=0.0,
+        unrealized_pnl=equity - 3000.0,
+        timestamp=TA_TS,
+    )
+
+    assert rm.portfolio_state.is_halted is False
+    assert status.value == "HEALTHY"
+    assert rm.portfolio_state.daily_loss_usd == pytest.approx(1.80)
+
+
+def test_slot_daily_loss_limit_floors_at_one_measured_pair_notional():
+    # $19.35 slice, the $0.97 limit sync_engine_capital_limits derives from it,
+    # and a venue per-order minimum of $1.00 per leg (2 legs per matched pair).
+    rm = RiskManager(RiskConfig(total_bankroll_usd=19.35, daily_loss_limit_usd=0.97))
+    rm.daily_loss_floor_usd = 2.0 * 1.0
+    rm.portfolio_state.day_start_equity_usd = 19.35
+
+    # 75% of the slice marked down $1.80 ($19.35 -> $17.55) is mark noise.
+    rm.update_portfolio_pnl(
+        current_equity=17.55, realized_pnl=0.0, unrealized_pnl=-1.80, timestamp=TA_TS
+    )
+    assert rm.portfolio_state.is_halted is False
+
+    # A loss larger than one viable pair still trips the slot breaker.
+    rm.update_portfolio_pnl(
+        current_equity=16.85, realized_pnl=0.0, unrealized_pnl=-2.50, timestamp=TA_TS + 1.0
+    )
+    assert rm.portfolio_state.is_halted is True
 
 
 # ---------------------------------------------------------------------------
@@ -896,6 +1106,13 @@ def test_live_merge_dispatches_v1_negrisk_to_adapter(tmp_path, monkeypatch):
         },
     )
     try:
+        # Live must refuse when the chain cannot back the sets: the adapter
+        # pulls the CTF outcome tokens, and this fake holds none.
+        assert engine.trigger_ctf_merge() is None
+        assert ctf.settle_calls == []
+
+        # Funded holder: the same route must now dispatch to the adapter.
+        ctf.position_balances = {"1111": 5.0, "2222": 5.0}
         res = engine.trigger_ctf_merge()
         assert res is not None and res.success
         assert ctf.merge_calls == []

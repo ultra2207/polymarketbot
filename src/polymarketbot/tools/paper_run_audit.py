@@ -1,0 +1,208 @@
+"""Audit one paper-trader window from its journal and logs.
+
+Usage:
+    uv run python -m polymarketbot.tools.paper_run_audit \
+        --db data/paper_engine.db --log data/logs/app.log \
+        --start "2026-12-09 04:40:27" --end "2026-12-09 04:54:00" [--capital 3000]
+
+Prints a compact gate report and exits 1 when a hard issue is present:
+ERROR/CRITICAL lines, a circuit breaker, refused pair completions, an equity
+identity breach, or unpaired inventory left at shutdown.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sqlite3
+import sys
+from collections import Counter
+from itertools import pairwise
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from polymarketbot.logs import get_logger
+
+log = get_logger(__name__)
+
+TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})")
+LEVEL = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \w+ \| (\w+)\s*\| ([^|]+)\|")
+
+
+@dataclass
+class Report:
+    issues: list[str] = field(default_factory=list)
+    facts: list[str] = field(default_factory=list)
+
+    def fact(self, msg: str) -> None:
+        self.facts.append(msg)
+
+    def issue(self, msg: str) -> None:
+        self.issues.append(msg)
+
+
+def _snapshots(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    return list(conn.execute("select * from portfolio_snapshots order by id"))
+
+
+def _positions(conn: sqlite3.Connection) -> dict[str, sqlite3.Row]:
+    latest: dict[str, sqlite3.Row] = {}
+    for row in conn.execute("select * from positions order by rowid"):
+        latest[str(row["condition_id"])] = row
+    return latest
+
+
+def audit_db(db: Path, capital: float, rep: Report) -> None:
+    if not db.exists():
+        rep.issue(f"missing DB {db}")
+        return
+    conn = sqlite3.connect(db)
+    conn.row_factory = sqlite3.Row
+    snaps = _snapshots(conn)
+    if not snaps:
+        rep.issue("no portfolio snapshots")
+        return
+    eq = [float(r["equity"]) for r in snaps]
+    last = snaps[-1]
+    rep.fact(
+        f"snapshots={len(snaps)} equity first={eq[0]:.2f} min={min(eq):.2f} "
+        f"max={max(eq):.2f} last={eq[-1]:.2f}"
+    )
+    rep.fact(
+        f"cash={float(last['cash']):.2f} market_value={float(last['market_value']):.2f} "
+        f"realized={float(last['realized_pnl']):.4f} "
+        f"unrealized={float(last['unrealized_pnl']):.4f} "
+        f"total_pnl={float(last['total_pnl']):.4f}"
+    )
+
+    # Ledger identity must hold for every snapshot: equity =
+    # capital + realized + unrealized. (Fees are already in realized/equity.)
+    identity = 0.0
+    identity_at = None
+    for row in snaps:
+        expected = capital + float(row["realized_pnl"]) + float(row["unrealized_pnl"])
+        delta = abs(float(row["equity"]) - expected)
+        if delta > identity:
+            identity, identity_at = delta, row["id"]
+    rep.fact(f"max equity-identity delta=${identity:.4f} (snapshot {identity_at})")
+    if identity > 0.05:
+        rep.issue(
+            f"equity identity breach ${identity:.4f} > $0.05 at snapshot {identity_at}; "
+            "reservation ledger is leaking into equity"
+        )
+
+    # Unaccounted swings: consecutive snapshots without a fill.
+    fills_by_ts = [float(r["timestamp"]) for r in conn.execute("select timestamp from fills")]
+    swing = 0.0
+    swing_at = None
+    for prev, cur in pairwise(snaps):
+        t0, t1 = float(prev["timestamp"]), float(cur["timestamp"])
+        if any(t0 <= f <= t1 for f in fills_by_ts):
+            continue
+        d = abs(float(cur["equity"]) - float(prev["equity"]))
+        if d > swing:
+            swing, swing_at = d, cur["id"]
+    rep.fact(f"max no-fill equity swing=${swing:.4f} (snapshot {swing_at})")
+    if swing > 0.05:
+        rep.issue(f"phantom equity swing ${swing:.4f} with no fill")
+
+    fills = list(conn.execute("select * from fills order by id"))
+    maker = sum(1 for r in fills if int(r["is_maker"] or 0))
+    fees = sum(float(r["fee_usd"] or 0.0) for r in fills)
+    rebates = sum(float(r["maker_rebate_usd"] or 0.0) for r in fills)
+    rep.fact(
+        f"fills={len(fills)} maker={maker} taker={len(fills) - maker} "
+        f"fees=${fees:.4f} rebates=${rebates:.4f}"
+    )
+    deskew = list(conn.execute("select pathway, urgency, savings_cents from deskew_events"))
+    for row in deskew:
+        rep.fact(
+            f"deskew {row['pathway']} {row['urgency']} savings={float(row['savings_cents']):.3f}c"
+        )
+    if any(float(r["savings_cents"]) < 0 for r in deskew):
+        rep.issue("deskew executed with negative savings vs its alternative")
+
+    latest = _positions(conn)
+    unpaired = 0.0
+    for cid, row in latest.items():
+        y = float(row["shares_yes"] or 0.0)
+        n = float(row["shares_no"] or 0.0)
+        unmatched = abs(y - n)
+        if unmatched > 0:
+            mark = float(row["avg_cost_yes"] if y > n else row["avg_cost_no"]) or 0.0
+            unpaired += unmatched * mark
+    rep.fact(f"unpaired inventory at shutdown=${unpaired:.2f}")
+    if unpaired > 2.0:
+        rep.issue(f"unpaired inventory ${unpaired:.2f} > $2.00 left at shutdown")
+
+
+def audit_log(path: Path, start: str, end: str, rep: Report) -> None:
+    if not path.exists():
+        rep.issue(f"missing log {path}")
+        return
+    severity: Counter[str] = Counter()
+    shapes: Counter[str] = Counter()
+    modules: Counter[str] = Counter()
+    lines = 0
+    with path.open(encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            m = TS.match(line)
+            if not m or not (start <= m.group(1) <= end):
+                continue
+            lines += 1
+            lm = LEVEL.match(line)
+            if not lm:
+                continue
+            level, module = lm.group(1), lm.group(2).strip()
+            severity[level] += 1
+            modules[module] += 1
+            if level in ("ERROR", "CRITICAL", "WARNING"):
+                msg = line.split("|")[-1].strip()
+                shape = re.sub(r"\d+(?:\.\d+)?", "#", msg)[:140]
+                shapes[f"{level} {module} {shape}"] += 1
+    rep.fact(f"log lines={lines} severity={dict(severity)}")
+    rep.fact("top modules: " + ", ".join(f"{k}={v}" for k, v in modules.most_common(8)))
+
+    critical = [s for s in shapes if s.startswith(("ERROR", "CRITICAL"))]
+    for shape in critical:
+        rep.issue(f"{shapes[shape]} × {shape}")
+    total_crit = sum(shapes[s] for s in critical)
+
+    cash_refusals = sum(v for k, v in shapes.items() if "exceeds free cash" in k)
+    if cash_refusals:
+        rep.issue(f"{cash_refusals} × de-skew refused for cash")
+    if any("FLIGHT" in k.upper() and "block" not in k for k in shapes):
+        rep.fact("flight log lacks a block-interval component (check after the fix)")
+    if total_crit == 0:
+        rep.fact("no ERROR/CRITICAL lines")
+
+    for shape, count in shapes.most_common(25):
+        rep.fact(f"  {count:5d} {shape}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description="Audit one paper-trader window")
+    p.add_argument("--db", default="data/paper_engine.db")
+    p.add_argument("--log", default="data/logs/app.log")
+    p.add_argument("--start", required=True, help="window start, IST 'YYYY-MM-DD HH:MM:SS'")
+    p.add_argument("--end", required=True, help="window end, IST")
+    p.add_argument("--capital", type=float, default=3000.0)
+    args = p.parse_args(argv)
+
+    rep = Report()
+    audit_db(Path(args.db), args.capital, rep)
+    audit_log(Path(args.log), args.start, args.end, rep)
+
+    for msg in rep.facts:
+        log.info(msg)
+    if rep.issues:
+        log.error(f"GATE FAILED: {len(rep.issues)} issue(s)")
+        for msg in rep.issues:
+            log.error(f"  - {msg}")
+        return 1
+    log.info("GATE PASSED: no hard issues in this window")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

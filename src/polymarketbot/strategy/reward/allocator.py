@@ -296,18 +296,42 @@ class LiquidityRewardsAllocator:
         allocations: list[MarketAllocation] = []
         total_allocated = 0.0
         total_payout = 0.0
+        below_lot = 0
 
         for m, cap in funded:
+            if m["c_min"] > 0.0 and cap + 1e-9 < m["c_min"]:
+                # The MILP/KKT enforces ``c >= c_min``; a solver that returns
+                # less has violated the lot constraint, and the slice cannot
+                # fund the venue's minimum pair. Refuse it rather than emit a
+                # quote the venue will suppress.
+                below_lot += 1
+                continue
             priced = allocation_for_capital(
                 m, cap, min_daily_payout=float(floor_target)
             )
             if priced is None:
                 continue
             allocation, payout = priced
+            # Shares are whole units at the venue; ``floor`` here is the only
+            # conversion from dollar capital to a share count. The old
+            # one-decimal round produced sizes like 19.68 that passed the
+            # optimizer and were then refused as sub-minimum at the venue.
+            shares = float(
+                math.floor(cap / float(m.get("capital_per_share") or 1.0) + 1e-9)
+            )
+            if m["c_min"] > 0.0 and shares < float(m.get("min_size") or 0.0) - 1e-9:
+                below_lot += 1
+                continue
+            allocation.quote_size = shares
             allocations.append(allocation)
             total_allocated += cap
             total_payout += payout
 
+        if below_lot:
+            log.info(
+                f"allocator: refused {below_lot} funded slice(s) below the venue "
+                "minimum pair lot (integer shares < rewards_min_size)"
+            )
 
         if (
             enforce_aggregate_floor

@@ -186,7 +186,8 @@ def test_tier2_emergency_active_skew_when_exceeding_hard_cap():
         best_ask_yes=0.31,
         best_bid_no=0.68,
         best_ask_no=0.70,
-        holding_time_seconds=0.0,
+        # At the fitted minimum round-trip holding: a younger position is held.
+        holding_time_seconds=CALIBRATION.holding_min_seconds,
     )
     assert decision.pathway in (DeSkewPathway.SYNTHETIC_MERGE, DeSkewPathway.DIRECT_CROSS)
     assert decision.order_type == "MARKET_TAKER"
@@ -204,7 +205,7 @@ def test_synthetic_complete_set_parity_arbitrage():
         best_ask_yes=0.30,
         best_bid_no=0.67,
         best_ask_no=0.71,
-        holding_time_seconds=0.0,
+        holding_time_seconds=CALIBRATION.holding_min_seconds,
     )
     assert decision.pathway == DeSkewPathway.SYNTHETIC_MERGE
     assert decision.target_token == "YES"
@@ -594,7 +595,7 @@ class TestFittedEstimators:
 
 # ---------------------------------------------------------------- tier-2 risk
 def _taker_engine(*, cash: float, halted: bool = False, kill: bool = False):
-    from types import SimpleNamespace
+    from types import MethodType, SimpleNamespace
 
     from polymarketbot.live.engine.deskew import DeskewMixin
 
@@ -611,7 +612,11 @@ def _taker_engine(*, cash: float, halted: bool = False, kill: bool = False):
         avg_cost_yes=0.0,
         get_cash=lambda: cash,
         _inventory_value=lambda: 0.0,
+        _portfolio_coordinator=None,
     )
+    # The production headroom reads the engine's own free cash when no
+    # coordinator is bound; run it unmodified so the cash bound is the real one.
+    engine._taker_buy_headroom = MethodType(DeskewMixin._taker_buy_headroom, engine)
     return DeskewMixin, engine
 
 

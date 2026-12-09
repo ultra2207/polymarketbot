@@ -277,6 +277,35 @@ def _settlement_available(ctf_client: Any) -> bool:
     return bool(enabled)
 
 
+def neg_risk_settlement_available(clob: Any, ctf_client: Any | None = None) -> bool:
+    """True when this account has any path that can settle a neg-risk pair.
+
+    A direct EOA settles through ``NegRiskAdapter.mergePositions`` and needs the
+    CTF client's live EOA path (``is_settlement_enabled``); a smart wallet needs
+    the gasless relayer. Nothing here depends on ``negRiskMarketID``: only the
+    cross-question conversion uses that grouping id.
+    """
+    ctf = ctf_client if ctf_client is not None else getattr(clob, "ctf_client", None)
+    enabled = getattr(ctf, "is_settlement_enabled", False)
+    if callable(enabled):
+        enabled = enabled()
+    if bool(enabled) or bool(getattr(ctf, "uses_relayer", False)):
+        return True
+    if ctf is not None:
+        # A supplied client already answered the question; do not re-derive it
+        # from credentials that cannot see a malformed private key.
+        return False
+    if bool(getattr(clob, "is_simulated", False)):
+        # The paper venue is itself a settlement path (PaperCtfClient).
+        return True
+    creds = getattr(clob, "credentials", None)
+    signature_type = int(getattr(creds, "signature_type", 0) or 0)
+    if signature_type == 0:
+        # A live EOA settles directly; the CLOB client is built from the same key.
+        return bool(getattr(creds, "has_signing_key", False))
+    return bool(getattr(creds, "relayer_api_key", ""))
+
+
 # ---------------------------------------------------------------------------
 # Opportunistic rewards-market switching
 # ---------------------------------------------------------------------------
@@ -529,6 +558,7 @@ def resolve_market_details(
     find_markets: Callable[..., Any] | None = None,
     gamma: Any | None = None,
     prefetched_market: Mapping[str, Any] | None = None,
+    ctf_client: Any | None = None,
 ) -> dict[str, Any]:
     """Resolve the market, real token ids and execution metadata.
 
@@ -550,14 +580,10 @@ def resolve_market_details(
     log.info("Resolving market details from Polymarket CLOB API...")
 
     # ``clob.dry_run`` is False only in a real-money run. The neg-risk skip is
-    # live-only: a dry-run has no settlement path to refuse.
+    # live-only and applies only when neither the EOA CTF settlement path nor
+    # the relayer can close a neg-risk pair.
     live = not bool(getattr(clob, "dry_run", True))
-    creds = getattr(clob, "credentials", None)
-    relayer_negrisk_ok = bool(
-        getattr(creds, "signature_type", 0) != 0
-        and getattr(creds, "relayer_api_key", "")
-    )
-    skip_neg_risk = live and not relayer_negrisk_ok
+    skip_neg_risk = live and not neg_risk_settlement_available(clob, ctf_client)
     markets: list[dict[str, Any]] = []
     target_market: dict[str, Any] | None = None
     competing_score_override: float | None = None
@@ -615,9 +641,9 @@ def resolve_market_details(
             log.warning(f"Optimal market scan failed ({exc}); falling back to the rewards rate sort.")
             optimal_markets = []
         if optimal_markets:
-            # Live trading cannot settle a neg-risk market (no NegRiskAdapter),
-            # so choosing one only guarantees a startup refusal. Skip a stated
-            # neg-risk candidate and let the next one through.
+            # A live run skips a neg-risk candidate only when no settlement path
+            # exists for it; a v1 neg-risk pair merges through the NegRiskAdapter
+            # (EOA) or the relayer's CTF collateral adapter.
             best = next(
                 (
                     candidate
@@ -663,7 +689,8 @@ def resolve_market_details(
             if skipped_neg_risk:
                 log.warning(
                     f"[MARKET SELECT] Skipped {skipped_neg_risk} neg-risk market(s): "
-                    "the live engine cannot settle them (no NegRiskAdapter path)."
+                    "no settlement path is available (neither EOA CTF settlement "
+                    "nor the relayer)."
                 )
         if target_market is None:
             raise SystemExit(
@@ -950,6 +977,7 @@ def resolve_candidate_market_details(
     candidate: Any = None,
     *,
     gamma: Any | None = None,
+    ctf_client: Any | None = None,
 ) -> dict[str, Any]:
     """Invoke ``resolve_fn`` with already-scanned candidate payload/tokens when supported.
 
@@ -991,7 +1019,7 @@ def resolve_candidate_market_details(
             daily_reward = _coerce_float(getattr(candidate, "rate_per_day", None))
 
     kwargs: dict[str, Any] = {}
-    if prefetched_market is not None or gamma is not None:
+    if prefetched_market is not None or gamma is not None or ctf_client is not None:
         try:
             sig = inspect.signature(resolve_fn)
             accepts_var_kw = any(
@@ -1001,6 +1029,8 @@ def resolve_candidate_market_details(
                 kwargs["prefetched_market"] = prefetched_market
             if gamma is not None and "gamma" in sig.parameters:
                 kwargs["gamma"] = gamma
+            if ctf_client is not None and (accepts_var_kw or "ctf_client" in sig.parameters):
+                kwargs["ctf_client"] = ctf_client
         except (TypeError, ValueError):
             pass
 

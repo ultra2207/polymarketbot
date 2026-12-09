@@ -564,6 +564,15 @@ def _build_rich_status(
                 body.append("| Pace waiting (reset 05:30 IST) ", style="dim cyan")
     else:
         body.append(f"| SimRew ${rew_sim:.4f} ", style="bold cyan")
+    cat = telemetry.get("catalyst") or {}
+    if cat:
+        cat_eta = cat.get("eta_seconds")
+        cat_eta_str = "n/a" if cat_eta is None else f"{float(cat_eta):.0f}s"
+        body.append(
+            f"| CAT {int(cat.get('pending') or 0)}/{int(cat.get('pending_cap') or 0)} "
+            f"eta {cat_eta_str} hit {float(cat.get('cache_hit_rate') or 0.0):.0%} ",
+            style="dim white",
+        )
     body.append(f"| {pathway}", style="bold white")
     for idx, row in enumerate(markets_list, start=1):
         q_short = str(row.get("question") or row.get("condition_id", ""))[:28]
@@ -598,6 +607,13 @@ async def render_tick(ctx: RunContext, now: float) -> None:
             flush_fn = getattr(ctx.engine, "flush_ledger", None)
             if callable(flush_fn):
                 await asyncio.to_thread(flush_fn, write_snapshot=True)
+        cat_coord = getattr(ctx, "catalyst_coordinator", None)
+        cat_snapshot_fn = getattr(cat_coord, "stats_snapshot", None) if cat_coord is not None else None
+        if callable(cat_snapshot_fn):
+            try:
+                telemetry["catalyst"] = cat_snapshot_fn()
+            except Exception as exc:  # noqa: BLE001 - a dashboard field must not stop supervision
+                log.debug(f"Catalyst queue snapshot failed: {exc}")
         if hasattr(ctx.engine, "get_utc_day_reward_summary"):
             try:
                 sess_mode = "dry_run" if ctx.dry_run else "live"
@@ -659,6 +675,16 @@ async def render_tick(ctx: RunContext, now: float) -> None:
                 if len(mkts) > 1
                 else str(ctx.market.get("question") or ctx.market.get("condition_id", ""))[:32]
             )
+            cat = telemetry.get("catalyst") or {}
+            cat_str = ""
+            if cat:
+                cat_eta = cat.get("eta_seconds")
+                cat_eta_str = "n/a" if cat_eta is None else f"{float(cat_eta):.0f}s"
+                cat_str = (
+                    f" | CAT q={int(cat.get('pending') or 0)}/{int(cat.get('pending_cap') or 0)}"
+                    f" eta={cat_eta_str}"
+                    f" hit={float(cat.get('cache_hit_rate') or 0.0):.0%}"
+                )
             line = (
                 f"[STATUS] {mkt} | Eq=${float(telemetry.get('equity', 0.0)):.2f} "
                 f"(Free=${float(telemetry.get('cash', 0.0)):.2f} "
@@ -666,7 +692,7 @@ async def render_tick(ctx: RunContext, now: float) -> None:
                 f"Pos Y={float(telemetry.get('shares_yes', 0.0)):.1f} "
                 f"N={float(telemetry.get('shares_no', 0.0)):.1f} | "
                 f"Quotes={q_count} | LR Accrued=${rew_day:.4f} (Mkt=${rew_mkt:.4f}){settled_str}{reset_str} | "
-                f"{deskew.get('pathway', 'HOLD_STABLE')}"
+                f"{deskew.get('pathway', 'HOLD_STABLE')}{cat_str}"
             )
             if line != getattr(ctx, "_last_status_line", None):
                 log.info(line)

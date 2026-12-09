@@ -1,0 +1,333 @@
+"""Deterministic capacity/queueing tests for the catalyst researcher (no model, no network).
+
+The stub analyzer sleeps a fixed latency, so time-to-clear is a pure function of
+``pending / slots * latency`` and the assertions stay deterministic on a busy CI box.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from typing import Any
+
+import pytest
+
+from polymarketbot.live.store import (
+    get_cached_catalyst_analyses_bulk,
+    save_catalyst_analysis_to_db,
+)
+from polymarketbot.strategy.reward.catalyst_researcher import CatalystQueueCoordinator
+
+
+def _markets(n: int, *, prefix: str = "0xm") -> list[tuple[str, str, float]]:
+    return [(f"{prefix}{i:04d}", f"Market question {i}?", float(n - i)) for i in range(n)]
+
+
+def _slow_analyzer(latency_s: float, seen: list[str] | None = None):
+    async def _analyze(cid: str, _question: str, _slot: int) -> dict[str, Any]:
+        if seen is not None:
+            seen.append(cid)
+        await asyncio.sleep(latency_s)
+        return {
+            "regime": "slow_burn",
+            "event_status": "unscheduled",
+            "next_event_utc": None,
+            "next_event_quote": None,
+            "next_event_url": None,
+            "intermediate_swing_risks": [],
+            "recommended_pre_event_exit_minutes": 0,
+            "confidence": 0.9,
+            "evidence_sources": [],
+        }
+
+    return _analyze
+
+
+def test_time_to_clear_scales_with_pending_over_slots_and_quoting_never_awaits(tmp_path) -> None:
+    """200 markets / 4 slots must clear in ~pending/slots*latency while quotes keep ticking."""
+    # 50 ms/market mirrors the shape of the measured ~60 s analysis while keeping the test
+    # instant; the per-market SQLite commit (~2 ms) stays below 5% of each sample.
+    latency = 0.05
+    pending_n = 200
+    slots = 4
+    expected_s = pending_n * latency / slots
+    ticks: list[float] = []
+    eta_samples: list[float] = []
+
+    async def _run() -> float:
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / "capacity.db",
+            max_slots=slots,
+            analyzer_fn=_slow_analyzer(latency),
+            market_timeout_seconds=30.0,
+        )
+        targets = _markets(pending_n)
+
+        started = time.monotonic()
+        added = coord.enqueue(targets)
+        enqueue_s = time.monotonic() - started
+        assert added == pending_n
+        # The enqueue path is bookkeeping only: it must return far faster than one analysis.
+        assert enqueue_s < latency, f"enqueue blocked for {enqueue_s:.3f}s"
+
+        while coord.stats_snapshot()["pending"] or coord.stats_snapshot()["in_flight"]:
+            snap = coord.stats_snapshot()
+            if snap["eta_seconds"] is not None:
+                eta_samples.append(snap["eta_seconds"])
+            # Emulate a quoting tick that re-triages the same universe mid-drain.
+            tick_started = time.monotonic()
+            coord.enqueue(targets)
+            ticks.append(time.monotonic() - tick_started)
+            await asyncio.sleep(0.005)
+        await coord.wait_idle(timeout=30.0)
+        elapsed = time.monotonic() - started
+        snap = coord.stats_snapshot()
+        assert snap["analysed"] == pending_n
+        assert snap["timeouts"] == 0
+        # Re-triage ticks during the drain find the completed rows in the versioned cache.
+        assert snap["cache_hits"] > 0
+        await coord.shutdown()
+        return elapsed
+
+    elapsed = asyncio.run(_run())
+    assert ticks, "quoting ticks must have run while analyses were in flight"
+    assert max(ticks) < latency, f"quoting tick blocked for {max(ticks):.3f}s"
+    # Wall clock tracks pending/slots*latency with room for scheduler jitter.
+    assert elapsed == pytest.approx(expected_s, rel=0.6), (
+        f"time-to-clear {elapsed:.2f}s vs predicted {expected_s:.2f}s"
+    )
+    # The projected ETA is derived from measured latency and must track the same quantity.
+    assert eta_samples
+    assert eta_samples[0] == pytest.approx(expected_s, rel=0.75)
+
+
+def test_clear_time_ratio_matches_slot_ratio(tmp_path) -> None:
+    """Doubling concurrency must halve time-to-clear for the same measured latency."""
+    latency = 0.05
+    pending_n = 16
+    expected = pending_n * latency
+
+    async def _measure(slots: int) -> float:
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / f"ratio_{slots}.db",
+            max_slots=slots,
+            analyzer_fn=_slow_analyzer(latency),
+            market_timeout_seconds=30.0,
+        )
+        started = time.monotonic()
+        coord.enqueue(_markets(pending_n))
+        await coord.wait_idle(timeout=30.0)
+        elapsed = time.monotonic() - started
+        await coord.shutdown()
+        return elapsed
+
+    async def _run() -> tuple[float, float]:
+        return await _measure(1), await _measure(4)
+
+    serial, parallel = asyncio.run(_run())
+    assert serial == pytest.approx(expected, rel=0.4)
+    assert parallel == pytest.approx(expected / 4.0, rel=0.6)
+    assert serial / parallel >= 2.5, f"slot scaling broken: {serial:.2f}s vs {parallel:.2f}s"
+
+
+def test_pending_cap_keeps_highest_priority_and_counts_drops(tmp_path) -> None:
+    """An unbounded backlog is trimmed to the cap, highest marginal opportunity first."""
+    order: list[str] = []
+
+    async def _run() -> None:
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / "cap.db",
+            max_slots=2,
+            max_pending=10,
+            analyzer_fn=_slow_analyzer(0.001, order),
+            market_timeout_seconds=30.0,
+        )
+        added = coord.enqueue(_markets(25))
+        snap = coord.stats_snapshot()
+        assert added == 25
+        assert snap["pending"] == 10
+        assert snap["pending_cap"] == 10
+        assert snap["dropped"] == 15
+        await coord.wait_idle(timeout=10.0)
+        await coord.shutdown()
+
+    asyncio.run(_run())
+    # Priorities are n-1..0, so the retained ten are the first ten markets.
+    assert sorted(order) == [f"0xm{i:04d}" for i in range(10)]
+
+
+def test_per_market_timeout_releases_the_slot(tmp_path) -> None:
+    """A stuck analysis must be abandoned so it cannot pin a slot forever."""
+
+    async def _stuck(_cid: str, _q: str, _slot: int) -> dict[str, Any] | None:
+        await asyncio.sleep(30.0)
+        return None
+
+    async def _run() -> tuple[float, dict[str, Any]]:
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / "timeout.db",
+            max_slots=1,
+            analyzer_fn=_stuck,
+            market_timeout_seconds=0.05,
+        )
+        started = time.monotonic()
+        coord.enqueue(_markets(1))
+        await coord.wait_idle(timeout=5.0)
+        elapsed = time.monotonic() - started
+        snap = coord.stats_snapshot()
+        await coord.shutdown()
+        return elapsed, snap
+
+    elapsed, snap = asyncio.run(_run())
+    assert elapsed < 2.0
+    assert snap["timeouts"] == 1
+    assert snap["failed"] == 1
+    assert snap["pending"] == 0 and snap["in_flight"] == 0
+
+
+def test_cache_key_is_model_and_prompt_version(tmp_path) -> None:
+    """Only rows written by the same model and prompt/schema version are reusable."""
+    db_path = tmp_path / "key.db"
+    now = 1_800_000_000.0
+    save_catalyst_analysis_to_db(
+        db_path,
+        "0xcached",
+        question="Cached market?",
+        regime="slow_burn",
+        model_name="bonsai-2.5-27b",
+        prompt_version="v1",
+        analyzed_ts=now - 10.0,
+        valid_until_ts=now + 600.0,
+    )
+    same = get_cached_catalyst_analyses_bulk(
+        db_path, ["0xcached"], now=now, model_name="bonsai-2.5-27b", prompt_version="v1"
+    )
+    assert set(same) == {"0xcached"}
+    assert same["0xcached"]["prompt_version"] == "v1"
+    # Prompt/schema edit or model swap invalidates cross-run reuse.
+    assert (
+        get_cached_catalyst_analyses_bulk(
+            db_path, ["0xcached"], now=now, model_name="bonsai-2.5-27b", prompt_version="v2"
+        )
+        == {}
+    )
+    assert (
+        get_cached_catalyst_analyses_bulk(
+            db_path, ["0xcached"], now=now, model_name="other-model", prompt_version="v1"
+        )
+        == {}
+    )
+    # Unversioned readers (risk gating) still see the row.
+    assert set(get_cached_catalyst_analyses_bulk(db_path, ["0xcached"], now=now)) == {"0xcached"}
+
+
+def test_enqueue_reuses_same_version_cache_and_reanalyses_on_question_change(tmp_path) -> None:
+    """A reworded/re-resolved question must not inherit the stale analysis."""
+    analysed: list[str] = []
+
+    async def _run() -> tuple[int, int, int]:
+        coord = CatalystQueueCoordinator(
+            db_path=tmp_path / "reuse.db",
+            max_slots=1,
+            analyzer_fn=_slow_analyzer(0.001, analysed),
+            market_timeout_seconds=30.0,
+        )
+        now = time.time()
+        save_catalyst_analysis_to_db(
+            coord.db_path,
+            "0xreuse",
+            question="Original question?",
+            regime="slow_burn",
+            model_name=coord.model_name,
+            prompt_version=coord.prompt_version,
+            analyzed_ts=now - 5.0,
+            valid_until_ts=now + 3600.0,
+        )
+        # Same question -> cache hit, no work queued.
+        hits_before = coord.stats_snapshot()["cache_hits"]
+        added_same = coord.enqueue([("0xreuse", "Original question?", 1.0)])
+        assert added_same == 0
+        assert coord.stats_snapshot()["cache_hits"] == hits_before + 1
+        # Reworded question -> invalidated and re-analysed.
+        added_changed = coord.enqueue([("0xreuse", "Re-resolved question?", 1.0)])
+        assert added_changed == 1
+        await coord.wait_idle(timeout=10.0)
+        snap = coord.stats_snapshot()
+        await coord.shutdown()
+        return added_same, added_changed, snap["analysed"]
+
+    added_same, added_changed, analysed_count = asyncio.run(_run())
+    assert (added_same, added_changed, analysed_count) == (0, 1, 1)
+    assert analysed == ["0xreuse"]
+
+
+def test_slot_budget_is_derived_from_server_measurements(monkeypatch) -> None:
+    """The concurrency cap comes from the server's own /props + /metrics, not the GPU name."""
+    import json
+
+    import polymarketbot.strategy.reward.catalyst_guard as guard
+
+    payloads = {
+        "props": json.dumps(
+            {"total_slots": 4, "default_generation_settings": {"n_ctx": 16384}}
+        ),
+        "metrics": (
+            "# HELP llamacpp:kv_cache_usage_ratio usage\n"
+            "llamacpp:kv_cache_usage_ratio 0.12\n"
+            "llamacpp:predicted_tokens_seconds 41.5\n"
+            "llamacpp:prompt_tokens_seconds 512.0\n"
+        ),
+    }
+    monkeypatch.setattr(
+        guard, "_http_get_text", lambda url, timeout_s: payloads[url.rsplit("/", 1)[-1]]
+    )
+    slots, ctx, reason = guard.probe_server_slot_budget("http://127.0.0.1:2207")
+    assert (slots, ctx) == (4, 16384)
+    assert "measured_slots=4" in reason and "gen_tps=41.5" in reason
+
+    # KV cache nearly exhausted -> halve concurrency so each slot keeps usable context.
+    payloads["metrics"] = "llamacpp:kv_cache_usage_ratio 0.99\nllamacpp:predicted_tokens_seconds 9.0\n"
+    slots, ctx, reason = guard.probe_server_slot_budget("http://127.0.0.1:2207")
+    assert (slots, ctx) == (2, 16384)
+    assert "kv_cache_saturated" in reason
+
+    # Unreachable server -> None so the caller keeps the heuristic fallback.
+    def _boom(_url: str, _timeout: float) -> str:
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(guard, "_http_get_text", _boom)
+    assert guard.probe_server_slot_budget("http://127.0.0.1:2207") is None
+
+
+def test_second_run_reuses_cross_run_cache_without_model_work(tmp_path) -> None:
+    """A fresh coordinator on the same DB must serve every market from the versioned cache."""
+    db_path = tmp_path / "cross_run.db"
+    n = 30
+
+    async def _run_once(seen: list[str]) -> tuple[int, dict[str, Any]]:
+        coord = CatalystQueueCoordinator(
+            db_path=db_path,
+            max_slots=4,
+            analyzer_fn=_slow_analyzer(0.001, seen),
+            market_timeout_seconds=30.0,
+        )
+        added = coord.enqueue(_markets(n))
+        await coord.wait_idle(timeout=10.0)
+        snap = coord.stats_snapshot()
+        await coord.shutdown()
+        return added, snap
+
+    first_seen: list[str] = []
+    asyncio.run(_run_once(first_seen))
+    assert len(first_seen) == n
+
+    second_seen: list[str] = []
+
+    async def _run_second() -> tuple[int, dict[str, Any]]:
+        return await _run_once(second_seen)
+
+    added, snap = asyncio.run(_run_second())
+    assert added == 0
+    assert second_seen == []
+    assert snap["analysed"] == 0
+    assert snap["cache_hit_rate"] == 1.0

@@ -178,12 +178,15 @@ def resolve_market_details(
     gamma: Any | None = None,
     find_markets: Any | None = None,
     prefetched_market: Any | None = None,
+    ctf_client: Any | None = None,
 ) -> dict[str, Any]:
     """Resolve the market, real token ids and execution metadata.
 
     Delegates to :mod:`polymarketbot.live.runner_market`. The rewards-universe
     scan is passed explicitly so overriding ``find_optimal_lp_markets`` on this
-    module still redirects the scan.
+    module still redirects the scan. ``ctf_client`` carries the account's real
+    settlement paths so neg-risk admission is decided on the client, not on a
+    guess from CLOB credentials.
     """
     return _resolve_market_details(
         feed,
@@ -200,6 +203,7 @@ def resolve_market_details(
         # are Gamma-only; the live path refuses rather than price them at zero.
         gamma=gamma if gamma is not None else GammaClient(),
         prefetched_market=prefetched_market,
+        ctf_client=ctf_client,
     )
 
 

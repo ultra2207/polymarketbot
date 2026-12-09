@@ -174,9 +174,82 @@ class AccountingMixin:
         basis = self.shares_yes * self.avg_cost_yes + self.shares_no * self.avg_cost_no
         return self._inventory_value() - basis
 
+    def _ledger_cash(self) -> float:
+        """Position-ledger cash: anchor + realized − fees − inventory basis.
+
+        This is what the collateral balance must be if every fill and fee was
+        booked and no capital entered or left the account.
+        """
+        anchor = float(getattr(self, "initial_equity", 0.0) or 0.0)
+        basis = float(self.shares_yes) * float(self.avg_cost_yes) + float(
+            self.shares_no
+        ) * float(self.avg_cost_no)
+        return (
+            anchor
+            + float(getattr(self, "realized_pnl", 0.0) or 0.0)
+            - float(getattr(self, "fees_paid_usd", 0.0) or 0.0)
+            - basis
+        )
+
+    def _venue_collateral_usd(self) -> float:
+        """Collateral this account holds at the venue: free cash plus its reserve.
+
+        The endpoint reports either net cash (the reserve is deducted locally at
+        placement) or gross cash that already includes the reserve; ``cash``
+        follows whichever calibration is active.
+        """
+        cash = float(getattr(self, "cash", 0.0) or 0.0)
+        if self.dry_run or getattr(self, "_locked_already_in_balance", None) is True:
+            return cash
+        return cash + self.get_locked_cash()
+
+    def _external_capital_flow(self) -> float:
+        """Capital that entered or left the venue without a fill.
+
+        A deposit, withdrawal or reward payout moves the collateral without
+        touching ``realized_pnl`` or the cost basis; it is capital, not PnL, and
+        enters equity through this term. A resting or cancelled BUY cannot show
+        up here in a consistent book: the collateral is free cash *plus* the
+        reserve, so moving notional between them cancels.
+
+        With a coordinator attached the wallet is shared and the engine's anchor
+        is its slice, so wallet-sized moves belong to the portfolio ledger.
+        """
+        if getattr(self, "_portfolio_coordinator", None) is not None:
+            return 0.0
+        return self._venue_collateral_usd() - self._ledger_cash()
+
+    def _ledger_equity(self) -> float:
+        """Equity from the position ledger, never from the reservation ledger.
+
+        ``equity = capital_baseline + external_flows + realized − fees + mark``
+        is an identity on the position ledger: cash moves by a fill's notional,
+        which is exactly what ``realized_pnl``/``avg_cost`` book, so reservation
+        state cannot appear in it. Summing ``get_cash() + get_locked_cash()``
+        instead mixed the venue's free-collateral reservation state into equity:
+        a resting BUY moving between those two fields moved equity by its
+        notional, which showed up as tens of dollars of phantom PnL per snapshot.
+
+        ``initial_equity`` is the wallet anchor. The supervisor re-bases it on
+        attach/resize to the slot's allocated capital, so the anchor always
+        matches the capital this engine is allowed to risk.
+        """
+        anchor = float(getattr(self, "initial_equity", 0.0) or 0.0)
+        return (
+            anchor
+            + self._external_capital_flow()
+            + float(getattr(self, "realized_pnl", 0.0) or 0.0)
+            - float(getattr(self, "fees_paid_usd", 0.0) or 0.0)
+            + self._unrealized_pnl()
+        )
+
     def get_equity(self, prices: dict[str, tuple[float, float]] | None = None) -> float:
-        """Free cash + locked collateral + inventory at fresh mid (else avg cost)."""
-        return self.get_cash() + self.get_locked_cash() + self._inventory_value()
+        """Ledger equity: anchor + realized − fees + inventory marked to the mid.
+
+        ``prices`` is accepted for interface compatibility; the marks come from
+        this engine's own fresh-book state.
+        """
+        return self._ledger_equity()
 
     def loan_capital(self, amount: float) -> bool:
         """Loan unencumbered capital to Domain 2 via InterDomainLiquidityRouter."""
@@ -234,7 +307,8 @@ class AccountingMixin:
 
         ``get_cash()`` already recomputes locked collateral, so reading equity
         through it as well would sum the same resting BUY notional a second
-        time. Callers that need all three take them here instead.
+        time. Callers that need all three take them here instead. All three are
+        display fields; equity is ``_ledger_equity()`` and never a sum of them.
         """
         cash_val = self.get_cash()
         locked_val = self.locked_cash

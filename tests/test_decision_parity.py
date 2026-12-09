@@ -78,8 +78,9 @@ MIN_SIZE = 20.0
 MAX_SPREAD_CENTS = 5.0
 DAILY_POOL = 200.0
 # One capital: enough for one venue-minimum lot on each side of the pair after
-# the allocator's usable-capital haircut.
-CAPITAL = 21.0
+# the allocator's usable-capital haircut. The lot is priced at the live asks
+# (20 x (0.46 + 0.58) = $20.80), so the pre-haircut capital is $22.00.
+CAPITAL = 22.0
 # The live engine's configured distance from the mid. One venue tick, i.e. the
 # same distance ``bid + tick`` sits from the mid on a two-tick-wide book.
 SPREAD_OFFSET_CENTS = 1.0
@@ -176,6 +177,7 @@ class _HarnessEngine(BaseMarketMakingEngine):
         max_spread: float,
         daily_reward: float = DAILY_POOL,
         spread_offset_cents: float = SPREAD_OFFSET_CENTS,
+        quote_size: float = MIN_SIZE,
     ) -> None:
         self.cash = float(cash)
         self.position = PositionView(condition_id="0xPARITY")
@@ -185,7 +187,7 @@ class _HarnessEngine(BaseMarketMakingEngine):
             condition_id="0xPARITY",
             asset_id_yes="TOK_YES",
             asset_id_no="TOK_NO",
-            quote_size=MIN_SIZE,
+            quote_size=float(quote_size),
             spread_offset_cents=spread_offset_cents,
             daily_reward_rate=daily_reward,
             rewards_max_spread_cents=max_spread,
@@ -272,6 +274,7 @@ def _engine(
     cash: float,
     max_spread: float,
     daily_reward: float = DAILY_POOL,
+    quote_size: float = MIN_SIZE,
 ) -> _HarnessEngine:
     engine = _HarnessEngine(
         tmp_path,
@@ -279,6 +282,7 @@ def _engine(
         competing_score=_measured_competing_score(books),
         max_spread=max_spread,
         daily_reward=daily_reward,
+        quote_size=quote_size,
     )
     _set_book(engine, books)
     return engine
@@ -322,7 +326,15 @@ def test_in_band_pair_decision_matches(tmp_path, measured_cell):
     assert by_token["TOK_NO"].price == pytest.approx(0.55)
     assert all(quote.shares >= MIN_SIZE for quote in quotes)
 
-    engine = _engine(tmp_path, books, cash=CAPITAL, max_spread=MAX_SPREAD_CENTS)
+    # The supervisor seeds the live engine with the optimizer's sized lot, so
+    # the same capital buys the same whole share count on both paths.
+    engine = _engine(
+        tmp_path,
+        books,
+        cash=CAPITAL,
+        max_spread=MAX_SPREAD_CENTS,
+        quote_size=by_token["TOK_YES"].shares,
+    )
     try:
         engine._execute_neutral_maker_quoting(0.44, 0.42, 0.46, 1000.0)
         live_yes = engine.active_quotes[_quote_key("TOK_YES")]
@@ -368,7 +380,15 @@ def test_in_band_pair_no_leg_decision_matches(tmp_path, measured_cell):
     assert by_token["TOK_NO"].price == pytest.approx(0.37)
     assert all(quote.shares >= MIN_SIZE for quote in quotes)
 
-    engine = _engine(tmp_path, books, cash=CAPITAL, max_spread=MAX_SPREAD_CENTS)
+    # The supervisor seeds the live engine with the optimizer's sized lot, so
+    # the same capital buys the same whole share count on both paths.
+    engine = _engine(
+        tmp_path,
+        books,
+        cash=CAPITAL,
+        max_spread=MAX_SPREAD_CENTS,
+        quote_size=by_token["TOK_YES"].shares,
+    )
     try:
         engine._execute_neutral_maker_quoting(0.62, 0.60, 0.64, 1000.0)
         live_yes = engine.active_quotes[_quote_key("TOK_YES")]

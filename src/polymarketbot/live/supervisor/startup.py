@@ -13,7 +13,11 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 from polymarketbot.fees import FeeSchedule, FeeScheduleUnreadable, schedule_for_market
-from polymarketbot.live.runner_market import _coerce_float, _settlement_available
+from polymarketbot.live.runner_market import (
+    _coerce_float,
+    _settlement_available,
+    neg_risk_settlement_available,
+)
 from polymarketbot.live.runner_ui import write_banner
 from polymarketbot.live.supervisor.helpers import (
     _close_engine_quietly,
@@ -41,6 +45,17 @@ async def prepare_venue(ctx: RunContext) -> int | None:
             log.info(
                 f"[FRESH] Cleared {removed} previous-run row(s) from {ctx.args.db_path} "
                 "(preserved cached LLM catalyst analyses)."
+            )
+    cat_db = getattr(ctx, "catalyst_db_path", None) or getattr(ctx.args, "db_path", None)
+    if cat_db:
+        from polymarketbot.live.store import catalyst_cache_stats
+
+        cache_stats = catalyst_cache_stats(cat_db)
+        if cache_stats.get("rows"):
+            log.info(
+                f"[CATALYST] Cross-run cache: {cache_stats['valid']}/{cache_stats['rows']} valid "
+                f"(models={cache_stats['by_model']}, "
+                f"prompt_versions={cache_stats['by_prompt_version']})."
             )
     if getattr(ctx.args, "paper", False):
         from polymarketbot.live.paper_venue import (
@@ -272,13 +287,24 @@ async def resolve_market(ctx: RunContext) -> int | None:
     """Resolve the market and its real token ids, refusing an unmergeable one."""
     resolve_kwargs: dict[str, Any] = {}
     cached_scan = getattr(ctx, "_prefetched_scan_candidates", None)
-    if cached_scan and ctx.args.condition_id is None:
-        try:
-            sig = inspect.signature(ctx.deps.resolve_market_details)
-            if "find_markets" in sig.parameters:
-                resolve_kwargs["find_markets"] = lambda **_kw: list(cached_scan)
-        except (TypeError, ValueError):
-            pass
+    try:
+        sig = inspect.signature(ctx.deps.resolve_market_details)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        accepts_var_kw = any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+        if (
+            cached_scan
+            and ctx.args.condition_id is None
+            and (accepts_var_kw or "find_markets" in sig.parameters)
+        ):
+            resolve_kwargs["find_markets"] = lambda **_kw: list(cached_scan)
+        # The client decides which settlement paths exist; the market's
+        # neg-risk admission must see it, not just the CLOB credentials.
+        if accepts_var_kw or "ctf_client" in sig.parameters:
+            resolve_kwargs["ctf_client"] = getattr(ctx, "ctf_client", None)
     ctx.market = await asyncio.to_thread(
         ctx.deps.resolve_market_details,
         ctx.feed,
@@ -296,12 +322,14 @@ async def resolve_market(ctx: RunContext) -> int | None:
     if (
         ctx.market["neg_risk"]
         and not ctx.dry_run
-        and not bool(getattr(ctx.ctf_client, "uses_relayer", False))
+        and not neg_risk_settlement_available(
+            ctx.clob_client, getattr(ctx, "ctf_client", None)
+        )
     ):
         log.critical(
-            "Refusing live trading on a neg-risk market: the direct EOA settlement "
-            "path has no NegRiskAdapter route. Configure the Polymarket relayer or "
-            "pick a non-neg-risk market."
+            "Refusing live trading on a neg-risk market: neither the CTF EOA path "
+            "nor the gasless relayer can settle a NegRiskAdapter merge. Configure "
+            "on-chain settlement or pick a non-neg-risk market."
         )
         return 2
     return None

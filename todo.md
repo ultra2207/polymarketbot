@@ -1,0 +1,70 @@
+# Autonomous hardening plan — paper trader to $100k
+
+Mission: take the unified live-stack paper trader from the 2026-12-09 04:40 IST baseline to a
+**$100k paper run with zero issues** by iterating: fix → 10-minute run → analyse logs → repeat.
+Orchestrator (main agent) only: designs slices, spawns fix subagents, integrates, runs the paper
+trader, analyses `data/paper_engine.db` + `data/logs/`, commits. **Subagents write all code.**
+
+## Gates (each is a 10-minute run, defaults otherwise)
+
+| Gate | Command | Pass condition |
+|---|---|---|
+| G3k | `--capital 3000` | zero ERROR/CRITICAL; zero circuit breakers; zero refused pair completions; equity identity holds; no unpaired leftover > $2 notional after shutdown; catalyst queue ETA ≤ run horizon |
+| G10k | `--capital 10000` | G3k + KKT never emits a slice below min pair notional; no quote suppression below min size; capital utilisation within cap |
+| G50k | `--capital 50000` | G10k + no per-slot starvation; API/WS error rate < 1 %; memory stable |
+| G100k | `--capital 100000` | G50k + catalyst pipeline covers ≥ 95 % of the eligible universe within the window with measured ETA; no unresolved reconcile/merge gaps; loop p95 tick within budget |
+
+"Zero issues" = no ERROR/CRITICAL lines, no breaker trips, no refusal-loop, no unaccounted equity
+move, no unmeasured parameter introduced, and every deferral recorded here with a reason.
+
+## Issue registry
+
+### Phase 1 — fixes from the 04:40 IST run (owners in brackets)
+
+- [ ] **P0-1 deskew pair completion starved by slot cash** — 82 × `taker BUY $5.40 exceeds free cash`.
+  Tier-2 cross replaces this engine's own same-token quotes; their reservation must be released
+  before the cash check. Files: `live/engine/deskew.py`, `strategy/reward/deskew.py`. [B]
+- [ ] **P0-2 phantom equity / false DAILY_LOSS** — equity must be ledger-derived
+  (`initial + realized − fees + Σ shares·mark`), not `venue_free_cash + locked + inventory`.
+  Per-slot daily-loss base fixed. Files: `live/supervisor/portfolio.py`, `live/engine/accounting.py`,
+  `live/engine/ledger.py`, `risk/manager.py`. [A]
+- [ ] **P0-3 neg-risk settlement** — merge IS implemented (`NEGRISK_MERGE`); fix stale gates/docs:
+  reconcile chain read, classification without `negRiskMarketID` for pair merge, funded preflight,
+  admission gated on `is_settlement_enabled or relayer`, banner text, docs S27.
+  Files: `strategy/onchain/settlement.py`, `strategy/onchain/ctf/merge.py`, `live/engine/reconcile.py`,
+  `live/engine/merge.py`, `live/engine/onchain.py`, `live/runner_ui.py`, `live/runner_market.py`,
+  `live/supervisor/switch.py`, `gamma.py`, `docs/live-trading-audit.md`, `docs/live-canary-gate.md`. [C]
+- [ ] **P1-1 tier-2 whipsaw** — buy 0.38 then sell 0.36 in 0.62 s. Add hold/complete branch; cross only
+  when fitted adverse loss > half-spread + taker fee; min holding gate from calibration. [B]
+- [ ] **P1-2 131 s sleeping before refusal** — preflight cash before the flight wait; re-check after
+  landing without re-waiting. [B]
+- [ ] **P1-3 flight log arithmetic** — log block interval component. [B]
+- [ ] **P1-4 KKT slice below quote floor** — min pair notional from live book; integer share sizing;
+  no slice emitted that cannot quote both legs at `rewards_min_size`. Files: `strategy/reward/allocator*.py`,
+  `live/engine/quotes.py`, `strategy/sizing.py`, `live/supervisor/kkt_cache.py`. [D]
+- [ ] **P2-1 CLOB status timeouts / DNS** — bounded retry+backoff, last-known cache, RTT probe fallback.
+  Files: `strategy/venue/clob/http.py`, `net.py`, `strategy/venue/feed/rest.py`. [F]
+- [ ] **P2-2 volatility cooldown noise** — dedupe per (asset, window), include asset id, source threshold
+  from the calibrated drift model. Files: `risk/manager.py`. [A]
+- [ ] **P0-4 catalyst throughput at 100+ markets** — keep the 6 GB Bonsai model (no smaller model);
+  make the pipeline scale: cross-run cache reuse, triage/priority, measured slot budget, page/search
+  caching, backpressure + ETA metrics, never block quoting. Files: `strategy/reward/catalyst_researcher.py`,
+  `strategy/reward/catalyst_guard.py`, `live/supervisor/loop.py`, `live/store.py`, `live/supervisor/startup.py`. [E]
+
+### Deferred / found later
+
+- Residual: portfolio-level pair-completion funding in `portfolio.py` (phase 2, after A).
+- Duration clock includes startup (155 s at $3k) — decide after G3k.
+- Dashboard `total_rewards` vs accrued LR semantics; `reward_market_sessions.mode='dry_run'` mislabel.
+
+## Acceptance evidence to keep per run
+
+Window UTC/IST, snapshots, fills, breakers, refusal counts, equity identity delta, catalyst queue
+depth/ETA/cache hit, per-module W/E/C counts, diff summary, tests run.
+
+## Working rules
+
+- One paper-trader process at a time; runs are the orchestrator's job only.
+- Subagents: narrow tests for touched files only, no full suite, no paper run.
+- No hardcoded values: measure, or read a documented protocol constant.
+- Every fixed issue links file:line in the commit body; commit per integrated slice.

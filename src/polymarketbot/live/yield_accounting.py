@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.accrual import RewardDayAccrual
+from polymarketbot.strategy.reward.marginal import PROTOCOL_MIN_DAILY_PAYOUT_USD
 from polymarketbot.strategy.reward.queue import (
     HurdleDecision,
     LiquidationRoute,
@@ -73,11 +74,13 @@ class YieldMixin:
           configured ``spread_offset_cents`` when nothing qualified, i.e. it
           priced a quote that was not on the book; that number is not a
           measurement and is gone.
-        * the published $1.00-per-day venue floor applies **wallet-wide per UTC
-          day** across all markets, never per individual market. Completed days
-          are popped without per-market zeroing by :meth:`settle_completed_reward_days`
-          from ``process_reward_epoch`` and startup only - never as a side
-          effect of this read.
+        * the returned spot rate is floored at the venue's published $1.00/day
+          payout minimum: a market whose measured resting share cannot clear it
+          is not payable, so the read reports 0.0 instead of a sub-floor number.
+          The accrued UTC-day total and its wallet-wide settlement stay in
+          :meth:`settle_completed_reward_days`, called from
+          ``process_reward_epoch`` and startup only - never as a side effect of
+          this read.
         * a missing book or a missing measured competing denominator is
           **unmeasured**, not zero competition. Reading an absent denominator as
           zero pays the whole pool on any size and would attract a quote into a
@@ -124,12 +127,15 @@ class YieldMixin:
             )
             return 0.0
 
-        # Same normalisation without a per-market $1.00 cutoff (venue floor is aggregate).
+        # The venue pays nothing on a market whose measured resting share is
+        # below its published $1.00/day floor, so that rate is not payable and
+        # the telemetry reports 0.0 rather than a sub-floor number the paper
+        # path's unfloored accrual already carries for analysis.
         _share, _gross_payout, net_payout = calculate_epoch_payout(
             maker_epoch_score=user_score,
             total_epoch_score=user_score + float(measured_competing),
             rate_per_day=self.daily_reward_rate,
-            payout_floor_usd=0.0,
+            payout_floor_usd=PROTOCOL_MIN_DAILY_PAYOUT_USD,
         )
         # Settlement happens in ``process_reward_epoch``/startup, never as a
         # side effect of this telemetry read. Report the best of the spot

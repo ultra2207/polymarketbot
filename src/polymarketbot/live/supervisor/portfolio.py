@@ -16,10 +16,12 @@ from typing import TYPE_CHECKING, Any
 
 import requests
 
+from polymarketbot import profiling as _profiling
 from polymarketbot.fees import FeeScheduleUnreadable, schedule_for_market
 from polymarketbot.gamma import GammaClient
 from polymarketbot.live.runner_market import (
     _coerce_float,
+    neg_risk_settlement_available,
     resolve_candidate_market_details,
 )
 from polymarketbot.live.store import get_cached_catalyst_analyses_bulk
@@ -35,7 +37,6 @@ from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
 from polymarketbot.strategy.reward.catalyst_researcher import evaluate_pre_event_exit
-from polymarketbot import profiling as _profiling
 from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
 from polymarketbot.strategy.reward.switching import (
     calculate_switching_cost,
@@ -48,6 +49,31 @@ if TYPE_CHECKING:
     from polymarketbot.live.supervisor.context import RunContext
 
 log = get_logger("real_money_trader")
+
+
+def _engine_carried_pnl(engine: Any) -> float:
+    """The slot's own ledger PnL: ``realized − fees + unrealized``.
+
+    Read from the engine's *position* ledger only. The coordinator's shared free
+    cash and locked collateral are reservation state: they move when an order
+    rests or cancels, so they must never define PnL or a risk baseline.
+    """
+    realized = float(getattr(engine, "realized_pnl", 0.0) or 0.0)
+    fees = float(getattr(engine, "fees_paid_usd", 0.0) or 0.0)
+    unrealized = 0.0
+    unrealized_fn = getattr(engine, "_unrealized_pnl", None)
+    if callable(unrealized_fn):
+        try:
+            unrealized = float(unrealized_fn() or 0.0)
+        except (TypeError, ValueError):
+            unrealized = 0.0
+    return realized - fees + unrealized
+
+
+#: Largest equity move between snapshots that a ledger-consistent book can
+#: explain without a fill or merge. One cent of a share is the tick granularity;
+#: five ticks is the point where the move stops being mark noise.
+_EQUITY_DRIFT_TOLERANCE_USD = 0.05
 
 
 @dataclass
@@ -89,7 +115,25 @@ class PortfolioCoordinator:
     locked_already_in_balance: bool | None = None
     initial_equity_usd: float | None = None
     slots: list[MarketSlot] = field(default_factory=list)
+    #: Ledger PnL already banked by slots that have since detached (market
+    #: switch, shutdown). Without it a closed slot's fills would vanish from the
+    #: portfolio's PnL and equity would step by its realized amount.
+    carried_pnl_usd: float = 0.0
+    #: Capital that arrived at or left the venue without a fill (deposit,
+    #: withdrawal, reward payout). It raises equity but is never trading PnL.
+    external_flows_usd: float = 0.0
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    #: ``(ledger_pnl − baseline_pnl)`` captured with ``initial_equity_usd`` so
+    #: equity is continuous through the baseline reset in ``finalize_equity_baseline``.
+    _baseline_pnl_usd: float = field(default=0.0, init=False, repr=False)
+    _fill_events: int = field(default=0, init=False, repr=False)
+    _last_equity_check: tuple[float, float, int, int] | None = field(
+        default=None, init=False, repr=False
+    )
+    #: Venue collateral and position-ledger cash at the last reconciliation, so a
+    #: capital flow is a change in the wallet the ledger cannot explain.
+    _last_venue_collateral: float | None = field(default=None, init=False, repr=False)
+    _last_ledger_cash: float | None = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.effective_portfolio_cap <= 0.0:
@@ -134,20 +178,17 @@ class PortfolioCoordinator:
             # slot is attached here, so its RiskManager transiently inherited the
             # whole CLOB wallet balance (e.g. $3000) as peak_equity_usd while
             # coordinator accounting caps the slot at its KKT slice ($272).
-            # Re-anchor the slot's equity/peak baseline now that partitioned
-            # accounting is active so the first quote tick never fires a false
-            # 90% MAX_DRAWDOWN_LIMIT circuit breaker.
+            # Re-anchor onto the slot's own ledger now: the anchor is the slice,
+            # and the risk baseline is ``slice + carried_pnl`` (realized − fees +
+            # mark), never a transient read of the shared wallet's cash.
+            carried_pnl = _engine_carried_pnl(engine)
+            slot_equity = float(slot.allocated_capital_usd) + carried_pnl
             slot_cash = (
                 float(engine.get_cash())
                 if callable(getattr(engine, "get_cash", None))
                 else float(slot.allocated_capital_usd)
             )
-            slot_equity = (
-                float(engine.get_equity())
-                if callable(getattr(engine, "get_equity", None))
-                else float(slot.allocated_capital_usd)
-            )
-            engine.initial_equity = slot_equity
+            engine.initial_equity = float(slot.allocated_capital_usd)
             rm = getattr(engine, "risk_manager", None)
             rm_state = getattr(rm, "portfolio_state", None) if rm is not None else None
             if rm_state is not None:
@@ -165,6 +206,9 @@ class PortfolioCoordinator:
             for idx, slot in enumerate(self.slots):
                 if slot.condition_id == condition_id:
                     removed = self.slots.pop(idx)
+                    # Bank the slot's ledger PnL before it leaves the sum, so a
+                    # market switch cannot step portfolio equity by its result.
+                    self.carried_pnl_usd += _engine_carried_pnl(removed.engine)
                     removed.engine._portfolio_coordinator = None
                     return removed
         return None
@@ -191,6 +235,71 @@ class PortfolioCoordinator:
             )
             return max(0.0, float(self.venue_free_cash) - total_locked)
         return max(0.0, float(self.venue_free_cash))
+
+    def pair_completion_headroom(
+        self, engine: Any, target_token: str, size: float, price: float
+    ) -> float:
+        """Spendable notional for a taker BUY that completes a one-sided position.
+
+        ``available_cash_for_engine`` charges the slice for every inventory
+        share at cost *and* for the whole new leg. A cross that buys the missing
+        outcome of a position the engine already holds is risk-reducing instead:
+        the shares it pairs stop being unhedged inventory, and only the part
+        left unhedged consumes slice cash. The whole notional still has to be
+        paid, so the venue's free collateral and the portfolio inventory cap
+        bound it too.
+
+        Resting same-market quotes are not recycled here; the deskew caller
+        cancels them first (``_cancel_replaced_tier2_quotes``), which returns
+        their collateral to the venue free balance this reads.
+        """
+        with self._lock:
+            slot = next((s for s in self.slots if s.engine is engine), None)
+            if slot is None:
+                return max(0.0, float(getattr(engine, "cash", 0.0) or 0.0))
+            size = max(0.0, float(size))
+            price = max(0.0, min(1.0, float(price)))
+            target = str(target_token).upper()
+            opposite = "NO" if target == "YES" else "YES"
+            owned_opposite = max(
+                0.0, float(getattr(engine, f"shares_{opposite.lower()}", 0.0) or 0.0)
+            )
+            avg_opposite = max(
+                0.0, float(getattr(engine, f"avg_cost_{opposite.lower()}", 0.0) or 0.0)
+            )
+            paired = min(size, owned_opposite)
+            slot_locked = float(engine._compute_locked_cash())
+            net_pnl_since_base = (
+                float(getattr(engine, "realized_pnl", 0.0) or 0.0)
+                - float(getattr(engine, "fees_paid_usd", 0.0) or 0.0)
+                - float(getattr(slot, "pnl_baseline", 0.0) or 0.0)
+            )
+            # Paired shares are now a complete set, not unhedged inventory.
+            inventory_after = max(
+                0.0, self._inventory_cost(engine) - paired * avg_opposite
+            )
+            slot_remaining = max(
+                0.0,
+                float(slot.allocated_capital_usd)
+                + net_pnl_since_base
+                - slot_locked
+                - inventory_after,
+            )
+            # Headroom as allowable notional: the paired leg is funded by the
+            # set it completes, the unhedged part by the slice above.
+            slice_allowed = slot_remaining + paired * price
+            total_committed = sum(
+                float(s.engine._compute_locked_cash()) + self._inventory_cost(s.engine)
+                for s in self.slots
+            )
+            portfolio_remaining = max(
+                0.0,
+                float(self.effective_portfolio_cap)
+                - total_committed
+                + paired * avg_opposite,
+            )
+            venue_free = self._current_venue_free_locked()
+            return max(0.0, min(slice_allowed, portfolio_remaining, venue_free))
 
     def available_cash_for_engine(self, engine: Any) -> float:
         """Return spendable cash for ``engine`` within its slice, cap and wallet."""
@@ -260,6 +369,7 @@ class PortfolioCoordinator:
         rebate: float,
     ) -> None:
         with self._lock:
+            self._fill_events += 1
             side_up = str(side).upper()
             notional = float(size) * float(price)
             delta = float(rebate) - float(fee)
@@ -284,8 +394,58 @@ class PortfolioCoordinator:
                     self.venue_free_cash = avail
                     for s in self.slots:
                         s.engine.cash = avail
+                    self._book_venue_capital_flow()
                 return avail
         return self.venue_free_cash
+
+    def _portfolio_ledger_cash(self) -> float:
+        """Position-ledger cash across slots: anchor + realized − fees − basis."""
+        total = 0.0
+        for s in self.slots:
+            eng = s.engine
+            basis = float(getattr(eng, "shares_yes", 0.0) or 0.0) * float(
+                getattr(eng, "avg_cost_yes", 0.0) or 0.0
+            ) + float(getattr(eng, "shares_no", 0.0) or 0.0) * float(
+                getattr(eng, "avg_cost_no", 0.0) or 0.0
+            )
+            total += (
+                float(getattr(eng, "initial_equity", 0.0) or 0.0)
+                + float(getattr(eng, "realized_pnl", 0.0) or 0.0)
+                - float(getattr(eng, "fees_paid_usd", 0.0) or 0.0)
+                - basis
+            )
+        return total
+
+    def _book_venue_capital_flow(self) -> None:
+        """Book a collateral change the position ledger cannot explain.
+
+        The venue's collateral is its free cash plus the reserve our resting
+        BUYs hold. A deposit, withdrawal or reward payout changes it without a
+        fill; a reservation does not change it at all (free cash falls by the
+        same notional the reserve rises). So the flow is the collateral delta
+        net of the ledger-cash delta, and it enters equity as capital, never as
+        PnL.
+        """
+        if self._last_venue_collateral is None or self._last_ledger_cash is None:
+            return
+        locked = sum(float(s.engine._compute_locked_cash()) for s in self.slots)
+        # ``_current_venue_free_locked`` is the calibrated free cash: in mode B
+        # the reported balance already includes the reserve, so adding the
+        # reserve again would overcount the collateral.
+        collateral = self._current_venue_free_locked() + locked
+        ledger_cash = self._portfolio_ledger_cash()
+        flow = (collateral - self._last_venue_collateral) - (
+            ledger_cash - self._last_ledger_cash
+        )
+        if abs(flow) > 1e-9:
+            self.external_flows_usd += flow
+            log.info(
+                f"[PORTFOLIO CAPITAL FLOW] ${flow:+.4f} booked as external capital "
+                f"(collateral ${collateral:.2f}, ledger cash ${ledger_cash:.2f}); "
+                "equity moves, trading PnL does not."
+            )
+        self._last_venue_collateral = collateral
+        self._last_ledger_cash = ledger_cash
 
     def sync_venue_rewards(self, clob_client: Any) -> None:
         """Read account-wide CLOB rewards once and fan out per-condition metrics."""
@@ -385,9 +545,41 @@ class PortfolioCoordinator:
                     }
                 )
 
-            equity = free_cash + total_locked + total_inventory_val
+            # Equity is an identity on the position ledger, never on reservation
+            # state:
+            #   equity = initial_wallet + Σ(realized − fees + unrealized)
+            # ``free_cash``/``locked_cash``/``market_value`` below stay display
+            # fields. Summing them was the phantom-PnL source: a resting BUY
+            # moving between free and locked collateral moved equity by its
+            # notional with no fill and no mark change.
+            ledger_pnl = self.carried_pnl_usd + (
+                total_realized - total_fees + total_unrealized
+            )
+            reservation_equity = free_cash + total_locked + total_inventory_val
             if self.initial_equity_usd is None:
-                self.initial_equity_usd = equity
+                # The baseline is the wallet's marked value at the anchor
+                # instant, taken once. After this line equity moves only by
+                # ledger PnL and booked capital flows, so later reservation
+                # drift cannot touch it.
+                wallet = float(self.total_wallet_usd or 0.0)
+                self.initial_equity_usd = (
+                    reservation_equity if reservation_equity > 0.0 else wallet
+                )
+                self._baseline_pnl_usd = ledger_pnl
+                # The wallet view already contains every earlier flow, so the
+                # accumulator restarts with the baseline to avoid counting them
+                # twice.
+                self.external_flows_usd = 0.0
+                self._last_venue_collateral = free_cash + total_locked
+                self._last_ledger_cash = self._portfolio_ledger_cash()
+            equity = (
+                self.initial_equity_usd
+                + self.external_flows_usd
+                + (ledger_pnl - self._baseline_pnl_usd)
+            )
+            self._check_equity_invariant(
+                equity, reservation_equity, total_merges, total_splits
+            )
             primary_t = slots[0].engine.get_telemetry()
             return {
                 **primary_t,
@@ -401,7 +593,9 @@ class PortfolioCoordinator:
                 "market_value": round(total_inventory_val, 2),
                 "realized_pnl": round(total_realized, 4),
                 "unrealized_pnl": round(total_unrealized, 4),
-                "total_pnl": round(equity - self.initial_equity_usd, 4),
+                "external_flows_usd": round(self.external_flows_usd, 4),
+                # Trading PnL only: a deposit raises equity but is not a gain.
+                "total_pnl": round(ledger_pnl - self._baseline_pnl_usd, 4),
                 "shares_yes": round(total_shares_y, 2),
                 "shares_no": round(total_shares_n, 2),
                 "active_quotes": all_quotes,
@@ -422,6 +616,46 @@ class PortfolioCoordinator:
                 "markets": slot_rows,
                 "active_markets_count": len(slots),
             }
+
+    def _check_equity_invariant(
+        self,
+        ledger_equity: float,
+        reservation_equity: float,
+        merges: int,
+        splits: int,
+    ) -> None:
+        """Alert when reservation state disagrees with the position ledger.
+
+        The ledger value is authoritative and is the one published: a phantom
+        reservation value must never reach ``total_wallet_balance`` (which the
+        supervisor feeds back into sizing and the slot risk managers). A
+        disagreement is expected across a fill/merge (the two views settle one
+        snapshot apart), so it is only reported when neither fired since the
+        previous snapshot, and only when it first crosses the tolerance.
+        """
+        activity = (self._fill_events, int(merges) + int(splits))
+        previous = self._last_equity_check
+        self._last_equity_check = (
+            float(ledger_equity),
+            float(reservation_equity),
+            activity[0],
+            activity[1],
+        )
+        if previous is None or (previous[2], previous[3]) != activity:
+            return
+        divergence = float(reservation_equity) - float(ledger_equity)
+        previous_divergence = previous[1] - previous[0]
+        if (
+            abs(divergence) > _EQUITY_DRIFT_TOLERANCE_USD
+            and abs(previous_divergence) <= _EQUITY_DRIFT_TOLERANCE_USD
+        ):
+            log.critical(
+                "[EQUITY INVARIANT] Reservation equity diverged from the position "
+                f"ledger without a fill or merge: ledger ${ledger_equity:.4f} vs "
+                f"reservation ${reservation_equity:.4f} "
+                f"(divergence ${divergence:+.4f}, previous ${previous_divergence:+.4f}). "
+                "Publishing the ledger value; the reservation view is stale."
+            )
 
     def flush_portfolio_ledger(self) -> None:
         """Write one unified portfolio snapshot row and JSON ledger across slots."""
@@ -894,11 +1128,11 @@ def plan_live_portfolio(
     slices are rejected so capital is deployed optimally on tick 0.
     """
     scanner = find_markets or find_optimal_lp_markets
-    creds = getattr(ctx.clob_client, "credentials", None)
-    relayer_ok = bool(
-        getattr(creds, "signature_type", 0) != 0 and getattr(creds, "relayer_api_key", "")
+    # The CTF client is the authority on settlement paths: a direct EOA merges
+    # through the adapter, so it must not be filtered like a keyless wallet.
+    skip_neg_risk = (not ctx.dry_run) and not neg_risk_settlement_available(
+        ctx.clob_client, getattr(ctx, "ctf_client", None)
     )
-    skip_neg_risk = (not ctx.dry_run) and (not relayer_ok)
     now = time.time()
 
     scan_kwargs = live_lp_scan_kwargs(ctx.trading_bankroll, limit_output=None)
@@ -1027,13 +1261,12 @@ def plan_live_portfolio(
                         float(plan_item["allocated_capital_usd"]),
                         cand_i,
                         gamma=shared_gamma,
+                        ctf_client=getattr(ctx, "ctf_client", None),
                     )
                 except (SystemExit, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
                     return cid_i, "exclude_error", exc
-                if (
-                    market_i["neg_risk"]
-                    and not ctx.dry_run
-                    and not bool(getattr(ctx.ctf_client, "uses_relayer", False))
+                if market_i["neg_risk"] and not ctx.dry_run and not neg_risk_settlement_available(
+                    ctx.clob_client, getattr(ctx, "ctf_client", None)
                 ):
                     return cid_i, "exclude_neg_risk", None
                 apply_candidate_metadata_to_market(
@@ -1273,6 +1506,18 @@ def sync_engine_capital_limits(
             if cap > 0.0:
                 cfg.max_drawdown_usd = round(cap * dd_pct, 2)
                 cfg.daily_loss_limit_usd = round(cap * dl_pct, 2)
+    if rm is not None:
+        # The breaker's percentage is measured against the capital it protects:
+        # this slot's slice here, the whole bankroll on a standalone runner.
+        st = getattr(rm, "portfolio_state", None)
+        if st is not None:
+            st.bankroll_usd = max(0.0, float(allocated_cap_usd))
+        # A matched pair is two orders (YES + NO) and each must clear the
+        # venue's per-order USDC minimum, so no viable pair can be smaller than
+        # 2 x that minimum. A daily-loss floor below it would halt a slot on a
+        # mark swing smaller than one order it is required to place.
+        min_order_usd = float(getattr(eng, "min_order_usd", 0.0) or 0.0)
+        rm.daily_loss_floor_usd = 2.0 * min_order_usd
     if hasattr(eng, "update_quote_size"):
         try:
             eng.update_quote_size(quote_size, timestamp=ts, force=True)
@@ -1328,21 +1573,20 @@ def apply_slot_capital_allocation(
     rm = getattr(eng, "risk_manager", None)
     rm_state = getattr(rm, "portfolio_state", None) if rm is not None else None
     if rm_state is not None:
-        # Capital reallocation changes slot budget headroom, not trading PnL.
-        # Update _dynamic_budget_cap before re-reading equity so an upsize
-        # cannot open an artificial gap against day_start_equity_usd.
-        prior_daily_pnl = float(rm_state.current_equity_usd) - float(rm_state.day_start_equity_usd)
+        # Capital reallocation changes the slot budget, not its trading PnL.
+        # The anchor becomes the new slice; the risk baseline is the slice plus
+        # the PnL the slot carries in (realized − fees + mark), never a
+        # transient equity read, so a resize cannot restart the daily-loss
+        # window at a number the shared cash happened to show.
         prior_dd = max(0.0, float(rm_state.peak_equity_usd) - float(rm_state.current_equity_usd))
         eng._dynamic_budget_cap = float(effective_cap)
-        eng_eq = (
-            float(eng.get_equity())
-            if callable(getattr(eng, "get_equity", None))
-            else float(effective_cap)
-        )
+        carried_pnl = _engine_carried_pnl(eng)
+        slot_equity = float(effective_cap) + carried_pnl
+        eng.initial_equity = float(effective_cap)
         rm_state.bankroll_usd = float(effective_cap)
-        rm_state.peak_equity_usd = max(eng_eq, eng_eq + prior_dd)
-        rm_state.day_start_equity_usd = max(0.0, eng_eq - prior_daily_pnl)
-        rm_state.current_equity_usd = eng_eq
+        rm_state.peak_equity_usd = slot_equity + prior_dd
+        rm_state.day_start_equity_usd = slot_equity
+        rm_state.current_equity_usd = slot_equity
     sync_engine_capital_limits(
         eng,
         allocated_cap_usd=float(effective_cap),

@@ -18,8 +18,17 @@ from typing import Any
 import requests
 
 from polymarketbot.logs import get_logger
+from polymarketbot.net import (
+    RetryPolicy,
+    call_with_retries,
+    default_read_retry_policy,
+)
 
 log = get_logger(__name__)
+
+
+class _ProbeUnavailable(RuntimeError):
+    """``GET /time`` answered a non-200; retried inside the measured budget."""
 
 
 class RttProbe:
@@ -45,6 +54,7 @@ class RttProbe:
         self._samples = max(1, int(samples))
         self._rtts: list[float] = []
         self._lock = threading.Lock()
+        self._outage = False
         self._load()
 
     def _load(self) -> None:
@@ -53,25 +63,69 @@ class RttProbe:
                 payload = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
+            # The probe report nests the CLOB p50 under its endpoint; the
+            # probe's own file stores it directly. Either is a measured sample.
             p50 = payload.get("p50_ms")
+            if not isinstance(p50, (int, float)) or p50 <= 0:
+                entry = (payload.get("endpoints") or {}).get("clob_time") or {}
+                p50 = entry.get("ttfb_p50_ms")
             if isinstance(p50, (int, float)) and p50 > 0:
                 self._rtts = [float(p50) / 1000.0]
                 return
 
+    def _retry_policy(self) -> RetryPolicy:
+        """Retry DNS/connect failures inside the measured round-trip budget."""
+        return default_read_retry_policy()
+
     def measure(self) -> float | None:
-        try:
+        def attempt() -> float:
             started = time.perf_counter()
             response = self._session.get(self._url, timeout=5.0)
             elapsed = time.perf_counter() - started
             if response.status_code != 200:
-                return self.p50()
-        except Exception as exc:  # noqa: BLE001 - measurement failure is the signal
-            log.warning(f"RTT probe failed: {exc}")
-            return self.p50()
+                raise _ProbeUnavailable(f"GET /time returned HTTP {response.status_code}")
+            return elapsed
+
+        try:
+            elapsed, retries = call_with_retries(
+                attempt,
+                policy=self._retry_policy(),
+                retry_on=(requests.RequestException, _ProbeUnavailable),
+                label="GET /time",
+                log=log,
+            )
+        except (requests.RequestException, _ProbeUnavailable) as exc:
+            p50 = self.p50()
+            # One WARNING per outage window: repeated probe failures (and every
+            # retry inside one) stay at DEBUG until the probe recovers.
+            with self._lock:
+                first = not self._outage
+                self._outage = True
+            if p50 is not None:
+                message = (
+                    f"RTT probe unavailable ({exc}); falling back to the persisted "
+                    f"p50 of {p50 * 1000.0:.1f} ms"
+                )
+            else:
+                message = (
+                    f"RTT probe unavailable ({exc}); no persisted p50 to fall back to"
+                )
+            if first:
+                log.warning(message)
+            else:
+                log.debug(message)
+            return p50
         with self._lock:
+            recovered = self._outage
+            self._outage = False
             self._rtts.append(elapsed)
             self._rtts = self._rtts[-self._samples:]
         self._persist()
+        if recovered:
+            log.info(
+                f"RTT probe recovered; measured {elapsed * 1000.0:.1f} ms "
+                f"after {retries} retries"
+            )
         return self.p50()
 
     def p50(self) -> float | None:

@@ -506,11 +506,34 @@ def test_live_with_unready_preflight_aborts_without_downgrade(monkeypatch, tmp_p
     assert engine.kwargs["total_wallet_balance"] == pytest.approx(100.0)
 
 
-def test_live_neg_risk_market_is_refused(monkeypatch, tmp_path):
+def test_live_neg_risk_market_is_admitted_when_eoa_settles(monkeypatch, tmp_path):
+    """A direct EOA settles a neg-risk pair through the adapter, so it is admitted."""
     NotReadyEngine.created.clear()
     _install_live_fakes(monkeypatch, lambda: {**_market_info(), "neg_risk": True})
 
     exit_code = asyncio.run(runner.run_live_runner_async(_live_args(tmp_path)))
+
+    # The fake engine's preflight is not ready; what matters is admission.
+    assert exit_code == 1
+    assert len(NotReadyEngine.created) == 1
+    assert NotReadyEngine.created[0].kwargs["neg_risk"] is True
+
+
+def test_live_neg_risk_market_is_refused_without_a_settlement_path(
+    monkeypatch, tmp_path
+):
+    NotReadyEngine.created.clear()
+    _install_live_fakes(
+        monkeypatch,
+        lambda: {**_market_info(), "neg_risk": True},
+        ctf_cls=NoSettlementCtf,
+    )
+
+    # The override passes the general settlement gate; the neg-risk gate must
+    # still refuse because no path can close the pair.
+    exit_code = asyncio.run(
+        runner.run_live_runner_async(_live_args(tmp_path, "--allow-no-settlement"))
+    )
 
     assert exit_code == 2
     assert NotReadyEngine.created == []

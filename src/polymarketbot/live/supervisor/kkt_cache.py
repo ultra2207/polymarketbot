@@ -12,6 +12,7 @@ Implements a decoupled Control Plane / Data Plane split for multi-market operati
 from __future__ import annotations
 
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass, field
@@ -29,9 +30,96 @@ from polymarketbot.strategy.reward.marginal import _fill_side_of, marginal_total
 
 log = get_logger("real_money_trader")
 
-DEFAULT_WAITLIST_CATALYST_LIMIT = 60
+# ``None`` is the derive sentinel, not a cap: the call sites pass this module
+# attribute, so leaving them unchanged still means "size the catalyst waitlist
+# from the resolved slot budget" instead of a fixed 60. A caller that states a
+# positive integer gets exactly that many waitlist markets.
+DEFAULT_WAITLIST_CATALYST_LIMIT: int | None = None
 DEFAULT_KKT_CACHE_REFRESH_INTERVAL_S = 30.0
 DEFAULT_COMPETING_DRIFT_RATIO = 2.5
+
+#: Operator override for the derived waitlist budget (whole markets).
+_WAITLIST_LIMIT_ENV = "POLYMARKET_CATALYST_WAITLIST_LIMIT"
+#: Slot-budget detection runs nvidia-smi; resolve once per process.
+_SLOT_BUDGET_CACHE: tuple[int, str] | None = None
+
+
+def _resolved_catalyst_slots() -> tuple[int, str]:
+    """The coordinator's resolved catalyst slot budget, with its provenance.
+
+    Mirrors ``CatalystQueueCoordinator``'s own resolution order (explicit
+    ``max_slots``/env before GPU detection) so a caller that cannot hand us the
+    instance still derives the same slot count it is running with.
+    """
+    global _SLOT_BUDGET_CACHE
+    env_slots = os.environ.get("POLYMARKET_CATALYST_SLOTS")
+    if env_slots:
+        return max(1, int(env_slots)), "POLYMARKET_CATALYST_SLOTS"
+    if _SLOT_BUDGET_CACHE is None:
+        from polymarketbot.strategy.reward.catalyst_guard import detect_gpu_slot_budget
+
+        slots, _ctx, reason = detect_gpu_slot_budget()
+        _SLOT_BUDGET_CACHE = (max(1, int(slots)), reason)
+    return _SLOT_BUDGET_CACHE
+
+
+def resolve_waitlist_catalyst_limit(coordinator: Any | None = None) -> int:
+    """How many ranked waitlist markets the catalyst queue can still clear.
+
+    The queue is worth sizing to the work its slots can finish before the next
+    full KKT re-triage, not to a fixed count::
+
+        limit = slots * round(horizon / measured_mean_seconds_per_market)
+
+    Slots come from the coordinator's resolved budget (or, when the instance is
+    not available, the same env/GPU resolution it uses); the horizon is the
+    coordinator's re-triage horizon; per-market seconds are the coordinator's
+    measured mean latency, falling back to the measured 2026-12-09 basis of
+    ~60 s/market until the first sample lands (imported from the researcher so
+    a re-measurement moves both caps together). ``POLYMARKET_CATALYST_WAITLIST_LIMIT``
+    overrides the whole product. The derived value is logged with its inputs.
+    """
+    from polymarketbot.strategy.reward.catalyst_researcher import (
+        _DEFAULT_QUEUE_HORIZON_SECONDS,
+        _MEASURED_MARKET_ANALYSIS_SECONDS,
+    )
+
+    env_limit = os.environ.get(_WAITLIST_LIMIT_ENV)
+    if env_limit:
+        limit = max(1, int(env_limit))
+        log.info(f"[CATALYST] waitlist limit {limit} from {_WAITLIST_LIMIT_ENV}")
+        return limit
+
+    measured: float | None = None
+    if coordinator is not None:
+        slots = max(1, int(getattr(coordinator, "max_slots", 1) or 1))
+        horizon_s = float(
+            getattr(coordinator, "queue_horizon_seconds", None)
+            or _DEFAULT_QUEUE_HORIZON_SECONDS
+        )
+        measured = getattr(coordinator, "mean_latency_seconds", None)
+        source = "coordinator"
+    else:
+        slots, slot_reason = _resolved_catalyst_slots()
+        horizon_s = float(
+            os.environ.get("POLYMARKET_CATALYST_QUEUE_HORIZON_S")
+            or _DEFAULT_QUEUE_HORIZON_SECONDS
+        )
+        source = f"resolved slot budget ({slot_reason})"
+    seconds_per_market = (
+        float(measured)
+        if measured is not None and float(measured) > 0.0
+        else float(_MEASURED_MARKET_ANALYSIS_SECONDS)
+    )
+    per_slot = max(1, round(horizon_s / seconds_per_market))
+    limit = max(1, slots * per_slot)
+    log.info(
+        f"[CATALYST] waitlist limit {limit} = {slots} slot(s) x "
+        f"round({horizon_s:.0f}s horizon / {seconds_per_market:.0f}s per market, "
+        f"{'measured' if measured is not None and float(measured) > 0.0 else '2026-12-09 basis'}); "
+        f"source={source}"
+    )
+    return limit
 
 
 def create_pooled_http_session(pool_size: int = 64) -> requests.Session:
@@ -107,7 +195,12 @@ class ContinuousKktCache:
             p_val = cand.get("daily_pool")
             d_val = cand.get("competing_score")
             if p_val and d_val and alloc is not None:
-                parsed, _ = parse_candidates([cand], max(1.0, float(budget_usd)), floor_target=0.0)
+                parsed, _ = parse_candidates(
+                    [cand],
+                    max(1.0, float(budget_usd)),
+                    floor_target=0.0,
+                    log_summary=False,
+                )
                 if parsed:
                     m = parsed[0]
                     stay, fill = _fill_side_of(m)
@@ -136,7 +229,13 @@ class ContinuousKktCache:
                 continue
             if not math.isfinite(mu_entry) or mu_entry <= 0.0:
                 continue
-            lot_cap = activation_lot_capital(cand) or m["c_min"]
+            lot_cap = activation_lot_capital(cand) or 0.0
+            if m["c_min"] > 0.0:
+                # ``c_min`` already carries the rewards minimum pair lot
+                # (``min_size`` shares on each leg at the measured touch), so
+                # a promoted waitlist entry is never capitalised below what
+                # the venue will accept as a two-sided quote.
+                lot_cap = max(float(lot_cap), float(m["c_min"]))
             waitlist.append(
                 {
                     "condition_id": cid,
@@ -209,11 +308,18 @@ def build_prioritized_catalyst_targets(
     active_slots: Sequence[Any],
     waitlist_candidates: Sequence[Mapping[str, Any]],
     *,
-    waitlist_limit: int = DEFAULT_WAITLIST_CATALYST_LIMIT,
+    waitlist_limit: int | None = DEFAULT_WAITLIST_CATALYST_LIMIT,
+    coordinator: Any | None = None,
 ) -> list[tuple[str, str, float]]:
     """Build strictly prioritized Bonsai LLM queue: Active slots first, then Top-K KKT waitlist.
 
-    Prevents queuing 1,500+ irrelevant tail markets ahead of or alongside open positions.
+    ``waitlist_limit`` is a capacity, not a filter on the tradable universe: the
+    ranked waitlist keeps every viable candidate, and only the queue depth is
+    sized. ``None`` (the module default, which the call sites pass straight
+    through) derives the depth with :func:`resolve_waitlist_catalyst_limit` from
+    the coordinator's slots x re-triage horizon / measured per-market seconds,
+    so the queue can clear every market it accepts rather than stopping at 60.
+    An explicit integer still pins the depth.
     """
     seen: set[str] = set()
     targets: list[tuple[str, str, float]] = []
@@ -228,9 +334,14 @@ def build_prioritized_catalyst_targets(
         exp_payout = float(mkt.get("expected_payout_usd") or 0.0)
         targets.append((cid, q, 10_000.0 + max(0.0, exp_payout)))
 
+    limit = (
+        resolve_waitlist_catalyst_limit(coordinator)
+        if waitlist_limit is None
+        else max(0, int(waitlist_limit))
+    )
     added_waitlist = 0
     for cand in waitlist_candidates:
-        if added_waitlist >= max(0, int(waitlist_limit)):
+        if added_waitlist >= limit:
             break
         cid = str(cand.get("condition_id") or "").strip()
         q = str(cand.get("question") or "").strip()
@@ -243,7 +354,7 @@ def build_prioritized_catalyst_targets(
             or cand.get("daily_roi_pct")
             or 0.0
         )
-        targets.append((cid, q, max(0.0, mu) * 1000.0 + float(waitlist_limit - added_waitlist)))
+        targets.append((cid, q, max(0.0, mu) * 1000.0 + float(limit - added_waitlist)))
         added_waitlist += 1
     return targets
 

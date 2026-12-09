@@ -91,6 +91,24 @@ class ReconcileMixin:
                 self.shares_no = float(
                     self.ctf_client.get_position_balance(self.asset_id_no, addr)
                 )
+            elif route is SettlementRoute.NEGRISK_MERGE:
+                # A neg-risk position is an ordinary CTF ERC-1155 balance: the
+                # NegRiskAdapter is approved to pull it, it does not hold it.
+                # Read the CLOB token ids directly; the adapter's question id
+                # differs from the condition id, so nothing is derived from it.
+                try:
+                    self.shares_yes = float(
+                        self.ctf_client.get_position_balance(self.asset_id_yes, addr)
+                    )
+                    self.shares_no = float(
+                        self.ctf_client.get_position_balance(self.asset_id_no, addr)
+                    )
+                except (RuntimeError, ValueError, KeyError, TypeError, OSError) as exc:
+                    logger.warning(
+                        "Startup reconciliation: neg-risk CTF balance read failed "
+                        f"({exc}); keeping the persisted local balances "
+                        f"(YES {self.shares_yes:.4f}, NO {self.shares_no:.4f})"
+                    )
             elif route is SettlementRoute.ROUTER_MERGE:
                 if getattr(self.ctf_client, "is_simulated", False):
                     self.shares_yes = float(
@@ -102,12 +120,12 @@ class ReconcileMixin:
                 else:
                     self._reconcile_dataapi_positions(addr)
             else:
-                # Neg-risk positions are held in the adapter's ERC-1155, not
-                # CTF; neither read above is correct. Keep the persisted local
+                # Remaining routes (NEGRISK_CONVERT) do not describe a position
+                # ledger this client can read; keep the persisted local
                 # inventory and say so instead of inventing zero.
                 logger.warning(
-                    "Startup reconciliation: neg-risk on-chain inventory read is "
-                    "not implemented; keeping the persisted local balances "
+                    "Startup reconciliation: no on-chain inventory reader for "
+                    f"route {route.value}; keeping the persisted local balances "
                     f"(YES {self.shares_yes:.4f}, NO {self.shares_no:.4f})"
                 )
 

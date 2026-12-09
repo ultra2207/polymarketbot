@@ -824,13 +824,20 @@ def _ensure_catalyst_table(conn: sqlite3.Connection) -> None:
             summary_json TEXT NOT NULL,
             model_name TEXT,
             analyzed_ts REAL NOT NULL,
-            valid_until_ts REAL
+            valid_until_ts REAL,
+            prompt_version TEXT
         );
     """
     )
     cur.execute(
         "CREATE INDEX IF NOT EXISTS idx_catalyst_valid_until ON market_catalyst_analyses(valid_until_ts);"
     )
+    # Cache key is (model_name, prompt_version): rows written before prompt versioning existed
+    # carry NULL and are therefore treated as stale by versioned readers.
+    existing = {row[1] for row in cur.execute("PRAGMA table_info(market_catalyst_analyses)")}
+    if "prompt_version" not in existing:
+        cur.execute("ALTER TABLE market_catalyst_analyses ADD COLUMN prompt_version TEXT")
+        conn.commit()
 
 
 def save_catalyst_analysis_to_db(
@@ -845,8 +852,14 @@ def save_catalyst_analysis_to_db(
     model_name: str | None = None,
     analyzed_ts: float | None = None,
     valid_until_ts: float | None = None,
+    prompt_version: str | None = None,
+    ensure_schema: bool = True,
 ) -> None:
-    """Persist a market catalyst analysis row to SQLite so repeat scans skip re-analysis."""
+    """Persist a market catalyst analysis row to SQLite so repeat scans skip re-analysis.
+
+    ``ensure_schema=False`` is for long-lived connections whose caller already ran
+    :func:`ensure_catalyst_schema`; it removes one PRAGMA plus two DDL statements per row.
+    """
     cid = str(condition_id or "").strip()
     if not cid:
         return
@@ -861,7 +874,8 @@ def save_catalyst_analysis_to_db(
             conn = sqlite3.connect(str(path), check_same_thread=False)
             conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
             owns_conn = True
-        _ensure_catalyst_table(conn)
+        if ensure_schema:
+            _ensure_catalyst_table(conn)
         ts = float(analyzed_ts if analyzed_ts is not None else time.time())
         next_ts = _parse_iso_utc_ts(next_event_utc)
         eff_valid_until = valid_until_ts
@@ -878,8 +892,8 @@ def save_catalyst_analysis_to_db(
             INSERT OR REPLACE INTO market_catalyst_analyses (
                 condition_id, question, regime, next_event_utc, next_event_ts,
                 intermediate_swing_risks_json, summary_json, model_name,
-                analyzed_ts, valid_until_ts
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                analyzed_ts, valid_until_ts, prompt_version
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 cid,
@@ -892,6 +906,7 @@ def save_catalyst_analysis_to_db(
                 None if model_name is None else str(model_name),
                 ts,
                 None if eff_valid_until is None else float(eff_valid_until),
+                None if prompt_version is None else str(prompt_version),
             ),
         )
         conn.commit()
@@ -900,11 +915,30 @@ def save_catalyst_analysis_to_db(
             conn.close()
 
 
+def ensure_catalyst_schema(conn_or_path: Any) -> None:
+    """Create/migrate the catalyst cache table up front (idempotent, safe to call repeatedly)."""
+    if isinstance(conn_or_path, sqlite3.Connection):
+        _ensure_catalyst_table(conn_or_path)
+        conn_or_path.commit()
+        return
+    path = Path(conn_or_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
+        _ensure_catalyst_table(conn)
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def _decode_catalyst_row(
     cid: str,
     row: tuple[Any, ...],
     *,
     now_ts: float,
+    model_name: str | None = None,
+    prompt_version: str | None = None,
 ) -> dict[str, Any] | None:
     (
         question,
@@ -913,13 +947,20 @@ def _decode_catalyst_row(
         next_event_ts,
         risks_json,
         summary_json,
-        model_name,
+        row_model_name,
         analyzed_ts,
         valid_until_ts,
+        row_prompt_version,
     ) = row
     if valid_until_ts is not None and now_ts >= float(valid_until_ts):
         return None
     if next_event_ts is not None and now_ts >= float(next_event_ts):
+        return None
+    # Cache key: the analysing model and prompt/schema version must match the current researcher,
+    # otherwise the row describes an experiment we can no longer reproduce.
+    if model_name is not None and str(row_model_name or "") != str(model_name):
+        return None
+    if prompt_version is not None and str(row_prompt_version or "") != str(prompt_version):
         return None
     return {
         "condition_id": cid,
@@ -929,7 +970,8 @@ def _decode_catalyst_row(
         "next_event_ts": None if next_event_ts is None else float(next_event_ts),
         "intermediate_swing_risks": json.loads(risks_json or "[]"),
         "summary": json.loads(summary_json or "{}"),
-        "model_name": model_name,
+        "model_name": row_model_name,
+        "prompt_version": row_prompt_version,
         "analyzed_ts": float(analyzed_ts),
         "valid_until_ts": None if valid_until_ts is None else float(valid_until_ts),
     }
@@ -940,6 +982,8 @@ def get_cached_catalyst_analyses_bulk(
     condition_ids: list[str] | set[str] | tuple[str, ...],
     *,
     now: float | None = None,
+    model_name: str | None = None,
+    prompt_version: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Fetch valid cached catalyst analyses for many ``condition_ids`` in one SQLite round trip."""
     cids = sorted({str(c or "").strip() for c in condition_ids if str(c or "").strip()})
@@ -960,12 +1004,13 @@ def get_cached_catalyst_analyses_bulk(
             conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
             owns_conn = True
         cur = conn.cursor()
+        _ensure_catalyst_table(conn)
         placeholders = ",".join("?" for _ in cids)
         cur.execute(
             f"""
             SELECT condition_id, question, regime, next_event_utc, next_event_ts,
                    intermediate_swing_risks_json, summary_json, model_name,
-                   analyzed_ts, valid_until_ts
+                   analyzed_ts, valid_until_ts, prompt_version
               FROM market_catalyst_analyses
              WHERE condition_id IN ({placeholders})
             """,
@@ -973,7 +1018,13 @@ def get_cached_catalyst_analyses_bulk(
         )
         for row in cur.fetchall():
             cid = str(row[0])
-            decoded = _decode_catalyst_row(cid, row[1:], now_ts=now_ts)
+            decoded = _decode_catalyst_row(
+                cid,
+                row[1:],
+                now_ts=now_ts,
+                model_name=model_name,
+                prompt_version=prompt_version,
+            )
             if decoded is not None:
                 out[cid] = decoded
         return out
@@ -995,6 +1046,46 @@ def get_cached_catalyst_analysis(
     if not cid:
         return None
     return get_cached_catalyst_analyses_bulk(conn_or_path, [cid], now=now).get(cid)
+
+
+def catalyst_cache_stats(conn_or_path: Any, *, now: float | None = None) -> dict[str, Any]:
+    """Summarise cross-run catalyst cache reuse (rows, still-valid rows, per-model split)."""
+    now_ts = float(now if now is not None else time.time())
+    out: dict[str, Any] = {"rows": 0, "valid": 0, "by_model": {}, "by_prompt_version": {}}
+    conn: sqlite3.Connection | None = None
+    owns_conn = False
+    try:
+        if isinstance(conn_or_path, sqlite3.Connection):
+            conn = conn_or_path
+        else:
+            path = Path(conn_or_path)
+            if not path.exists():
+                return out
+            conn = sqlite3.connect(str(path), check_same_thread=False)
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
+            owns_conn = True
+        _ensure_catalyst_table(conn)
+        cur = conn.execute(
+            "SELECT model_name, prompt_version, next_event_ts, valid_until_ts "
+            "FROM market_catalyst_analyses"
+        )
+        for model_name, prompt_version, next_event_ts, valid_until_ts in cur.fetchall():
+            out["rows"] += 1
+            model_key = str(model_name or "<unknown>")
+            prompt_key = str(prompt_version or "<unversioned>")
+            out["by_model"][model_key] = out["by_model"].get(model_key, 0) + 1
+            out["by_prompt_version"][prompt_key] = out["by_prompt_version"].get(prompt_key, 0) + 1
+            expired = (valid_until_ts is not None and now_ts >= float(valid_until_ts)) or (
+                next_event_ts is not None and now_ts >= float(next_event_ts)
+            )
+            if not expired:
+                out["valid"] += 1
+        return out
+    except (sqlite3.Error, ValueError, TypeError):
+        return out
+    finally:
+        if owns_conn and conn is not None:
+            conn.close()
 
 
 RUN_JOURNAL_TABLES: tuple[str, ...] = (

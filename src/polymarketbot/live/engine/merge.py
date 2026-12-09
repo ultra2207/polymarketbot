@@ -78,6 +78,20 @@ class MergeMixin:
         with self._lock:
             self._settlement_inflight.discard(self.condition_id)
 
+    def _negrisk_merge_token_ids(self, meta: dict | None) -> list[str]:
+        """The CLOB outcome token ids a neg-risk pair merge is backed by.
+
+        ``clob_token_ids`` are authoritative when Gamma supplies both; the
+        engine's own ``asset_id_*`` are the fallback. Every other derived id is
+        wrong here: the adapter wraps CTF tokens under its own question id.
+        """
+        clob_ids = (meta or {}).get("clob_token_ids")
+        if clob_ids:
+            ids = [str(token) for token in clob_ids][:2]
+            if len(ids) == 2:
+                return ids
+        return [str(self.asset_id_yes), str(self.asset_id_no)]
+
     def run_pending_ctf_merge(self) -> MergeExecutionResult | None:
         """Run a merge a fill requested, with the engine lock released.
 
@@ -189,6 +203,11 @@ class MergeMixin:
         sets_to_merge = preflight.sets_to_merge
         route = SettlementRoute.CTF_MERGE
         meta: dict | None = None
+        # The paper venue simulates settlement against its own ledger; there is
+        # no chain position to read, so its funded preflight is skipped. A real
+        # client without a readable balance still refuses below. Only a literal
+        # declaration counts: a mock's auto-attribute is not a paper client.
+        paper_venue = getattr(self.ctf_client, "is_simulated", False) is True
         if not preflight.dry_run:
             if not addr:
                 logger.error(
@@ -202,7 +221,7 @@ class MergeMixin:
                     "(version/neg-risk metadata missing); refusing to broadcast blind"
                 )
                 return None
-            if route is SettlementRoute.CTF_MERGE:
+            if route is SettlementRoute.CTF_MERGE and not paper_venue:
                 try:
                     chain_yes = float(self.ctf_client.get_position_balance(self.asset_id_yes, addr))
                     chain_no = float(self.ctf_client.get_position_balance(self.asset_id_no, addr))
@@ -215,6 +234,31 @@ class MergeMixin:
                         f"cannot back {sets_to_merge:.6f} sets"
                     )
                     return None
+            elif route is SettlementRoute.NEGRISK_MERGE and not paper_venue:
+                # The adapter pulls the holder's CTF outcome tokens; approval is
+                # not solvency. Read the CLOB token ids (never derived from the
+                # condition id, whose adapter question id differs) before any
+                # broadcast, on both the EOA and relayer paths.
+                token_ids = self._negrisk_merge_token_ids(meta)
+                try:
+                    balances = [
+                        float(self.ctf_client.get_position_balance(token_id, addr))
+                        for token_id in token_ids
+                    ]
+                except (RuntimeError, ValueError, KeyError, TypeError, OSError) as e:
+                    logger.error(
+                        "Settlement aborted: neg-risk token balances are unverifiable: "
+                        f"{e}"
+                    )
+                    return None
+                if min(balances) + 1e-9 < sets_to_merge:
+                    logger.error(
+                        f"Settlement aborted: neg-risk chain balances "
+                        f"{token_ids[0][:16]}={balances[0]:.6f} "
+                        f"{token_ids[1][:16]}={balances[1]:.6f} "
+                        f"cannot back {sets_to_merge:.6f} sets"
+                    )
+                    return None
 
         if route is SettlementRoute.CTF_MERGE:
             res = self.ctf_client.merge_positions(
@@ -224,7 +268,8 @@ class MergeMixin:
             )
         else:
             uses_relayer = bool(getattr(self.ctf_client, "uses_relayer", False))
-            if not uses_relayer:
+            simulated = bool(getattr(self.ctf_client, "is_simulated", False))
+            if not uses_relayer and not simulated:
                 ok, reason = verify_route(
                     route,
                     self.condition_id,

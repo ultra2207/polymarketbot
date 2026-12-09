@@ -1171,7 +1171,11 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             self.total_rewards_credited += actual_epoch_payout
 
         accrued_daily_usd = accrual.pending_utc_day(today)
-        floor_met = accrued_daily_usd > 0.0
+        # The venue pays the day's accrued rewards only once the aggregate
+        # reaches the protocol minimum; a positive sub-$1 accrual is not a met
+        # floor. Payment behaviour above is unchanged: only this flag's meaning
+        # is corrected.
+        floor_met = accrued_daily_usd >= PROTOCOL_MIN_DAILY_PAYOUT_USD
 
         # Record to SQLite
         cur = self._conn.cursor()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 import zlib
 from typing import Any
@@ -138,7 +139,12 @@ class QuoteMixin:
             self._cancel_quote(qid)
             return
         price = self.round_quote_price(approved_price, tok)
-        requested_size = float(approved_size)
+        # Shares are whole units. The risk manager may return a fractional
+        # approval (e.g. 19.68 from a cash ratio); flooring here is the last
+        # integer conversion before the venue, so a float artefact becomes 19
+        # and is then refused deliberately below the rewards minimum rather
+        # than silently suppressed at the venue layer.
+        requested_size = float(math.floor(float(approved_size) + 1e-9))
         min_order_usd = float(getattr(self, "min_order_usd", 0.0) or 0.0)
         below_min_shares = requested_size + 1e-9 < self.rewards_min_size
         below_min_usd = (
@@ -155,18 +161,29 @@ class QuoteMixin:
                 and abs(float(getattr(self, "shares_no", 0.0) or 0.0)) < 1e-6
             ):
                 self._min_size_suppressed = True
-            last_warn = float(getattr(self, "_last_min_size_warn_ts", 0.0) or 0.0)
-            if ts - last_warn >= 30.0:
-                self._last_min_size_warn_ts = float(ts)
+            reason_code = "REWARD_MIN_SIZE" if below_min_shares else "ORDER_MIN_NOTIONAL"
+            self._min_size_refusal_reason = reason_code
+            # One reason code per quote per rescan: a repeated identical
+            # refusal on every tick buries the decision, so it is logged once
+            # until the cause changes (size or reason). Keyed by quote so the
+            # two legs do not overwrite each other's dedupe entry.
+            keys = getattr(self, "_min_size_refusal_keys", None)
+            if keys is None:
+                keys = {}
+                self._min_size_refusal_keys = keys
+            refusal_key = (reason_code, requested_size, min_order_usd)
+            if keys.get(qid) != refusal_key:
+                keys[qid] = refusal_key
                 if below_min_shares:
                     logger.warning(
-                        f"Quote {qid} suppressed: risk-approved size {requested_size:.2f} is below "
-                        f"rewards_min_size={self.rewards_min_size:.2f}"
+                        f"Quote {qid} refused: integer size {requested_size:.0f} shares is below "
+                        f"rewards_min_size={self.rewards_min_size:.2f} "
+                        f"(reason={reason_code})"
                     )
                 else:
                     logger.warning(
-                        f"Quote {qid} suppressed: notional ${price * requested_size:.2f} is below "
-                        f"min_order_usd=${min_order_usd:.2f}"
+                        f"Quote {qid} refused: notional ${price * requested_size:.2f} is below "
+                        f"min_order_usd=${min_order_usd:.2f} (reason={reason_code})"
                     )
             self._cancel_quote(qid)
             return

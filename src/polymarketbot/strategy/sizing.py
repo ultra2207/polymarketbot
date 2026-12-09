@@ -142,14 +142,21 @@ def derive_quote_size(
             cannot fund that matched pair.
 
     Returns:
-        Safe quote size in shares (float, 1 decimal place).
+        Safe quote size in **whole shares** (an integer-valued float), or
+        ``0.0`` when the bankroll cannot fund the binding minimum lot. A
+        sub-minimum size is never returned: it would be suppressed at the
+        venue, so the caller refuses the market deliberately instead.
     """
     if initial_cash <= 0.0:
         return min_size if min_size > 0.0 else default_min_size
 
     p_yes = max(0.01, min(0.99, mid_price))
     p_no = 1.0 - p_yes
-    worst_side_price = max(p_yes, p_no)
+    # A matched binary pair of one share on each leg redeems for exactly $1.00,
+    # so the combined price per pair-share is $1.00 by definition. Capital in
+    # dollars therefore converts to whole shares one-for-one before the
+    # caller's cycle buffer, and no fractional share count is ever returned.
+    combined_price = p_yes + p_no
 
     # Deploy the full supplied budget unless caller explicitly passes a reserve/cycles split.
     if reserve_pct is None:
@@ -164,33 +171,29 @@ def derive_quote_size(
 
     budget_size = avail_cash / cycles_budget
 
-    # The venue's order minimum is a USDC notional per order, and both legs
-    # quote the same share count. A matched pair at that count costs
-    # q*(p_yes+p_no); if the bankroll cannot fund it, no order is placeable
-    # and the optimizer returns zero rather than a sub-minimum size.
+    # The binding minimum share count: the rewards qualification and the
+    # venue's per-order USDC notional on the cheap leg. Both legs quote the
+    # same count, so one count must clear both floors.
+    floor_size = max(0.0, float(min_size))
     if order_min_usd is not None and order_min_usd > 0.0:
         cheap = min(p_yes, p_no)
         if cheap <= 0.0:
             return 0.0
-        q_floor = max(min_size, float(math.ceil(order_min_usd / cheap)))
-        pair_cost = q_floor * (p_yes + p_no)
-        if avail_cash + 1e-9 < pair_cost:
-            return 0.0
-        return round(max(q_floor, min(budget_size, avail_cash / (p_yes + p_no))), 1)
+        floor_size = max(floor_size, float(math.ceil(order_min_usd / cheap - 1e-9)))
+    if floor_size <= 0.0:
+        floor_size = float(default_min_size)
 
-    floor_size = min_size if min_size > 0.0 else default_min_size
-
-    if min_size > 0.0:
-        worst_side_cost = min_size * worst_side_price
-        # If available cash comfortably covers min_size
-        if avail_cash >= worst_side_cost:
-            return round(max(min_size, budget_size), 1)
-        else:
-            # Bankroll is constrained: scale down to maximum safe affordable size
-            affordable = avail_cash / worst_side_price
-            return round(max(1.0, affordable), 1)
-
-    return round(max(floor_size, budget_size), 1)
+    affordable = float(math.floor(avail_cash / combined_price + 1e-9))
+    if affordable + 1e-9 < floor_size:
+        # The bankroll cannot fund the venue's minimum lot. Return zero rather
+        # than a sub-minimum size the venue would silently suppress: the
+        # caller refuses the market deliberately.
+        return 0.0
+    target = max(floor_size, budget_size / combined_price)
+    shares = float(math.floor(target + 1e-9))
+    if shares + 1e-9 < floor_size:
+        return 0.0
+    return float(min(shares, affordable))
 
 
 # ---------------------------------------------------------------------------
@@ -357,9 +360,15 @@ def spread_policy_table(
     maker_fee_usd_per_share: float,
     trades_per_min: float,
     fill_rows: FillPolicyTable,
-    min_daily_payout_usd: float = 0.0,
+    min_daily_payout_usd: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
 ) -> list[dict[str, Any]]:
     """Price every integer tick depth in the reward band; the optimization table.
+
+    ``min_daily_payout_usd`` is the venue's published $1.00/day floor, applied
+    here only to compare a depth's accrual against the floor while choosing
+    which depth to rest at (a sub-floor depth earns nothing for ranking
+    purposes). The per-UTC-day accrual and its wallet-wide rollover floor stay
+    in the reward accounting; this table never settles a payout.
 
     ``net`` is the caller's stated objective in USD per day::
 

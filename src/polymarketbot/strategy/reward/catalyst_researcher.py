@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,17 +22,19 @@ from urllib.parse import urlparse
 import httpx
 
 from polymarketbot.live.store import (
+    ensure_catalyst_schema,
     get_cached_catalyst_analyses_bulk,
-    get_cached_catalyst_analysis,
     save_catalyst_analysis_to_db,
 )
 from polymarketbot.logs import get_logger
+from polymarketbot.storage import BUSY_TIMEOUT_MS
 from polymarketbot.strategy.reward.catalyst_guard import (
     CATALYST_JSON_SCHEMA,
     collect_observed_urls,
     compact_evidence_text,
     detect_gpu_slot_budget,
     needs_swing_risk_followup,
+    probe_server_slot_budget,
     sanitize_catalyst_analysis,
 )
 
@@ -39,6 +44,18 @@ _DEFAULT_LLM_URL = "http://127.0.0.1:2207"
 _DEFAULT_UNSCHEDULED_TTL_SECONDS = 12 * 3600.0
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
+
+# Measured on the 2026-12-09 paper run (98 snapshots, 59 markets): one Bonsai market analysis took
+# ~60 s wall-clock.  The per-market timeout is only a stuck-request guard, so it is that measurement
+# times a generous hang multiple; it is never a tuning knob for normal analyses.
+_MEASURED_MARKET_ANALYSIS_SECONDS = 60.0
+_HANG_GUARD_MULTIPLE = 10.0
+_DEFAULT_MARKET_TIMEOUT_SECONDS = _MEASURED_MARKET_ANALYSIS_SECONDS * _HANG_GUARD_MULTIPLE
+# Research backlog horizon: how far ahead of the next full KKT re-triage (MARKET_STATUS_INTERVAL)
+# work is still worth queueing.  Used only to size the pending cap from measured latency.
+_DEFAULT_QUEUE_HORIZON_SECONDS = 3600.0
+_DEFAULT_STATS_INTERVAL_SECONDS = 60.0
+_LATENCY_SAMPLE_WINDOW = 256
 
 _TOOLS_SCHEMA = [
     {
@@ -93,6 +110,24 @@ Reply ONLY with a valid JSON object matching these exact keys:
   "confidence": float between 0.0 and 1.0,
   "evidence_sources": ["exact URL1", ...]
 }"""
+
+
+def catalyst_prompt_version() -> str:
+    """Return a stable hash of the system prompt, tool schema and JSON schema.
+
+    Cache rows are keyed on this instead of a hand-maintained version string, so editing any part
+    of the researcher contract automatically invalidates cross-run reuse.
+    """
+    material = json.dumps(
+        {
+            "system_prompt": _SYSTEM_PROMPT,
+            "tools": _TOOLS_SCHEMA,
+            "schema": CATALYST_JSON_SCHEMA,
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()[:16]
 
 
 def _compact_page_text(raw_text: str, max_chars: int = 2200) -> str:
@@ -221,7 +256,15 @@ def evaluate_pre_event_exit(
 
 
 class CatalystQueueCoordinator:
-    """Async multi-slot background worker that researches uncached markets into SQLite."""
+    """Async multi-slot background worker that researches uncached markets into SQLite.
+
+    Quoting never awaits this class: ``enqueue`` only records ``(condition_id, question, priority)``
+    tuples and returns, and all model work happens on the worker tasks.  Throughput is measured at
+    runtime (per-market latency, slot utilisation, cache hit rate) so the pending backlog, the
+    projected time-to-clear and the concurrency cap all come from observations rather than a
+    GPU-name guess.  Batching is deliberately not used: a single local model's JSON/tool reliability
+    under batched prompts is unverified, so one market is one request.
+    """
 
     def __init__(
         self,
@@ -236,22 +279,67 @@ class CatalystQueueCoordinator:
         unscheduled_ttl_seconds: float = _DEFAULT_UNSCHEDULED_TTL_SECONDS,
         analyzer_fn: Callable[[str, str, int], Awaitable[dict[str, Any] | None]] | None = None,
         on_complete: Callable[[str, dict[str, Any]], Any] | None = None,
+        market_timeout_seconds: float | None = None,
+        queue_horizon_seconds: float | None = None,
+        max_pending: int | None = None,
+        stats_interval_seconds: float | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.llm_url = str(llm_url or os.environ.get("POLYMARKET_CATALYST_LLM_URL") or _DEFAULT_LLM_URL).rstrip("/")
         self.model_name = model_name
+        self.prompt_version = catalyst_prompt_version()
         env_slots = os.environ.get("POLYMARKET_CATALYST_SLOTS")
         if max_slots is not None:
             resolved_slots = int(max_slots)
             self._auto_gpu_slots = False
+            slot_reason = "explicit max_slots"
         elif env_slots:
             resolved_slots = int(env_slots)
             self._auto_gpu_slots = False
+            slot_reason = "POLYMARKET_CATALYST_SLOTS"
         else:
             resolved_slots, _ctx, slot_reason = detect_gpu_slot_budget()
             self._auto_gpu_slots = True
-            log.info(f"[CATALYST] GPU auto-slot selection: {resolved_slots} slot(s) ({slot_reason}).")
         self.max_slots = max(1, resolved_slots)
+        log.info(
+            f"[CATALYST] Concurrency={self.max_slots} slot(s) ({slot_reason}); "
+            f"model={self.model_name}, prompt_version={self.prompt_version}."
+        )
+        env_timeout = os.environ.get("POLYMARKET_CATALYST_MARKET_TIMEOUT_S")
+        env_horizon = os.environ.get("POLYMARKET_CATALYST_QUEUE_HORIZON_S")
+        env_pending = os.environ.get("POLYMARKET_CATALYST_MAX_PENDING")
+        self.market_timeout_seconds = max(
+            1.0,
+            float(
+                market_timeout_seconds
+                if market_timeout_seconds is not None
+                else (env_timeout or _DEFAULT_MARKET_TIMEOUT_SECONDS)
+            ),
+        )
+        self.queue_horizon_seconds = max(
+            1.0,
+            float(
+                queue_horizon_seconds
+                if queue_horizon_seconds is not None
+                else (env_horizon or _DEFAULT_QUEUE_HORIZON_SECONDS)
+            ),
+        )
+        self.stats_interval_seconds = max(
+            1.0,
+            float(
+                stats_interval_seconds
+                if stats_interval_seconds is not None
+                else _DEFAULT_STATS_INTERVAL_SECONDS
+            ),
+        )
+        # Pending backlog cap: how many markets the measured capacity can clear inside the
+        # re-triage horizon.  Sized from measured per-market latency (falling back to the
+        # 2026-12-09 measurement of ~60 s/market until the first sample lands).
+        self._latencies: deque[float] = deque(maxlen=_LATENCY_SAMPLE_WINDOW)
+        self._pending_cap_override = int(max_pending) if max_pending is not None else (
+            int(env_pending) if env_pending else None
+        )
+        self._pending_cap: int = self._derive_pending_cap()
         self.reasoning_budget = int(reasoning_budget)
         self.wrap_reasoning_budget = max(0, int(wrap_reasoning_budget))
         self.reasoning_effort = str(reasoning_effort or "medium")
@@ -273,6 +361,99 @@ class CatalystQueueCoordinator:
         self._last_health_ok: bool = False
         self._last_gpu_check_ts: float = 0.0
         self._active_slot_cap: int = self.max_slots
+        self._last_slot_reason: str = ""
+        # --- measurement (all derived from observed work, nothing guessed) ---
+        self._cache_checked: int = 0
+        self._cache_hits: int = 0
+        self._known_cached_until: dict[str, tuple[float, str]] = {}
+        self._catalyst_conn: sqlite3.Connection | None = None
+        self._analysed_total: int = 0
+        self._failed_total: int = 0
+        self._timeout_total: int = 0
+        self._dropped_total: int = 0
+        self._last_stats_log_ts: float = 0.0
+
+    def _derive_pending_cap(self) -> int:
+        """Size the pending backlog from observed latency and the re-triage horizon."""
+        if self._pending_cap_override is not None:
+            return max(1, int(self._pending_cap_override))
+        latency = self.mean_latency_seconds or _MEASURED_MARKET_ANALYSIS_SECONDS
+        per_slot = max(1, round(self.queue_horizon_seconds / latency))
+        return max(1, self.max_slots * per_slot)
+
+    @property
+    def mean_latency_seconds(self) -> float | None:
+        if not self._latencies:
+            return None
+        return sum(self._latencies) / len(self._latencies)
+
+    def _percentile_latency(self, pct: float) -> float | None:
+        if not self._latencies:
+            return None
+        ordered = sorted(self._latencies)
+        idx = min(len(ordered) - 1, max(0, round((pct / 100.0) * (len(ordered) - 1))))
+        return ordered[idx]
+
+    def eta_seconds(self) -> float | None:
+        """Projected wall-clock time to clear every queued and in-flight market."""
+        latency = self.mean_latency_seconds
+        if latency is None:
+            return None
+        outstanding = len(self._pending) + len(self._in_flight)
+        if outstanding == 0:
+            return 0.0
+        return outstanding * latency / max(1, self._active_slot_cap)
+
+    def stats_snapshot(self) -> dict[str, Any]:
+        """Return the queue instrumentation shared with the dashboard and the periodic log line."""
+        latency = self.mean_latency_seconds
+        checked = max(1, self._cache_checked)
+        return {
+            "model": self.model_name,
+            "prompt_version": self.prompt_version,
+            "pending": len(self._pending),
+            "in_flight": len(self._in_flight),
+            "pending_cap": self._pending_cap,
+            "slots": self.max_slots,
+            "active_slot_cap": self._active_slot_cap,
+            "slot_utilisation": (
+                min(1.0, len(self._in_flight) / max(1, self._active_slot_cap))
+            ),
+            "mean_latency_s": latency,
+            "p95_latency_s": self._percentile_latency(95.0),
+            "eta_seconds": self.eta_seconds(),
+            "cache_hit_rate": self._cache_hits / checked,
+            "cache_hits": self._cache_hits,
+            "cache_misses": self._cache_checked - self._cache_hits,
+            "analysed": self._analysed_total,
+            "failed": self._failed_total,
+            "timeouts": self._timeout_total,
+            "dropped": self._dropped_total,
+            "market_timeout_s": self.market_timeout_seconds,
+        }
+
+    def _maybe_log_stats(self, *, force: bool = False) -> None:
+        """Emit one rate-limited instrumentation line so capacity is observable while scaling."""
+        now = time.monotonic()
+        if not force and (now - self._last_stats_log_ts) < self.stats_interval_seconds:
+            return
+        self._last_stats_log_ts = now
+        snap = self.stats_snapshot()
+        eta = snap["eta_seconds"]
+        eta_str = "n/a" if eta is None else f"{eta:.0f}s"
+        p95 = snap["p95_latency_s"]
+        p95_str = "n/a" if p95 is None else f"{p95:.1f}s"
+        log.info(
+            f"[CATALYST] queue depth={snap['pending']}/{snap['pending_cap']} "
+            f"in_flight={snap['in_flight']}/{snap['active_slot_cap']} "
+            f"slot_util={snap['slot_utilisation']:.0%} "
+            f"latency mean={self.mean_latency_seconds or 0.0:.1f}s p95={p95_str} "
+            f"eta={eta_str} cache_hit={snap['cache_hit_rate']:.0%} "
+            f"({snap['cache_hits']}/{snap['cache_hits'] + snap['cache_misses']}) "
+            f"analysed={snap['analysed']} failed={snap['failed']} "
+            f"timeouts={snap['timeouts']} dropped={snap['dropped']} "
+            f"model={snap['model']} prompt={snap['prompt_version']}"
+        )
 
     def start(self) -> None:
         if self._started:
@@ -292,6 +473,7 @@ class CatalystQueueCoordinator:
         self._workers.clear()
         self._started = False
         self._in_flight.clear()
+        self._close_db_conn()
 
     def enqueue(
         self,
@@ -300,7 +482,13 @@ class CatalystQueueCoordinator:
         replace_pending: bool = False,
         now_ts: float | None = None,
     ) -> int:
-        """Queue/re-prioritize uncached markets in descending marginal-opportunity order."""
+        """Queue/re-prioritize uncached markets in descending marginal-opportunity order.
+
+        Never awaits analysis: this is a bookkeeping update that returns immediately, so a quoting
+        tick that calls it can never be delayed by the model.  Markets whose cache row is valid for
+        the current (model, prompt version) are dropped here; the rest are admitted highest
+        priority first until the measured pending cap is full.
+        """
         if not self._started:
             self.start()
         now = float(now_ts if now_ts is not None else time.time())
@@ -320,22 +508,48 @@ class CatalystQueueCoordinator:
             for stale_cid in [k for k in self._pending if k not in fresh_cids]:
                 self._pending.pop(stale_cid, None)
 
-        to_check = [
-            (cid, question, prio)
-            for cid, question, prio in parsed
-            if cid not in self._in_flight
-        ]
+        # Fast path: rows already confirmed cached this run (unexpired) and markets already
+        # queued or running are known-uncached, so a periodic re-triage tick performs no SQLite
+        # round trip at all.  Only genuinely unseen markets hit the database.
+        to_check: list[tuple[str, str, float]] = []
+        for cid, question, prio in parsed:
+            if cid in self._in_flight:
+                continue
+            memo = self._known_cached_until.get(cid)
+            if memo is not None:
+                cached_until, cached_question = memo
+                if cached_question == question and now < cached_until:
+                    self._cache_hits += 1
+                    self._pending.pop(cid, None)
+                    continue
+                # Expired, or the question was reworded/re-resolved: re-check the database.
+                self._known_cached_until.pop(cid, None)
+            if cid in self._pending:
+                self._seq += 1
+                self._pending[cid] = (prio, self._seq, question)
+                continue
+            to_check.append((cid, question, prio))
+
         cached_map = (
             get_cached_catalyst_analyses_bulk(
-                self.db_path, [cid for cid, _q, _p in to_check], now=now
+                self.db_path,
+                [cid for cid, _q, _p in to_check],
+                now=now,
+                model_name=self.model_name,
+                prompt_version=self.prompt_version,
             )
             if to_check
             else {}
         )
+        self._cache_checked += len(to_check)
         added = 0
         for cid, question, prio in to_check:
-            if cid in cached_map:
+            cached = cached_map.get(cid)
+            # A reworded/re-resolved question invalidates the analysis even when unexpired.
+            if cached is not None and str(cached.get("question") or "").strip() == question:
+                self._cache_hits += 1
                 self._pending.pop(cid, None)
+                self._remember_cached(cid, cached, now=now, question=question)
                 continue
             is_new = cid not in self._pending
             self._seq += 1
@@ -343,17 +557,85 @@ class CatalystQueueCoordinator:
             if is_new:
                 added += 1
 
+        dropped = self._trim_pending_to_cap()
         if self._pending:
             self._idle_event.clear()
             self._work_avail.set()
         elif not self._in_flight:
             self._idle_event.set()
-        if added > 0:
+        if added > 0 or dropped > 0:
+            hit_rate = self._cache_hits / max(1, self._cache_checked)
             log.info(
                 f"[CATALYST] Queued {added} uncached market(s) "
-                f"(pending={len(self._pending)}, replace={replace_pending})."
+                f"(pending={len(self._pending)}/{self._pending_cap}, replaced={replace_pending}, "
+                f"dropped={dropped}, cache_hit={hit_rate:.0%} "
+                f"({self._cache_hits}/{self._cache_checked}))."
             )
+        self._maybe_log_stats()
         return added
+
+    def _db_conn(self) -> sqlite3.Connection:
+        """Open (once) the run-scoped catalyst write connection."""
+        conn = self._catalyst_conn
+        if conn is None:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS};")
+            ensure_catalyst_schema(conn)
+            self._catalyst_conn = conn
+        return conn
+
+    def _close_db_conn(self) -> None:
+        conn = self._catalyst_conn
+        self._catalyst_conn = None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
+
+    def _remember_cached(
+        self,
+        cid: str,
+        cached: dict[str, Any],
+        *,
+        now: float,
+        question: str,
+    ) -> None:
+        """Memoise a cache row's expiry so re-triage ticks skip SQLite entirely."""
+        expiries: list[float] = []
+        valid_until = cached.get("valid_until_ts")
+        if valid_until is not None:
+            expiries.append(float(valid_until))
+        next_ts = cached.get("next_event_ts")
+        if next_ts is None and cached.get("next_event_utc"):
+            try:
+                dt = datetime.fromisoformat(str(cached["next_event_utc"]).replace("Z", "+00:00"))
+                next_ts = (dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)).timestamp()
+            except ValueError:
+                next_ts = None
+        if next_ts is not None:
+            expiries.append(float(next_ts))
+        self._known_cached_until[cid] = (
+            min(expiries) if expiries else now + max(0.0, self.unscheduled_ttl_seconds),
+            str(question),
+        )
+
+    def _trim_pending_to_cap(self) -> int:
+        """Keep only the highest-opportunity markets so the backlog stays bounded."""
+        overflow = len(self._pending) - max(1, self._pending_cap)
+        if overflow <= 0:
+            return 0
+        ordered = sorted(
+            self._pending.items(),
+            key=lambda kv: (kv[1][0], -kv[1][1]),
+        )
+        dropped = 0
+        for cid, _entry in ordered[:overflow]:
+            self._pending.pop(cid, None)
+            dropped += 1
+        self._dropped_total += dropped
+        return dropped
 
     async def wait_idle(self, timeout: float = 10.0) -> None:
         """Wait until queued items finish (useful in tests)."""
@@ -367,8 +649,27 @@ class CatalystQueueCoordinator:
         now = time.monotonic()
         if now - self._last_gpu_check_ts >= 30.0 and self._auto_gpu_slots:
             self._last_gpu_check_ts = now
-            rec_slots, _rec_ctx, _why = await asyncio.to_thread(detect_gpu_slot_budget)
-            self._active_slot_cap = min(self.max_slots, rec_slots)
+            # Prefer the server's own measurements (total_slots, ctx, KV-cache pressure) over a
+            # GPU-name heuristic; fall back to nvidia-smi only when /props cannot be probed.
+            measured = await asyncio.to_thread(probe_server_slot_budget, self.llm_url)
+            if measured is not None:
+                measured_slots, _measured_ctx, why = measured
+                self._active_slot_cap = min(self.max_slots, max(1, int(measured_slots)))
+                if why != self._last_slot_reason:
+                    self._last_slot_reason = why
+                    log.info(
+                        f"[CATALYST] Slot budget re-measured: cap={self._active_slot_cap} "
+                        f"of {self.max_slots} ({why})."
+                    )
+            else:
+                rec_slots, _rec_ctx, why = await asyncio.to_thread(detect_gpu_slot_budget)
+                self._active_slot_cap = min(self.max_slots, max(1, int(rec_slots)))
+                if why != self._last_slot_reason:
+                    self._last_slot_reason = why
+                    log.info(
+                        f"[CATALYST] Slot budget from GPU heuristic: cap={self._active_slot_cap} "
+                        f"of {self.max_slots} ({why})."
+                    )
         if now - self._last_health_check_ts < 30.0:
             return self._last_health_ok
         self._last_health_check_ts = now
@@ -402,6 +703,8 @@ class CatalystQueueCoordinator:
                     self._work_avail.clear()
                 self._in_flight.add(cid)
                 slot_id = await self._slot_queue.get()
+                # Only real analyses feed the latency/ETA measurement; gated retries do not.
+                attempt_started: float | None = None
                 try:
                     if not await self._is_llm_available(client):
                         self._pending.setdefault(cid, (_prio, _seq, question))
@@ -413,18 +716,24 @@ class CatalystQueueCoordinator:
                         self._work_avail.set()
                         await asyncio.sleep(10.0)
                         continue
-                    analyzed = await (
+                    attempt_started = time.monotonic()
+                    coro = (
                         self._analyzer_fn(cid, question, slot_id)
                         if self._analyzer_fn is not None
                         else self._analyze_one_via_llm(client, cid, question, slot_id)
                     )
+                    # One stuck request must never pin a slot: bound the whole per-market analysis.
+                    analyzed = await asyncio.wait_for(coro, timeout=self.market_timeout_seconds)
                     if analyzed is not None:
                         now_ts = time.time()
                         valid_until = None
                         if analyzed.get("next_event_utc") is None and self.unscheduled_ttl_seconds > 0.0:
                             valid_until = now_ts + self.unscheduled_ttl_seconds
+                        # One long-lived connection for the run: a per-row connect()/DDL/commit on
+                        # Windows costs several milliseconds of the shared event loop.  The write
+                        # itself is still synchronous and bounded by one row commit.
                         save_catalyst_analysis_to_db(
-                            self.db_path,
+                            self._db_conn(),
                             cid,
                             question=question,
                             regime=str(analyzed.get("regime") or "slow_burn"),
@@ -434,26 +743,58 @@ class CatalystQueueCoordinator:
                             model_name=self.model_name,
                             analyzed_ts=now_ts,
                             valid_until_ts=valid_until,
+                            prompt_version=self.prompt_version,
+                            ensure_schema=False,
                         )
-                        saved = get_cached_catalyst_analysis(self.db_path, cid, now=now_ts) or analyzed
+                        # Rebuild the row locally instead of re-reading SQLite (one fewer
+                        # round-trip on the analysis critical path).
+                        saved = {
+                            "condition_id": cid,
+                            "question": question,
+                            "regime": str(analyzed.get("regime") or "slow_burn"),
+                            "next_event_utc": analyzed.get("next_event_utc"),
+                            "intermediate_swing_risks": analyzed.get("intermediate_swing_risks") or [],
+                            "summary": analyzed,
+                            "model_name": self.model_name,
+                            "prompt_version": self.prompt_version,
+                            "analyzed_ts": now_ts,
+                            "valid_until_ts": valid_until,
+                        }
+                        self._remember_cached(cid, saved, now=now_ts, question=question)
+                        self._analysed_total += 1
                         log.info(
                             f"[CATALYST] Cached {cid[:12]} | regime={analyzed.get('regime')} "
-                            f"status={analyzed.get('event_status')} next={analyzed.get('next_event_utc')}"
+                            f"status={analyzed.get('event_status')} next={analyzed.get('next_event_utc')} "
+                            f"in {time.monotonic() - attempt_started:.1f}s"
                         )
                         if self._on_complete is not None:
                             cb_res = self._on_complete(cid, saved)
                             if asyncio.iscoroutine(cb_res):
                                 await cb_res
+                    else:
+                        self._failed_total += 1
+                except TimeoutError:
+                    self._timeout_total += 1
+                    self._failed_total += 1
+                    log.warning(
+                        f"[CATALYST] Analysis for {cid[:12]} exceeded "
+                        f"{self.market_timeout_seconds:.0f}s per-market timeout; slot released."
+                    )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - background worker must stay alive
+                    self._failed_total += 1
                     log.warning(f"[CATALYST] Background analysis failed for {cid[:12]}: {exc}")
                 finally:
+                    if attempt_started is not None:
+                        self._latencies.append(time.monotonic() - attempt_started)
+                        self._pending_cap = self._derive_pending_cap()
                     await self._erase_slot(client, slot_id)
                     self._slot_queue.put_nowait(slot_id)
                     self._in_flight.discard(cid)
                     if not self._pending and not self._in_flight:
                         self._idle_event.set()
+                    self._maybe_log_stats()
 
     async def _analyze_one_via_llm(
         self,
@@ -483,7 +824,9 @@ class CatalystQueueCoordinator:
                 fetched_blocks.append(f"Page ({url_str}): {page_obs}")
         now_dt = datetime.now(UTC)
         now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-        from polymarketbot.strategy.reward.scanner.candidates import extract_explicit_market_event
+        from polymarketbot.strategy.reward.scanner.candidates import (
+            extract_explicit_market_event,
+        )
 
         exp_dt, exp_src = extract_explicit_market_event(question, now_dt)
         exp_line = (
@@ -711,10 +1054,14 @@ class LocalBonsaiServer:
     def ensure_running(self) -> bool:
         """Attach to an existing server or spawn llama-server with GPU auto-slots."""
         if self._is_healthy():
-            self.slots, self.ctx_size, self.slot_reason = detect_gpu_slot_budget()
+            measured = probe_server_slot_budget(self.llm_url)
+            if measured is not None:
+                self.slots, self.ctx_size, self.slot_reason = measured
+            else:
+                self.slots, self.ctx_size, self.slot_reason = detect_gpu_slot_budget()
             log.info(
                 f"[CATALYST] Attached to existing Bonsai server at {self.llm_url} "
-                f"(auto-slot cap={self.slots}, {self.slot_reason})."
+                f"(slot cap={self.slots}, {self.slot_reason})."
             )
             return True
         if self._proc is not None and self._proc.poll() is None:

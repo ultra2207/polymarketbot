@@ -12,9 +12,9 @@ valid on the ledger that minted the position:
   ``convertPositions(bytes32 marketId, uint256 indexSet, uint256 amount)``
   (``NEGRISK_CONVERT``); it spends NO positions across questions and returns
   collateral plus the complementary YES positions. A market whose neg-risk
-  grouping cannot be verified (no ``negRiskMarketID``) is treated as a plain
-  CTF market, and the balance preflight will reject it rather than broadcast
-  against the wrong ledger.
+  grouping cannot be verified (no ``negRiskMarketID``) cannot use that
+  conversion, but its per-question pair merge still routes to the adapter's
+  ``mergePositions(questionId, amount)``.
 * **v2** - positions live in PositionManager and settle through the Router
   (``ROUTER_MERGE``): ``merge(bytes31 conditionId, uint256 amount)`` and
   ``redeem(bytes31 conditionId, uint256 outcomeIndex, uint256 amount)``.
@@ -411,9 +411,9 @@ def classify_market(meta: dict | None) -> SettlementRoute:
     * anything else (missing/unknown version) -> ``UNSUPPORTED``.
 
     A ``negRisk`` flag without a usable ``negRiskMarketID`` falls back to
-    ``CTF_MERGE`` as specified, but is logged: that is a metadata
-    inconsistency, and the CTF balance preflight will fail if the positions are
-    really wrapped by the NegRiskAdapter.
+    ``CTF_MERGE``: only the cross-question ``convertPositions`` call needs the
+    grouping id, so a pair merge still classifies as ``NEGRISK_MERGE``
+    (:func:`classify_merge_route`) and settles through the adapter.
     """
     if not meta:
         return SettlementRoute.UNSUPPORTED
@@ -431,8 +431,8 @@ def classify_market(meta: dict | None) -> SettlementRoute:
                 return SettlementRoute.NEGRISK_CONVERT
             logger.warning(
                 "neg-risk market has no usable negRiskMarketID; "
-                "falling back to CTF_MERGE (settlement will be rejected if "
-                "positions are adapter-wrapped)"
+                "cross-question conversion is unroutable, classifying as "
+                "CTF_MERGE (pair merges still use NegRiskAdapter.mergePositions)"
             )
         return SettlementRoute.CTF_MERGE
 
@@ -445,13 +445,27 @@ def classify_merge_route(meta: dict | None) -> SettlementRoute:
 
     ``classify_market`` answers the conversion question (v1 neg-risk ->
     ``NEGRISK_CONVERT``). A pair merge on a v1 neg-risk market is the adapter's
-    ``mergePositions(questionId, amount)`` instead, so the engine uses this
-    function. Version/neg-risk handling is otherwise identical.
+    ``mergePositions(questionId, amount)``, which needs only the question's
+    condition id - never the neg-risk grouping id. So every v1 neg-risk market
+    classifies as ``NEGRISK_MERGE`` even when ``negRiskMarketID`` is absent or
+    malformed.
     """
-    route = classify_market(meta)
-    if route is SettlementRoute.NEGRISK_CONVERT:
-        return SettlementRoute.NEGRISK_MERGE
-    return route
+    if not meta:
+        return SettlementRoute.UNSUPPORTED
+
+    version = str(_meta_value(meta, "version", default="") or "").strip().lower()
+    neg_risk = bool(_meta_value(meta, "neg_risk", "negRisk", default=False))
+
+    if version == "v2":
+        return SettlementRoute.ROUTER_MERGE
+
+    if version == "v1":
+        if neg_risk:
+            return SettlementRoute.NEGRISK_MERGE
+        return SettlementRoute.CTF_MERGE
+
+    logger.warning(f"unsupported Gamma market version for settlement: {version!r}")
+    return SettlementRoute.UNSUPPORTED
 
 
 def classify_redeem_route(meta: dict | None) -> SettlementRoute:
@@ -781,6 +795,9 @@ def verify_route(
       outcomes (derived, or taken from ``clob_token_ids``).
     * ``NEGRISK_CONVERT`` - CTF ``isApprovedForAll(holder, NEGRISK_ADAPTER)``,
       required because the adapter pulls the NO positions.
+    * ``NEGRISK_MERGE`` - the adapter approval plus, when ``meta`` supplies
+      ``clob_token_ids``, CTF ``balanceOf`` for both of the market's outcome
+      tokens: approval alone does not prove the merge is solvent.
     * ``ROUTER_MERGE`` - PositionManager
       ``isApprovedForAll(holder, ROUTER)``. ``getPayout`` is deliberately not
       read: it reverts before resolution, and a merge must be possible while
@@ -886,6 +903,25 @@ def verify_route(
                 "holder has not approved the NegRiskAdapter on CTF "
                 "(CTF.setApprovalForAll(NEGRISK_ADAPTER, true) is required)"
             )
+        if selected is SettlementRoute.NEGRISK_MERGE:
+            clob_ids = (meta or {}).get("clob_token_ids")
+            if clob_ids:
+                try:
+                    token_ids = [_token_id(token) for token in clob_ids][:2]
+                except (TypeError, ValueError) as exc:
+                    return False, f"invalid clob_token_ids in metadata: {exc}"
+                if len(token_ids) < 2:
+                    return False, "neg-risk merge needs two outcome token ids"
+                for token_id in token_ids:
+                    try:
+                        balance = _ctf_balance(chain_client, holder, token_id)
+                    except Exception as exc:  # noqa: BLE001 - RPC failure must not settle
+                        return False, f"CTF balanceOf({token_id}) failed: {exc}"
+                    if balance <= 0:
+                        return False, f"holder has no CTF balance for token {token_id}"
+                return True, (
+                    "NegRiskAdapter is approved and the holder owns both CTF outcome tokens"
+                )
         return True, "NegRiskAdapter is approved to move the holder's CTF positions"
 
     # ROUTER_MERGE

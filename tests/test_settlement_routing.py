@@ -13,6 +13,7 @@ copied from the implementation:
 from __future__ import annotations
 
 from decimal import Decimal
+from types import SimpleNamespace
 
 import pytest
 
@@ -29,6 +30,7 @@ from polymarketbot.strategy.onchain.settlement import (
     CTF,
     CTF_PAYOUT_DENOMINATOR_SELECTOR,
     CTF_PAYOUT_NUMERATOR_SELECTOR,
+    CTF_BALANCE_SELECTOR,
     CTF_REDEEM_SELECTOR,
     IS_APPROVED_FOR_ALL_SELECTOR,
     NEGRISK_ADAPTER,
@@ -55,6 +57,7 @@ from polymarketbot.strategy.onchain.settlement import (
     validate_bytes31,
     verify_route,
 )
+from polymarketbot.live.runner_market import neg_risk_settlement_available
 
 COND_V2 = "0x" + "11" * 31 + "00"
 COND_V2_REDEEM = "0x" + "22" * 31 + "00"
@@ -299,6 +302,92 @@ def test_classify_merge_route_uses_adapter_merge_for_v1_negrisk():
         is SettlementRoute.CTF_MERGE
     )
     assert classify_merge_route(None) is SettlementRoute.UNSUPPORTED
+
+
+def test_classify_merge_route_negrisk_without_market_id_still_uses_adapter():
+    # Only cross-question conversion needs negRiskMarketID; the per-question
+    # pair merge is mergePositions(questionId, amount) on the adapter.
+    for meta in (
+        {"version": "v1", "neg_risk": True},
+        {"version": "v1", "neg_risk": True, "neg_risk_market_id": "0x1234"},
+        {"version": "v1", "negRisk": True, "negRiskMarketID": None},
+    ):
+        assert classify_merge_route(meta) is SettlementRoute.NEGRISK_MERGE
+
+
+def test_classify_market_still_needs_market_id_for_conversion():
+    assert classify_market({"version": "v1", "neg_risk": True}) is SettlementRoute.CTF_MERGE
+
+
+class _SelectorChain(_FakeChain):
+    """eth_call stub dispatching on the selector: approval + CTF balances."""
+
+    def __init__(self, balances: dict[int, int], approved: bool = True) -> None:
+        super().__init__()
+        self.balances = balances
+        self.approved = approved
+
+    def eth_call(self, to: str, data: str, **_: object) -> str:
+        self.calls.append((to, data))
+        selector = data[2:10]
+        if selector == IS_APPROVED_FOR_ALL_SELECTOR:
+            return "0x" + _word(1 if self.approved else 0)
+        if selector == CTF_BALANCE_SELECTOR:
+            token = int(data[2 + 72 : 2 + 136], 16)
+            return "0x" + _word(self.balances.get(token, 0))
+        raise AssertionError(f"unexpected selector {selector}")
+
+
+def test_verify_negrisk_merge_reads_clob_balances_when_metadata_supplies_them():
+    chain = _SelectorChain({101: 5_000_000, 202: 4_000_000})
+    meta = {"clob_token_ids": ["101", "202"]}
+    ok, reason = verify_route(
+        SettlementRoute.NEGRISK_MERGE, COND_CTF, "0x" + "ab" * 20, chain, meta=meta
+    )
+    assert ok is True, reason
+    assert [call[1][:10] for call in chain.calls] == [
+        "0x" + IS_APPROVED_FOR_ALL_SELECTOR,
+        "0x" + CTF_BALANCE_SELECTOR,
+        "0x" + CTF_BALANCE_SELECTOR,
+    ]
+
+
+def test_verify_negrisk_merge_refuses_unbacked_clob_balance():
+    chain = _SelectorChain({101: 5_000_000, 202: 0})
+    meta = {"clob_token_ids": ["101", "202"]}
+    ok, reason = verify_route(
+        SettlementRoute.NEGRISK_MERGE, COND_CTF, "0x" + "ab" * 20, chain, meta=meta
+    )
+    assert ok is False
+    assert "balance" in reason
+
+
+def test_neg_risk_admitted_when_eoa_settlement_is_enabled():
+    clob = SimpleNamespace(
+        dry_run=False,
+        credentials=SimpleNamespace(signature_type=0, relayer_api_key=""),
+    )
+    eoa_settles = SimpleNamespace(is_settlement_enabled=True, uses_relayer=False)
+    assert neg_risk_settlement_available(clob, ctf_client=eoa_settles) is True
+    # Without a CTF client the same CLOB signing key is the admission fact.
+    clob_with_key = SimpleNamespace(
+        dry_run=False,
+        credentials=SimpleNamespace(
+            signature_type=0, relayer_api_key="", has_signing_key=True
+        ),
+    )
+    assert neg_risk_settlement_available(clob_with_key) is True
+
+
+def test_neg_risk_skipped_only_when_neither_path_exists():
+    clob = SimpleNamespace(
+        dry_run=False,
+        credentials=SimpleNamespace(signature_type=0, relayer_api_key=""),
+    )
+    no_path = SimpleNamespace(is_settlement_enabled=False, uses_relayer=False)
+    relayer_ready = SimpleNamespace(is_settlement_enabled=False, uses_relayer=True)
+    assert neg_risk_settlement_available(clob, ctf_client=no_path) is False
+    assert neg_risk_settlement_available(clob, ctf_client=relayer_ready) is True
 
 
 def test_build_negrisk_merge_vector():

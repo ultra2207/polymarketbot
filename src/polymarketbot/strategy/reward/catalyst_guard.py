@@ -14,6 +14,7 @@ import json
 import os
 import re
 import subprocess
+import urllib.request
 from datetime import UTC, date, datetime, timedelta, timezone, tzinfo
 from typing import Any
 from urllib.parse import urlparse
@@ -60,6 +61,9 @@ _DATE_HINT_RE = re.compile(
     r"election|meeting|decision|fomc|mpc|earnings|webcast|results|parliament|knesset|runoff)\b",
     re.IGNORECASE,
 )
+# Near-full band of llama-server's own ``llamacpp:kv_cache_usage_ratio`` gauge (1.0 = exhausted);
+# the venue starts evicting KV pages at 1.0, so concurrency is halved at the 95% band instead.
+_KV_CACHE_SATURATION_RATIO = 0.95
 
 
 def compact_evidence_text(
@@ -615,6 +619,81 @@ def select_slots_from_gpu_state(
         if float(gpu_util_pct) >= 20.0:
             return 2, 49152, f"gpu_busy(util={gpu_util_pct:.0f}%)"
     return 4, 65536, "gpu_idle_clear"
+
+
+def _http_get_text(url: str, timeout_s: float) -> str:
+    req = urllib.request.Request(url, headers={"Accept": "application/json, text/plain"})
+    with urllib.request.urlopen(req, timeout=float(timeout_s)) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+def probe_server_slot_budget(
+    llm_url: str,
+    *,
+    timeout_s: float = 1.5,
+) -> tuple[int, int, str] | None:
+    """Derive the parallel-slot budget from the running llama-server's own measurements.
+
+    ``/props`` reports ``total_slots`` (the actual ``--parallel`` value the server is running
+    with) and ``n_ctx`` (the per-slot context it was compiled for); ``/metrics`` (when enabled)
+    reports the live KV-cache occupancy and observed prompt/generation tokens per second.  The
+    slot budget is therefore measured from the venue instead of guessed from the GPU name.
+    Returns ``None`` when the server cannot be probed so callers keep the heuristic fallback.
+    """
+    base = str(llm_url or "").strip().rstrip("/")
+    if not base:
+        return None
+    try:
+        props = json.loads(_http_get_text(f"{base}/props", timeout_s))
+    except Exception:  # noqa: BLE001 - an unreachable probe just keeps the heuristic fallback
+        return None
+    if not isinstance(props, dict):
+        return None
+    try:
+        total_slots = int(props.get("total_slots") or 0)
+    except (TypeError, ValueError):
+        total_slots = 0
+    if total_slots <= 0:
+        return None
+    gen = props.get("default_generation_settings")
+    gen = gen if isinstance(gen, dict) else {}
+    try:
+        n_ctx = int(gen.get("n_ctx") or props.get("n_ctx") or 0)
+    except (TypeError, ValueError):
+        n_ctx = 0
+
+    metrics: dict[str, float] = {}
+    try:
+        for line in _http_get_text(f"{base}/metrics", timeout_s).splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            name, _, value = line.rpartition(" ")
+            try:
+                metrics[name] = float(value)
+            except ValueError:
+                continue
+    except Exception:  # noqa: BLE001 - metrics are optional observability
+        metrics = {}
+
+    slots = total_slots
+    reasons = [f"measured_slots={total_slots}"]
+    if n_ctx > 0:
+        reasons.append(f"ctx_per_slot={n_ctx}")
+    pred_tps = metrics.get("llamacpp:predicted_tokens_seconds")
+    if pred_tps is not None:
+        reasons.append(f"gen_tps={pred_tps:.1f}")
+    prompt_tps = metrics.get("llamacpp:prompt_tokens_seconds")
+    if prompt_tps is not None:
+        reasons.append(f"prompt_tps={prompt_tps:.1f}")
+    kv_ratio = metrics.get("llamacpp:kv_cache_usage_ratio")
+    if kv_ratio is not None:
+        reasons.append(f"kv_usage={kv_ratio:.2f}")
+        if kv_ratio >= _KV_CACHE_SATURATION_RATIO and slots > 1:
+            # Unified KV cache is exhausted: halving concurrency doubles per-slot context.
+            slots = max(1, slots // 2)
+            reasons.append("kv_cache_saturated")
+    return slots, n_ctx, ",".join(reasons)
 
 
 def detect_gpu_slot_budget(*, timeout_s: float = 3.0) -> tuple[int, int, str]:

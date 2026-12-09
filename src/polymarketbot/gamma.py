@@ -197,7 +197,8 @@ class GammaClient:
         if neg_risk and not market_id and not is_v2_position_mgr:
             logger.warning(
                 f"Gamma market {condition_id} is negRisk but has no "
-                "negRiskMarketID; neg-risk settlement cannot be routed"
+                "negRiskMarketID; cross-question convertPositions is unroutable "
+                "(pair merges still settle via NegRiskAdapter.mergePositions)"
             )
         return {
             "condition_id": row.get("conditionId") or row.get("condition_id") or condition_id,
@@ -216,8 +217,8 @@ class GammaClient:
         ``negRiskMarketID`` (the neg-risk grouping id), ``positionIds``,
         ``clobTokenIds`` and ``orderMinSize``. Returns ``None`` when the
         market itself cannot be found. An absent ``negRiskMarketID`` is
-        logged and returned as ``None``; that is normal for a non-neg-risk
-        market but leaves a neg-risk market unroutable.
+        logged and returned as ``None``; only cross-question conversion needs
+        it, while a neg-risk pair merge still routes to the adapter.
         """
         row = self.market(condition_id)
         if not row:

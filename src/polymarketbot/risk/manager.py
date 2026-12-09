@@ -12,11 +12,14 @@ Enforces:
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, date, datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from polymarketbot.logs import get_logger
@@ -33,6 +36,41 @@ from polymarketbot.risk.models import (
 logger = get_logger("risk_management")
 
 
+@lru_cache(maxsize=1)
+def _measured_jump_threshold_cents(path: str) -> float | None:
+    """The tape-fitted toxicity drift from the de-skew calibration, in cents.
+
+    ``drift_toxicity_cents`` is the ``1 - alpha`` quantile of the absolute
+    Stoikov micro-price drift measured on traded markets; it is the same
+    measured event tail the de-skew optimizer and the unified risk engine
+    consume. ``None`` when the artifact or the field is absent: the caller keeps
+    its configured value instead of inventing one.
+    """
+    try:
+        payload = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("drift_toxicity_cents")
+    if not isinstance(value, (int, float)):
+        return None
+    drift = float(value)
+    if not math.isfinite(drift) or drift <= 0.0:
+        return None
+    return drift
+
+
+_JUMP_THRESHOLD_DEFERRAL_LOGGED = False
+
+
+def load_jump_threshold_cents() -> float | None:
+    """Measured price-jump threshold in cents, or ``None`` when unmeasured."""
+    from polymarketbot.strategy.reward.deskew import DESKEW_CALIBRATION_ARTIFACT
+
+    return _measured_jump_threshold_cents(str(DESKEW_CALIBRATION_ARTIFACT))
+
+
 class PriceVolatilityMonitor:
     """Monitors high-frequency price movements and detects sudden price jumps."""
 
@@ -42,6 +80,16 @@ class PriceVolatilityMonitor:
         self.cooldowns: dict[str, float] = {}  # asset_id -> cooldown_expiry_ts
         self.cooldown_started: dict[str, float] = {}  # asset_id -> cooldown_started_ts
         self.last_mid: dict[str, float] = {}  # asset_id -> last recorded mid (dedupe)
+        # asset_id -> window index that already emitted an event. One event per
+        # (asset, rolling window), so a book churning around the threshold
+        # cannot log the same jump repeatedly.
+        self.event_windows: dict[str, int] = {}
+
+    def _window_index(self, now: float) -> int:
+        window = float(self.config.price_jump_window_seconds)
+        if window <= 0.0:
+            return 0
+        return int(now // window)
 
     def record_mid_price(
         self,
@@ -54,7 +102,8 @@ class PriceVolatilityMonitor:
 
         Only distinct mids are appended (|delta| >= 1e-6) and at least two
         observations are required before a jump may trip, so duplicate prints
-        of the same mid cannot fire the breaker.
+        of the same mid cannot fire the breaker. At most one event is emitted
+        per (asset, rolling window).
 
         Returns:
             (is_jump_detected, max_delta_cents)
@@ -87,6 +136,10 @@ class PriceVolatilityMonitor:
         delta_cents = (max_p - min_p) * 100.0
 
         if delta_cents > self.config.price_jump_threshold_cents + 1e-9:
+            window_index = self._window_index(now)
+            if self.event_windows.get(asset_id) == window_index:
+                # Already reported this (asset, window); do not stack events.
+                return False, delta_cents
             if now < self.cooldowns.get(asset_id, 0.0):
                 # Already cooling down; do not extend the window on every tick.
                 return False, delta_cents
@@ -97,10 +150,12 @@ class PriceVolatilityMonitor:
                     float(self.config.max_price_jump_cooldown_seconds),
                 ),
             )
+            self.event_windows[asset_id] = window_index
             self.cooldown_started[asset_id] = now
             self.cooldowns[asset_id] = now + cooldown
-            logger.debug(
-                f"[PRICE JUMP BREAKER] Asset {asset_id} jumped {delta_cents:.2f}c within "
+            logger.warning(
+                f"[PRICE JUMP BREAKER] Asset {asset_id} (condition {condition_id}) "
+                f"jumped {delta_cents:.2f}c within "
                 f"{self.config.price_jump_window_seconds}s (limit: {self.config.price_jump_threshold_cents}c). "
                 f"Entering {cooldown:.0f}s cooldown."
             )
@@ -244,6 +299,7 @@ class RiskManager:
 
     def __init__(self, config: RiskConfig | None = None) -> None:
         self.config = config or RiskConfig()
+        self._apply_measured_jump_threshold()
         self.portfolio_state = PortfolioRiskState(
             bankroll_usd=self.config.total_bankroll_usd,
             peak_equity_usd=self.config.total_bankroll_usd,
@@ -253,6 +309,12 @@ class RiskManager:
         )
         self.market_states: dict[str, MarketRiskState] = {}
         self._day_key: date | None = None
+
+        # Floor on the daily-loss budget, in USD. Zero means "no measured
+        # floor". The supervisor fills this from the venue's per-order USDC
+        # minimum x 2 (the smallest viable matched pair); a risk manager built
+        # standalone keeps the configured limit alone.
+        self.daily_loss_floor_usd: float = 0.0
 
         # Specialized sub-managers
         self.volatility_monitor = PriceVolatilityMonitor(self.config)
@@ -265,6 +327,28 @@ class RiskManager:
 
         # Unquote callbacks
         self._unquote_callbacks: list[Callable[[str | None, str], None]] = []
+
+    def _apply_measured_jump_threshold(self) -> None:
+        """Price the volatility breaker on the measured drift tail, not a guess.
+
+        ``data/derived/deskew_calibration.json`` carries ``drift_toxicity_cents``
+        fitted from the tape. When it is present it replaces the configured
+        threshold; when it is absent the configured value stands and the
+        deferral is recorded once per process.
+        """
+        global _JUMP_THRESHOLD_DEFERRAL_LOGGED
+        measured = load_jump_threshold_cents()
+        if measured is not None:
+            self.config.price_jump_threshold_cents = float(measured)
+            return
+        if not _JUMP_THRESHOLD_DEFERRAL_LOGGED:
+            _JUMP_THRESHOLD_DEFERRAL_LOGGED = True
+            logger.info(
+                "[RISK DEFERRAL] price_jump_threshold_cents kept at the configured "
+                f"{self.config.price_jump_threshold_cents}c: the de-skew calibration "
+                "artifact has no usable drift_toxicity_cents. Re-run the calibration "
+                "fit to replace it with a measured threshold."
+            )
 
     def set_micro_risk(self, engine: Any) -> None:
         """Attach the unified microstructure risk engine used by ``validate_quote``."""
@@ -453,7 +537,7 @@ class RiskManager:
 
         if jump_detected:
             msg = (
-                f"Mid-price moved {delta_cents:.2f}c within "
+                f"Asset {asset_id} mid-price moved {delta_cents:.2f}c within "
                 f"{self.config.price_jump_window_seconds}s > threshold {self.config.price_jump_threshold_cents}c"
             )
             self.trip_circuit_breaker(
@@ -704,15 +788,26 @@ class RiskManager:
         # Total daily loss = day_start_equity - current_equity
         daily_loss = max(0.0, st.day_start_equity_usd - current_equity)
         st.daily_loss_usd = daily_loss
-        daily_loss_pct = daily_loss / st.day_start_equity_usd if st.day_start_equity_usd > 0 else 0.0
+        # The percentage is measured against the capital this breaker protects:
+        # the slot's slice on a slot manager, the whole bankroll on the
+        # portfolio manager. Dividing by ``day_start_equity_usd`` mixed a slice
+        # denominator into the portfolio test, so a $1.80 book loss (0.06% of a
+        # $3000 bankroll) tripped a $0.97 limit carried over from a $19.35 slice.
+        bankroll = max(0.0, float(st.bankroll_usd or 0.0))
+        daily_loss_pct = daily_loss / bankroll if bankroll > 0.0 else 0.0
+        daily_limit_usd = max(
+            float(self.config.daily_loss_limit_usd or 0.0),
+            float(self.config.daily_loss_limit_pct) * bankroll,
+            float(self.daily_loss_floor_usd or 0.0),
+        )
 
-        if (
-            daily_loss >= self.config.daily_loss_limit_usd
-            or daily_loss_pct >= self.config.daily_loss_limit_pct
-        ):
+        if daily_loss > 1e-9 and daily_loss >= daily_limit_usd:
             msg = (
-                f"Daily loss ${daily_loss:.2f} ({daily_loss_pct * 100.0:.1f}%) reached limit "
-                f"${self.config.daily_loss_limit_usd:.2f} ({self.config.daily_loss_limit_pct * 100.0:.1f}%)"
+                f"Daily loss ${daily_loss:.2f} ({daily_loss_pct * 100.0:.2f}% of "
+                f"bankroll ${bankroll:.2f}) reached limit ${daily_limit_usd:.2f} "
+                f"(${self.config.daily_loss_limit_usd or 0.0:.2f} / "
+                f"{self.config.daily_loss_limit_pct * 100.0:.1f}% / "
+                f"floor ${self.daily_loss_floor_usd or 0.0:.2f})"
             )
             self.trip_circuit_breaker(CircuitBreakerReason.DAILY_LOSS_LIMIT, msg)
             return st.status

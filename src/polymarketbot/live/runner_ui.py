@@ -317,12 +317,31 @@ def write_banner(
             f"  {C_DIM}DRY-RUN: on-chain merges/redemptions are simulated; no CTF "
             f"transaction is broadcast.{C_RESET}"
         )
-    relayer_ready = (settlement_available or (dry_run and relayer_configured)) and signature_type != 0
-    if neg_risk and not relayer_ready:
-        lines.append(
-            f"  {C_YELLOW}NEG-RISK MARKET:{C_RESET} direct EOA mergePositions does not "
-            "settle neg-risk positions; configure the Polymarket relayer or use dry-run."
-        )
+    if neg_risk:
+        if paper or dry_run:
+            lines.append(
+                f"  {C_DIM}NEG-RISK MARKET:{C_RESET} pair merges are simulated. Live, an "
+                "EOA calls NegRiskAdapter.mergePositions(questionId,amount) (0xb10c5c17); "
+                "a Deposit Wallet uses the relayer's CTF collateral adapter."
+            )
+        elif settlement_available and signature_type != 0:
+            lines.append(
+                f"  {C_GREEN}NEG-RISK MARKET:{C_RESET} pair merges settle through the "
+                "gasless CTF collateral adapter; the position holder must set "
+                "CTF.setApprovalForAll(NEGRISK_ADAPTER, true) before the first merge."
+            )
+        elif settlement_available:
+            lines.append(
+                f"  {C_GREEN}NEG-RISK MARKET:{C_RESET} pair merges call "
+                "NegRiskAdapter.mergePositions(questionId,amount) (0xb10c5c17) directly; "
+                "the position holder must set "
+                "CTF.setApprovalForAll(NEGRISK_ADAPTER, true) before the first merge."
+            )
+        else:
+            lines.append(
+                f"  {C_YELLOW}NEG-RISK MARKET:{C_RESET} no settlement path is available; "
+                "inventory can only be exited by selling on the CLOB."
+            )
     if signature_type != 0 and not settlement_available and not (dry_run and relayer_configured):
         lines.append(
             f"  {C_YELLOW}ON-CHAIN SETTLEMENT UNAVAILABLE:{C_RESET} "

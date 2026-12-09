@@ -68,7 +68,7 @@ cannot trade live at all; **S** = likely to degrade PnL or stop the bot;
 | S24 | **The feed's legacy event queue is unbounded** and never drained by the runner, so a multi-day live run accumulates every book and trade in RAM. | `simulator/feed.py` `_event_queue` |
 | S25 | **Tier-1 telemetry names a SELL while the institutional executor bids the other leg to complete sets.** The action is coherent, but the recorded `deskew_events` row says the opposite of what was done. | `rewards/deskew.py:443-470`; `trading/base.py:738-770` |
 | S26 | **Reward telemetry parses the wrong shapes.** `GET /rewards/user/total` requires `date` and returns a JSON *array*; `GET /rewards/user` returns `{next_cursor, data:[...]}`. The client sends no `date` and expects `total_rewards`/`daily_rewards` objects, so it either 400s into the fallback or reports nothing — the operator cannot verify earnings. Confirmed against the published OpenAPI. | `trading/client.py:1665-1860` |
-| S27 | **Neg-risk markets cannot be settled by the current CTF client.** It implements only vanilla `mergePositions`; neg-risk positions need `NegRiskAdapter.convertPositions`. The scanner does not exclude neg-risk markets, so a live run on one reads 0 on-chain inventory and every merge fails, stranding capital against the risk caps. | `trading/ctf.py:1-80`; `rewards/scanner.py`; `polymarketbot.trading.runner` |
+| S27 | ~~**Neg-risk markets cannot be settled by the current CTF client.**~~ **Resolved 2026-12-09.** A v1 neg-risk complete-set pair classifies as `NEGRISK_MERGE` from `version=v1` + `negRisk` alone (only cross-question conversion needs `negRiskMarketID`); `build_negrisk_merge` encodes `NegRiskAdapter.mergePositions(bytes32,uint256)` selector `0xb10c5c17`, and the engine broadcasts it to the adapter for an EOA or to the relayer's CTF collateral adapter for a Deposit Wallet. Startup reconciliation reads the CLOB outcome-token balances (the tokens are ordinary CTF ERC-1155 balances the adapter is approved to pull), and the funded preflight refuses an unbacked pair before broadcast. | `strategy/onchain/settlement.py:443`, `:288`, `:891-925`; `live/engine/merge.py:218-296`; `live/engine/reconcile.py:94-111`; `tests/test_settlement_routing.py` |
 | S28 | **The $1/day floor is applied to the market pool, not the maker's earnings.** Polymarket pays a maker only when that maker earned ≥ $1 **in that market on that day**; `simulate` credits any modelled share whenever the pool ≥ $1, overstating small-bankroll rewards. The polysim DB's daily rollup applies it correctly (per-maker). | `simulator/engine.py:1580-1600`; `paper_trading/polysim_db.py:217-240` |
 
 ## M — Hygiene
@@ -150,12 +150,13 @@ cannot trade live at all; **S** = likely to degrade PnL or stop the bot;
 3. The scanner's spread-capture estimate is regime-assumption driven; measured paper fills are ~0 on the selected markets. Treat yields as reward-share estimates, not P&L predictions.
 4. ~~`docs/limitations.md` and `roadmap.md` still say market making is ruled out / not until Phase 8.~~ **Done 2026-11-04:** both docs now distinguish spread-capture MM (still ruled out) from reward-only quoting (§3.2, Gate 8b), and the roadmap header/Phase 8b/Phase 9 reflect the live runner.
 5. RPC endpoint: resolution is `POLYGON_RPC_URL` → `ETH_RPC_URL` → free `polygon.drpc.org` (rate-limited). A keyed endpoint removes the chunk pressure; `ChainClient().health_check()` must report `eth_chainId=0x89` with a head younger than 60s before settlement is trusted. The engine now runs that check in preflight.
-6. **v2 / neg-risk inventory reconciliation is partial.** v2 reads the Data API
-   `/v2/positions` (live-unverified and network-dependent); v1 neg-risk keeps the
-   persisted local inventory because the adapter ERC-1155 balance read is not
-   implemented. Neither path has been exercised on a funded wallet. A Gamma outage
-   falls back to the CTF path, whose on-chain balance preflight refuses rather than
-   merging the wrong ledger.
+6. **Inventory reconciliation differs by ledger.** v2 reads the Data API
+   `/v2/positions` (live-unverified and network-dependent). v1 neg-risk reads the
+   CLOB outcome-token balances with `CTF.balanceOf`, exactly like a binary CTF
+   market, and only keeps the persisted local balances when that read raises.
+   Neither the v2 nor the neg-risk path has been exercised on a funded wallet. A
+   Gamma outage falls back to the CTF path, whose on-chain balance preflight
+   refuses rather than merging the wrong ledger.
 
 ## Capital-light pilot prerequisites (2026-11-04)
 
@@ -187,7 +188,7 @@ relayer/executor batch is implemented as a builder only, and
 `is_settlement_enabled` refuses non-EOA accounts. Such an account can quote with
 `--allow-no-settlement`; inventory can then only exit by selling.
 
-**Go/no-go:** fit for a small, supervised pilot (EOA, one v1 non-neg-risk market, bounded `--duration`). Not fit for unattended size, and not yet fit for v2 or neg-risk live settlement: the edge is still modelled, not measured, and the non-CTF routes are encoded from verified ABIs but have never carried a real transaction. Acceptance for the pilot: preflight READY; venue reports no open orders at start and end; the first real fill reconciles against `/data/trades`; the `/rewards/user` total at the next UTC midnight matches the modelled direction.
+**Go/no-go:** fit for a small, supervised pilot (EOA, one v1 market, bounded `--duration`), non-neg-risk or neg-risk. Not fit for unattended size: the edge is still modelled, not measured, and the neg-risk adapter merge and v2 Router routes are encoded from verified ABIs but have never carried a real funded transaction. Acceptance for the pilot: preflight READY; venue reports no open orders at start and end; the first real fill reconciles against `/data/trades`; a $1 neg-risk pair merge (when a neg-risk market is used) lands with receipt status 1 and the expected collateral transfer; the `/rewards/user` total at the next UTC midnight matches the modelled direction.
 
 ## Production Capital Allocation Gate (Dec 1, 2026 Go-Live)
 
