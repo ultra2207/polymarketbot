@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from polymarketbot.fees import FeeScheduleUnreadable, maker_fee_rebate, taker_fee
+from polymarketbot.live.engine.lifecycle import venue_lot_shares
 from polymarketbot.live.engine.markout import RealMoneyFillRecord
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.onchain.ctf import load_measured_block_interval_s
@@ -871,6 +872,14 @@ class DeskewMixin:
             )
             return True
 
+        if target_side == "BUY":
+            # The venue emits size on a 0.01-share grid. A hedge leg it floors
+            # a hair below the paired balance leaves the remainder unpaired and
+            # unmargeable (run 5: NO 0.01 on two markets). Snap BUY up to the
+            # grid point: the extra shares merge to the set value at par. A
+            # SELL never rounds up past the shares it owns.
+            target_size = venue_lot_shares(target_size, round_up=True)
+
         self._record_deskew_attempt(
             decision,
             landing_ts,
@@ -1003,6 +1012,8 @@ class DeskewMixin:
                 f"[DRY-RUN] Tier 2 cross refused: {refusal or 'no executable depth'}"
             )
             return
+        if target_side == "BUY":
+            target_size = venue_lot_shares(target_size, round_up=True)
         self._record_deskew_attempt(
             decision,
             landing_ts,

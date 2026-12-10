@@ -232,6 +232,57 @@ def test_neutral_no_leg_never_crosses_no_book(engine):
     assert yes_quote["price"] <= 0.71 - tick + 1e-9
 
 
+def test_run5_no_leg_rests_inside_its_own_mid_not_at_the_yes_arb_ceiling(monkeypatch, tmp_path):
+    """Run 5 (2026-12-10 05:55/05:56 IST): NO rested above its own mid and filled.
+
+    Each market's pair summed to ~0.998, but the whole spread capture was spent
+    on the YES leg while the NO leg sat at the ``1 - YES bid - tick`` arbitrage
+    ceiling: NO 0.664 against a 0.646 NO mid (1,348 shares) and NO 0.708
+    against a 0.7045 NO mid (1,083 shares). The market sold NO into both and
+    NO re-marked to 0.516-0.557, so the entry price alone was the loss.
+    """
+    engine = _HarnessEngine(tmp_path, spread_offset_cents=2.0)
+    monkeypatch.setattr(engine, "_micro_leg_decision", lambda *a, **k: (False, 0.0, 1.0))
+    tick = engine.quote_tick_size
+    run5 = [
+        # (market, YES bid/ask, NO bid/ask, the YES and NO prices that rested)
+        ("0xa55aba6f", (0.336, 0.372), (0.628, 0.664), 0.334, 0.664),
+        ("0xf08461cb", (0.290, 0.301), (0.699, 0.710), 0.290, 0.708),
+    ]
+    try:
+        for index, (market, yes_book, no_book, run5_yes, run5_no) in enumerate(run5):
+            ts = 1000.0 + index
+            bid_yes, ask_yes = yes_book
+            bid_no, ask_no = no_book
+            mid_yes = (bid_yes + ask_yes) / 2.0
+            mid_no = (bid_no + ask_no) / 2.0
+            _set_book(engine, "YES", bid_yes, ask_yes)
+            _set_book(engine, "NO", bid_no, ask_no)
+            engine.active_quotes.clear()
+            engine.placed.clear()
+
+            # The run-5 shape: the pair rests under par, the YES leg under its
+            # mid, and the NO leg *above* its own mid by the whole capture.
+            assert run5_yes + run5_no <= 1.0
+            assert run5_yes < mid_yes
+            assert run5_no > mid_no, market
+
+            engine._execute_neutral_maker_quoting(mid_yes, bid_yes, ask_yes, ts)
+
+            no_quote = engine.active_quotes["BUY_NO"]["price"]
+            yes_quote = engine.active_quotes["BUY_YES"]["price"]
+            # Both legs now rest inside their own mid, at least a tick clear.
+            assert no_quote <= engine.round_quote_price(mid_no - tick, "NO") + 1e-9
+            assert no_quote <= mid_no
+            assert yes_quote <= mid_yes
+            # The 0.664 / 0.708 quotes are not emitted at all.
+            assert no_quote < run5_no, market
+            # The pair pays for the capture on both legs instead of one.
+            assert yes_quote + no_quote <= 1.0 - tick + 1e-9
+    finally:
+        engine.close()
+
+
 def test_sub_min_size_cash_suppresses_quotes_instead_of_quoting(engine):
     engine.cash = 5.0  # Cannot fund rewards_min_size=20 at a ~1.00 combined price.
     _set_book(engine, "YES", 0.49, 0.51)
@@ -459,3 +510,110 @@ def test_unfunded_latch_suppresses_quotes_not_the_deskew(engine):
     assert seen, "the unfunded latch must not skip the de-skew evaluation"
     assert seen["best_bid_no"] == pytest.approx(0.47)
     assert not quoted, "an unfunded slice must not place a new neutral quote"
+
+
+# ---------------------------------------------------------------------------
+# Volatility cooldown gates quoting, not the inventory de-skew
+# ---------------------------------------------------------------------------
+
+def _cooldown_engine(tmp_path) -> _HarnessEngine:
+    """A slot whose fitted breaker trips on the tick under test for 60s.
+
+    A 5c mid jump over the last ten seconds exceeds the explicit 2c threshold,
+    exactly the run-5 shape (0xf08461cb jumped into a 118.7s cooldown at
+    05:57:26 and the aged NO sat uncrossed until 4s after expiry).
+    """
+    return _HarnessEngine(
+        tmp_path, price_jump_threshold_cents=2.0, cooldown_duration_seconds=60.0
+    )
+
+
+def _trip_breaker(engine: _HarnessEngine) -> None:
+    """Seed a 5c wide tick ten seconds back; the 0.49 book mid trips it now."""
+    _set_book(engine, "YES", 0.48, 0.50)
+    _set_book(engine, "NO", 0.47, 0.49)
+    engine._rolling_price_ticks.append((990.0, 0.44))
+
+
+def test_volatility_cooldown_still_executes_an_aged_deskew(tmp_path):
+    """Run 5: 60s of cooldown left must not suppress the aged exit itself."""
+    engine = _cooldown_engine(tmp_path)
+    try:
+        engine.position.shares_yes = 0.0
+        engine.position.shares_no = 500.0
+        engine.position.avg_cost_no = 0.50
+        # Held an hour: past the fixture's fitted 900s maximum holding.
+        engine._inventory_since = 1000.0 - 3_600.0
+        _trip_breaker(engine)
+
+        seen: dict = {}
+        original = engine.deskew_optimizer.evaluate_skew
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            return original(*args, **kwargs)
+
+        executed: list = []
+        engine.deskew_optimizer.evaluate_skew = spy
+        engine._execute_tier2_taker_deskew = (
+            lambda decision, ts: executed.append(decision) or True
+        )
+
+        engine.evaluate_quotes(timestamp=1000.0)
+
+        # The breaker is armed for 60s...
+        assert engine.volatility_cooldown_until == pytest.approx(1060.0)
+        assert engine.is_volatility_cooldown_active is True
+        # ...yet the de-skew ran with the whole holding time...
+        assert seen, "the cooldown must not skip the de-skew evaluation"
+        assert seen["holding_time_seconds"] == pytest.approx(3_600.0)
+        # ...and the aged exit executed through the Tier-2 taker.
+        decision = engine.latest_deskew_decision
+        assert decision is not None
+        assert decision.pathway in (
+            DeSkewPathway.SYNTHETIC_MERGE,
+            DeSkewPathway.DIRECT_CROSS,
+        )
+        assert executed == [decision]
+        # No maker quote was placed while the cooldown is armed.
+        assert engine.placed == []
+    finally:
+        engine.close()
+
+
+def test_volatility_cooldown_holds_a_fresh_position_without_quoting(tmp_path):
+    """Fresh inventory: de-skew evaluated, HOLD_STABLE, no quote, no exception."""
+    engine = _cooldown_engine(tmp_path)
+    try:
+        engine.position.shares_yes = 0.0
+        engine.position.shares_no = 500.0
+        engine.position.avg_cost_no = 0.50
+        # One second held: younger than the fitted 30s minimum round-trip.
+        engine._inventory_since = 1000.0 - 1.0
+        _trip_breaker(engine)
+
+        seen: dict = {}
+        original = engine.deskew_optimizer.evaluate_skew
+
+        def spy(*args, **kwargs):
+            seen.update(kwargs)
+            return original(*args, **kwargs)
+
+        executed: list = []
+        engine.deskew_optimizer.evaluate_skew = spy
+        engine._execute_tier2_taker_deskew = (
+            lambda decision, ts: executed.append(decision) or True
+        )
+
+        engine.evaluate_quotes(timestamp=1000.0)
+
+        assert engine.volatility_cooldown_until == pytest.approx(1060.0)
+        assert seen, "the cooldown must not skip the de-skew evaluation"
+        assert seen["holding_time_seconds"] == pytest.approx(1.0)
+        decision = engine.latest_deskew_decision
+        assert decision is not None
+        assert decision.pathway is DeSkewPathway.HOLD_STABLE
+        assert executed == []
+        assert engine.placed == []
+    finally:
+        engine.close()

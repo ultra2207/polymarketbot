@@ -21,6 +21,29 @@ logger = get_logger("real_money_engine")
 FLATTEN_MAX_ATTEMPTS = 2
 
 
+def venue_lot_shares(shares: float, *, round_up: bool = False) -> float:
+    """``shares`` expressed on the venue's 0.01-share order grid.
+
+    Float share arithmetic leaves a 2 dp balance a hair below its own grid
+    point (``152.92 * 100`` is ``15291.999999999998``), so a bare floor drops a
+    whole lot and strands the remainder the venue will not sell: run 5
+    (2026-12-10 05:51-06:56) ended with NO 0.01 on two markets exactly that
+    way. Only representation error is absorbed (a grid point missed by less
+    than a millionth of a lot); a genuine fraction of a lot is still floored.
+
+    ``round_up`` snaps a hedge BUY to the grid point above the balance, because
+    the extra shares merge back to the set value at par, while a SELL must
+    never round up past the shares it owns.
+    """
+    lots = max(0.0, float(shares)) * 100.0
+    nearest = math.floor(lots + 0.5)
+    if lots - nearest >= -1e-6:
+        snapped = nearest
+    else:
+        snapped = math.ceil(lots) if round_up else math.floor(lots)
+    return round(snapped / 100.0, 2)
+
+
 class LifecycleMixin:
     """Trading and process lifecycle."""
 
@@ -202,6 +225,9 @@ class LifecycleMixin:
             "realized_cost_usd": 0.0,
             "residual_yes": 0.0,
             "residual_no": 0.0,
+            "carried_shares": 0.0,
+            "carried_usd": 0.0,
+            "carried_resolution": "",
             "reasons": [],
         }
 
@@ -216,7 +242,10 @@ class LifecycleMixin:
             else:
                 merge_result = None
                 try:
-                    merge_result = self.trigger_ctf_merge()
+                    # At shutdown every complete set is retired, including a
+                    # pair too small for the running merge threshold: the
+                    # threshold guards routine merges, not the final flatten.
+                    merge_result = self.trigger_ctf_merge(force=True)
                 except Exception as exc:  # noqa: BLE001 - flattening must continue past a merge failure
                     report["reasons"].append(f"complete-set merge failed: {exc}")
                 if merge_result is not None and merge_result.success:
@@ -244,6 +273,12 @@ class LifecycleMixin:
             direction = abs(float(self.shares_yes) - float(self.shares_no))
             pairs_left = min(float(self.shares_yes), float(self.shares_no))
         report["flat"] = direction <= 1e-9 and pairs_left <= 1e-9
+        # Below the venue minimum a leg cannot be sold, and an unpaired leg
+        # cannot be merged, so the residual is carried with an explicit
+        # resolution path instead of being reported as unhandled inventory.
+        report["carried"] = bool(
+            (not report["flat"]) and float(report.get("carried_shares") or 0.0) > 0.0
+        )
         report["directional_shares"] = direction
         report["complete_sets_left"] = pairs_left
         summary = (
@@ -255,6 +290,11 @@ class LifecycleMixin:
             f"cost spread ${report['spread_cost_usd']:.4f} + fees ${report['fee_usd']:.4f} "
             f"= ${report['realized_cost_usd']:.4f} | residual YES "
             f"{report['residual_yes']:.2f} NO {report['residual_no']:.2f}"
+            + (
+                f" | carried below the venue minimum ${float(report['carried_usd']):.4f}"
+                if report["carried"]
+                else ""
+            )
         )
         if report["flat"]:
             logger.info(summary)
@@ -293,9 +333,12 @@ class LifecycleMixin:
             if remaining <= 1e-9:
                 return
             if self._flatten_deadline_reached(deadline_ts):
-                report["reasons"].append(
+                self._record_flatten_refusal(
+                    tok,
+                    remaining,
+                    report,
                     f"{tok} exit refused: flatten deadline reached; "
-                    f"{remaining:.2f} shares left"
+                    f"{remaining:.2f} shares left",
                 )
                 return
             # A WS-fed snapshot older than the reprice bound is not evidence
@@ -303,8 +346,12 @@ class LifecycleMixin:
             # refusing the residual.
             refresh_reason = self._ensure_fresh_flatten_book(tok, report)
             if refresh_reason is not None:
-                report["reasons"].append(
-                    f"{tok} exit refused: {refresh_reason}; {remaining:.2f} shares left"
+                self._record_flatten_refusal(
+                    tok,
+                    remaining,
+                    report,
+                    f"{tok} exit refused: {refresh_reason}; "
+                    f"{remaining:.2f} shares left",
                 )
                 return
             # A residual whose whole notional at the displayed best bid is
@@ -318,11 +365,12 @@ class LifecycleMixin:
                 if bid is not None and 0.0 < float(bid) < 1.0:
                     notional = remaining * float(bid)
                     if notional + 1e-9 < float(min_order_usd):
-                        report["reasons"].append(
-                            f"{tok} exit refused: residual notional "
-                            f"${notional:.4f} at displayed bid ${float(bid):.3f} "
-                            f"is below min_order_usd ${float(min_order_usd):.2f}; "
-                            f"{remaining:.2f} shares left"
+                        self._carry_sub_minimum_residual(
+                            tok,
+                            remaining,
+                            float(bid),
+                            float(min_order_usd),
+                            report,
                         )
                         return
             # The marketable exit cannot land at decision time: pay the measured
@@ -344,14 +392,19 @@ class LifecycleMixin:
             report["budget_s"] = float(report["budget_s"]) + float(flight.total_s)
             refresh_reason = self._ensure_fresh_flatten_book(tok, report)
             if refresh_reason is not None:
-                report["reasons"].append(
+                self._record_flatten_refusal(
+                    tok,
+                    remaining,
+                    report,
                     f"{tok} exit refused: {refresh_reason} after the flight; "
-                    f"{remaining:.2f} shares left"
+                    f"{remaining:.2f} shares left",
                 )
                 return
             plan, reason = self._displayed_exit_plan(tok, remaining, report)
             if plan is None:
-                report["reasons"].append(f"{reason}; {remaining:.2f} shares left")
+                self._record_flatten_refusal(
+                    tok, remaining, report, f"{reason}; {remaining:.2f} shares left"
+                )
                 return
             limit_price, size, mid = plan
             # The deadline bounds *starting* work. This plan was already paid
@@ -384,6 +437,82 @@ class LifecycleMixin:
                 report["reasons"].append(
                     f"{tok} exit absorbed {filled:.2f} of {size:.2f} displayed shares"
                 )
+
+    def _record_flatten_refusal(
+        self,
+        token_side: str,
+        shares: float,
+        report: dict[str, Any],
+        reason: str,
+    ) -> None:
+        """Record a shutdown flatten refusal in ``deskew_events`` and the report.
+
+        Every refusal used to live only in the log line: run 5's sub-minimum
+        residual was invisible to the audit table the de-skew is judged on. The
+        venue outcome belongs next to every other Tier-2 attempt.
+        """
+        bid, _ask = self.get_best_bid_ask(token_side)
+        self._record_flatten_cross(
+            token_side,
+            float(shares),
+            float(bid) if bid is not None else 0.0,
+            time.time(),
+            reason,
+        )
+        report["reasons"].append(reason)
+
+    def _carry_sub_minimum_residual(
+        self,
+        token_side: str,
+        shares: float,
+        bid: float,
+        min_order_usd: float,
+        report: dict[str, Any],
+    ) -> None:
+        """Attribute a below-venue-minimum residual to the protocol path.
+
+        The venue refuses any order whose whole notional is under
+        ``min_order_usd``, so a leg like run 5's NO 0.01 ($0.0052 at the
+        displayed bid) can never leave on the CLOB. It is written to
+        ``deskew_events`` with the venue bound that refuses it and carried as a
+        known sub-minimum balance with its resolution path, never as an
+        unhandled open-inventory error and never silently.
+        """
+        tok = str(token_side).upper()
+        notional = float(shares) * float(bid)
+        with self._lock:
+            opposite = float(self.shares_no if tok == "YES" else self.shares_yes)
+        if opposite > 0.0:
+            resolution = (
+                "pair it with the opposite leg and merge the complete sets "
+                "through the CTF merge path at par"
+            )
+        else:
+            resolution = (
+                "redeem it through the CTF redeem path once the market resolves; "
+                "no CLOB order clears a sub-minimum leg"
+            )
+        refusal = (
+            f"{tok} exit refused: residual notional ${notional:.4f} at displayed "
+            f"bid ${float(bid):.3f} is below min_order_usd "
+            f"${float(min_order_usd):.2f}; {float(shares):.2f} shares left"
+        )
+        report["reasons"].append(refusal)
+        report["reasons"].append(
+            f"{tok} residual carried below the venue minimum with a resolution "
+            f"path: {resolution}"
+        )
+        self._record_flatten_cross(
+            tok,
+            float(shares),
+            float(bid),
+            time.time(),
+            f"shutdown flatten refused the sub-minimum residual and carried it "
+            f"below the venue minimum | {refusal} | resolution: {resolution}",
+        )
+        report["carried_shares"] = float(report.get("carried_shares", 0.0)) + float(shares)
+        report["carried_usd"] = float(report.get("carried_usd", 0.0)) + notional
+        report["carried_resolution"] = resolution
 
     def _ensure_fresh_flatten_book(
         self, token_side: str, report: dict[str, Any]
@@ -545,8 +674,12 @@ class LifecycleMixin:
                 f"{in_band_shares:.2f} shares inside the band)"
             )
         # The venue floors order size to 2 dp; check the notional on the size
-        # that will actually be emitted, not the raw displayed depth.
-        size = math.floor(size * 100.0) / 100.0
+        # that will actually be emitted, not the raw displayed depth. The lot
+        # grid must absorb float representation: ``152.92 * 100`` is
+        # ``15291.999999999998``, so a bare floor emitted 152.91 and stranded
+        # 0.01 shares below the venue minimum (run 5, both markets). Never
+        # emit more than the protocol holding of the leg.
+        size = min(venue_lot_shares(size), venue_lot_shares(float(max_size)))
         if size <= 1e-9:
             return None, (
                 f"{tok} exit refused: displayed depth is below one venue lot "

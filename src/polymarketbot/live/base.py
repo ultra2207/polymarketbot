@@ -1120,7 +1120,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         """Execute Tier 2 emergency taker or synthetic merge."""
         raise NotImplementedError
 
-    def trigger_ctf_merge(self, amount_sets: float | None = None) -> Any:
+    def trigger_ctf_merge(self, amount_sets: float | None = None, *, force: bool = False) -> Any:
         """Execute complete-set CTF merge."""
         raise NotImplementedError
 

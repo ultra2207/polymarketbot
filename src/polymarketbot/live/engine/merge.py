@@ -47,12 +47,19 @@ class _CtfMergeOutcome:
 class MergeMixin:
     """Single-flight CTF complete-set merges."""
 
-    def trigger_ctf_merge(self, amount_sets: float | None = None) -> MergeExecutionResult | None:
+    def trigger_ctf_merge(
+        self, amount_sets: float | None = None, *, force: bool = False
+    ) -> MergeExecutionResult | None:
         """Merge complete sets only when real on-chain settlement is possible.
 
         The inventory and cash mutation is driven exclusively by a confirmed
         merge receipt. Every refusal path leaves state
         untouched.
+
+        ``force`` skips the routine min-set threshold and the merge cooldown,
+        and is used only by the shutdown flatten: a pair left at shutdown has no
+        next routine merge to wait for, so it is retired at par instead of
+        being carried as open inventory.
 
         Three phases keep ``self._lock`` off every I/O call: claim (snapshot
         state and the per-condition single-flight marker, lock held), execute
@@ -60,7 +67,7 @@ class MergeMixin:
         and receipt parsing, lock released), apply (re-acquire the lock, mutate,
         persist, drop the marker).
         """
-        preflight = self._claim_ctf_merge(amount_sets)
+        preflight = self._claim_ctf_merge(amount_sets, force=force)
         if preflight is None:
             return None
         try:
@@ -105,7 +112,7 @@ class MergeMixin:
         return self.trigger_ctf_merge()
 
     def _claim_ctf_merge(
-        self, amount_sets: float | None
+        self, amount_sets: float | None, *, force: bool = False
     ) -> _CtfMergePreflight | None:
         """Phase 1: under the lock, snapshot merge state and claim the marker.
 
@@ -130,7 +137,11 @@ class MergeMixin:
                 return None
 
             pos = self.get_position(self.condition_id)
-            available_sets = min(pos.shares_yes, pos.shares_no)
+            # The CTF holds shares at 6 dp. Local float arithmetic leaves a
+            # whole balance a hair below itself (76.5999999999999), and merging
+            # the raw float would strand sub-protocol dust on both legs; snapping
+            # to the protocol resolution merges the exact remainder.
+            available_sets = round(min(pos.shares_yes, pos.shares_no), 6)
             if available_sets <= 0.0:
                 logger.debug(
                     f"CTF merge skipped: no complete sets held "
@@ -148,21 +159,22 @@ class MergeMixin:
             else:
                 sets_to_merge = available_sets
 
-            cfg = self.risk_manager.config
-            risk_min_notional = float(getattr(cfg, "min_merge_notional_usd", 0.0) or 0.0)
-            min_sets = max(float(self.auto_merge_threshold), risk_min_notional)
-            if sets_to_merge < min_sets:
-                logger.debug(
-                    f"CTF merge skipped: {sets_to_merge:.2f} sets below min threshold {min_sets:.2f}"
-                )
-                return None
-
             now = time.time()
-            if (now - self._last_merge_ts) < self.merge_cooldown_seconds:
-                logger.debug(
-                    f"CTF merge skipped: cooldown {self.merge_cooldown_seconds:.0f}s not elapsed"
-                )
-                return None
+            if not force:
+                cfg = self.risk_manager.config
+                risk_min_notional = float(getattr(cfg, "min_merge_notional_usd", 0.0) or 0.0)
+                min_sets = max(float(self.auto_merge_threshold), risk_min_notional)
+                if sets_to_merge < min_sets:
+                    logger.debug(
+                        f"CTF merge skipped: {sets_to_merge:.2f} sets below min threshold {min_sets:.2f}"
+                    )
+                    return None
+
+                if (now - self._last_merge_ts) < self.merge_cooldown_seconds:
+                    logger.debug(
+                        f"CTF merge skipped: cooldown {self.merge_cooldown_seconds:.0f}s not elapsed"
+                    )
+                    return None
 
             self._settlement_inflight.add(self.condition_id)
             return _CtfMergePreflight(

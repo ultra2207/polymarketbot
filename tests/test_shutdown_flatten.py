@@ -23,7 +23,13 @@ def _zero_fee():
     return schedule_for_market({"conditionId": CID, "feesEnabled": False})
 
 
-def _build(tmp_path, *, cash: float = 3000.0, min_order_usd: float | None = None):
+def _build(
+    tmp_path,
+    *,
+    cash: float = 3000.0,
+    min_order_usd: float | None = None,
+    auto_merge_threshold: float = 1.0,
+):
     tmp_path.mkdir(parents=True, exist_ok=True)
     state = PaperVenueState(initial_cash=cash, uses_relayer=True, _injected_rtt_ms=1.0)
     state.register_market(
@@ -42,7 +48,7 @@ def _build(tmp_path, *, cash: float = 3000.0, min_order_usd: float | None = None
         initial_cash=cash,
         quote_size=10.0,
         spread_offset_cents=1.0,
-        auto_merge_threshold=1.0,
+        auto_merge_threshold=auto_merge_threshold,
         min_order_usd=min_order_usd,
         fee_schedule=_zero_fee(),
         db_path=str(tmp_path / "shutdown_flatten.db"),
@@ -710,3 +716,254 @@ def test_flatten_sub_min_residual_is_a_documented_refusal(tmp_path) -> None:
         assert documented == {"0x56e2c0c52c"}
     finally:
         engine.close()
+
+
+def _shutdown_telemetry(report: dict) -> dict:
+    """The ``final_telemetry`` shape ``supervisor.loop`` hands the summary."""
+    return {
+        "equity": 0.0,
+        "free_cash": 0.0,
+        "locked_cash": 0.0,
+        "cash": 0.0,
+        "shares_yes": report["residual_yes"],
+        "shares_no": report["residual_no"],
+        "complete_sets": report["complete_sets_left"],
+        "net_exposure": report["residual_yes"] - report["residual_no"],
+        "flatten": {
+            "flat": report["flat"],
+            "residuals": [
+                {
+                    "condition_id": report["condition_id"],
+                    "residual_yes": report["residual_yes"],
+                    "residual_no": report["residual_no"],
+                    "carried": report["carried"],
+                    "carried_usd": report["carried_usd"],
+                    "carried_resolution": report["carried_resolution"],
+                    "reasons": report["reasons"],
+                }
+            ]
+            if not report["flat"]
+            else [],
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    "bid,no_balance,sold",
+    [
+        # data/paper_engine.db rows for run 5 (2026-12-10 05:51-06:56): the
+        # 0xa55a market held NO 76.5999999999999 and the 0xf084 market held
+        # NO 152.91999999999999 after their synthetic-merge hedges landed.
+        (0.557, 76.5999999999999, 76.60),
+        (0.518, 152.91999999999999, 152.92),
+    ],
+)
+def test_flatten_sells_the_whole_venue_lot_and_leaves_no_run_5_dust(
+    tmp_path, bid, no_balance, sold, capsys
+) -> None:
+    """Run 5: ``152.92 * 100`` is ``15291.999999999998``.
+
+    The bare ``floor(size * 100) / 100`` emitted one lot fewer than the
+    holding, so shutdown sold 152.91 of 152.92 and left 0.01 NO the venue
+    refuses at $0.0052 (``min_order_usd`` $5.00): the run ended with
+    "OPEN INVENTORY REMAINS". The lot grid must absorb float representation
+    and sell the whole protocol balance.
+    """
+    from polymarketbot.live.runner_ui import write_final_summary
+
+    state, _clob, engine = _build(tmp_path, min_order_usd=5.0)
+    try:
+        _seed_inventory(engine, state, yes=0.0, no=no_balance, no_cost=0.64)
+        now = time.time()
+        bids = [(bid, 1000.0)]
+        asks = [(round(bid + 0.02, 2), 1000.0)]
+        state.on_book(NO_TOKEN, bids=bids, asks=asks, ts=now)
+        engine.on_book_update("NO", bids, asks, timestamp=now)
+
+        report = engine.flatten_inventory()
+
+        assert report["flat"] is True
+        assert report["residual_no"] == 0.0
+        assert report["filled_no"] == pytest.approx(sold)
+        assert report["carried"] is False
+        assert engine.shares_no == 0.0
+        assert state.erc1155_balances[NO_TOKEN] == pytest.approx(0.0, abs=1e-9)
+        rows = _deskew_rows(tmp_path / "shutdown_flatten.db")
+        assert len(rows) == 1
+        _pathway, _urgency, token, side, _price, size, reason = rows[0]
+        assert (token, side) == ("NO", "SELL")
+        assert size == pytest.approx(sold)
+        assert reason.startswith("shutdown flatten approved")
+
+        write_final_summary(_shutdown_telemetry(report))
+        out = capsys.readouterr().out
+        assert "OPEN INVENTORY" not in out
+        assert "SUB-MINIMUM RESIDUAL" not in out
+    finally:
+        engine.close()
+
+
+def test_the_shutdown_merge_retires_a_pair_below_the_running_threshold(tmp_path) -> None:
+    """A last complete set is merged at par at shutdown, whatever its size.
+
+    The routine merge threshold and cooldown gate ordinary merges; a pair left
+    at shutdown has no next routine merge to wait for. Merging it is what keeps
+    a retirable leg off the "OPEN INVENTORY" path. The merged amount is the
+    protocol resolution of the noisiest leg (76.6, not 76.5999999999999), so
+    neither leg strands sub-protocol dust.
+    """
+    state, _clob, engine = _build(tmp_path, auto_merge_threshold=50.0)
+    try:
+        _seed_inventory(
+            engine, state, yes=76.6, no=76.5999999999999, yes_cost=0.30, no_cost=0.70
+        )
+
+        report = engine.flatten_inventory()
+
+        assert report["flat"] is True
+        assert report["merged_sets"] == pytest.approx(76.6)
+        assert report["exit_attempts"] == 0
+        assert engine.shares_yes == 0.0
+        assert engine.shares_no == 0.0
+        assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0, abs=1e-9)
+        assert state.erc1155_balances[NO_TOKEN] == pytest.approx(0.0, abs=1e-9)
+        assert state.orders == {}
+        assert not any("merge not confirmed" in r for r in report["reasons"])
+    finally:
+        engine.close()
+
+
+def test_sub_minimum_residual_is_carried_with_a_resolution_path(tmp_path, capsys) -> None:
+    """A leg the venue can never place is carried, recorded, and explained.
+
+    NO 0.01 at $0.518 is $0.0052, far under the venue's $5.00 minimum, and with
+    no YES leg there is no complete set to merge. It must be written to
+    ``deskew_events`` (no silent refusal) and printed as a carried sub-minimum
+    residual with its protocol resolution path, not as unhandled open
+    inventory.
+    """
+    from polymarketbot.live.runner_ui import write_final_summary
+
+    state, _clob, engine = _build(tmp_path, min_order_usd=5.0)
+    try:
+        _seed_inventory(engine, state, yes=0.0, no=0.01, no_cost=0.5)
+        now = time.time()
+        bids = [(0.518, 1000.0)]
+        asks = [(0.538, 1000.0)]
+        state.on_book(NO_TOKEN, bids=bids, asks=asks, ts=now)
+        engine.on_book_update("NO", bids, asks, timestamp=now)
+
+        report = engine.flatten_inventory()
+
+        assert report["flat"] is False
+        assert report["carried"] is True
+        assert report["carried_usd"] == pytest.approx(0.00518)
+        assert report["carried_resolution"].startswith("redeem it through the CTF")
+        assert engine.shares_no == pytest.approx(0.01)
+        assert state.orders == {}
+        assert any(
+            "residual notional $0.0052" in r and "min_order_usd $5.00" in r
+            for r in report["reasons"]
+        )
+
+        rows = _deskew_rows(tmp_path / "shutdown_flatten.db")
+        assert len(rows) == 1
+        _pathway, _urgency, token, side, _price, size, reason = rows[0]
+        assert (token, side) == ("NO", "SELL")
+        assert size == pytest.approx(0.01)
+        assert "carried it below the venue minimum" in reason
+        assert "resolution: redeem it through the CTF" in reason
+
+        write_final_summary(_shutdown_telemetry(report))
+        out = capsys.readouterr().out
+        assert "OPEN INVENTORY" not in out
+        assert "SUB-MINIMUM RESIDUAL CARRIED" in out
+        assert "resolution: redeem it through the CTF" in out
+    finally:
+        engine.close()
+
+
+#: Run 5 (2026-12-10 05:51-06:56) per market, from ``fills``/``ctf_merges`` in
+#: ``data/paper_engine.db``: the NO the maker bot ended up holding, the YES
+#: hedge chunks the synthetic de-skew bought (each followed by a merge of the
+#: complete sets), and the displayed bid the market showed at shutdown.
+_RUN5_MARKETS = [
+    {
+        "no_shares": 1083.0,
+        "no_cost": 0.708,
+        "yes_chunks": [186.0, 77.68, 51.95, 51.95, 187.5, 187.5, 187.5],
+        "bid": 0.518,
+        "remainder": 152.92,
+    },
+    {
+        "no_shares": 1348.0,
+        "no_cost": 0.664,
+        "yes_chunks": [
+            116.98, 116.98, 158.5, 158.5, 150.3, 85.1, 85.1, 105.0,
+            28.86, 28.86, 28.86, 208.36,
+        ],
+        "bid": 0.557,
+        "remainder": 76.6,
+    },
+]
+
+
+def test_run_5_synthetic_merge_then_shutdown_ends_flat(tmp_path, capsys) -> None:
+    """The whole run-5 shape: hedge, merge, shutdown, zero residual.
+
+    2,451 NO bought across the run leaves 2,201.50 after the 249.5 sold; the
+    de-skew's YES hedges total 2,201.48 and every complete set is merged, so
+    the two markets carry NO 76.60 and NO 152.92 into shutdown. Selling each
+    remainder on the CLOB must leave exactly zero: the old 2 dp floor sold
+    76.59 and 152.91, stranded 0.01 per market, and the run ended with
+    "OPEN INVENTORY REMAINS ON THE VENUE".
+    """
+    from polymarketbot.live.runner_ui import write_final_summary
+
+    for index, market in enumerate(_RUN5_MARKETS):
+        state, _clob, engine = _build(tmp_path / str(index), min_order_usd=5.0)
+        try:
+            _seed_inventory(
+                engine,
+                state,
+                yes=0.0,
+                no=market["no_shares"],
+                no_cost=market["no_cost"],
+            )
+            merged = 0.0
+            for chunk in market["yes_chunks"]:
+                engine._apply_fill(
+                    "YES", "BUY", chunk, 0.398, ts=time.time(), is_taker=True
+                )
+                # The paper CTF settles against its own ledger, so the venue
+                # balance mirrors the engine's after every booked fill.
+                with state._lock:
+                    state.erc1155_balances[YES_TOKEN] = float(engine.shares_yes)
+                    state.erc1155_balances[NO_TOKEN] = float(engine.shares_no)
+                result = engine.trigger_ctf_merge(force=True)
+                assert result is not None and result.success
+                merged += float(result.complete_sets_merged)
+            assert merged == pytest.approx(sum(market["yes_chunks"]))
+
+            now = time.time()
+            bids = [(market["bid"], 1000.0)]
+            asks = [(round(market["bid"] + 0.02, 2), 1000.0)]
+            state.on_book(NO_TOKEN, bids=bids, asks=asks, ts=now)
+            engine.on_book_update("NO", bids, asks, timestamp=now)
+
+            report = engine.flatten_inventory()
+
+            assert report["flat"] is True
+            assert report["filled_no"] == pytest.approx(market["remainder"])
+            assert report["residual_no"] == 0.0
+            assert report["carried"] is False
+            assert engine.shares_yes == 0.0 and engine.shares_no == 0.0
+            assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0, abs=1e-9)
+            assert state.erc1155_balances[NO_TOKEN] == pytest.approx(0.0, abs=1e-9)
+
+            write_final_summary(_shutdown_telemetry(report))
+            out = capsys.readouterr().out
+            assert "OPEN INVENTORY" not in out
+            assert f"NO {report['residual_no']:.2f}" in out
+        finally:
+            engine.close()

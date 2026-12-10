@@ -1549,6 +1549,9 @@ async def run_loop(ctx: RunContext) -> int:
                         "condition_id": str(r.get("condition_id") or ""),
                         "residual_yes": float(r.get("residual_yes") or 0.0),
                         "residual_no": float(r.get("residual_no") or 0.0),
+                        "carried": bool(r.get("carried")),
+                        "carried_usd": float(r.get("carried_usd") or 0.0),
+                        "carried_resolution": str(r.get("carried_resolution") or ""),
                         "reasons": [str(x) for x in (r.get("reasons") or [])],
                     }
                     for r in flatten_reports_local

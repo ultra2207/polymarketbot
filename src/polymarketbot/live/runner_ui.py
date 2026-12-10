@@ -387,22 +387,48 @@ def write_final_summary(telemetry: dict[str, Any] | None) -> None:
     if (isinstance(shares_yes, (int, float)) and shares_yes != 0) or (
         isinstance(shares_no, (int, float)) and shares_no != 0
     ) or (isinstance(net_exposure, (int, float)) and net_exposure != 0):
-        lines.append(
-            f"  {C_RED}{C_BOLD}WARNING: OPEN INVENTORY REMAINS ON THE VENUE.{C_RESET} "
-            "It was NOT liquidated. Exit manually by selling on the CLOB, or redeem "
-            "after resolution if on-chain settlement is available."
-        )
         flatten = telemetry.get("flatten") or {}
-        for row in flatten.get("residuals") or []:
-            cid = str(row.get("condition_id") or "")[:12]
+        rows = list(flatten.get("residuals") or [])
+        # A leg below the venue's minimum notional cannot be placed and an
+        # unpaired leg cannot be merged: that residual is carried to the
+        # protocol path, not left as an unhandled exit. Only a residual the
+        # venue could still have cleared is reported as unhandled inventory.
+        unhandled = [row for row in rows if not bool(row.get("carried"))]
+        if rows and not unhandled:
+            carried_usd = sum(float(row.get("carried_usd") or 0.0) for row in rows)
             lines.append(
-                f"    {cid}: YES {float(row.get('residual_yes') or 0.0):.2f} / "
-                f"NO {float(row.get('residual_no') or 0.0):.2f} held because:"
+                f"  {C_YELLOW}{C_BOLD}SUB-MINIMUM RESIDUAL CARRIED "
+                f"(${carried_usd:.4f} at the displayed bid).{C_RESET} "
+                "It is below the venue minimum, so no CLOB order can clear it."
             )
-            for reason in row.get("reasons") or []:
-                lines.append(f"      - {reason}")
-            if not row.get("reasons"):
-                lines.append("      - no refusal reason recorded by the flatten phase")
+            for row in rows:
+                cid = str(row.get("condition_id") or "")[:12]
+                lines.append(
+                    f"    {cid}: YES {float(row.get('residual_yes') or 0.0):.2f} / "
+                    f"NO {float(row.get('residual_no') or 0.0):.2f} "
+                    f"(${float(row.get('carried_usd') or 0.0):.4f})"
+                )
+                lines.append(
+                    f"      resolution: {row.get('carried_resolution') or 'protocol redeem after resolution'}"
+                )
+                for reason in row.get("reasons") or []:
+                    lines.append(f"      - {reason}")
+        else:
+            lines.append(
+                f"  {C_RED}{C_BOLD}WARNING: OPEN INVENTORY REMAINS ON THE VENUE.{C_RESET} "
+                "It was NOT liquidated. Exit manually by selling on the CLOB, or redeem "
+                "after resolution if on-chain settlement is available."
+            )
+            for row in rows:
+                cid = str(row.get("condition_id") or "")[:12]
+                lines.append(
+                    f"    {cid}: YES {float(row.get('residual_yes') or 0.0):.2f} / "
+                    f"NO {float(row.get('residual_no') or 0.0):.2f} held because:"
+                )
+                for reason in row.get("reasons") or []:
+                    lines.append(f"      - {reason}")
+                if not row.get("reasons"):
+                    lines.append("      - no refusal reason recorded by the flatten phase")
     elif not isinstance(shares_yes, (int, float)) or not isinstance(shares_no, (int, float)):
         lines.append(
             "  Position figures are n/a; the account is NOT confirmed flat."

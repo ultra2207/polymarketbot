@@ -322,11 +322,16 @@ class QuotingMixin:
             if hasattr(self, "_external_mid_excluding_own_quotes")
             else mid_yes
         )
+        # The breaker/cooldown suppresses *quote placement*, never the
+        # inventory de-skew. Run 5 (2026-12-10 05:56:22 / 05:55:50) returned
+        # here on every tick while the cooldown was armed, so the aged NO legs
+        # were only crossed 3-4s after expiry (05:59:29, 06:01:19) and drifted
+        # ~14c in between. `cooldown_active` gates the quoting paths below.
+        cooldown_active = False
         if ext_mid_yes is not None:
-            if self._check_volatility_breaker(ext_mid_yes, ts):
-                return
+            cooldown_active = self._check_volatility_breaker(ext_mid_yes, ts)
         elif ts < getattr(self, "_volatility_cooldown_until", 0.0):
-            return
+            cooldown_active = True
 
         # Microstructure signals
         state_yes = self.micro_risk.flow(self.asset_id_yes)
@@ -346,7 +351,8 @@ class QuotingMixin:
                     "(no optimizer); quoting neutral two-sided"
                 )
                 self._deskew_skip_logged = True
-            self._execute_neutral_maker_quoting(mid_yes, b_yes, a_yes, ts)
+            if not cooldown_active:
+                self._execute_neutral_maker_quoting(mid_yes, b_yes, a_yes, ts)
             return
 
         # What a pair-completing BUY could actually spend here. The engine's
@@ -380,12 +386,24 @@ class QuotingMixin:
         )
         self.latest_deskew_decision = decision
 
-        # Tier 2: Emergency Taker
+        # Tier 2: Emergency Taker. This is the exit for inventory the breaker
+        # found already held, so it runs through the cooldown; the fallback
+        # quote does not.
         if decision.pathway in (DeSkewPathway.SYNTHETIC_MERGE, DeSkewPathway.DIRECT_CROSS):
             if self._execute_tier2_taker_deskew(decision, ts):
                 return
-            if quotes_funded:
+            if quotes_funded and not cooldown_active:
                 self._execute_tier1_passive_fade(decision, mid_yes, b_yes, a_yes, ts)
+            return
+
+        if cooldown_active:
+            # Every pathway below this point places a resting quote; the
+            # breaker already cancelled ours and holds them suppressed until
+            # the measured cooldown expires. The de-skew above still ran.
+            logger.debug(
+                f"[ASYMMETRIC TOXICITY DEFENSE] {self.condition_id}: volatility "
+                f"cooldown active; no new quotes ({decision.reason})"
+            )
             return
 
         if not quotes_funded:
@@ -505,20 +523,28 @@ class QuotingMixin:
             )
             offset = self.spread_offset_cents / 100.0
             tick = self.quote_tick_size if self.quote_tick_size > 0 else 0.001
-            _, best_ask_no = self.get_best_bid_ask("NO")
+            best_bid_no, best_ask_no = self.get_best_bid_ask("NO")
             if best_ask_no is None:
                 logger.debug(
                     f"No NO book for {self.condition_id}; skipping tier-1 fade"
                 )
                 return
+            mid_no = (
+                (best_bid_no + best_ask_no) / 2.0
+                if best_bid_no is not None
+                else None
+            )
 
             if net_q > 0:
                 # Long YES -> tighten NO bid to complete sets; fade/widen YES bid
-                target_bid_no = self.round_quote_price(
-                    1.00 - max(best_bid_yes + tick, decision.target_price), "NO"
+                target_bid_no = self._value_bounded_bid(
+                    1.00 - max(best_bid_yes + tick, decision.target_price),
+                    "NO",
+                    mid=mid_no,
+                    own_ask=best_ask_no,
+                    tick=tick,
                 )
                 faded_bid_yes = self.round_quote_price(r_yes - offset - 0.01, "YES")
-                best_bid_no, _ = self.get_best_bid_ask("NO")
                 faded_bid_yes, target_bid_no = self._clamp_dual_bids_no_cross(
                     faded_bid_yes,
                     target_bid_no,
@@ -538,8 +564,13 @@ class QuotingMixin:
             elif net_q < 0:
                 # Long NO -> tighten YES bid to complete sets; fade/widen NO bid
                 target_bid_yes = self.round_quote_price(decision.target_price, "YES")
-                faded_bid_no = self.round_quote_price(1.00 - (r_yes + offset + 0.01), "NO")
-                best_bid_no, _ = self.get_best_bid_ask("NO")
+                faded_bid_no = self._value_bounded_bid(
+                    1.00 - (r_yes + offset + 0.01),
+                    "NO",
+                    mid=mid_no,
+                    own_ask=best_ask_no,
+                    tick=tick,
+                )
                 target_bid_yes, faded_bid_no = self._clamp_dual_bids_no_cross(
                     target_bid_yes,
                     faded_bid_no,
@@ -590,6 +621,88 @@ class QuotingMixin:
                 self._set_quote("YES", "BUY", faded_bid, self.quote_size, ts)
             self._cancel_quote("ASK_YES")
             self._cancel_quote("SELL_YES")
+
+    def _leg_adverse_flow(self, token_id: str) -> float:
+        """Measured adverse-flow intensity on one quote leg, dimensionless.
+
+        ``|drift| / drift threshold`` is the micro-price's displacement in units
+        of the threshold it was judged against, and ``|OFI| / OFI threshold``
+        the same for order-flow imbalance; both come from the fitted
+        microstructure engine, so no coefficient is assumed here. ``0.0`` means
+        unmeasured (a disabled gate, or a book that has not printed) and carries
+        no asymmetry between the legs.
+        """
+        engine = getattr(self, "micro_risk", None)
+        read = getattr(engine, "flow", None)
+        state = read(token_id) if callable(read) else None
+        if state is None or not bool(getattr(state, "measured", False)):
+            return 0.0
+        intensity = 0.0
+        for value, threshold in (
+            (state.drift_cents, state.drift_threshold_cents),
+            (state.ofi_10_events, state.ofi_threshold),
+        ):
+            try:
+                value = float(value)
+                threshold = float(threshold)
+            except (TypeError, ValueError):
+                continue
+            if threshold > 0.0 and math.isfinite(value):
+                intensity += abs(value) / threshold
+        if bool(getattr(state, "is_toxic", False)):
+            intensity += 1.0
+        return intensity
+
+    def _pair_discount_weights(self) -> tuple[float, float]:
+        """How the pair's spread capture is split between the YES and NO buys.
+
+        Each leg gives up one measured half-spread inside its own mid; which
+        leg gives up *more* of that capture is the measured adverse-flow
+        asymmetry (:meth:`_leg_adverse_flow`), so a leg whose flow is running
+        toxic backs away further and the calm leg keeps the queue. The unit
+        offset is the no-measurement limit: with both legs equally toxic (or
+        unmeasured) the capture splits evenly, which keeps the pair two-sided
+        instead of collapsing the discount onto one leg.
+        """
+        yes = 1.0 + self._leg_adverse_flow(self.asset_id_yes)
+        no = 1.0 + self._leg_adverse_flow(self.asset_id_no)
+        total = yes + no
+        if total <= 0.0:
+            return 0.5, 0.5
+        return yes / total, no / total
+
+    def _value_bounded_bid(
+        self,
+        price: float,
+        token_side: str,
+        *,
+        mid: float | None,
+        own_ask: float | None,
+        tick: float,
+    ) -> float:
+        """A BUY limit on this token's tick that is never above its own mid.
+
+        A binary share bought above its own mid is bought above fair value, and
+        no reward pays for the markout. On 2026-12-10 05:55 the NO buy rested at
+        0.664 against a 0.646 NO mid, took 1,348 shares through it, and the
+        market re-marked NO to 0.516-0.557. ``own_ask - tick`` keeps the order
+        post-only; the mid ceiling keeps the quote inside the half of the book a
+        bid belongs to, so a one-sided fill is never immediately under water. A
+        quote exactly at the mid is still a maker quote (the mid sits inside the
+        spread), so the tick rounding is stepped back only when it would land
+        above the mid.
+        """
+        bounded = float(price)
+        if own_ask is not None:
+            bounded = min(bounded, float(own_ask) - tick)
+        if mid is None:
+            return self.round_quote_price(bounded, token_side)
+        ceiling = float(mid)
+        bounded = min(bounded, ceiling)
+        rounded = self.round_quote_price(bounded, token_side)
+        if rounded > ceiling + 1e-12:
+            rounded = self.round_quote_price(bounded - tick, token_side)
+        return rounded
 
     def _clamp_dual_bids_no_cross(
         self,
@@ -666,21 +779,46 @@ class QuotingMixin:
                     f"No NO book for {self.condition_id}; skipping neutral quoting"
                 )
                 return
-            min_ask_yes = self.round_quote_price(best_bid_yes + tick, "YES")
+            # The NO leg is priced against the NO book, not as the complement of
+            # the YES ask: its own mid and its own ask are the executable value.
+            mid_no = (best_bid_no + best_ask_no) / 2.0
+            r_no = _reservation_price(
+                mid_no, -net_q, self.gamma, self.days_to_resolution
+            )
 
             # Inventory skew is price impact, not a policy constant: one share
             # of unavoidable net inventory moves the price by the reciprocal of
             # the measured size resting at the touch. No depth at the touch means
             # no measured impact, so no skew is applied (and the quote keeps its
-            # plain reservation price) instead of using a hand-set 0.0005.
+            # plain reservation price) instead of using a hand-set 0.0005. Only
+            # the leg that grows the net position backs away; the completing leg
+            # is already bounded on its own book.
             skew_adj = net_q * self._inventory_impact_per_share("YES")
-            target_bid_yes = self.round_quote_price(r_yes - bid_offset - max(0.0, skew_adj), "YES")
-            target_ask_yes = max(
-                self.round_quote_price(r_yes + ask_offset - min(0.0, skew_adj), "YES"),
-                min_ask_yes,
+            # Every leg gives up one measured half-spread inside its own mid and
+            # the pair's total capture is *split* between the legs by measured
+            # adverse flow. Spending the whole capture on the YES leg left the
+            # NO leg at the ``1 - YES ask`` arbitrage ceiling: run 5 rested NO
+            # 0.664 against a 0.646 NO mid (and 0.708 against 0.7045), so the
+            # market sold NO into the pair above fair value while the YES leg
+            # never completed it, and NO re-marked to 0.516-0.557.
+            pair_capture = bid_offset + ask_offset
+            w_yes, w_no = self._pair_discount_weights()
+            yes_capture = pair_capture * w_yes
+            no_capture = pair_capture * w_no
+            target_bid_yes = self._value_bounded_bid(
+                r_yes - yes_capture - max(0.0, skew_adj),
+                "YES",
+                mid=mid_yes,
+                own_ask=best_ask_yes,
+                tick=tick,
             )
-            # Derive the NO bid from the synthetic YES ask, then prevent post-only crossing.
-            target_bid_no = self.round_quote_price(1.00 - target_ask_yes, "NO")
+            target_bid_no = self._value_bounded_bid(
+                r_no - no_capture - max(0.0, -skew_adj),
+                "NO",
+                mid=mid_no,
+                own_ask=best_ask_no,
+                tick=tick,
+            )
             target_bid_yes, target_bid_no = self._clamp_dual_bids_no_cross(
                 target_bid_yes,
                 target_bid_no,
@@ -692,7 +830,6 @@ class QuotingMixin:
             )
 
             # One engine decides each leg on its own queue position and flow.
-            mid_no = (best_bid_no + best_ask_no) / 2.0
             bid_pull, bid_widen_cents, bid_size_mult = self._micro_leg_decision(
                 self.asset_id_yes, "BUY", target_bid_yes, mid_yes, ts, "BID YES"
             )
@@ -702,15 +839,23 @@ class QuotingMixin:
             suppress_bid = suppress_bid or bid_pull
             suppress_ask = suppress_ask or no_pull
             if bid_widen_cents:
-                bid_offset += bid_widen_cents / 100.0
-                target_bid_yes = self.round_quote_price(r_yes - bid_offset - max(0.0, skew_adj), "YES")
-            if no_widen_cents:
-                ask_offset += no_widen_cents / 100.0
-                target_ask_yes = max(
-                    self.round_quote_price(r_yes + ask_offset - min(0.0, skew_adj), "YES"),
-                    min_ask_yes,
+                yes_capture += bid_widen_cents / 100.0
+                target_bid_yes = self._value_bounded_bid(
+                    r_yes - yes_capture - max(0.0, skew_adj),
+                    "YES",
+                    mid=mid_yes,
+                    own_ask=best_ask_yes,
+                    tick=tick,
                 )
-                target_bid_no = self.round_quote_price(1.00 - target_ask_yes, "NO")
+            if no_widen_cents:
+                no_capture += no_widen_cents / 100.0
+                target_bid_no = self._value_bounded_bid(
+                    r_no - no_capture - max(0.0, -skew_adj),
+                    "NO",
+                    mid=mid_no,
+                    own_ask=best_ask_no,
+                    tick=tick,
+                )
             target_bid_yes, target_bid_no = self._clamp_dual_bids_no_cross(
                 target_bid_yes,
                 target_bid_no,
