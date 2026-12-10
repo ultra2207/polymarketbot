@@ -6,7 +6,11 @@ import pytest
 
 from polymarketbot.fees import FeeSchedule, schedule_for_market
 from polymarketbot.live.base import BaseMarketMakingEngine, PositionView
-from polymarketbot.live.quoting import clear_live_pair_lots, clear_unfunded_latches
+from polymarketbot.live.quoting import (
+    clear_live_pair_lots,
+    clear_unfunded_latches,
+    publish_live_pair_lot,
+)
 from polymarketbot.strategy.reward.deskew import (
     DeSkewCalibration,
     DeSkewPathway,
@@ -634,3 +638,44 @@ def test_resolution_days_counts_down_from_the_deadline():
     # Past the deadline the measured reaction floor keeps the horizon positive.
     floored = BaseMarketMakingEngine.resolution_days(engine, now=now + 600.0)
     assert floored == pytest.approx(0.25 / 86_400.0)
+
+
+def _publish_lot_23_81(engine: _HarnessEngine) -> None:
+    # Cheap leg 0.042: the $1.00 notional floor is 23.81 shares on the 0.01 grid.
+    engine.rewards_min_size = 0.0
+    publish_live_pair_lot(
+        engine.condition_id,
+        leg_yes=0.042,
+        leg_no=0.958,
+        floor_shares=23.81,
+    )
+
+
+def test_update_quote_size_rounds_up_to_the_venue_lot(engine):
+    """A computed 23.80 is one grid step short of the 23.81 lot: emit 23.81."""
+    _publish_lot_23_81(engine)
+    engine.quote_size = 23.00
+
+    engine.update_quote_size(23.80)
+
+    assert engine.quote_size == 23.81
+
+
+def test_update_quote_size_keeps_centi_share_precision(engine):
+    """The old 0.1-share quantizer emitted 23.8, which the venue rejects."""
+    _publish_lot_23_81(engine)
+    engine.quote_size = 23.00
+
+    engine.update_quote_size(23.81)
+
+    assert engine.quote_size == 23.81
+    assert engine.quote_size != 23.8
+
+
+def test_update_quote_size_refuses_a_cap_below_the_venue_lot(engine):
+    """$23.76 cannot fund the 23.81 lot; keep the current size, never 23.76."""
+    _publish_lot_23_81(engine)
+    engine.quote_size = 20.00
+
+    assert engine.update_quote_size(23.76) is False
+    assert engine.quote_size == 20.00

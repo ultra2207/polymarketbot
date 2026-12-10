@@ -38,6 +38,46 @@ logger = get_logger("rewards_scanner")
 # scanner can raise. Protocol constant, not a policy bound.
 _PROTOCOL_PAGE_SIZE = 500
 
+# The economic stop rule for pagination: the server orders ``rate_per_day DESC``,
+# so the first page whose best pool publishes no positive reward rate marks the
+# tail of the paying universe. Every pool at or below that cursor earns nothing,
+# so stopping there loses no opportunity and needs no cap (a reward pool cannot
+# pay a maker nothing and still be worth quoting).
+#
+# ``_UNIVERSE_POOL_SAFETY_BOUND`` is a *safety* bound, not the economic rule: it
+# exists so a pathological feed (e.g. one that reports a positive rate for every
+# row) cannot make one scan unbounded. When it is what stops the fetch the scan
+# logs ``[SCANNER SAFETY BOUND]`` and marks the universe as a truncated prefix -
+# it never cuts a page that still publishes a positive reward rate silently.
+_UNIVERSE_POOL_SAFETY_BOUND = 4_000
+
+# The ``/v2/trades`` window is the one stage whose request count grows with the
+# measured universe while its rate ceiling is fixed by the venue (documented
+# ~30 req/s for that endpoint). The stage therefore runs against a time budget:
+# candidates the budget does not reach are published with ``trades_unmeasured``
+# and priced by the static fill table, and the scan logs the exact measured /
+# unmeasured split. No candidate is dropped for speed. The default leaves the
+# full scan inside a ~30 s cadence at the measured 4000-pool universe.
+_TRADES_STAGE_BUDGET_S = 20.0
+
+
+def _page_reward_rate(page: list[Any]) -> float:
+    """The best ``rate_per_day`` on one reward page; absent rate counts as zero."""
+    best = 0.0
+    for row in page:
+        if not isinstance(row, dict):
+            continue
+        rate = 0.0
+        for cfg in row.get("rewards_config") or []:
+            if isinstance(cfg, dict):
+                try:
+                    rate += float(cfg.get("rate_per_day") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+        best = max(best, rate)
+    return best
+
+
 # Documented policy for the ghost-book gate, in units of the market's own paying
 # band. The gate asks one question: can the venue's *minimum scoring lot* (the
 # smallest order that earns anything) move the mid out of the band the pool pays
@@ -71,6 +111,50 @@ def _maker_fee_usd() -> float | None:
     except (OSError, TypeError, ValueError):
         return None
     return val if val >= 0.0 else None
+
+
+def _seed_prefetched_from_cache(
+    token_id: str,
+    *,
+    out_books: dict[str, tuple[float | None, float | None, float | None]],
+    out_ticks: dict[str, float],
+    out_spreads: dict[str, float],
+    out_bid_depths: dict[str, tuple[float, int]],
+    out_levels: dict[str, tuple[list[tuple[float, float]], list[tuple[float, float]]]],
+) -> bool:
+    """Reuse a book that is still inside the scan's own TTL, or return ``False``.
+
+    The 5 s book TTL is the same clock the live L2 score uses, so a repeat scan
+    inside it is looking at the snapshot it just measured. Seeding every derived
+    dict from that snapshot is what keeps an unchanged pool from being re-audited
+    while a moved one is re-fetched: only tokens with no fresh book enter the
+    ``POST /books`` batch.
+    """
+    book = state._cache_get_fresh(
+        state._BOOK_CACHE, token_id, state.SCANNER_CACHE_TTL_SECONDS
+    )
+    if book is None:
+        return False
+    out_books[token_id] = book
+    tick = state._cache_get_fresh(state._TICK_CACHE, token_id, 300.0)
+    if tick is not None:
+        out_ticks[token_id] = tick
+    spread = state._cache_get_fresh(
+        state._SPREAD_CACHE, token_id, state.SCANNER_CACHE_TTL_SECONDS
+    )
+    if spread is not None:
+        out_spreads[token_id] = spread
+    depth = state._cache_get_fresh(
+        state._BID_DEPTH_CACHE, token_id, state.SCANNER_CACHE_TTL_SECONDS
+    )
+    if isinstance(depth, tuple) and len(depth) == 2:
+        out_bid_depths[token_id] = (float(depth[0]), int(depth[1]))
+    levels = state._cache_get_fresh(
+        state._BOOK_LEVELS_CACHE, token_id, state.SCANNER_CACHE_TTL_SECONDS
+    )
+    if isinstance(levels, tuple) and len(levels) == 2:
+        out_levels[token_id] = levels
+    return True
 
 
 def _fetch_sponsored_metadata(session: requests.Session) -> dict[str, dict[str, Any]]:
@@ -149,8 +233,9 @@ def find_optimal_lp_markets(
     max_dust_mid_shift_ratio: float | None = _DUST_SHIFT_BAND_RATIO_POLICY,
     use_live_microstructure: bool = False,
     fetch_budget_s: float | None = None,
+    trades_budget_s: float | None = _TRADES_STAGE_BUDGET_S,
 ) -> list[dict[str, Any]]:
-    """Scan the **whole** reward universe and publish every measurable candidate.
+    """Scan the paying reward universe and publish every measurable candidate.
 
     ``bankroll_usd`` is required: the scan sizes each candidate's quote from the
     capital the caller actually has (``bankroll / pair_cost`` shares per leg),
@@ -158,14 +243,20 @@ def find_optimal_lp_markets(
     bankroll refuses the scan instead of returning a ranked universe priced on
     nothing.
 
-    Universe policy. The reward endpoint is paginated to cursor exhaustion, so
-    every live pool reaches the solver. ``max_candidates`` is deprecated and
-    advisory only: it no longer stops the fetch, and a value that would have
-    truncated the universe is logged with the number of pools it would have cut.
-    A caller that needs a hard wall-clock bound passes ``fetch_budget_s``; when
-    that budget expires the scan logs the exact pools fetched, the cursor it
-    stopped at, and the (unbounded) error below that cursor. Silent truncation
-    never happens.
+    Universe policy. The venue orders the reward endpoint ``rate_per_day DESC``,
+    so pagination runs to the first page whose best pool publishes no positive
+    reward rate: everything under that cursor pays nothing, and cutting it
+    loses no opportunity. That economic stop is the rule; the
+    ``_UNIVERSE_POOL_SAFETY_BOUND``-pool bound is a safety wall for a feed that
+    claims a positive rate for every row. Neither stop is silent: the zero-rate
+    stop is logged with the page, pool count and page max rate, and the safety
+    bound logs ``[SCANNER SAFETY BOUND]`` and publishes the universe as a
+    truncated prefix. ``max_candidates`` is deprecated and advisory only: it no
+    longer stops the fetch, and a value that would have truncated the universe
+    is logged with the number of pools it would have cut. A caller that needs a
+    hard wall-clock bound passes ``fetch_budget_s``; when that budget expires
+    the scan logs the exact pools fetched, the cursor it stopped at, and the
+    (unbounded) error below that cursor.
 
     Pre-solve gates. No economic filter runs here except the measured ones that
     make a candidate *unpriceable*: an unreadable venue tick, an unmeasured
@@ -182,6 +273,12 @@ def find_optimal_lp_markets(
     ``min_days_to_expiry`` is floored by the measured fill horizon
     (``fill_policy.horizon_s``), because a market that ends before one accrual
     horizon cannot collect the daily accrual the ranking prices.
+
+    ``trades_budget_s`` bounds only the rate-limited ``/v2/trades`` window (see
+    ``_TRADES_STAGE_BUDGET_S``). Candidates it does not reach are kept with
+    ``trades_unmeasured``; the scan logs the measured/unmeasured split. Every
+    other stage runs unbounded, and every scan logs its measured per-stage
+    durations (``[SCANNER STAGE TIMING]``).
     """
     if bankroll_usd is None or float(bankroll_usd) <= 0.0:
         logger.warning(
@@ -198,6 +295,7 @@ def find_optimal_lp_markets(
         f"_{max_touch_spread_ratio}_{max_range_1h_cents}"
         f"_{max_range_24h_cents}_{max_trades_per_min}_{require_positive_net}"
         f"_{min_in_band_bid_ratio}_{min_in_band_bid_levels}_{max_dust_mid_shift_ratio}_{use_live_microstructure}"
+        f"_{trades_budget_s}"
     )
 
     # 1. 5-Second TTL In-Memory Opportunity Cache Check
@@ -224,16 +322,20 @@ def find_optimal_lp_markets(
     seen_cursors: set[str] = set()
     pages = 0
     fetch_started = time.monotonic()
+    # Every stage below is timed so an operator can see which one owns the
+    # cadence instead of inferring it from a supervisor warning.
+    stage_timings: list[tuple[str, float]] = []
     # Non-None means the universe handed to the solver is a prefix: (reason,
     # cursor it stopped at). Every path that sets it logs the exact pool count
     # and states the error below the cursor; no path truncates silently.
     truncation: tuple[str, str | None] | None = None
-    # The universe is paginated to exhaustion. Ordering is the server's
-    # (rate_per_day DESC) because a paging cursor needs a stable order; it does
-    # not select what the solver sees, since nothing is cut by rank.
+    # Pagination stops for one economic reason - the server orders
+    # ``rate_per_day DESC``, so the first page whose best pool pays nothing ends
+    # the paying universe - plus a documented safety wall that only fires on a
+    # feed claiming a positive rate for every row. Both stops are logged.
     logger.info(
-        "Querying the complete reward universe from Polymarket CLOB "
-        f"(page_size={_PROTOCOL_PAGE_SIZE})..."
+        "Querying the paying reward universe from Polymarket CLOB "
+        f"(page_size={_PROTOCOL_PAGE_SIZE}, safety_bound={_UNIVERSE_POOL_SAFETY_BOUND} pools)..."
     )
     try:
         while True:
@@ -278,22 +380,35 @@ def find_optimal_lp_markets(
             page_data = payload.get("data", []) or []
             if not page_data:
                 break
+            page_max_rate = _page_reward_rate(page_data)
+            if page_max_rate <= 0.0:
+                # Economic stop: a page whose best pool publishes no positive
+                # reward rate marks the tail of the paying universe. Nothing
+                # that can pay is cut, and the stop names what it measured.
+                logger.info(
+                    f"Reward universe ends after {pages} page(s) / {len(raw_markets)} pools: "
+                    f"page {pages + 1} publishes no positive reward rate "
+                    f"(page max rate_per_day={page_max_rate:.6f}, absent rate counts as zero) "
+                    "and the server orders rate DESC, so every pool below this cursor pays "
+                    "nothing. No paying pool was cut."
+                )
+                break
             raw_markets.extend(page_data)
             pages += 1
             next_cursor = payload.get("next_cursor")
-            max_rate_on_page = max(
-                sum(float(cfg.get("rate_per_day", 0) or 0) for cfg in (m.get("rewards_config") or []))
-                for m in page_data
-                if isinstance(m, dict)
-            )
             if not next_cursor or next_cursor == "LTE=" or next_cursor in seen_cursors:
                 break
-            if max_rate_on_page <= 0.0:
-                # Server order is rate DESC, so an all-zero page means every
-                # pool below it publishes no rate: nothing left that can pay.
-                logger.info(
-                    f"Pagination exhausted at {len(raw_markets)} pools: page {pages} "
-                    "publishes no reward rate and the server orders by rate DESC."
+            if len(raw_markets) >= _UNIVERSE_POOL_SAFETY_BOUND:
+                # Safety wall, not the economic rule: the tail still claims a
+                # positive rate, so this is a truncated prefix and is published
+                # as one with the cursor it stopped at.
+                truncation = ("safety_bound", next_cursor)
+                logger.error(
+                    f"[SCANNER SAFETY BOUND] stopped at the documented "
+                    f"{_UNIVERSE_POOL_SAFETY_BOUND}-pool safety bound after {pages} page(s) / "
+                    f"{len(raw_markets)} pools in {time.monotonic() - fetch_started:.2f}s, cursor "
+                    f"{next_cursor!r}; page {pages} max rate_per_day={page_max_rate:.6f}, so the "
+                    "tail still pays and the universe below this cursor is unmeasured."
                 )
                 break
             seen_cursors.add(str(next_cursor))
@@ -326,12 +441,13 @@ def find_optimal_lp_markets(
             return []
 
     fetch_elapsed = time.monotonic() - fetch_started
+    stage_timings.append(("fetch", fetch_elapsed))
     with state._TELEMETRY_LOCK:
         state.GLOBAL_SCANNER_TELEMETRY.reward_pools_fetched = len(raw_markets)
         state.GLOBAL_SCANNER_TELEMETRY.universe_truncated = truncation is not None
     if truncation is None:
         logger.info(
-            f"Fetched the complete reward universe: {len(raw_markets)} pools in "
+            f"Fetched the full paying reward universe: {len(raw_markets)} pools in "
             f"{pages} page(s), {fetch_elapsed:.2f}s."
         )
     else:
@@ -356,8 +472,11 @@ def find_optimal_lp_markets(
     candidates: list[dict[str, Any]] = []
     rejection_counts: Counter[str] = Counter()
     now_utc = datetime.now(UTC)
+    sponsor_started = time.monotonic()
     sponsored_meta = _fetch_sponsored_metadata(session)
+    stage_timings.append(("sponsor", time.monotonic() - sponsor_started))
 
+    screen_started = time.monotonic()
     for raw_market in raw_markets:
         if not isinstance(raw_market, dict):
             rejection_counts["payload"] += 1
@@ -396,6 +515,7 @@ def find_optimal_lp_markets(
     rejection_summary = ", ".join(
         f"{code}={count}" for code, count in rejection_counts.most_common()
     ) or "none"
+    stage_timings.append(("screen", time.monotonic() - screen_started))
     logger.info(
         f"Screened {len(candidates)}/{len(raw_markets)} reward markets "
         f"(rejected {rejected_total}: {rejection_summary}). Auditing full L2 depth in parallel..."
@@ -406,13 +526,32 @@ def find_optimal_lp_markets(
     prefetched_spreads: dict[str, float] = {}
     prefetched_bid_depths: dict[str, tuple[float, int]] = {}
     prefetched_levels: dict[str, tuple[list[tuple[float, float]], list[tuple[float, float]]]] = {}
+    books_started = time.monotonic()
+    books_cached = 0
     if candidates and get_real_l2_score is _ORIG_GET_REAL_L2_SCORE and len(candidates) > 10:
         batch_pairs: list[tuple[str, float]] = []
+        seen_tokens: set[str] = set()
         for c in candidates:
             spr = float(c["max_spread"])
-            batch_pairs.append((str(c["yes_token"]), spr))
-            if c.get("no_token"):
-                batch_pairs.append((str(c["no_token"]), spr))
+            for tok in (str(c["yes_token"]), str(c.get("no_token") or "")):
+                if not tok or tok in seen_tokens:
+                    continue
+                seen_tokens.add(tok)
+                # A book inside its 5 s TTL is the same snapshot this scan would
+                # fetch again, so reuse it (and everything scored from it)
+                # instead of re-requesting the pair. Only missing/stale tokens
+                # go into the POST /books batch.
+                if _seed_prefetched_from_cache(
+                    tok,
+                    out_books=prefetched_books,
+                    out_ticks=prefetched_ticks,
+                    out_spreads=prefetched_spreads,
+                    out_bid_depths=prefetched_bid_depths,
+                    out_levels=prefetched_levels,
+                ):
+                    books_cached += 1
+                    continue
+                batch_pairs.append((tok, spr))
         prefetch_books_into_cache(
             batch_pairs,
             out_books=prefetched_books,
@@ -421,6 +560,12 @@ def find_optimal_lp_markets(
             out_bid_depths=prefetched_bid_depths,
             out_levels=prefetched_levels,
         )
+    stage_timings.append(("books", time.monotonic() - books_started))
+    logger.info(
+        f"L2 book prefetch: {len(prefetched_books)} token book(s) available "
+        f"({books_cached} reused from the {state.SCANNER_CACHE_TTL_SECONDS:.0f}s book TTL, "
+        f"{len(prefetched_books) - books_cached} batched) in {stage_timings[-1][1]:.2f}s."
+    )
 
     # The reward-campaign endpoint publishes no price tick, and the tick is the
     # grid every quote distance (and so every alpha) is measured on. Read the
@@ -499,9 +644,23 @@ def find_optimal_lp_markets(
                 cand["fill_horizon_s"] = fy.horizon_s
         return cand
 
+    hydrate_started = time.monotonic()
     if candidates:
-        with ThreadPoolExecutor(max_workers=8, thread_name_prefix="tick-hydrate") as pool:
-            hydrated = list(pool.map(hydrate_tick, candidates))
+        # The only blocking work in the hydrate is a per-token venue tick
+        # request, and the batched L2 prefetch already fills the tick cache for
+        # every token whose book it read. Parallelise only when a round-trip is
+        # actually needed; a tick-known universe is pure local arithmetic, where
+        # a thread pool adds contention without adding concurrency.
+        needs_venue_tick = any(
+            cand.get("tick_size") is None
+            and prefetched_ticks.get(str(cand["yes_token"])) is None
+            for cand in candidates
+        )
+        if needs_venue_tick:
+            with ThreadPoolExecutor(max_workers=8, thread_name_prefix="tick-hydrate") as pool:
+                hydrated = list(pool.map(hydrate_tick, candidates))
+        else:
+            hydrated = [hydrate_tick(cand) for cand in candidates]
         kept = [item for item in hydrated if item is not None]
         expiry_rejected = hydrate_rejects["expiry_before_horizon"]
         missing_tick = len(hydrated) - len(kept) - expiry_rejected
@@ -516,6 +675,7 @@ def find_optimal_lp_markets(
                 f"tick hydrate: dropped {expiry_rejected}/{len(hydrated)} candidates that "
                 "expire before the measured accrual horizon"
             )
+    stage_timings.append(("ticks", time.monotonic() - hydrate_started))
 
     def audit_market(cand: dict[str, Any]) -> dict[str, Any]:
         s = state._get_scanner_session()
@@ -688,6 +848,7 @@ def find_optimal_lp_markets(
 
     scored: list[dict[str, Any]] = []
     ghost_rejects: Counter[str] = Counter()
+    audit_started = time.monotonic()
     futures = [state._SCAN_EXECUTOR.submit(audit_market, c) for c in candidates]
     wide_touch = 0
     for f in as_completed(futures):
@@ -725,7 +886,9 @@ def find_optimal_lp_markets(
             "Ghost-book refusals (published band unreachable at the venue's minimum lot): "
             + ", ".join(f"{k}={v}" for k, v in ghost_rejects.most_common())
         )
+    stage_timings.append(("audit", time.monotonic() - audit_started))
 
+    trades_started = time.monotonic()
     if scored and (
         use_live_microstructure
         or max_range_1h_cents is not None
@@ -753,11 +916,22 @@ def find_optimal_lp_markets(
         # sleeping 350ms per request sequentially.
         da_client = DataAPIClient(min_interval_s=0.036)
 
-        def _evaluate_candidate_flow(cand: dict[str, Any]) -> dict[str, Any] | None:
+        def _evaluate_candidate_flow(
+            cand: dict[str, Any], deadline: float | None
+        ) -> dict[str, Any] | None:
             cid = str(cand["condition_id"])
             rows = state._cache_get_fresh(
                 state._TRADES_CACHE, cid, state.TRADES_CACHE_TTL_SECONDS
             )
+            if rows is None and deadline is not None and time.monotonic() >= deadline:
+                # The /v2/trades window has a fixed rate ceiling and a request
+                # count that grows with the universe. The stage stops at its
+                # measured time budget instead of silently stretching the scan
+                # cadence; the candidate keeps every measured field and is
+                # priced by the static fill table, and the scan logs the split.
+                calm_rejects["trades_budget"] += 1
+                cand["trades_unmeasured"] = True
+                return cand
             if rows is None:
                 try:
                     rows = da_client.trades(
@@ -922,9 +1096,30 @@ def find_optimal_lp_markets(
                 calm_rejects["neg_net_retained"] += 1
             return cand
 
+        # Spend the /v2/trades budget on the candidates the ranking prefers. The
+        # budget bounds the stage, not the universe: every candidate below the
+        # cutoff is still published (with ``trades_unmeasured``) and priced by
+        # the static fill table, so no market is dropped for speed.
+        ranked_for_flow = sorted(
+            scored,
+            key=lambda x: (
+                float(x.get("daily_roi_pct") or 0.0),
+                float(x.get("raw_daily_payout") or 0.0),
+            ),
+            reverse=True,
+        )
+        deadline = (
+            None
+            if trades_budget_s is None
+            else time.monotonic() + max(0.0, float(trades_budget_s))
+        )
         try:
             with ThreadPoolExecutor(max_workers=24, thread_name_prefix="vol-1h") as vol_pool:
-                checked = list(vol_pool.map(_evaluate_candidate_flow, scored))
+                checked = list(
+                    vol_pool.map(
+                        lambda c: _evaluate_candidate_flow(c, deadline), ranked_for_flow
+                    )
+                )
         finally:
             try:
                 da_client.session.close()
@@ -935,15 +1130,33 @@ def find_optimal_lp_markets(
                 "Microstructure pass counters: "
                 + ", ".join(f"{k}={v}" for k, v in calm_rejects.most_common())
             )
+        budget_skipped = calm_rejects["trades_budget"]
+        if budget_skipped:
+            measured = len(scored) - budget_skipped
+            logger.warning(
+                f"[SCANNER TRADES BUDGET] measured the /v2/trades window for {measured}/"
+                f"{len(scored)} candidates inside the {float(trades_budget_s or 0.0):.1f}s "
+                f"budget (documented ~30 req/s ceiling); {budget_skipped} kept with "
+                "trades_unmeasured=True and priced from the static fill table. They were "
+                "ranked below the measured set, so the error bound is the measured fill "
+                "table's own uncertainty on those candidates, not a dropped market."
+            )
         # A transient measurement failure never removes a market: the candidate
         # keeps its accrued payout and unmeasured fill fields, and the allocator
         # refuses it if it cannot be priced. Dropping it here would make the
         # universe depend on a single DataAPI hiccup.
         scored = [c for c in checked if c is not None]
+    stage_timings.append(("trades", time.monotonic() - trades_started))
 
+    rank_started = time.monotonic()
     # Sort by risk-adjusted score (when active) or Daily ROI descending.
+    # A candidate whose trade window went unmeasured carries accrual-only ROI by
+    # construction (no fill cost was deducted), so it can never be compared
+    # against a measured net score: measured candidates rank first, unmeasured
+    # ones after them. Both remain in the list - the tier orders, it does not cut.
     scored.sort(
         key=lambda x: (
+            0 if x.get("trades_unmeasured") else 1,
             x.get("risk_adjusted_score", x["daily_roi_pct"]),
             x["daily_roi_pct"],
             x["raw_daily_payout"],
@@ -952,6 +1165,20 @@ def find_optimal_lp_markets(
     )
 
     final_candidates = scored[:limit_output]
+    stage_timings.append(("rank", time.monotonic() - rank_started))
+    total_elapsed = time.monotonic() - fetch_started
+    stage_summary = " ".join(f"{name}={secs:.2f}s" for name, secs in stage_timings)
+    slowest = max(stage_timings, key=lambda item: item[1]) if stage_timings else ("none", 0.0)
+    logger.info(
+        f"[SCANNER STAGE TIMING] {stage_summary} | total={total_elapsed:.2f}s "
+        f"(slowest={slowest[0]} {slowest[1]:.2f}s) pools={len(raw_markets)} "
+        f"published={len(final_candidates)}"
+    )
+    with state._TELEMETRY_LOCK:
+        state.GLOBAL_SCANNER_TELEMETRY.last_stage_durations_s = {
+            name: round(secs, 4) for name, secs in stage_timings
+        }
+        state.GLOBAL_SCANNER_TELEMETRY.last_scan_duration_s = round(total_elapsed, 4)
     # Store in 5-second TTL in-memory cache
     state._cache_put(state._SCANNER_CACHE, cache_key, final_candidates, state._SCANNER_CACHE_MAX_ENTRIES)
     with state._TELEMETRY_LOCK:

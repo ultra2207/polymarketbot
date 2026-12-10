@@ -25,6 +25,7 @@ from polymarketbot.strategy.sizing import (
     MINUTES_PER_DAY,
     SECONDS_PER_DAY,
     load_fill_policy_table,
+    minimum_pair_shares,
     resolve_sizing_cap,
 )
 
@@ -385,6 +386,73 @@ def fit_pair_to_budget(
     return fitted, fitted_cost, effective_budget
 
 
+def _pair_leg_bids(
+    mid_price: float,
+    spread_offset_cents: float,
+    tick_size: float,
+) -> tuple[float, float, float]:
+    """Model the two posted bids exactly as the engine rounds them.
+
+    Returns ``(yes_bid, no_bid, tick)``. Prices mirror the engine's quoting
+    (``mid - offset`` on YES, ``1 - mid - offset`` on NO, rounded to the market
+    tick), so a size fitted here is fitted to the orders the engine submits.
+    """
+    tick = float(tick_size) if float(tick_size) > 0.0 else 0.01
+    offset = max(0.0, float(spread_offset_cents)) / 100.0
+    min_price = max(tick, 0.001)
+    max_price = min(1.0 - tick, 0.999)
+
+    def _round(price: float) -> float:
+        rounded = round(round(price / tick) * tick, 6)
+        return round(min(max(rounded, min_price), max_price), 6)
+
+    yes_bid = _round(float(mid_price) - offset)
+    no_bid = _round(1.0 - float(mid_price) - offset)
+    return yes_bid, no_bid, tick
+
+
+#: The coarsest price grid a venue order can rest on. A scanner reads the
+#: per-token venue tick, which can be finer (0.0001) than the market detail's
+#: order tick (0.001) that the engine rounds every order to. The notional floor
+#: is checked against the price the engine actually submits, so the modeled
+#: cheap leg is rounded DOWN onto this grid before the lot is computed: a finer
+#: scanner tick otherwise leaves the lot a fraction of a share short (0.0421
+#: vs 0.0420 is 23.76 shares against the venue's 23.81).
+CLOB_ORDER_PRICE_TICK = 0.001
+
+
+def _cheap_leg_floor_price(yes_bid: float, no_bid: float, tick: float) -> float:
+    """The lowest per-share price the cheap leg can be submitted at.
+
+    The post-only placement can land one tick under the modeled bid, and the
+    resulting price is rounded down onto the coarsest venue order grid so the
+    notional floor is never computed against a finer (cheaper) grid than the
+    order is checked on.
+    """
+    coarse = max(float(tick), CLOB_ORDER_PRICE_TICK)
+    lowest = max(coarse, min(float(yes_bid), float(no_bid)) - float(tick))
+    return max(coarse, math.floor(lowest / coarse + 1e-9) * coarse)
+
+
+def venue_pair_floor_shares(
+    *,
+    cheap_leg_price: float,
+    min_order_shares: float = 0.0,
+) -> float:
+    """Smallest 0.01-share pair that clears the CLOB floor on the cheap leg.
+
+    The CLOB order floor is 5 shares AND $1.00 notional per order. A pair is
+    quoted at one share count on both legs, so the cheap leg's ``$1.00 /
+    price`` notional requirement binds. The count is rounded up on the
+    0.01-share grid; it is never rounded down.
+    """
+    return minimum_pair_shares(
+        rewards_min_size=0.0,
+        min_order_usd=float(min_order_shares or 0.0),
+        leg_prices=[float(cheap_leg_price)],
+    )
+
+
 def matched_pair_quote_size(
     *,
     configured_size: float,
@@ -406,30 +474,20 @@ def matched_pair_quote_size(
     size is the one the engine will actually submit. The returned cost is the
     matched pair's notional, which the caller compares with the sizing cap.
     """
-    tick = float(tick_size) if float(tick_size) > 0.0 else 0.01
-    offset = max(0.0, float(spread_offset_cents)) / 100.0
-    min_price = max(tick, 0.001)
-    max_price = min(1.0 - tick, 0.999)
-
-    def _round(price: float) -> float:
-        rounded = round(round(price / tick) * tick, 6)
-        return round(min(max(rounded, min_price), max_price), 6)
-
-    yes_bid = _round(float(mid_price) - offset)
-    no_bid = _round(1.0 - float(mid_price) - offset)
+    yes_bid, no_bid, tick = _pair_leg_bids(mid_price, spread_offset_cents, tick_size)
     # The engine clamps each bid to ``best_ask - tick`` (and rounds to the
     # tick), so a modeled bid can land one tick lower. Size against that floor:
     # under-sizing by a tick fails the venue's notional check on the cheap leg.
-    cheap = max(min_price, min(yes_bid, no_bid) - tick)
+    cheap = _cheap_leg_floor_price(yes_bid, no_bid, tick)
     # Two separate venue floors, never one in the other's units: the share
     # floor is ``CLOB_MIN_ORDER_SHARES`` and the published ``orderMinSize``
     # (a share count) can only raise it; the notional floor is
     # ``CLOB_MIN_ORDER_NOTIONAL_USD`` dollars, which a cheap leg clears only at
-    # ``$1.00 / cheap`` shares.
-    required = max(CLOB_MIN_ORDER_SHARES, float(min_order_usd or 0.0))
-    if cheap > 0.0:
-        required = max(required, CLOB_MIN_ORDER_NOTIONAL_USD / cheap)
-    required = math.ceil(required * 100.0 - 1e-9) / 100.0
+    # ``$1.00 / cheap`` shares. The count is rounded up on the 0.01 grid.
+    required = venue_pair_floor_shares(
+        cheap_leg_price=cheap,
+        min_order_shares=float(min_order_usd or 0.0),
+    )
     size = max(float(configured_size), required)
     return size, size * (yes_bid + no_bid)
 
@@ -477,9 +535,12 @@ def reward_bounded_pair_size(
     at ``s*`` total reward strictly exceeds total fill risk, so this is a
     reward-funded risk budget rather than a capital slice. A non-positive
     measured cost (favourite markout, or a tape that never prints) leaves the
-    allocation as the only bound. Refuses when ``s*`` lies below the venue lot
-    or earns less than the protocol's daily payout floor: resting there takes
-    fill risk for no payable reward.
+    allocation as the only bound. When ``s*`` falls short of the venue's
+    0.01-share order lot, the count is lifted to that lot if the lot still
+    pays its own fill risk; a lot that would rest at a measured loss is
+    refused instead. Refuses when ``s*`` lies below the reward lot or earns
+    less than the protocol's daily payout floor: resting there takes fill
+    risk for no payable reward.
 
     The fill rate is additionally scaled by the measured L3 queue model
     (``queue_fill_multiplier``): ``queue_ratio`` is the most fill-exposed leg's
@@ -602,9 +663,33 @@ def reward_bounded_pair_size(
             f"reward/queue break-even {break_even:.1f}sh is below the venue lot "
             f"{float(min_floor_size):.0f}sh"
         )
+    # The venue lot is a hard order constraint, not a preference: a sub-lot
+    # count is rejected outright, so the net-maximum is lifted to the smallest
+    # quotable pair when that lot still pays its own fill risk. Refuse rather
+    # than rest a lot whose expected fills cost more than the pool pays.
+    yes_bid, no_bid, tick = _pair_leg_bids(mid, spread_offset_cents, tick)
+    venue_floor = venue_pair_floor_shares(
+        cheap_leg_price=_cheap_leg_floor_price(yes_bid, no_bid, tick),
+    )
+    lot_note = ""
+    if shares + 1e-9 < venue_floor:
+        if venue_floor > break_even:
+            net_at_lot = (
+                pool * (a * venue_floor) / (a * venue_floor + competing)
+                - per_share_daily_cost * venue_floor
+            )
+            if net_at_lot <= 0.0:
+                return 0.0, (
+                    f"the venue lot {venue_floor:.2f}sh (cheap leg "
+                    f"${min(yes_bid, no_bid):.4f}) exceeds the reward/queue "
+                    f"break-even {break_even:.2f}sh and does not pay its "
+                    f"${per_share_daily_cost * venue_floor:.2f}/day fill risk"
+                )
+        lot_note = f" (lifted to the venue lot from {break_even:.2f}sh)"
+        shares = venue_floor
     gross = pool * (a * shares) / (a * shares + competing)
     return shares, (
-        f"net-max {shares:.2f}sh at {s_cents:g}c: pool ${pool:g}/day x score "
+        f"net-max {shares:.2f}sh at {s_cents:g}c{lot_note}: pool ${pool:g}/day x score "
         f"{a * shares:.2f}/{a * shares + competing:.2f} -> ${gross:.2f}/day against "
         f"${per_share_daily_cost * shares:.2f}/day fill risk "
         f"(P(fill)={p_fill_point:.4g} point / {p_fill_risk:.4g} 95% UCB, "

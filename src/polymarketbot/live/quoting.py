@@ -1132,10 +1132,54 @@ class QuotingMixin:
             return False, float(decision.widen_cents), float(decision.size_multiplier)
         return False, 0.0, float(decision.size_multiplier)
 
+    def _venue_pair_floor_shares(self) -> float:
+        """The venue's 0.01-share order lot for the pair currently rested.
+
+        Computed from the live leg prices by ``minimum_pair_shares`` - the same
+        primitive ``live.supervisor.sizing.venue_pair_floor_shares`` wraps - so
+        the updater and the quoting loop cannot disagree about the floor.
+        """
+        prices: list[float] = []
+        lot = get_live_pair_lot(str(getattr(self, "condition_id", "") or ""))
+        if lot is not None:
+            prices = [lot[0], lot[1]]
+        else:
+            for qid in ("BUY_YES", "BUY_NO"):
+                quote = self.active_quotes.get(qid)
+                if not quote:
+                    continue
+                price = float(quote.get("price", 0.0) or 0.0)
+                if 0.0 < price < 1.0:
+                    prices.append(price)
+        return minimum_pair_shares(
+            rewards_min_size=float(getattr(self, "rewards_min_size", 0.0) or 0.0),
+            min_order_usd=float(getattr(self, "min_order_usd", 0.0) or 0.0),
+            leg_prices=prices,
+        )
+
     def update_quote_size(self, new_quote_size: float, timestamp: float | None = None) -> bool:
-        """Safely update the symmetric 0.01-share quote size and re-evaluate active quotes."""
-        min_floor = float(getattr(self, "rewards_min_size", 0.0) or 0.0)
-        new_size = round(max(min_floor, float(new_quote_size)), 1)
+        """Apply a 0.01-share quote size at or above the venue's order lot."""
+        requested = float(new_quote_size)
+        floor = max(
+            self._venue_pair_floor_shares(),
+            float(getattr(self, "rewards_min_size", 0.0) or 0.0),
+        )
+        # Shares are fractional at 2 decimals and every order is checked against
+        # this count: quantize UP, never down, so a computed 23.80 cannot become
+        # a venue-rejected 23.80 or a 0.1-rounded 23.8.
+        new_size = math.ceil(requested * 100.0 - 1e-9) / 100.0
+        if new_size + 1e-9 < floor:
+            if requested + 0.01 + 1e-9 >= floor:
+                # The floor is within one 0.01-share step: this is the
+                # quantizer, not a resize past the caller's cap.
+                new_size = math.ceil(floor * 100.0 - 1e-9) / 100.0
+            else:
+                logger.warning(
+                    f"Quote size update refused: {requested:.2f} shares cannot "
+                    f"fund the venue lot {floor:.2f} shares for "
+                    f"{self.condition_id}; keeping the current size."
+                )
+                return False
         size_diff = abs(new_size - self.quote_size)
         old_size = self.quote_size
         self.quote_size = new_size
@@ -1143,8 +1187,8 @@ class QuotingMixin:
         if size_diff >= 1.0 - 1e-6:
             ts = timestamp or time.time()
             logger.info(
-                f"Quote size rebalanced: {old_size:.1f} -> {new_size:.1f} shares "
-                f"(diff={size_diff:.1f}). Re-evaluating active two-sided quotes."
+                f"Quote size rebalanced: {old_size:.2f} -> {new_size:.2f} shares "
+                f"(diff={size_diff:.2f}). Re-evaluating active two-sided quotes."
             )
             self.evaluate_quotes(timestamp=ts)
             return True

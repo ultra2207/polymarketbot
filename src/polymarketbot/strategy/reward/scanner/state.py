@@ -13,7 +13,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import requests
@@ -39,10 +39,15 @@ class ScannerTelemetry:
     last_error_time: float = 0.0
     last_error_message: str = ""
     cached_candidates_count: int = 0
-    # The fetch is exhaustive by policy, so these two publish the size of the
-    # universe that actually reached the solver and whether it was a prefix.
-    # ``universe_truncated`` is only ever True with a logged reason and error
-    # bound; it exists so a dashboard can alarm on a non-global solve.
+    # Measured per-stage and total duration of the most recent scan, so the
+    # cadence can be attributed to a stage instead of inferred from a warning.
+    last_scan_duration_s: float = 0.0
+    last_stage_durations_s: dict[str, float] = field(default_factory=dict)
+    # Pagination stops at the tail of the paying universe (the server orders
+    # rate_per_day DESC, so a page with no positive rate ends it); the
+    # 4000-pool safety bound is the only path that truncates. These two publish
+    # the size of the universe that reached the solver and whether it was a
+    # prefix, so a dashboard can alarm on a non-global solve.
     reward_pools_fetched: int = 0
     universe_truncated: bool = False
 
@@ -60,6 +65,8 @@ class ScannerTelemetry:
             "last_error_time": self.last_error_time,
             "last_error_message": self.last_error_message,
             "cached_candidates_count": self.cached_candidates_count,
+            "last_scan_duration_s": self.last_scan_duration_s,
+            "last_stage_durations_s": dict(self.last_stage_durations_s),
             "reward_pools_fetched": self.reward_pools_fetched,
             "universe_truncated": self.universe_truncated,
         }
