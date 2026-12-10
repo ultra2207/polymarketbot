@@ -172,6 +172,12 @@ TRIGGER_BUDGET = 0.05
 # Minimum placements for a streak-length cell to be reported.
 MIN_STREAK_SAMPLES = 30
 
+#: The measured window a live startup gate is built from.  It is the same
+#: trailing 24 h the volume variable (``beta_vol``/``v_ref``) is defined over:
+#: a shorter window cannot see that volume, and a longer one measures a regime
+#: the quote is not trading in.  This sizes the sample, it is not a threshold.
+MEASUREMENT_WINDOW_HOURS = 24.0
+
 # The grid the standardised-OFI histogram is measured on.  The pooled
 # ``z_score`` is read off the merged counts, so every partition must use this
 # one grid: 0.05 of |sum of 10-event OFI| / pstdev per bin, 0..50.  The
@@ -1268,6 +1274,11 @@ def replay_actions(
     mean_delta = float(np.mean(delta))
     return {
         "events": int(frame.shape[0]),
+        # Whether the replay has any measured fill to price the two actions on.
+        # With no fill, both branches cost the same objective and the "optimum"
+        # is a grid edge driven by slippage/accrual, not a measured preference.
+        "filled_events": int(base_fill.sum()),
+        "base_fill_rate": float(np.mean(base_fill)),
         "horizon_s": float(horizon_s),
         "min_flow_shares": float(min_flow),
         "accrual_per_share_sec": float(accrual_per_share_sec),
@@ -1678,6 +1689,271 @@ def streak_analysis(records: list[dict[str, Any]]) -> dict[str, Any]:
         "min_cell": MIN_STREAK_SAMPLES,
         "run_length": rows,
         "threshold": threshold,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Startup measurement
+# ---------------------------------------------------------------------------
+class CalibrationRefusal(RuntimeError):
+    """The measured tape cannot support the risk gate.
+
+    The live engine refuses to start rather than quoting on a gate it could not
+    measure.  The message names the stage and the measured sample so the
+    operator can see which part of the tape is missing.
+    """
+
+
+def _trailing_hours(
+    hours: Sequence[tuple[str, str]],
+    window_hours: float = MEASUREMENT_WINDOW_HOURS,
+) -> list[tuple[str, str]]:
+    """The newest ``window_hours`` of ``hours``, on the partition clock."""
+    stamps: list[tuple[pd.Timestamp, tuple[str, str]]] = []
+    for date, hour in hours:
+        try:
+            stamps.append((pd.Timestamp(f"{date}T{hour}:00:00", tz="UTC"), (date, hour)))
+        except ValueError:
+            continue
+    if not stamps:
+        return []
+    newest = max(stamp for stamp, _ in stamps)
+    cutoff = newest - pd.Timedelta(hours=float(window_hours))
+    return [partition for stamp, partition in stamps if stamp >= cutoff]
+
+
+def measure_calibration(
+    events_root: str | Path,
+    trades_root: str | Path | None = None,
+    hours: Sequence[tuple[str, str]] | None = None,
+    *,
+    horizon_s: float = DEFAULT_HORIZON_S,
+    min_flow: float | None = None,
+    workers: int = 1,
+    deadline: float | None = None,
+    streak_cache: str | Path | None = None,
+    panel_cache: str | Path | None = None,
+) -> dict[str, Any]:
+    """Measure every coefficient the quote-level risk gate needs from a tape.
+
+    This is the startup path behind ``live.base.measure_risk_calibration``: the
+    numbers the gate trades on are measured here from the rolling tape, never
+    read from an artifact.  The estimator for each is the fitter's:
+
+    * ``c_depth`` / ``beta_vol`` / ``v_ref`` - :func:`fit_ofi`, logistic trigger
+      fit over non-overlapping reprice-horizon windows (must be identified at
+      5 % or the gate refuses);
+    * ``z_score`` - empirical ``1 - TRIGGER_BUDGET`` quantile of the
+      standardised 10-event OFI (measured, not assumed to be 3 sigma);
+    * ``pull_multiplier`` / ``widen_offset_multiplier`` - :func:`replay_actions`
+      grid search against the measured markout table.  When the replay has no
+      measured fill (``filled_events == 0``) the two actions are indistinguishable
+      there, so the gate acts at its measured OFI trigger (multiplier 1, the
+      multiplicative identity of the fit's own threshold) and the basis says so;
+    * ``consecutive_fills_threshold`` - the run length from
+      :func:`streak_analysis`, or ``None`` when the tape's losing-fill runs
+      never predict a further loss (the streak sub-breaker then has a measured
+      empty support).
+
+    ``hours`` defaults to every partition under ``events_root`` narrowed to the
+    trailing :data:`MEASUREMENT_WINDOW_HOURS`, the same lookback the trailing
+    24 h volume variable is defined over.
+    """
+    events = Path(events_root)
+    trades = Path(trades_root) if trades_root is not None else events.parent / "clob_trades"
+    selected = list(hours) if hours is not None else _discover_hours(events)
+    selected = _trailing_hours(selected)
+    if not selected:
+        raise CalibrationRefusal(
+            f"no event partitions in the trailing {MEASUREMENT_WINDOW_HOURS:g} h "
+            f"of {events}; the OFI gate has no tape to measure from"
+        )
+
+    try:
+        markout = load_maker_markout(DEFAULT_MAKER_MARKOUT_PATH)
+    except (OSError, ValueError) as exc:
+        raise CalibrationRefusal(
+            f"the measured maker markout table cannot be loaded ({exc}); the "
+            "pull/widen policy has no measured fill economics"
+        ) from exc
+    markout_horizon = _nearest_horizon(markout)
+    action_horizon = _deepest_horizon(markout)
+    min_flow = (
+        float(min_flow) if min_flow is not None else float(DEFAULT_MIN_FLOWS[0])
+    )
+
+    queue_fit = _read_json(QUEUE_FIT_PATH)
+    accrual_block = queue_fit.get("reward_accrual_usd_per_share_sec") or {}
+    accrual_rate = (
+        accrual_block.get("p50") if isinstance(accrual_block, dict) else None
+    )
+    if accrual_rate is None:
+        accrual_rate = queue_fit.get("reward_accrual_usd_per_share_sec")
+    accrual_rate = float(accrual_rate) if accrual_rate is not None else 0.0
+
+    cache_root = (
+        Path(streak_cache)
+        if streak_cache is not None
+        else events.parent / "risk_streak"
+    )
+    records, complete = fill_sequences(
+        selected,
+        grid_s=markout_horizon,
+        horizon_s=action_horizon,
+        min_flow=min_flow,
+        workers=workers,
+        deadline=deadline,
+        events_root=events,
+        trades_root=trades,
+        streak_cache=cache_root,
+    )
+    if not complete:
+        raise CalibrationRefusal(
+            "the fill replay did not finish every partition inside the "
+            f"measurement budget; {len(records)} fills measured"
+        )
+    streak = streak_analysis(records)
+
+    try:
+        panel, standardised = measure_panel(
+            events,
+            trades,
+            selected,
+            horizon_s=horizon_s,
+            workers=workers,
+            panel_cache=panel_cache,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise CalibrationRefusal(
+            f"the OFI window panel could not be measured from {events} ({exc})"
+        ) from exc
+    if panel.empty:
+        raise CalibrationRefusal(
+            f"the OFI window panel is empty over {len(selected)} partition(s) "
+            f"of {events}; the gate has no measured flow distribution"
+        )
+
+    z_score = standardised_quantile(standardised, TRIGGER_BUDGET)
+    if z_score is None:
+        raise CalibrationRefusal(
+            "the standardised 10-event OFI sample is empty, so the statistical "
+            "trigger quantile is unmeasured"
+        )
+    ofi_fit = fit_ofi(panel)
+    c_depth = ofi_fit.get("c_depth")
+    v_ref = ofi_fit.get("v_ref")
+    beta_vol = ofi_fit.get("beta_vol")
+    if (
+        not all(v is not None and np.isfinite(v) and v > 0 for v in (c_depth, v_ref))
+        or beta_vol is None
+        or not np.isfinite(beta_vol)
+    ):
+        raise CalibrationRefusal(
+            "the OFI trigger fit is not identified on the measured tape "
+            f"(c_depth={c_depth}, v_ref={v_ref}, beta_vol={beta_vol}, "
+            f"volume_windows={ofi_fit.get('volume_windows')}, "
+            f"windows={panel.shape[0]})"
+        )
+
+    threshold = (
+        c_depth
+        * panel["d_harm"].to_numpy()
+        * np.power(
+            np.maximum(panel["volume_24h"].fillna(v_ref).to_numpy(), 1e-9) / v_ref,
+            beta_vol,
+        )
+    )
+    panel = panel.assign(threshold=threshold)
+    events_frame = panel[
+        (panel["ofi_sum"] < 0.0)
+        & (panel["ofi_sum"].abs() >= panel["threshold"])
+        & np.isfinite(panel["d_harm"])
+        & np.isfinite(panel["bid0"])
+        & np.isfinite(panel["bid1"])
+        & np.isfinite(panel["micro0"])
+        & np.isfinite(panel["mid0"])
+    ].copy()
+
+    action_fit: dict[str, Any] = {"events": 0}
+    if not events_frame.empty and accrual_rate > 0.0:
+        prints: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        for date, hour in selected:
+            for asset, series in _sell_prints(date, hour, trades).items():
+                prints.setdefault(asset, series)
+        action_fit = replay_actions(
+            events_frame,
+            prints,
+            markout=markout,
+            horizon_s=action_horizon,
+            min_flow=min_flow,
+            threshold=events_frame["threshold"].to_numpy(),
+            accrual_per_share_sec=accrual_rate,
+        )
+
+    filled = int(action_fit.get("filled_events") or 0)
+    optimum = action_fit.get("best_grid_point") or {}
+    if filled > 0:
+        pull_multiplier = float(optimum["pull_multiplier"])
+        widen_multiplier = float(optimum["widen_offset_multiplier"])
+        action_basis = (
+            "grid-search minimum of the measured per-event replay regret over "
+            f"{filled} measured fill(s)"
+        )
+    else:
+        # No fill in the replay sample: pull and widen cost the same objective,
+        # so any grid point is an artefact of slippage/accrual and cannot set
+        # the action.  The gate then acts on the trigger the OFI model itself
+        # measured - multiplier 1.0 is the identity of that threshold, not a
+        # tuned number - and the widen branch is unreachable on a toxic event.
+        pull_multiplier = 1.0
+        widen_multiplier = 0.0
+        action_basis = (
+            "replay has no measured fill, so the pull/widen optimum is not "
+            "identified; the gate acts at its measured OFI trigger "
+            "(multiplier 1) and maintains on the widen branch"
+        )
+
+    window_start = pd.Timestamp(int(panel["ts_ns"].min()), unit="ns", tz="UTC")
+    window_end = pd.Timestamp(
+        int(panel["ts_ns"].max()) + int(horizon_s * 1e9), unit="ns", tz="UTC"
+    )
+    consecutive = streak.get("threshold")
+    return {
+        "c_depth": float(c_depth),
+        "z_score": float(z_score),
+        "v_ref": float(v_ref),
+        "beta_vol": float(beta_vol),
+        "pull_multiplier": pull_multiplier,
+        "widen_offset_multiplier": widen_multiplier,
+        "consecutive_fills_threshold": None if consecutive is None else int(consecutive),
+        "basis": {
+            "window": {"start": window_start.isoformat(), "end": window_end.isoformat()},
+            "hours": [f"{date}T{hour}" for date, hour in selected],
+            "windows": int(panel.shape[0]),
+            "tokens": int(panel["asset"].nunique()),
+            "standardised_events": int(len(standardised)),
+            "trigger_budget": TRIGGER_BUDGET,
+            "quantile": 1.0 - TRIGGER_BUDGET,
+            "volume_windows": ofi_fit.get("volume_windows"),
+            "identified": bool(ofi_fit.get("identified")),
+            "fills": streak.get("fills"),
+            "adverse_fills": streak.get("adverse_fills"),
+            "action_events": int(action_fit.get("events") or 0),
+            "action_fills": filled,
+            "action_basis": action_basis,
+            "accrual_rate_source": (
+                "queue_fit.json measured accrual" if accrual_rate > 0.0 else "absent"
+            ),
+            "estimator": {
+                "c_depth": "logistic trigger fit (fit_ofi)",
+                "beta_vol": "ratio of the logistic volume and flow coefficients",
+                "v_ref": "geometric mean of trailing-24h traded volume",
+                "z_score": "empirical standardised-OFI quantile",
+                "pull_widen": "per-event replay regret grid search",
+                "streak": "losing-fill run-length distribution (Student t, 95%)",
+            },
+            "source": {"events": str(events), "trades": str(trades)},
+        },
     }
 
 

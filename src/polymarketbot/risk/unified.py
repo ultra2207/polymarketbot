@@ -11,7 +11,9 @@ Decision precedence, highest first:
    No provisional threshold is ever substituted (AGENTS.md).
 2. **Adverse-fill streak** - the surviving reactive rule.
    ``consecutive_fills_threshold`` is required from the caller's risk
-   configuration at construction; it has no default in this module.
+   configuration at construction; it has no default in this module. ``None``
+   is the measured empty support (the tape's losing-fill runs never predicted
+   a further loss) and switches off only this sub-breaker.
 3. **Toxic flow on the at-risk side**, ordered by evidence:
    a. measured economics: expected cost of being filled exceeds the spread
       capture forgone by pulling -> ``PULL``;
@@ -121,7 +123,7 @@ class UnifiedRiskEngine:
         tick_size: float,
         flow_factory: Callable[[], MicrostructureEngine],
         horizon_seconds: float,
-        consecutive_fills_threshold: int,
+        consecutive_fills_threshold: int | None,
         config: RiskConfig | None = None,
         fill_horizon: QuoteFillHorizon | None = None,
         markout: MakerMarkout | None = None,
@@ -144,11 +146,18 @@ class UnifiedRiskEngine:
         """
         if horizon_seconds <= 0.0:
             raise ValueError("horizon_seconds must be positive")
-        if int(consecutive_fills_threshold) < 1:
-            raise ValueError("consecutive_fills_threshold must be >= 1")
+        if (
+            consecutive_fills_threshold is not None
+            and int(consecutive_fills_threshold) < 1
+        ):
+            raise ValueError("consecutive_fills_threshold must be >= 1 or None")
         self.tick_size = float(tick_size)
         self.horizon_seconds = float(horizon_seconds)
-        self.consecutive_fills_threshold = int(consecutive_fills_threshold)
+        self.consecutive_fills_threshold = (
+            None
+            if consecutive_fills_threshold is None
+            else int(consecutive_fills_threshold)
+        )
         self.config = config or RiskConfig()
         self._fills = fill_horizon if fill_horizon is not None else load_quote_fill_horizon()
         self._markout = markout if markout is not None else load_maker_markout()
@@ -459,8 +468,11 @@ class UnifiedRiskEngine:
                 missing = ""
 
             # 2. The reactive rule, now one input to a single decision.
+            # A measured empty support (``None``) means the tape's losing-fill
+            # runs never predicted a further loss: this sub-breaker has no
+            # measured trigger, and only it is off. The flow gate is untouched.
             threshold = self.consecutive_fills_threshold
-            if streak >= threshold:
+            if threshold is not None and streak >= threshold:
                 return self._remember(
                     self._streak_decision(norm, streak, flow, queue, queue_cost, pull_cost, ts)
                 )

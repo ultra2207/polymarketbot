@@ -19,6 +19,7 @@ from __future__ import annotations
 import inspect
 import json
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -298,14 +299,105 @@ def test_second_scan_within_the_ttl_does_not_refetch_and_keeps_candidates() -> N
     assert telemetry.last_stage_durations_s["fetch"] < 0.05
 
 
-def _write_disk_universe(pools: list[dict], *, fetched_at: float | None = None) -> None:
-    lp_screen_module._write_universe_disk(
+def _write_disk_universe(
+    pools: list[dict], *, fetched_at: float | None = None
+) -> bool:
+    return lp_screen_module._write_universe_disk(
         fetched_at=time.time() if fetched_at is None else fetched_at,
         pages=1,
         fetch_s=0.42,
         truncation=None,
         markets=pools,
     )
+
+
+class _RecordingLogger:
+    """A stand-in for the module logger that records severity and message."""
+
+    def __init__(self) -> None:
+        self.lines: list[tuple[str, str]] = []
+
+    def _record(self, level: str, message, *args, **kwargs) -> None:
+        self.lines.append((level, str(message)))
+
+    def info(self, message, *args, **kwargs) -> None:
+        self._record("info", message)
+
+    def warning(self, message, *args, **kwargs) -> None:
+        self._record("warning", message)
+
+    def error(self, message, *args, **kwargs) -> None:
+        self._record("error", message)
+
+    def debug(self, message, *args, **kwargs) -> None:
+        self._record("debug", message)
+
+
+def test_failed_census_write_logs_the_path_and_keeps_the_old_census(monkeypatch) -> None:
+    """A failing replace is an ERROR and leaves the previous census intact."""
+    old = [_paying_market(0)]
+    assert _write_disk_universe(old, fetched_at=1_000.0)
+    path = scanner_state.UNIVERSE_CACHE_PATH
+    before = path.read_bytes()
+
+    original_replace = Path.replace
+
+    def _boom(self, target):
+        if str(self).endswith(".tmp"):
+            raise OSError("no space left on device")
+        return original_replace(self, target)
+
+    recorder = _RecordingLogger()
+    monkeypatch.setattr(lp_screen_module, "logger", recorder)
+    monkeypatch.setattr(Path, "replace", _boom)
+
+    persisted = _write_disk_universe([_paying_market(1)], fetched_at=2_000.0)
+
+    assert persisted is False
+    assert path.read_bytes() == before
+    assert not path.with_suffix(path.suffix + ".tmp").exists()
+    errors = [msg for level, msg in recorder.lines if level == "error"]
+    assert len(errors) == 1
+    assert "[SCANNER UNIVERSE NOT PERSISTED]" in errors[0]
+    assert "no space left on device" in errors[0]
+    assert str(path.resolve()) in errors[0]
+    assert "bytes=" in errors[0]
+    assert not any("[SCANNER UNIVERSE PERSISTED]" in msg for _lvl, msg in recorder.lines)
+
+
+def test_census_write_reads_back_the_same_fetched_at_and_pools() -> None:
+    """A successful write is verified by reading its own header back."""
+    pools = [_paying_market(i) for i in range(4)]
+    assert _write_disk_universe(pools, fetched_at=1_234_567.5)
+
+    payload = json.loads(
+        scanner_state.UNIVERSE_CACHE_PATH.read_text(encoding="utf-8")
+    )
+    assert payload["fetched_at"] == 1_234_567.5
+    assert payload["pools"] == len(pools)
+    assert len(payload["rows"]) == len(pools)
+
+
+def test_census_read_back_mismatch_is_reported(monkeypatch) -> None:
+    """A file whose header does not match what was written is refused loudly."""
+    original_write_text = Path.write_text
+
+    def _tampered(self, data, encoding=None, errors=None):
+        payload = json.loads(data)
+        payload["pools"] = int(payload["pools"]) + 1
+        return original_write_text(self, json.dumps(payload), encoding=encoding)
+
+    recorder = _RecordingLogger()
+    monkeypatch.setattr(lp_screen_module, "logger", recorder)
+    monkeypatch.setattr(Path, "write_text", _tampered)
+
+    persisted = _write_disk_universe([_paying_market(0)], fetched_at=5.0)
+
+    assert persisted is False
+    errors = [msg for level, msg in recorder.lines if level == "error"]
+    assert len(errors) == 1
+    assert "read-back" in errors[0]
+    assert "[SCANNER UNIVERSE NOT PERSISTED]" in errors[0]
 
 
 def _expire_universe_caches() -> None:

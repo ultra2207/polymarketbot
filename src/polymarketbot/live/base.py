@@ -92,6 +92,11 @@ RISK_CALIBRATION_PATH = DERIVED_DIR / "risk_calibration.json"
 DESKEW_CALIBRATION_PATH = DERIVED_DIR / "deskew_calibration.json"
 RESERVE_CALIBRATION_PATH = DERIVED_DIR / "reserve_calibration.json"
 
+#: The live rolling tape the startup gate is measured from. It is written by
+#: :mod:`polymarketbot.live.rolling_tape`; the offline research tape is never
+#: read here, so a startup measurement cannot inherit a historical regime.
+LIVE_TAPE_DIR = DERIVED_DIR.parent / "tape_live"
+
 #: How many of a fit's own measured window spans it may stand past the tape it
 #: measured.  The artifact carries no validity interval, and a fixed wall-clock
 #: bound cannot fit both a six-hour and a thirty-hour tape window, so the bound
@@ -103,9 +108,8 @@ RESERVE_CALIBRATION_PATH = DERIVED_DIR / "reserve_calibration.json"
 RISK_CALIBRATION_STALENESS_SPANS = 2.0
 
 #: One warning per (state, artifact, mtime) so every engine rebuild does not
-#: repeat the same missing/stale/unreadable line. A refit changes the mtime and
-#: is reported again; the state stays visible in the first line and the gate
-#: remains disabled.
+#: repeat the same missing/stale/unreadable line for the monitor's refit
+#: artifact. A refit changes the mtime and is reported again.
 _LOGGED_CALIBRATION_STATES: set[tuple[str, str, int]] = set()
 
 
@@ -181,7 +185,9 @@ class RiskCalibration:
     beta_vol: float
     pull_multiplier: float
     widen_offset_multiplier: float
-    consecutive_fills_threshold: int
+    #: ``None`` is a measured empty support: the tape's losing-fill runs never
+    #: predicted a further loss, so only the streak sub-breaker is off.
+    consecutive_fills_threshold: int | None
     #: ``False`` when the measured policy is "do not widen" (multiplier 0):
     #: non-extreme toxicity MAINTAINS instead of widening by an invented floor.
     widen_action_enabled: bool = True
@@ -311,19 +317,19 @@ def load_risk_calibration(
     except FileNotFoundError:
         _log_calibration_once(
             "missing", target,
-            f"No risk calibration at {target}; the microstructure gate is disabled",
+            f"No risk calibration at {target}; the refit artifact cannot be installed",
         )
         return None
     except (OSError, ValueError) as exc:
         _log_calibration_once(
             "unreadable", target,
-            f"Risk calibration {target} unreadable ({exc}); the microstructure gate is disabled",
+            f"Risk calibration {target} unreadable ({exc}); the refit artifact cannot be installed",
         )
         return None
     if not isinstance(payload, dict):
         _log_calibration_once(
             "not-object", target,
-            f"Risk calibration {target} is not an object; the microstructure gate is disabled",
+            f"Risk calibration {target} is not an object; the refit artifact cannot be installed",
         )
         return None
 
@@ -332,7 +338,7 @@ def load_risk_calibration(
         _log_calibration_once(
             "no-window", target,
             f"Risk calibration {target} has no readable measured window; its age "
-            "cannot be established, so the microstructure gate is disabled",
+            "cannot be established, so the refit artifact cannot be installed",
         )
         return None
     if freshness.stale:
@@ -358,7 +364,7 @@ def load_risk_calibration(
             _log_calibration_once(
                 "stale", target,
                 f"Risk calibration {target} is STALE: {detail}; the microstructure "
-                "gate is disabled until it is refit",
+                "artifact cannot be installed until it is refit",
             )
             return None
         _log_calibration_once(
@@ -381,13 +387,13 @@ def load_risk_calibration(
     missing = [key for key in keys if ofi.get(key) is None]
     if missing:
         logger.warning(
-            f"Risk calibration {target} is missing {missing}; the microstructure gate is disabled"
+            f"Risk calibration {target} is missing {missing}; the refit artifact cannot be installed"
         )
         return None
     try:
         values = {key: float(ofi[key]) for key in keys}
     except (TypeError, ValueError) as exc:
-        logger.warning(f"Risk calibration {target} is unreadable ({exc}); the microstructure gate is disabled")
+        logger.warning(f"Risk calibration {target} is unreadable ({exc}); the refit artifact cannot be installed")
         return None
 
     # A zero widen multiplier is a measured policy (MAINTAIN on non-extreme
@@ -429,6 +435,132 @@ def load_risk_calibration(
         widen_action_enabled=widen_enabled,
         stale=bool(freshness.stale),
     )
+
+
+class RiskCalibrationUnavailable(RuntimeError):
+    """The gate's coefficients could not be measured from the tape.
+
+    Raised by :func:`load_measured_risk_calibration` when the rolling tape
+    cannot support the OFI fit. The engine constructor turns this into a
+    startup refusal: a quote is never priced with the microstructure gate off.
+    """
+
+
+#: One measurement per (tape root, newest partition mtime). A multi-market
+#: session builds one engine per slot; the tape is the same, so the measurement
+#: is done once and the engines share it.
+_MEASURED_CALIBRATIONS: dict[tuple[str, str, int], RiskCalibration] = {}
+
+
+def _tape_stamp(root: Path) -> int:
+    """Newest partition mtime under ``date=*/hour=*`` (``-1`` when empty)."""
+    newest = -1
+    for partition in root.glob("date=*/hour=*"):
+        try:
+            newest = max(newest, partition.stat().st_mtime_ns)
+        except OSError:
+            continue
+    return newest
+
+
+def measure_risk_calibration(
+    events_root: str | Path | None = None,
+    trades_root: str | Path | None = None,
+) -> RiskCalibration:
+    """Measure the quote gate's coefficients from the live rolling tape.
+
+    This is the only way the engine obtains gate coefficients. Every number is
+    the fitter's own estimator over the trailing
+    ``fit_risk_calibration.MEASUREMENT_WINDOW_HOURS`` of the live tape:
+    ``c_depth``/``beta_vol``/``v_ref`` from the logistic trigger fit,
+    ``z_score`` the measured ``1 - TRIGGER_BUDGET`` quantile, the pull/widen
+    multipliers from the measured replay (or the measured trigger when the
+    replay has no fill), and the streak threshold from the measured
+    losing-fill run lengths (``None`` when those runs never predict a loss).
+
+    Raises :class:`RiskCalibrationUnavailable` when the fit is not identified:
+    the caller must refuse to start, never run with the gate off.
+    """
+    from polymarketbot.tools.fit_risk_calibration import (
+        CalibrationRefusal,
+        measure_calibration,
+    )
+
+    events = Path(events_root or LIVE_TAPE_DIR / "clob_events")
+    trades = Path(trades_root or LIVE_TAPE_DIR / "clob_trades")
+    key = (str(events), str(trades), _tape_stamp(events))
+    cached = _MEASURED_CALIBRATIONS.get(key)
+    if cached is not None:
+        return cached
+
+    try:
+        payload = measure_calibration(events, trades)
+    except CalibrationRefusal as exc:
+        raise RiskCalibrationUnavailable(str(exc)) from exc
+
+    values = {
+        name: payload[name]
+        for name in (
+            "c_depth",
+            "z_score",
+            "v_ref",
+            "beta_vol",
+            "pull_multiplier",
+            "widen_offset_multiplier",
+        )
+    }
+    positive = ("c_depth", "z_score", "v_ref", "pull_multiplier")
+    usable = all(
+        math.isfinite(float(values[name])) and float(values[name]) > 0.0
+        for name in positive
+    ) and math.isfinite(float(values["beta_vol"])) and float(
+        values["widen_offset_multiplier"]
+    ) >= 0.0
+    if not usable:
+        raise RiskCalibrationUnavailable(
+            f"the measured gate coefficients are unusable: {values}"
+        )
+    threshold = payload["consecutive_fills_threshold"]
+    calibration = RiskCalibration(
+        c_depth=float(values["c_depth"]),
+        z_score=float(values["z_score"]),
+        v_ref=float(values["v_ref"]),
+        beta_vol=float(values["beta_vol"]),
+        pull_multiplier=float(values["pull_multiplier"]),
+        widen_offset_multiplier=float(values["widen_offset_multiplier"]),
+        consecutive_fills_threshold=None if threshold is None else int(threshold),
+        widen_action_enabled=float(values["widen_offset_multiplier"]) > 0.0,
+        stale=False,
+    )
+    basis = payload["basis"]
+    window = basis["window"]
+    logger.info(
+        "microstructure gate measured from the live tape: "
+        f"{basis['windows']:,} windows / {basis['tokens']:,} tokens / "
+        f"{basis['standardised_events']:,} standardised events over "
+        f"{len(basis['hours'])} partition(s) {window['start']} .. {window['end']}; "
+        f"z_score is the {basis['quantile']:.2f} quantile of standardised OFI "
+        f"(trigger budget {basis['trigger_budget']:.0%}) = {calibration.z_score:g}; "
+        f"c_depth={calibration.c_depth:g} beta_vol={calibration.beta_vol:g} "
+        f"v_ref={calibration.v_ref:g}; {basis['action_basis']}; "
+        f"adverse-fill streak threshold={calibration.consecutive_fills_threshold}"
+    )
+    _MEASURED_CALIBRATIONS.clear()
+    _MEASURED_CALIBRATIONS[key] = calibration
+    return calibration
+
+
+def load_measured_risk_calibration(
+    events_root: str | Path | None = None,
+    trades_root: str | Path | None = None,
+) -> RiskCalibration:
+    """Measured gate coefficients or :class:`RiskCalibrationUnavailable`.
+
+    The wrapper exists so startup and the engine constructor name the refusal
+    the same way; there is deliberately no ``None`` return, because ``None``
+    would reinstate a gate-off trading path.
+    """
+    return measure_risk_calibration(events_root, trades_root)
 
 
 def install_risk_calibration(
@@ -569,14 +701,13 @@ def reload_fit_artifacts(
 
 
 class DisabledMicrostructureGate:
-    """Stand-in for the unified risk engine when no calibration was fitted.
+    """Gate-off stand-in; only :class:`PullAllMicrostructureGate` may derive it.
 
     ``UnifiedRiskEngine`` has no coefficient defaults, so an uncalibrated
-    engine cannot construct one. The ingestion call sites still need a total
-    object, so this one records nothing, ``flow`` reports ``None`` (unmeasured
-    toxicity) and :meth:`evaluate` always answers ``MAINTAIN`` with
-    ``measured=False``. :class:`RiskManager` is never wired to it, so the hard
-    breakers are unaffected.
+    engine cannot construct one. This stand-in records nothing and always
+    answers ``MAINTAIN``; :meth:`RiskManager.set_micro_risk` refuses to wire it,
+    because a gate-off authority would let every quote through. The live engine
+    measures its gate at construction instead of using this class.
     """
 
     degraded = True
@@ -852,29 +983,24 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         self.min_reprice_interval_s: float = 2.0
         self.min_reprice_ticks: int = 1
 
-        # A stale fit is not a trading coefficient. Construction loads only a
-        # fresh artifact; a provisional one leaves the gate disabled, which
-        # makes startup refuse real-money trading (paper mode stays explicit
-        # about the disabled gate). The monitor may inspect a provisional
-        # artifact with ``allow_stale=True`` itself, but it cannot install one
-        # here.
+        # The gate's coefficients are measured from the live rolling tape at
+        # construction. There is no artifact fallback and no gate-off state: a
+        # tape that cannot support the OFI fit refuses to start, because a
+        # quote priced without the flow gate is exactly the fill risk this
+        # gate exists to stop.
         construction_stamp = _calibration_stamp(Path(RISK_CALIBRATION_PATH))
-        calibration = load_risk_calibration()
         self._risk_calibration_stamp = construction_stamp
         self.micro_gate_provisional = False
-        if calibration is not None:
-            install_risk_calibration(self, calibration)
-        else:
-            # Gate disabled (no fitted coefficients). The hard breakers
-            # (daily loss, drawdown, kill switch, price-jump cooldown) stay on;
-            # RiskManager is deliberately *not* wired to a decision source.
-            self.micro_risk = DisabledMicrostructureGate()
-            self.micro_gate_active = False
-            _log_calibration_once(
-                "degraded", Path(RISK_CALIBRATION_PATH),
-                "DEGRADED: microstructure gate disabled (no fitted "
-                f"{RISK_CALIBRATION_PATH}); hard risk breakers remain active",
+        try:
+            calibration = load_measured_risk_calibration()
+        except RiskCalibrationUnavailable as exc:
+            logger.critical(
+                "refusing to start: the microstructure gate could not be "
+                f"measured from the live tape ({exc}). The quote gate is not "
+                "run degraded; record more tape under data/tape_live and retry."
             )
+            raise
+        install_risk_calibration(self, calibration)
 
         # Price jump rolling buffer
         self._rolling_price_ticks: deque[tuple[float, float]] = deque()

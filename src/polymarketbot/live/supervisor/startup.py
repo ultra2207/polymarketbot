@@ -580,40 +580,55 @@ def _market_fee_schedule(ctx: RunContext) -> FeeSchedule:
 
 
 def build_engine(ctx: RunContext) -> None:
-    """Construct the single-market engine seeded with the sizing cap."""
+    """Construct the single-market engine seeded with the sizing cap.
+
+    The engine measures the microstructure gate from the live tape at
+    construction; a tape that cannot support the fit refuses to start rather
+    than running with the flow gate off.
+    """
+    from polymarketbot.live.base import RiskCalibrationUnavailable
+
     fee_schedule = _market_fee_schedule(ctx)
-    ctx.engine = ctx.deps.engine_cls(
-        condition_id=ctx.market["condition_id"],
-        asset_id_yes=ctx.market["token_yes"],
-        asset_id_no=ctx.market["token_no"],
-        clob_client=ctx.clob_client,
-        ctf_client=ctx.ctf_client,
-        # Sizing seed for RiskConfig / quote sizing only. reconcile_startup()
-        # replaces cash and the equity baseline with the venue's figures in live.
-        initial_cash=ctx.trading_bankroll,
-        total_wallet_balance=ctx.total_wallet,
-        budget_pct=ctx.budget_pct,
-        max_budget=ctx.max_budget,
-        quote_size=ctx.quote_sz,
-        spread_offset_cents=ctx.spread_off,
-        daily_reward_rate=ctx.daily_rew,
-        rewards_max_spread_cents=ctx.max_spr,
-        rewards_min_size=ctx.min_sz,
-        auto_merge_threshold=ctx.args.auto_merge_threshold,
-        db_path=ctx.args.db_path,
-        ledger_path=ctx.args.ledger_path,
-        institutional_mode=not ctx.args.legacy_mode,
-        competing_score_override=ctx.comp_score,
-        tick_size=ctx.market["tick_size"],
-        neg_risk=ctx.market["neg_risk"],
-        event_id=ctx.market.get("event_id"),
-        fee_rate_bps=ctx.market["fee_rate_bps"],
-        min_order_usd=ctx.market["order_min_usd"],
-        fee_schedule=fee_schedule,
-        days_to_resolution=ctx.market["days_to_resolution"],
-        book_stale_seconds=ctx.args.max_feed_staleness,
-        dry_run=ctx.dry_run,
-    )
+    try:
+        ctx.engine = ctx.deps.engine_cls(
+            condition_id=ctx.market["condition_id"],
+            asset_id_yes=ctx.market["token_yes"],
+            asset_id_no=ctx.market["token_no"],
+            clob_client=ctx.clob_client,
+            ctf_client=ctx.ctf_client,
+            # Sizing seed for RiskConfig / quote sizing only. reconcile_startup()
+            # replaces cash and the equity baseline with the venue's figures in live.
+            initial_cash=ctx.trading_bankroll,
+            total_wallet_balance=ctx.total_wallet,
+            budget_pct=ctx.budget_pct,
+            max_budget=ctx.max_budget,
+            quote_size=ctx.quote_sz,
+            spread_offset_cents=ctx.spread_off,
+            daily_reward_rate=ctx.daily_rew,
+            rewards_max_spread_cents=ctx.max_spr,
+            rewards_min_size=ctx.min_sz,
+            auto_merge_threshold=ctx.args.auto_merge_threshold,
+            db_path=ctx.args.db_path,
+            ledger_path=ctx.args.ledger_path,
+            institutional_mode=not ctx.args.legacy_mode,
+            competing_score_override=ctx.comp_score,
+            tick_size=ctx.market["tick_size"],
+            neg_risk=ctx.market["neg_risk"],
+            event_id=ctx.market.get("event_id"),
+            fee_rate_bps=ctx.market["fee_rate_bps"],
+            min_order_usd=ctx.market["order_min_usd"],
+            fee_schedule=fee_schedule,
+            days_to_resolution=ctx.market["days_to_resolution"],
+            book_stale_seconds=ctx.args.max_feed_staleness,
+            dry_run=ctx.dry_run,
+        )
+    except RiskCalibrationUnavailable as exc:
+        log.critical(
+            "Refusing to start: the microstructure gate could not be measured "
+            f"from the live tape ({exc}). The gate is never run degraded; "
+            "record more tape under data/tape_live and retry."
+        )
+        raise SystemExit(1) from exc
     log.info(
         f"Fee schedule: rate={fee_schedule.rate} exponent={fee_schedule.exponent} "
         f"rebate_rate={fee_schedule.rebate_rate} source={fee_schedule.source}"
@@ -629,34 +644,10 @@ async def run_startup_check(ctx: RunContext) -> int | None:
             await _close_engine_quietly(eng)
 
     paper_mode = bool(getattr(ctx.args, "paper", False))
-    # The risk calibration is a measured fit with a measured window. A fit
-    # older than its own window cannot be traded on unproven coefficients: the
-    # engine constructor refuses to install one, and startup must fail closed
-    # for the same reason rather than only warning about a disabled gate.
-    from polymarketbot.live.base import (
-        RiskCalibrationStaleError,
-        load_risk_calibration,
-    )
-
-    try:
-        load_risk_calibration(_risk_calibration_path(), strict=True)
-    except RiskCalibrationStaleError as exc:
-        if ctx.dry_run or paper_mode:
-            log.warning(
-                f"{'PAPER' if paper_mode else 'DRY-RUN'}: risk calibration is "
-                f"stale; the microstructure gate is disabled. {exc}"
-            )
-        else:
-            log.critical(
-                f"Refusing to trade live: the risk calibration is stale. {exc} "
-                "Refit data/derived/risk_calibration.json from fresh tape "
-                "(python -m polymarketbot.tools.refit --artifact risk_calibration "
-                "--max-partitions 0 --retry-failed) before going live."
-            )
-            await _abort_all()
-            return 1
-
-    degraded = [eng for eng in engines if not bool(getattr(eng, "micro_gate_active", True))]
+    # The gate's coefficients are measured from the live tape inside the engine
+    # constructor, which refuses to start when the fit is not identified. There
+    # is no artifact age check here any more: an artifact is not the gate's
+    # source, and a "disabled gate" state no longer exists.
     provisional = [
         eng
         for eng in engines
@@ -669,40 +660,20 @@ async def run_startup_check(ctx: RunContext) -> int | None:
             # of the gate's coefficients; the drift is logged, not hidden.
             log.warning(
                 f"{'PAPER' if paper_mode else 'DRY-RUN'}: microstructure gate is PROVISIONAL "
-                f"on {len(provisional)} slot(s): the risk calibration is older than its "
-                "measured window. Refit data/derived/risk_calibration.json before live."
+                f"on {len(provisional)} slot(s): the live monitor reloaded a "
+                "calibration older than its measured window; refit it before live."
             )
         else:
             # A provisional fit is one whose age is unproven: the coefficients
             # were measured, but on a window that may already be a different
             # regime. Real money cannot start on it - the gate's coefficients
-            # are the only measured defence against adverse selection, and the
-            # in-loop refit cannot be assumed to land before the first quote.
+            # are the only measured defence against adverse selection.
             log.critical(
                 f"Microstructure risk calibration is PROVISIONAL on {len(provisional)} "
                 f"slot(s): {_risk_calibration_path()} is older than its measured window. "
                 "Refusing to trade live until it is refit from fresh tape: "
                 "python -m polymarketbot.tools.refit --artifact risk_calibration "
                 "--max-partitions 0 --retry-failed."
-            )
-            await _abort_all()
-            return 1
-    if degraded and not ctx.dry_run:
-        if bool(getattr(ctx.args, "paper", False)):
-            # Paper mode simulates the venue; a stale fit must not block the
-            # exit-system validation, but it must be explicit in the log. Real
-            # money still refuses below. Hard breakers remain active.
-            log.warning(
-                f"PAPER: microstructure gate disabled on {len(degraded)} slot(s) "
-                "(no fresh measured risk calibration); continuing with the hard "
-                "risk breakers. The exit system is unaffected. Refit "
-                "data/derived/risk_calibration.json from fresh tape to restore it."
-            )
-        else:
-            log.critical(
-                "Microstructure risk gate is disabled (no fitted risk calibration); "
-                "refusing to trade live. Fit data/derived/risk_calibration.json or "
-                "run dry-run explicitly."
             )
             await _abort_all()
             return 1

@@ -10,6 +10,7 @@ from functools import lru_cache
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any
 
 import requests
@@ -157,6 +158,36 @@ def _market_from_universe_row(row: dict[str, Any]) -> dict[str, Any] | None:
     return market
 
 
+_UNIVERSE_READBACK_HEAD_BYTES = 4096
+
+
+def _read_back_universe_census(
+    path: Path, expected_size: int
+) -> tuple[float, int] | None:
+    """Read the census' own ``fetched_at``/``pools`` back off disk, or ``None``.
+
+    The writer emits those two scalars first, so a bounded head read is enough:
+    re-parsing a 74 MB / 124,500-row census just to check two fields would
+    double the peak memory of the scan that wrote it. A size mismatch is
+    reported by the caller before this is used.
+    """
+    try:
+        if path.stat().st_size != expected_size:
+            return None
+        with path.open("rb") as handle:
+            head = handle.read(_UNIVERSE_READBACK_HEAD_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return None
+    fetched = re.search(r'"fetched_at":\s*([0-9.eE+-]+)', head)
+    pools = re.search(r'"pools":\s*(\d+)', head)
+    if fetched is None or pools is None:
+        return None
+    try:
+        return float(fetched.group(1)), int(pools.group(1))
+    except ValueError:
+        return None
+
+
 def _write_universe_disk(
     *,
     fetched_at: float,
@@ -164,8 +195,18 @@ def _write_universe_disk(
     fetch_s: float,
     truncation: tuple[str, str | None] | None,
     markets: list[dict[str, Any]],
-) -> None:
-    """Persist the fetched universe under ``state.UNIVERSE_CACHE_PATH``."""
+) -> bool:
+    """Persist the fetched universe and verify it landed; ``True`` only if it did.
+
+    A census write can fail silently after a ten-minute fetch (measured
+    2026-12-10: a 124,500-pool fetch was never persisted and the next run paid
+    603 s to refetch it). So every failure mode - serialisation, mkdir, the
+    atomic replace, a short write, or content that does not read back with the
+    same ``fetched_at``/``pools`` - logs one ``[SCANNER UNIVERSE NOT PERSISTED]``
+    ERROR line naming the path, the size and the error, and the previous census
+    is left untouched. The scan keeps the in-memory universe either way.
+    """
+    rows = [_universe_row(m) for m in markets if isinstance(m, dict)]
     payload = {
         "fetched_at": fetched_at,
         "pools": len(markets),
@@ -173,16 +214,54 @@ def _write_universe_disk(
         "fetch_s": round(fetch_s, 3),
         "cursor": truncation[1] if truncation is not None else None,
         "truncation": list(truncation) if truncation is not None else None,
-        "rows": [_universe_row(m) for m in markets if isinstance(m, dict)],
+        "rows": rows,
     }
+    path = Path(state.UNIVERSE_CACHE_PATH).resolve()
+    temp = path.with_suffix(path.suffix + ".tmp")
+    text = ""
+    size = 0
     try:
-        path = Path(state.UNIVERSE_CACHE_PATH)
+        text = json.dumps(payload)  # ASCII by default, so len() is the byte count
         path.parent.mkdir(parents=True, exist_ok=True)
-        temp = path.with_suffix(path.suffix + ".tmp")
-        temp.write_text(json.dumps(payload), encoding="utf-8")
+        temp.write_text(text, encoding="utf-8")
         temp.replace(path)
-    except (OSError, TypeError, ValueError) as exc:  # noqa: BLE001 - cache is best effort
-        logger.warning(f"could not persist the reward-universe cache ({exc}); continuing")
+        size = path.stat().st_size
+    except Exception as exc:  # noqa: BLE001 - a cache write must not kill the scan
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        logger.error(
+            f"[SCANNER UNIVERSE NOT PERSISTED] write failed: "
+            f"{type(exc).__name__}: {exc} (path={path}, rows={len(rows)}, "
+            f"bytes={size or len(text)}); the previous census is left in place and "
+            "the next scan will refetch the universe."
+        )
+        return False
+
+    read_back = _read_back_universe_census(path, size)
+    if read_back is None:
+        logger.error(
+            f"[SCANNER UNIVERSE NOT PERSISTED] read-back failed: no fetched_at/pools "
+            f"in the first {_UNIVERSE_READBACK_HEAD_BYTES} bytes or the file size does "
+            f"not match the {size} bytes written (path={path}, rows={len(rows)}); the "
+            "census cannot be trusted, so the next scan will refetch."
+        )
+        return False
+    written_at, written_pools = read_back
+    if abs(written_at - fetched_at) > 1e-6 or written_pools != len(markets):
+        logger.error(
+            f"[SCANNER UNIVERSE NOT PERSISTED] read-back mismatch: wrote "
+            f"fetched_at={fetched_at:.3f} pools={len(markets)}, read "
+            f"fetched_at={written_at:.3f} pools={written_pools} (path={path}, "
+            f"bytes={size}); the next scan will refetch."
+        )
+        return False
+    logger.info(
+        f"[SCANNER UNIVERSE PERSISTED] path={path} pools={len(markets)} "
+        f"bytes={size} fetched_at={fetched_at:.0f}"
+    )
+    return True
 
 
 def _read_universe_disk() -> dict[str, Any] | None:
@@ -648,6 +727,10 @@ def find_optimal_lp_markets(
             raw_markets, pages, universe_fetch_s, truncation, measured = fetched
             fetched_at = time.time()
             if measured:
+                # The writer logs [SCANNER UNIVERSE PERSISTED] only after the file
+                # reads back with the same fetched_at/pools, and logs the exact
+                # [SCANNER UNIVERSE NOT PERSISTED] reason otherwise. Never claim
+                # persistence here: a failed write must stay visible.
                 _write_universe_disk(
                     fetched_at=fetched_at,
                     pages=pages,
@@ -656,9 +739,9 @@ def find_optimal_lp_markets(
                     markets=raw_markets,
                 )
             else:
-                logger.warning(
-                    "[SCANNER UNIVERSE NOT PERSISTED] the session returned no real HTTP "
-                    "response, so this census is used for this scan only and the shared "
+                logger.error(
+                    "[SCANNER UNIVERSE NOT PERSISTED] session returned no real HTTP "
+                    "response; this census is used for this scan only and the shared "
                     "census file is left untouched."
                 )
             state._cache_put(

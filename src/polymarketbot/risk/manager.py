@@ -440,7 +440,18 @@ class RiskManager:
         self.hedge_calibration = calibration
 
     def set_micro_risk(self, engine: Any) -> None:
-        """Attach the unified microstructure risk engine used by ``validate_quote``."""
+        """Attach the unified microstructure risk engine used by ``validate_quote``.
+
+        A degraded stand-in (``degraded = True``) is refused: the manager is the
+        last wiring point before a quote is priced, and a gate-off authority
+        would let every quote through. The engine measures its coefficients and
+        fails closed at construction instead.
+        """
+        if bool(getattr(engine, "degraded", False)):
+            raise ValueError(
+                "refusing to wire a degraded microstructure gate into RiskManager; "
+                "the gate's coefficients must be measured"
+            )
         self._micro = engine
 
     def register_unquote_callback(self, cb: Callable[[str | None, str], None]) -> None:

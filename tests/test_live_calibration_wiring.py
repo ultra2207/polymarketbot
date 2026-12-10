@@ -9,6 +9,8 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
+import pytest
+
 from polymarketbot.live import runner
 from polymarketbot.live.supervisor.context import Deps, RunContext
 
@@ -279,47 +281,55 @@ def test_provisional_gate_continues_in_paper():
     assert engine.closed is False
 
 
-def test_stale_calibration_refuses_live_startup(monkeypatch):
-    """A fit older than its measured window cannot start real money."""
-    from polymarketbot.live.base import RiskCalibrationStaleError
+def test_a_gate_that_cannot_be_measured_refuses_startup(monkeypatch):
+    """The engine measures the gate at construction and refuses to start without it."""
+    from polymarketbot.fees import FeeSchedule
+    from polymarketbot.live.base import RiskCalibrationUnavailable
     from polymarketbot.live.supervisor import startup
 
-    def _stale(*_args, **_kwargs):
-        raise RiskCalibrationStaleError("measured window ended 4.2 h ago")
+    class RefusingEngine:
+        def __init__(self, **_kwargs) -> None:
+            raise RiskCalibrationUnavailable("no event partitions in the trailing 24 h")
 
     monkeypatch.setattr(
-        "polymarketbot.live.base.load_risk_calibration", _stale
+        startup, "_market_fee_schedule", lambda _ctx: FeeSchedule.zero()
     )
-    engine = FakeEngine(micro_gate_active=True)
-    ctx = _startup_ctx(engine=engine, paper=False)
+    ctx = SimpleNamespace(
+        deps=SimpleNamespace(engine_cls=RefusingEngine),
+        clob_client=None,
+        ctf_client=None,
+        market={
+            "condition_id": "condition-single",
+            "token_yes": "token-yes",
+            "token_no": "token-no",
+            "tick_size": 0.01,
+            "neg_risk": False,
+            "fee_rate_bps": 0,
+            "order_min_usd": 1.0,
+            "days_to_resolution": 7.0,
+        },
+        args=SimpleNamespace(
+            auto_merge_threshold=None,
+            db_path=":memory:",
+            ledger_path=None,
+            legacy_mode=False,
+            max_feed_staleness=5.0,
+        ),
+        trading_bankroll=100.0,
+        total_wallet=100.0,
+        budget_pct=1.0,
+        max_budget=None,
+        quote_sz=10.0,
+        spread_off=1.0,
+        daily_rew=0.0,
+        max_spr=5.0,
+        min_sz=10.0,
+        comp_score=None,
+        dry_run=False,
+    )
 
-    assert asyncio.run(startup.run_startup_check(ctx)) == 1
-    assert engine.closed is True
-
-    paper_engine = FakeEngine(micro_gate_active=True)
-    paper_ctx = _startup_ctx(engine=paper_engine, paper=True)
-    assert asyncio.run(startup.run_startup_check(paper_ctx)) is None
-    assert paper_engine.closed is False
-
-
-def test_missing_artifact_still_refuses_live():
-    from polymarketbot.live.supervisor.startup import run_startup_check
-
-    engine = FakeEngine(micro_gate_active=False)
-    ctx = _startup_ctx(engine=engine, paper=False)
-
-    assert asyncio.run(run_startup_check(ctx)) == 1
-    assert engine.closed is True
-
-
-def test_missing_artifact_continues_in_paper():
-    from polymarketbot.live.supervisor.startup import run_startup_check
-
-    engine = FakeEngine(micro_gate_active=False)
-    ctx = _startup_ctx(engine=engine, paper=True)
-
-    assert asyncio.run(run_startup_check(ctx)) is None
-    assert engine.closed is False
+    with pytest.raises(SystemExit):
+        startup.build_engine(ctx)
 
 
 # ---------------------------------------------------------------------------
