@@ -710,28 +710,36 @@ def test_flatten_refuses_a_genuinely_empty_book_with_its_evidence(tmp_path) -> N
         engine.close()
 
 
-def test_flatten_clears_the_run_1711_shape_beyond_two_attempts(tmp_path) -> None:
-    """Run 2026-12-09 17:51: 1711 YES, displayed 782.56 per sweep.
+def test_flatten_clears_the_run_1711_shape_across_the_displayed_levels(tmp_path) -> None:
+    """Run 2026-12-09 17:51: 1711 YES across three displayed bid levels.
 
-    Two sweeps left 145.88 shares (~$72.94 at $0.50) because the old loop
-    stopped at a hard attempt count even though the book still displayed depth.
-    Terminating on the residual/depth/deadline conditions must take the third
-    sweep and end flat.
+    The exit plans one measured sweep across every displayed level the
+    residual needs - a limit at the deepest one matches all of them - so the
+    whole position leaves in one flight instead of one level per flight, and
+    the sweep is reported level by level.
     """
     state, _clob, engine = _build(tmp_path, min_order_usd=5.0)
     try:
         _seed_inventory(engine, state, yes=1711.0, no=0.0, yes_cost=0.50)
-        _seed_book(engine, state, bid=0.50, ask=0.52, bid_size=782.56)
+        now = time.time()
+        bids = [(0.50, 782.56), (0.49, 782.56), (0.48, 145.88)]
+        asks = [(0.52, 2000.0)]
+        state.on_book(YES_TOKEN, bids=bids, asks=asks, ts=now)
+        engine.on_book_update("YES", bids, asks, timestamp=now)
 
         report = engine.flatten_inventory()
 
+        expected = 782.56 * 0.50 + 782.56 * 0.49 + 145.88 * 0.48
+        assert report["exit_attempts"] == 1
+        assert report["proceeds_usd"] == pytest.approx(expected)
         assert report["flat"] is True
-        assert report["exit_attempts"] == 3
-        assert report["filled_yes"] == pytest.approx(1711.0, abs=0.01)
-        assert report["residual_yes"] == pytest.approx(0.0, abs=1e-9)
         assert engine.shares_yes == pytest.approx(0.0, abs=1e-9)
         assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0, abs=1e-9)
         assert not any("bounded exit attempt" in r for r in report["reasons"])
+        # The measured sweep is auditable level by level.
+        assert len(report["levels_walked"]) == 1
+        assert "$0.500x782.56" in report["levels_walked"][0]
+        assert "$0.480x145.88" in report["levels_walked"][0]
     finally:
         engine.close()
 
@@ -1310,5 +1318,187 @@ def test_cancel_all_refuses_when_the_cancel_flight_is_unmeasured(tmp_path) -> No
         assert engine.active_quotes["resting_yes"]["status"] == "CANCELLING"
         # The order is still live at the venue: nothing was cancelled blindly.
         assert placed.order_id in state.orders
+    finally:
+        engine.close()
+
+
+class _ShutdownFeed:
+    def __init__(self) -> None:
+        self.stopped = 0
+
+    async def stop(self) -> None:
+        self.stopped += 1
+
+
+def _shutdown_context(engine, clob):
+    """The supervisor's shutdown surface for one market."""
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        slots=[SimpleNamespace(engine=engine)],
+        engine=None,
+        feed=_ShutdownFeed(),
+        clob_client=clob,
+        market={"condition_id": CID},
+        deps=SimpleNamespace(cancel_attempts=1, cancel_backoff=0.0),
+        exit_code=0,
+        settlement_available=False,
+        flatten_reports=[],
+    )
+
+
+def _shutdown(engine, clob):
+    import asyncio
+
+    from polymarketbot.live.supervisor import loop as supervisor_loop
+
+    ctx = _shutdown_context(engine, clob)
+    asyncio.run(supervisor_loop.shutdown_trading_and_flatten(ctx, [engine]))
+    return ctx
+
+
+def _capture_messages(fn):
+    from loguru import logger as _loguru
+
+    messages: list[str] = []
+    sink = _loguru.add(lambda message: messages.append(str(message)), level="INFO")
+    try:
+        result = fn()
+    finally:
+        _loguru.remove(sink)
+    return result, messages
+
+
+def test_shutdown_walks_every_displayed_bid_level_and_exits_zero(tmp_path) -> None:
+    """The whole displayed book leaves in one measured sweep, exit code 0.
+
+    Book: 180 @ $0.61 and 35.19 @ $0.60, position 215.19 YES. Run 2026-12-10
+    20:37 priced the touch only, sold 180, and repeated the exhausted level
+    until the phase cancelled it with 35.19 left. The sweep must take 180 at
+    $0.61 and the residual at $0.60, and the venue - not this process's
+    counter - must confirm zero inventory and no open order.
+    """
+    state, clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=215.19, no=0.0, yes_cost=0.76)
+        now = time.time()
+        bids = [(0.61, 180.0), (0.60, 35.19)]
+        asks = [(0.80, 500.0)]
+        state.on_book(YES_TOKEN, bids=bids, asks=asks, ts=now)
+        engine.on_book_update("YES", bids, asks, timestamp=now)
+
+        ctx = _shutdown(engine, clob)
+
+        assert ctx.exit_code == 0
+        assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0)
+        assert state.erc1155_balances[NO_TOKEN] == pytest.approx(0.0)
+        assert clob.get_open_orders() == []
+        assert engine.shares_yes == pytest.approx(0.0, abs=1e-9)
+        report = ctx.flatten_reports[0]
+        assert report["flat"] is True
+        assert report["proceeds_usd"] == pytest.approx(
+            180.0 * 0.61 + 35.19 * 0.60
+        )
+        assert report["levels_walked"] == [
+            "$0.610x180.00 $0.600x35.19 @ limit $0.600"
+        ]
+    finally:
+        engine.close()
+
+
+def test_shutdown_never_reprices_an_exhausted_level_and_exits_three(tmp_path) -> None:
+    """Book depth 180 @ $0.61 only: the residual is reported, never claimed safe.
+
+    The first sweep sold the whole displayed level, so a SELL limit at $0.61 or
+    above is exhausted and must not be submitted again. The residual (35.19)
+    stays, the report is not flat, and the supervisor exits 3 with the exact
+    residual and the levels it walked.
+    """
+    state, clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=215.19, no=0.0, yes_cost=0.76)
+        now = time.time()
+        bids = [(0.61, 180.0)]
+        asks = [(0.80, 500.0)]
+        state.on_book(YES_TOKEN, bids=bids, asks=asks, ts=now)
+        engine.on_book_update("YES", bids, asks, timestamp=now)
+
+        ctx, messages = _capture_messages(lambda: _shutdown(engine, clob))
+
+        assert ctx.exit_code == 3
+        assert engine.shares_yes == pytest.approx(35.19)
+        assert state.erc1155_balances[YES_TOKEN] == pytest.approx(35.19)
+        report = ctx.flatten_reports[0]
+        assert report["flat"] is False
+        assert report["residual_yes"] == pytest.approx(35.19)
+        assert report["levels_walked"] == ["$0.610x180.00 @ limit $0.610"]
+        # Without a supervisor deadline the stop is the book itself: every
+        # displayed level at or above $0.61 was consumed by the one sweep.
+        plan, walked, reason = engine._displayed_exit_plan(
+            "YES", 35.19, report, below_price=0.61
+        )
+        assert plan is None and walked == []
+        assert reason.startswith("YES exit refused: no displayed bid depth")
+        assert "35.19 shares left" in next(
+            r for r in report["reasons"] if "shares left" in r
+        )
+        crit = next(m for m in messages if "NOT confirmed safe" in m)
+        assert "residual YES 35.19 NO 0.00" in crit
+        assert "levels walked: $0.610x180.00 @ limit $0.610" in crit
+        # Exactly one exit was submitted at the exhausted level.
+        approved = [
+            row
+            for row in _deskew_rows(tmp_path / "shutdown_flatten.db")
+            if "approved" in row[6]
+        ]
+        assert len(approved) == 1
+        assert float(approved[0][4]) == pytest.approx(0.61)
+        assert float(approved[0][5]) == pytest.approx(180.0)
+    finally:
+        engine.close()
+
+
+def test_a_rejected_place_does_not_become_the_measured_flight(tmp_path) -> None:
+    """A place the venue refuses is not a round trip.
+
+    Run 2026-12-10 20:37 logged 5909 "0.000s measured landing time" flights in
+    six seconds because a rejected POST wrote its own sub-millisecond local
+    time into the engine's flight sample. The paper venue publishes its
+    simulated flight (1 ms here); a rejection must leave that measurement
+    intact, and a zero measurement must refuse the cross.
+    """
+    from types import SimpleNamespace
+
+    state, clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=100.0, no=0.0, yes_cost=0.60)
+        now = time.time()
+        bids = [(0.60, 50.0)]
+        asks = [(0.80, 500.0)]
+        state.on_book(YES_TOKEN, bids=bids, asks=asks, ts=now)
+        engine.on_book_update("YES", bids, asks, timestamp=now)
+
+        measured = engine._measured_clob_rtt_s()
+        assert measured == pytest.approx(0.001)
+
+        clob.place_order = lambda **_kwargs: SimpleNamespace(
+            success=False, order_id="", status="REJECTED", error_message="venue refused"
+        )
+        report = engine.flatten_inventory()
+
+        assert report["filled_yes"] == pytest.approx(0.0)
+        assert engine.shares_yes == pytest.approx(100.0)
+        # The refused placement did not replace the venue's measured flight.
+        assert engine._measured_clob_rtt_s() == pytest.approx(measured)
+
+        # And a venue that publishes no flight at all refuses the cross: a
+        # 0.000s sample (from a poisoned counter) is not a landing time.
+        from polymarketbot.strategy.reward.deskew import DeSkewPathway
+
+        state._injected_rtt_ms = None
+        state.rtt_probe = None
+        engine._last_clob_rtt_ms = 0.0
+        assert engine._measured_clob_rtt_s() is None
+        assert engine._await_tier2_landing(DeSkewPathway.DIRECT_CROSS) is None
     finally:
         engine.close()

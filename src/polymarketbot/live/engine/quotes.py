@@ -190,6 +190,23 @@ class QuoteMixin:
             )
             self._cancel_quote(qid)
             return
+        # Final placement gate: never rest in front of the measured touch
+        # unless the measured worst-case tail pays for it. The quoting paths
+        # apply the same rule from their own book snapshot; this re-check uses
+        # the book the order is actually placed against, so a target computed
+        # one tick earlier cannot land at queue_ahead == 0.
+        queue_price = self._queue_aware_quote_price(
+            tok, side, price, mid=token_mid, size=requested_size
+        )
+        if queue_price is None:
+            logger.warning(
+                f"Quote {qid} refused: the front of the queue is not priced by a "
+                "measured worst-case tail and the back of the queue is outside "
+                "the reward band"
+            )
+            self._cancel_quote(qid)
+            return
+        price = self.round_quote_price(queue_price, tok)
         existing = self.active_quotes.get(qid)
         replaceable_lock = 0.0
         if (

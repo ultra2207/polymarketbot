@@ -40,7 +40,10 @@ from polymarketbot.risk.manager import RiskManager
 from polymarketbot.risk.models import RiskConfig, RiskStatus
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
-from polymarketbot.strategy.reward.fill_measurement import markout_tail_cents
+from polymarketbot.strategy.reward.fill_measurement import (
+    markout_tail_cents,
+    markout_worst_case_cents,
+)
 from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
 from polymarketbot.strategy.reward.switching import (
     calculate_switching_cost,
@@ -1835,6 +1838,31 @@ def size_market_for_allocation(
         tail_cents = markout_tail_cents(
             float(tick_c) / 100.0, float(measured_inputs["fill_rows"].horizon_s)
         )
+        # A quote in front of the touch (``queue_ratio == 0``: nothing resting
+        # ahead of it) is filled by the first seller print, so its loss bound is
+        # the measured high quantile, not CVaR95. The 2026-12-10 run priced such
+        # a quote at CVaR95 2.53c and crossed out at 10.5c. When the tape
+        # carries no worst-case cell the slice is priced on CVaR95 only after
+        # the placement layer has backed the quote to the touch; log which.
+        if q_ratio is not None and float(q_ratio) <= 1e-12:
+            worst_cents = markout_worst_case_cents(
+                float(tick_c) / 100.0,
+                float(measured_inputs["fill_rows"].horizon_s),
+            )
+            if worst_cents is not None and worst_cents > float(tail_cents or 0.0):
+                log.info(
+                    f"[PORTFOLIO KKT] {cid_short} front-of-queue: tail "
+                    f"{float(tail_cents or 0.0):.2f}c -> measured worst-case "
+                    f"{worst_cents:.2f}c (tick={float(tick_c) / 100.0:g}, "
+                    f"horizon={float(measured_inputs['fill_rows'].horizon_s):g}s)."
+                )
+                tail_cents = worst_cents
+            elif worst_cents is None:
+                log.warning(
+                    f"[PORTFOLIO KKT] {cid_short} front-of-queue with no measured "
+                    "high-quantile tail (p99/max); the placement layer will join "
+                    "the touch instead of resting at queue_ahead == 0."
+                )
         tail_cents = max(
             tail_cents or 0.0, float(market.get("range_1h_cents") or 0.0)
         ) or None

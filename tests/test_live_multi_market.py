@@ -391,6 +391,7 @@ class _MultiFakeClob:
 class _MultiFakeCtf:
     is_settlement_enabled = True
     uses_relayer = False
+    is_simulated = True
 
     def __init__(self, *args, **kwargs) -> None:
         self.dry_run = bool(kwargs.get("dry_run", True))
@@ -400,6 +401,9 @@ class _MultiFakeCtf:
 
     def get_usdc_balance(self, address: str) -> float:
         return 43.51
+
+    def get_position_balance(self, token_id: str, address: str) -> float:
+        return 0.0
 
 
 class _MultiFakeFeed:
@@ -453,6 +457,7 @@ class _SlotRecordingEngine:
 
     def __init__(self, **kwargs) -> None:
         self.condition_id = kwargs["condition_id"]
+        self.ctf_client = kwargs.get("ctf_client")
         self.asset_id_yes = kwargs["asset_id_yes"]
         self.asset_id_no = kwargs["asset_id_no"]
         self.initial_cash = float(kwargs["initial_cash"])

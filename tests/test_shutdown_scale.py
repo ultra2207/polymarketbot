@@ -126,12 +126,13 @@ def test_shutdown_200_engines_is_bounded_and_every_phase_is_logged() -> None:
         _phase_elapsed(messages, phase)
 
     deadline_match = re.search(
-        r"phase=flatten targets=200 per_engine_chain_s=([0-9.]+) phase_s=([0-9.]+)",
+        r"phase=flatten targets=200 displayed_exit_levels=(\d+) "
+        r"per_engine_chain_s=([0-9.]+) phase_s=([0-9.]+)",
         "\n".join(messages),
     )
     assert deadline_match is not None
-    chain_s = float(deadline_match.group(1))
-    deadline_s = float(deadline_match.group(2))
+    chain_s = float(deadline_match.group(2))
+    deadline_s = float(deadline_match.group(3))
     assert chain_s > 0.0
 
     assert all(engine.halted == 1 for engine in engines)
@@ -163,17 +164,18 @@ def test_shutdown_unconfirmed_cancel_still_exits_nonzero() -> None:
 
     assert ctx.exit_code == loop.EXIT_ORDERS_UNCONFIRMED
     assert any("QUOTE CANCELLATION UNCONFIRMED" in message for message in messages)
-    assert ctx.clob_client.open_order_calls == 1
+    # One read for the unconfirmed cancellation, one for the final verification.
+    assert ctx.clob_client.open_order_calls == 2
     _phase_elapsed(messages, "cancel")
 
 
 def test_flatten_started_engine_lands_after_the_deadline() -> None:
     """A task already inside its exit chain is never cancelled at the deadline."""
-    # The simulated venue's chain is 21 measured flights (13 chain + 8 landing):
-    # 0.21 s per engine, 0.25 s for the phase. 0.27 s of work outlives both and
-    # still lands inside the 0.04 s grace.
-    slow = _FakeEngine(0, work_s=0.001, flatten_work_s=0.27)
-    slow._measured_clob_rtt_s = lambda: 0.01  # type: ignore[method-assign]
+    # The simulated venue's chain is 17 measured flights for the four-level
+    # fallback book: 0.34 s per engine, 0.42 s for the phase wait. 0.46 s of
+    # work outlives the wait and still lands inside the 0.08 s grace.
+    slow = _FakeEngine(0, work_s=0.001, flatten_work_s=0.46)
+    slow._measured_clob_rtt_s = lambda: 0.02  # type: ignore[method-assign]
     ctx = _context([slow])
     ctx.clob_client.is_simulated = True
 
@@ -216,33 +218,50 @@ def test_flatten_refuses_when_measured_terms_are_unavailable(monkeypatch) -> Non
 def test_flatten_chain_bound_covers_every_venue_call_the_chain_makes() -> None:
     clob = _FakeClob(timeout=0.5)
     rtt = 0.198
-    chain, grace, phase = loop._shutdown_flatten_bounds(4, 8, rtt, clob)
-    from polymarketbot.live.engine.lifecycle import FLATTEN_MAX_ATTEMPTS
+    levels = 3
+    chain, grace, phase = loop._shutdown_flatten_bounds(4, 8, rtt, clob, levels)
 
-    attempts = FLATTEN_MAX_ATTEMPTS
-    # Per attempt and per one-sided side: 2 book refreshes, the exit flight,
-    # the place call and the reconcile -> 5 measured calls, 7 REST reads.
-    # The complete-set merge adds one flight.
-    flights = 1 + 5 * 2 * attempts
-    reads = 7 * 2 * attempts
+    # Per displayed exit level: the pre-flight that paces the read, the exit
+    # flight, the place call and the reconcile -> 4 measured calls and 4 REST
+    # reads. The complete-set merge adds one flight and the final open-order
+    # verification adds one read.
+    flights = 1 + 4 * levels
+    reads = 4 * levels + 2
     assert chain == pytest.approx(flights * rtt + reads * 0.5)
     assert grace == pytest.approx(2 * rtt + 2 * 0.5 + 0.5)
     # One wave of 4 targets at concurrency 8.
     assert phase == pytest.approx(chain + grace)
 
-    assert loop._shutdown_flatten_bounds(4, 8, None, clob) is None
-    assert loop._shutdown_flatten_bounds(4, 8, 0.198, _FakeClob(timeout=0.0)) is None
+    assert loop._shutdown_flatten_bounds(4, 8, None, clob, levels) is None
+    assert loop._shutdown_flatten_bounds(4, 8, 0.198, _FakeClob(timeout=0.0), levels) is None
+
+
+def test_flatten_chain_budget_is_measured_from_the_displayed_book() -> None:
+    """The budget is the book the exit walks, not an assumed attempt count."""
+    engine = _FakeEngine(0, work_s=0.001)
+    engine.shares_yes = 215.19
+    engine.shares_no = 0.0
+    engine._book_depth = {  # type: ignore[attr-defined]
+        "YES": ([(0.61, 180.0), (0.60, 35.19), (0.50, 900.0)], []),
+        "NO": ([], []),
+    }
+    # The residual needs two displayed levels; the deeper 0.50 level is not
+    # charged to the chain because the walk reaches zero first.
+    assert loop._flatten_exit_levels(engine) == 2
+    engine._book_depth["YES"] = ([(0.61, 180.0), (0.60, 20.0), (0.59, 15.19)], [])
+    assert loop._flatten_exit_levels(engine) == 3
+    # No readable snapshot is not evidence, so the caller budgets the
+    # established measured chain instead of inventing a deeper book.
+    del engine._book_depth
+    assert loop._flatten_exit_levels(engine) == 0
 
 
 def test_flatten_deadline_for_the_simulated_venue_has_no_network_timeout() -> None:
     clob = _FakeClob()
     clob.is_simulated = True
-    from polymarketbot.live.engine.lifecycle import FLATTEN_MAX_ATTEMPTS
-
-    attempts = FLATTEN_MAX_ATTEMPTS
-    flights = 1 + 5 * 2 * attempts
-    chain, grace, phase = loop._shutdown_flatten_bounds(2, 8, 0.1, clob)
-    assert chain == pytest.approx(flights * 0.1)
+    levels = 3
+    chain, grace, phase = loop._shutdown_flatten_bounds(2, 8, 0.1, clob, levels)
+    assert chain == pytest.approx((1 + 4 * levels) * 0.1)
     assert grace == pytest.approx(2 * 0.1 + 2 * 0.1)
     assert phase == pytest.approx(chain + grace)
 
@@ -273,7 +292,9 @@ def test_every_engine_starts_its_flatten_with_a_full_measured_chain() -> None:
         lambda: asyncio.run(loop.shutdown_trading_and_flatten(ctx, engines))
     )
 
-    chain_s, _grace, _phase = loop._shutdown_flatten_bounds(2, 1, 0.01, ctx.clob_client)
+    chain_s, _grace, _phase = loop._shutdown_flatten_bounds(
+        2, 1, 0.01, ctx.clob_client, loop._flatten_exit_levels(engines[0]) or 4
+    )
     assert len(budgets) == 2
     for budget in budgets:
         assert budget >= chain_s - 0.05

@@ -184,9 +184,18 @@ def _seed_inventory(engine, state, *, yes: float, no: float, yes_cost: float) ->
     engine.avg_cost_no = 0.0
 
 
-def _seed_book(engine, state, *, bid: float, ask: float, bid_size: float) -> None:
+def _seed_book(
+    engine,
+    state,
+    *,
+    bid: float,
+    ask: float,
+    bid_size: float,
+    deeper: list[tuple[float, float]] | None = None,
+) -> None:
     now = time.time()
-    levels = {"bids": [(bid, bid_size)], "asks": [(ask, bid_size)]}
+    bids = [(bid, bid_size), *(deeper or [])]
+    levels = {"bids": bids, "asks": [(ask, bid_size)]}
     state.on_book(YES_TOKEN, bids=levels["bids"], asks=levels["asks"], ts=now)
     engine.on_book_update("YES", levels["bids"], levels["asks"], timestamp=now)
 
@@ -321,18 +330,30 @@ def test_maker_rebate_is_reward_income_but_unexplained_cash_is_critical(
         engine.close()
 
 
-def test_shutdown_flatten_sweeps_three_times_to_flat(tmp_path) -> None:
-    """1711 YES, 782.56 displayed per sweep: three sweeps, zero residual."""
+def test_shutdown_flatten_sweeps_the_displayed_book_in_one_measured_exit(tmp_path) -> None:
+    """1711 YES across three displayed bid levels: one sweep, zero residual.
+
+    A SELL limit at the deepest displayed level the residual needs matches every
+    level above it in the same measured flight, so the walk is one exit and the
+    per-level fills are what the venue itself reports.
+    """
     state, _clob, engine = _build(tmp_path, min_order_usd=5.0)
     try:
         _seed_inventory(engine, state, yes=FILL_SHARES, no=0.0, yes_cost=FILL_PRICE)
-        _seed_book(engine, state, bid=0.50, ask=0.52, bid_size=SWEEP_SIZE)
+        _seed_book(
+            engine,
+            state,
+            bid=0.50,
+            ask=0.52,
+            bid_size=SWEEP_SIZE,
+            deeper=[(0.49, SWEEP_SIZE), (0.48, FILL_SHARES - 2 * SWEEP_SIZE)],
+        )
 
         with _LogCapture() as logs:
             report = engine.flatten_inventory()
 
         assert report["flat"] is True
-        assert report["exit_attempts"] == 3
+        assert report["exit_attempts"] == 1
         assert report["filled_yes"] == pytest.approx(FILL_SHARES, abs=0.01)
         assert report["residual_yes"] == pytest.approx(0.0, abs=1e-9)
         assert engine.shares_yes == pytest.approx(0.0, abs=1e-9)

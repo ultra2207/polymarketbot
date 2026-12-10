@@ -123,7 +123,9 @@ def _engine(tmp_path, clob: _FakeClob) -> RealMoneyTradingEngine:
 def _prime_yes_book(engine: RealMoneyTradingEngine, ts: float | None = None) -> None:
     stamp = time.time() if ts is None else float(ts)
     engine._book_ts["YES"] = stamp
-    engine._best_bids["YES"] = 0.48
+    # The fixture quotes 0.49 explicitly; resting at the touch joins it with
+    # queue_ahead > 0 instead of improving the bid.
+    engine._best_bids["YES"] = 0.49
     engine._best_asks["YES"] = 0.50
 
 

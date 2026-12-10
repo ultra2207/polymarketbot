@@ -121,9 +121,81 @@ def markout_tail_cents(tick: float, horizon_s: float | None = None) -> float | N
     return tail
 
 
+def markout_worst_case_cents(tick: float, horizon_s: float | None = None) -> float | None:
+    """Measured **worst-case** adverse markout (cents/share) for this tick.
+
+    ``markout_tail_cents`` returns the cell's CVaR95 expected shortfall, which
+    is the right bound for the *average* tail loss but not for deciding
+    whether to expose a quote at the **front of the queue**: the 2026-12-10
+    paper run priced a fill at CVaR95 2.53c and then unwound it at a 10.5c
+    cross. A front-of-queue quote has no measured queue shield, so its fill is
+    exactly the worst prints the CVaR95 averages over. This function therefore
+    reads the measured **high quantile** (``p99``) and falls back to the sample
+    ``max`` - never to CVaR95, which is the estimate that failed to bound the
+    realised loss. When the cell carries neither, the tape cannot support a
+    worst-case estimate and ``None`` is returned, so the caller backs the quote
+    away instead of inventing a tail.
+
+    The nearest measured cell at ``horizon_s`` is used (the same selection as
+    ``markout_tail_cents``); with no horizon every cell for the tick is pooled.
+    The estimator and horizon actually used are logged once per call key.
+    """
+    key = (float(tick), None if horizon_s is None else float(horizon_s))
+    cached = _MARKOUT_WORST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        from polymarketbot.strategy.reward.measurement import DEFAULT_MAKER_MARKOUT_PATH
+
+        payload = json.loads(DEFAULT_MAKER_MARKOUT_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    cells: list[tuple[float, float, str]] = []
+    for cell in payload.get("cells") or []:
+        try:
+            if abs(float(cell["tick"]) - float(tick)) > 1e-12:
+                continue
+            horizon = float(cell["horizon_s"])
+            estimator = ""
+            value: float | None = None
+            for field in ("p99_markout_usd_per_share", "max_markout_usd_per_share"):
+                candidate = cell.get(field)
+                if candidate is not None:
+                    value = float(candidate)
+                    estimator = field
+                    break
+            if value is not None:
+                cells.append((horizon, value, estimator))
+        except (TypeError, ValueError, KeyError):
+            continue
+    if not cells:
+        return None
+    if horizon_s is None:
+        candidates = cells
+    else:
+        requested = float(horizon_s)
+        nearest = min((cell[0] for cell in cells), key=lambda h: abs(h - requested))
+        candidates = [cell for cell in cells if abs(cell[0] - nearest) <= 1e-9]
+    chosen_horizon, value, estimator = max(candidates, key=lambda cell: cell[1])
+    worst = value * 100.0
+    _MARKOUT_WORST_CACHE[key] = worst
+    log_key = (float(tick), key[1], chosen_horizon, estimator)
+    if log_key not in _MARKOUT_WORST_LOGGED:
+        _MARKOUT_WORST_LOGGED.add(log_key)
+        log.info(
+            f"markout worst case: tick={float(tick):g} requested_horizon="
+            f"{'pooled' if horizon_s is None else f'{float(horizon_s):g}s'} "
+            f"cell_horizon={chosen_horizon:g}s estimator={estimator} "
+            f"worst={worst:.3f}c/share"
+        )
+    return worst
+
+
 _QUOTE_FILL_HORIZON: Any = None
 _MARKOUT_TAIL_CACHE: dict[tuple[float, float | None], float] = {}
 _MARKOUT_TAIL_LOGGED: set[tuple[float, float | None, float, str]] = set()
+_MARKOUT_WORST_CACHE: dict[tuple[float, float | None], float] = {}
+_MARKOUT_WORST_LOGGED: set[tuple[float, float | None, float, str]] = set()
 _QUOTE_FILL_HORIZON_TRIED = False
 _MAKER_MARKOUT: Any = None
 _MAKER_MARKOUT_TRIED = False

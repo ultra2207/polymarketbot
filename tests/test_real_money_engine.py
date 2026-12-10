@@ -449,6 +449,10 @@ class TestRealMoneyTradingEngine:
                     quote_size=20.0,
                     spread_offset_cents=0.50,
                     daily_reward_rate=28.80,
+                    # A realistic reward band: the 1c provisional default made
+                    # the mid the only scorable price, i.e. the front of the
+                    # queue, which the queue-aware placement now refuses.
+                    rewards_max_spread_cents=6.5,
                     auto_merge_threshold=10.0,
                     deskew_optimizer=_deskew_optimizer(bankroll=100.0),
                     db_path=db_path,
@@ -965,6 +969,7 @@ def test_real_money_max_drawdown_circuit_breaker():
                 # The fixture's measured quote distance; without it quoting is
                 # disabled (MarketEconomics leaves it unmeasured by default).
                 spread_offset_cents=0.50,
+                rewards_max_spread_cents=6.5,
                 db_path=db_path,
                 ledger_path=ledger_path,
                 dry_run=True,
@@ -1059,6 +1064,7 @@ def test_order_book_levels_dataclass_ingestion():
                 # The fixture's measured quote distance; without it quoting is
                 # disabled (MarketEconomics leaves it unmeasured by default).
                 spread_offset_cents=0.50,
+                rewards_max_spread_cents=6.5,
                 db_path=db_path,
                 ledger_path=ledger_path,
                 dry_run=True,
@@ -1120,6 +1126,7 @@ def test_live_vs_dry_run_trade_update_fill_behavior():
                 # The fixture's measured quote distance; without it quoting is
                 # disabled (MarketEconomics leaves it unmeasured by default).
                 spread_offset_cents=0.50,
+                rewards_max_spread_cents=6.5,
                 db_path=db_path,
                 ledger_path=ledger_path,
                 dry_run=True,
@@ -1200,6 +1207,7 @@ def test_live_vs_dry_run_trade_update_fill_behavior():
                 # The fixture's measured quote distance; without it quoting is
                 # disabled (MarketEconomics leaves it unmeasured by default).
                 spread_offset_cents=0.50,
+                rewards_max_spread_cents=6.5,
                 db_path=Path(tmpdir) / "live_trading.db",
                 ledger_path=Path(tmpdir) / "live_ledger.json",
                 dry_run=False,

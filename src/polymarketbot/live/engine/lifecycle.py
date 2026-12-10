@@ -108,15 +108,19 @@ class LifecycleMixin:
                 self.locked_cash = self._compute_locked_cash()
                 return False
             cancel_started = time.perf_counter()
+            cancelled_any = False
             for qid, qdata in list(self.active_quotes.items()):
                 order_id = str(qdata.get("order_id", "") or "")
                 if not order_id:
                     self.active_quotes.pop(qid, None)
                     continue
+                cancelled_any = True
                 if not self.clob_client.cancel_order(order_id):
                     qdata["status"] = "CANCELLING"
             cancel_elapsed_s = time.perf_counter() - cancel_started
-            if cancel_elapsed_s > 0.0:
+            if cancelled_any and cancel_elapsed_s > 0.0:
+                # Only a batch that actually reached the venue measured a round
+                # trip; an empty batch's wall time is loop overhead.
                 self._last_clob_rtt_ms = cancel_elapsed_s * 1000.0
             # The cancels are still in flight for the rest of the measured round
             # trip; read the venue only after it has been paid.
@@ -285,6 +289,10 @@ class LifecycleMixin:
             "carried_usd": 0.0,
             "carried_resolution": "",
             "reasons": [],
+            # The displayed bid depth each measured exit actually swept, top
+            # level first: "exact residual and the levels walked" is what the
+            # supervisor's exit-code-3 line reports.
+            "levels_walked": [],
         }
 
         with self._lock:
@@ -347,6 +355,11 @@ class LifecycleMixin:
             f"= ${report['realized_cost_usd']:.4f} | residual YES "
             f"{report['residual_yes']:.2f} NO {report['residual_no']:.2f}"
             + (
+                " | levels walked: " + "; ".join(report["levels_walked"])
+                if report.get("levels_walked")
+                else " | levels walked: none"
+            )
+            + (
                 f" | carried below the venue minimum ${float(report['carried_usd']):.4f}"
                 if report["carried"]
                 else ""
@@ -394,9 +407,18 @@ class LifecycleMixin:
         There is no attempt-count cap. Every pass pays its own measured flight
         and book refresh, so the supervisor's measured ``deadline_ts`` bounds
         the chain. The loop ends when the residual reaches zero, its notional no
-        longer clears the venue minimum at the displayed bid, or the displayed
-        book has no depth; the last two leave a refusal reason naming the
-        venue/book bound and the shares left.
+        longer clears the venue minimum at the displayed bid, the displayed book
+        has no level left to walk, or the measured budget is spent; the last
+        three leave a refusal reason naming the bound and the shares left.
+
+        Each pass sweeps the displayed bid book down to the deepest level the
+        residual needs (``_displayed_exit_plan``), so one measured exit consumes
+        every displayed level inside the band instead of one level per flight.
+        The deepest price it swept becomes ``below_price`` for the next pass: a
+        SELL limit at ``p`` matches every bid at or above ``p``, so those levels
+        are exhausted and are never priced again. Run 2026-12-10 20:37 repeated
+        SELL 45.00 YES @ $0.600 five times against a frozen snapshot; the
+        residual it left (35.19) was the run's exit-code-3 cause.
 
         ``deadline_ts`` also bounds the wait for a cross inside the measured
         markout tail. It never bounds the exit itself: once the wait is spent
@@ -410,12 +432,34 @@ class LifecycleMixin:
         # inventory's measured holding horizon. It is resolved once per side,
         # not per re-plan.
         hold_horizon_s = measured_hold_horizon_s()
+        # Deepest displayed price this side has already swept. ``None`` on the
+        # first pass: nothing is exhausted yet.
+        below_price: float | None = None
+        report.setdefault("levels_walked", [])
+        walk: list[str] = report["levels_walked"]
         while True:
             with self._lock:
                 owned = float(self.shares_yes if tok == "YES" else self.shares_no)
                 opposite = float(self.shares_no if tok == "YES" else self.shares_yes)
             remaining = max(0.0, owned - opposite)
             if remaining <= 1e-9:
+                return
+            # The measured budget bounds *starting* a later sweep, never the
+            # first one and never an exit already priced: run 2026-12-09
+            # 11:16:02 refused 13.59 sellable YES to a budget check inside the
+            # read/plan phase. A sweep that cannot start is reported, and the
+            # supervisor turns that residual into exit code 3 instead of a
+            # silent "not confirmed safe".
+            if below_price is not None and self._flatten_deadline_reached(deadline_ts):
+                self._record_flatten_refusal(
+                    tok,
+                    remaining,
+                    report,
+                    f"{tok} exit stopped: the measured flatten budget is spent "
+                    f"after {len(walk)} level(s) ("
+                    + ", ".join(walk)
+                    + f"); {remaining:.2f} shares left",
+                )
                 return
             # A WS-fed snapshot older than the reprice bound is not evidence
             # that the market is gone: refresh both tokens over REST before
@@ -480,17 +524,33 @@ class LifecycleMixin:
                 )
                 return
             report["budget_s"] = float(report["budget_s"]) + float(flight.total_s)
-            refresh_reason = self._ensure_fresh_flatten_book(tok, report)
-            if refresh_reason is not None:
-                self._record_flatten_refusal(
-                    tok,
-                    remaining,
-                    report,
-                    f"{tok} exit refused: {refresh_reason} after the flight; "
-                    f"{remaining:.2f} shares left",
-                )
-                return
-            plan, reason = self._displayed_exit_plan(tok, remaining, report)
+            # Re-read after every landing: the snapshot the previous sweep was
+            # priced against is not evidence of the depth that is left.
+            if below_price is not None:
+                refresh_reason = self._refresh_flatten_books(report)
+                if refresh_reason is not None:
+                    self._record_flatten_refusal(
+                        tok,
+                        remaining,
+                        report,
+                        f"{tok} exit refused: {refresh_reason} after the flight; "
+                        f"{remaining:.2f} shares left",
+                    )
+                    return
+            else:
+                refresh_reason = self._ensure_fresh_flatten_book(tok, report)
+                if refresh_reason is not None:
+                    self._record_flatten_refusal(
+                        tok,
+                        remaining,
+                        report,
+                        f"{tok} exit refused: {refresh_reason} after the flight; "
+                        f"{remaining:.2f} shares left",
+                    )
+                    return
+            plan, walked, reason = self._displayed_exit_plan(
+                tok, remaining, report, below_price=below_price
+            )
             if plan is None:
                 self._record_flatten_refusal(
                     tok, remaining, report, f"{reason}; {remaining:.2f} shares left"
@@ -549,22 +609,41 @@ class LifecycleMixin:
                     f"rather than carrying {remaining:.2f} shares to resolution"
                 )
             # The deadline bounds *patience*, not submission. This plan was
-            # already paid for (two book refreshes and a measured flight), the
-            # order is submitted immediately, and the supervisor deliberately
-            # lets a started chain land and reconcile — so refusing here could
-            # only leave a sellable position unsubmitted. Run 2026-12-09 11:16:02
+            # already paid for (a book refresh and a measured flight), the order
+            # is submitted immediately, and the supervisor deliberately lets a
+            # started chain land and reconcile - so refusing here could only
+            # leave a sellable position unsubmitted. Run 2026-12-09 11:16:02
             # held 13.59 YES at $0.51 for exactly this reason:
             # "YES exit not submitted: flatten deadline reached during read/plan".
             report["exit_attempts"] = int(report["exit_attempts"]) + 1
+            walk.append(
+                " ".join(
+                    f"${price:.3f}x{take:.2f}" for price, take in walked
+                )
+                + f" @ limit ${limit_price:.3f}"
+            )
             filled, avg_price, fee = self._execute_flatten_exit(
                 tok, size, limit_price, report
             )
             if filled <= 1e-9:
+                # The venue reports nothing above this limit: every level the
+                # plan walked is exhausted, so the next pass must not price it
+                # again.
+                below_price = limit_price
                 report["reasons"].append(
                     f"{tok} exit refused: the venue filled nothing at "
                     f"${limit_price:.3f}; {remaining:.2f} shares left"
                 )
                 return
+            # A SELL limit at ``p`` matched every displayed level at or above
+            # ``p``. A full request consumed them all; a partial fill ran out
+            # partway, so only the levels strictly above the volume-weighted
+            # fill price are certainly gone and the fill-price level may still
+            # hold size.
+            if filled >= size - 1e-9:
+                below_price = limit_price
+            else:
+                below_price = float(avg_price)
             if tok == "YES":
                 report["filled_yes"] = float(report["filled_yes"]) + filled
             else:
@@ -718,18 +797,33 @@ class LifecycleMixin:
         return None
 
     def _displayed_exit_plan(
-        self, token_side: str, max_size: float, report: dict[str, Any] | None = None
-    ) -> tuple[tuple[float, float, float] | None, str | None]:
-        """Live-book exit plan: ``((limit_price, size, mid), reason_or_None)``.
+        self,
+        token_side: str,
+        max_size: float,
+        report: dict[str, Any] | None = None,
+        *,
+        below_price: float | None = None,
+    ) -> tuple[tuple[float, float, float] | None, list[tuple[float, float]], str | None]:
+        """Live-book exit plan: ``((limit_price, size, mid), walked, reason)``.
 
         The limit price is the deepest displayed bid level needed to absorb
         ``max_size`` and never walks further than one measured reward-band width
         below the best bid, so no price is invented and the exit cannot dump
-        through an empty vacuum.
+        through an empty vacuum. ``walked`` is the displayed depth the sweep
+        consumes, top level first: it is the audit trail of which levels the
+        exit actually sold into, and of what is left below them.
+
+        ``below_price`` is the deepest price an earlier sweep on this side
+        already consumed. A SELL limit at ``p`` matches every bid at or above
+        ``p``, so those levels are gone for good; a re-plan may only walk
+        strictly deeper. Without it a static book (a frozen snapshot, or an
+        unchanged paper book) was priced again and again at the same exhausted
+        price: run 2026-12-10 20:37 submitted SELL 45.00 YES @ $0.600 five
+        times, at 4c/share, instead of one sweep across the displayed levels.
 
         A wide displayed spread is *not* a refusal here. Run evidence
         (2026-12-09 09:57:57): ``YES exit refused: spread $0.247 > $0.050``
-        left 73 YES plus 20 YES of another market open at shutdown — the band
+        left 73 YES plus 20 YES of another market open at shutdown - the band
         is the market's *reward-eligibility* width, not an execution limit, and
         refusing to liquidate an exit-level position to protect it is the wrong
         trade. The exit still only sells into displayed bids, at displayed
@@ -763,7 +857,7 @@ class LifecycleMixin:
             if bid is None or float(bid) < top_level - 1e-9:
                 bid = top_level
         if bid is None or not (0.0 < float(bid) < 1.0):
-            return None, f"{tok} exit refused: no displayed bid"
+            return None, [], f"{tok} exit refused: no displayed bid"
         best_bid = float(bid)
         mid = best_bid
         max_cross_spread = max(
@@ -772,7 +866,7 @@ class LifecycleMixin:
         if ask is not None and 0.0 < float(ask) < 1.0:
             best_ask = float(ask)
             if best_ask <= best_bid:
-                return None, (
+                return None, [], (
                     f"{tok} exit refused: crossed book "
                     f"(bid ${best_bid:.3f} >= ask ${best_ask:.3f})"
                 )
@@ -795,6 +889,7 @@ class LifecycleMixin:
         cumulative = 0.0
         in_band_shares = 0.0
         limit_price = best_bid
+        walked: list[tuple[float, float]] = []
         for level in sorted(levels, key=lambda lv: -float(lv[0])):
             try:
                 price, size = float(level[0]), float(level[1])
@@ -803,9 +898,15 @@ class LifecycleMixin:
             if price < floor_price - 1e-9:
                 # Levels are descending: nothing below this can be in band.
                 break
+            if below_price is not None and price >= float(below_price) - 1e-9:
+                # Already consumed by an earlier sweep at this price or above.
+                continue
             if price <= 0.0 or price > best_bid + 1e-9 or size <= 0.0:
                 continue
             in_band_shares += size
+            take = min(size, max(0.0, float(max_size) - cumulative))
+            if take > 0.0:
+                walked.append((price, take))
             cumulative += size
             limit_price = price
             if cumulative >= float(max_size) - 1e-9:
@@ -814,11 +915,16 @@ class LifecycleMixin:
         if size <= 1e-9:
             ask_text = "absent" if ask is None else f"${float(ask):.3f}"
             source = f" mirrored from {comp} asks" if mirrored else ""
-            return None, (
+            below = (
+                ""
+                if below_price is None
+                else f"; ${float(below_price):.3f} and above already swept"
+            )
+            return None, [], (
                 f"{tok} exit refused: no displayed bid depth at/above "
                 f"${floor_price:.3f} (book: bid ${best_bid:.3f} / ask {ask_text}, "
                 f"{len(levels)} displayed bid level(s){source}, "
-                f"{in_band_shares:.2f} shares inside the band)"
+                f"{in_band_shares:.2f} shares inside the band{below})"
             )
         # The venue floors order size to 2 dp; check the notional on the size
         # that will actually be emitted, not the raw displayed depth. The lot
@@ -828,7 +934,7 @@ class LifecycleMixin:
         # emit more than the protocol holding of the leg.
         size = min(venue_lot_shares(size), venue_lot_shares(float(max_size)))
         if size <= 1e-9:
-            return None, (
+            return None, [], (
                 f"{tok} exit refused: displayed depth is below one venue lot "
                 "(0.01 shares)"
             )
@@ -839,18 +945,28 @@ class LifecycleMixin:
             CLOB_MIN_ORDER_SHARES, float(getattr(self, "min_order_usd", 0.0) or 0.0)
         )
         if float(size) + 1e-9 < min_shares:
-            return None, (
+            return None, [], (
                 f"{tok} exit refused: displayed depth {size:.2f} shares is below "
                 f"the venue minimum min_order_usd {min_shares:.2f} shares"
             )
         notional = float(size) * float(limit_price)
         if notional + 1e-9 < CLOB_MIN_ORDER_NOTIONAL_USD:
-            return None, (
+            return None, [], (
                 f"{tok} exit refused: displayed depth {size:.2f} @ "
                 f"${limit_price:.3f} = ${notional:.4f} notional is below the "
                 f"venue minimum ${CLOB_MIN_ORDER_NOTIONAL_USD:.2f} per leg"
             )
-        return (float(limit_price), float(size), float(mid)), None
+        # Report the depth the emitted size actually consumes, not the level
+        # tail past the order.
+        emitted = float(size)
+        trimmed: list[tuple[float, float]] = []
+        for level_price, level_size in walked:
+            if emitted <= 1e-9:
+                break
+            take = min(level_size, emitted)
+            trimmed.append((float(level_price), float(take)))
+            emitted -= take
+        return (float(limit_price), float(size), float(mid)), trimmed, None
 
     def _record_flatten_cross(
         self, token_side: str, size: float, price: float, ts: float, outcome: str
@@ -973,8 +1089,10 @@ class LifecycleMixin:
             )
             return 0.0, 0.0, 0.0
         # A confirmed POST measured one real venue round trip; the cancel and
-        # reconcile reads below then see the state that exists at landing.
-        if place_elapsed_s > 0.0:
+        # reconcile reads below then see the state that exists at landing. A
+        # rejected POST never landed, so its wall time is not a flight and must
+        # not overwrite the measurement the next cross prices itself with.
+        if res.success and place_elapsed_s > 0.0:
             self._last_clob_rtt_ms = place_elapsed_s * 1000.0
         flight_s = self._venue_rtt_s()
         if flight_s is not None:

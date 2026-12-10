@@ -112,17 +112,35 @@ class DeskewMixin:
         adapter has no wire to pay, so it is zero; a live client that exposes no
         usable measurement returns ``None`` and the cross is refused rather than
         executed at zero latency.
+
+        A simulated venue publishes the flight it is going to simulate, so that
+        sample wins there; the engine's own landing time is the fallback and, on
+        a live venue, the primary. Both are written only by a confirmed venue
+        action: a place the venue rejected never landed and its wall time is not
+        a round trip.
         """
         client = getattr(self, "clob_client", None)
         if getattr(self, "dry_run", True) or getattr(client, "dry_run", False):
             return 0.0
-        for value in (
-            getattr(self, "_last_clob_rtt_ms", None),
-            getattr(client, "last_clob_rtt_ms", None),
-        ):
-            seconds = self._rtt_seconds(value)
-            if seconds is not None:
-                return seconds
+        # This engine's own landing time is only written by a *confirmed*
+        # placement (a place the venue rejected has paid no round trip), and a
+        # simulated venue publishes the flight it is going to simulate. Read
+        # that one first for a simulated venue: run 2026-12-10 20:37 logged
+        # 5909 "0.000s measured landing time" flights inside six seconds because
+        # a rejected place overwrote the engine's sample with its own
+        # sub-millisecond local time.
+        own = self._rtt_seconds(getattr(self, "_last_clob_rtt_ms", None))
+        venue = self._rtt_seconds(getattr(client, "last_clob_rtt_ms", None))
+        if getattr(client, "is_simulated", False) is True:
+            if venue is not None:
+                return venue
+            if own is not None:
+                return own
+        else:
+            if own is not None:
+                return own
+            if venue is not None:
+                return venue
         probe = getattr(client, "measure_clob_rtt_ms", None)
         if callable(probe):
             try:
@@ -182,10 +200,13 @@ class DeskewMixin:
         (2026-12-10 04:29-05:33, which placed no order at all).
         """
         rtt = self._measured_clob_rtt_s()
-        if rtt is None:
+        if rtt is None or (float(rtt) <= 0.0 and not getattr(self, "dry_run", False)):
             logger.error(
                 "Tier 2 cross refused: no measured CLOB round trip "
                 f"({CLOB_RTT_PATH} / {LOCAL_LATENCY_PATH} carry no p50)"
+                if rtt is None
+                else "Tier 2 cross refused: the measured CLOB round trip is "
+                "0.000s, so the cross cannot be given a landing time"
             )
             return None
         try:
@@ -1028,11 +1049,15 @@ class DeskewMixin:
             min_order_usd=CLOB_MIN_ORDER_NOTIONAL_USD,
             post_only=False,
         )
-        self._last_clob_rtt_ms = (time.perf_counter() - place_started) * 1000.0
+        place_elapsed_ms = (time.perf_counter() - place_started) * 1000.0
+        if res.success:
+            # A rejected POST never landed; its wall time is the venue's local
+            # refusal latency, not the round trip a cross has to price.
+            self._last_clob_rtt_ms = place_elapsed_ms
         logger.warning(
             f"Tier 2 landing: venue accepted {target_side} {target_size:.2f} "
             f"{target_token} @ ${target_price:.3f} after the {flight_s:.3f}s flight | "
-            f"place rtt {self._last_clob_rtt_ms:.1f}ms | order {res.order_id}"
+            f"place rtt {place_elapsed_ms:.1f}ms | order {res.order_id}"
         )
         self._last_deskew_attempt_ts = landing_ts
         if not res.success:

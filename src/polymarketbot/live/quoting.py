@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from typing import Any
 
 from polymarketbot.logs import get_logger
 from polymarketbot.risk.contracts import RiskAction, RiskDecision
@@ -18,10 +19,14 @@ from polymarketbot.strategy.reward.deskew import (
     DeSkewPathway,
     DynamicThresholdCalculator,
 )
+from polymarketbot.strategy.reward.fill_measurement import (
+    markout_worst_case_cents,
+)
 from polymarketbot.strategy.reward.scoring import (
     OrderQuote,
     compute_book_side_scores,
     compute_minimum_score,
+    order_spread_cents,
 )
 from polymarketbot.strategy.sizing import minimum_pair_shares
 
@@ -33,6 +38,10 @@ logger = get_logger("trading.base")
 # integer lot (and exchange notional floor) even when the mid looks benign.
 _LIVE_PAIR_LOT_LOCK = threading.RLock()
 _LIVE_PAIR_LOTS: dict[str, tuple[float, float, float]] = {}
+
+# Front-of-queue decisions already logged, keyed by the measured basis, so a
+# tick loop does not re-log the same join every pass.
+_FRONT_QUEUE_LOGGED: set[tuple[Any, ...]] = set()
 
 
 def publish_live_pair_lot(
@@ -704,6 +713,241 @@ class QuotingMixin:
             rounded = self.round_quote_price(bounded - tick, token_side)
         return rounded
 
+    def _measured_quote_horizon_s(self) -> float | None:
+        """The measured horizon the fill/markout side is priced at, or ``None``.
+
+        The micro-risk horizon is the engine's own reprice cadence; the markout
+        artifact's nearest measured cell is selected by the estimator itself.
+        No value is invented when neither is measured.
+        """
+        for owner in (getattr(self, "micro_risk", None), self):
+            if owner is None:
+                continue
+            for attr in ("horizon_seconds", "min_reprice_interval_s"):
+                try:
+                    horizon = float(getattr(owner, attr, None))
+                except (TypeError, ValueError):
+                    continue
+                if horizon > 0.0:
+                    return horizon
+        return None
+
+    def _front_queue_authorized(
+        self,
+        *,
+        tok: str,
+        side: str,
+        price: float,
+        size: float,
+        mid: float,
+        best_bid: float | None,
+        best_ask: float | None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Whether the measured **worst-case** tail pays for a front-of-queue quote.
+
+        A quote that improves the touch has ``queue_ahead == 0``: every seller
+        print at its price fills it. The only measured bound for that loss is
+        the high quantile of the adverse markout (``markout_worst_case_cents``),
+        never CVaR95 - the 2026-12-10 run priced CVaR95 2.53c and crossed out at
+        10.5c.
+
+        The budget is measured from the book itself: the round-trip cross cost
+        of a filled bid at this touch, ``mid - best_bid`` (equivalently the
+        entry edge ``mid - price`` plus the loss ``price - best_bid`` to unwind
+        at the bid), for a sell ``best_ask - mid``; plus the reward the market
+        publishes over the priced horizon. If the measured worst-case drift is
+        inside that cost, the fill's worst outcome is no worse than the unwind
+        the book already quotes. When the artifact carries no high quantile the
+        gate refuses (the tape cannot support a worst-case bound) and the caller
+        joins the existing best bid instead. The basis of every decision is
+        logged once.
+        """
+        tick = 0.0
+        for attr in ("tick_size", "quote_tick_size"):
+            try:
+                candidate = float(getattr(self, attr, 0.0) or 0.0)
+            except (TypeError, ValueError):
+                candidate = 0.0
+            if candidate > 0.0:
+                tick = candidate
+                break
+        horizon = self._measured_quote_horizon_s()
+        worst_case = (
+            markout_worst_case_cents(tick, horizon) if tick > 0.0 else None
+        )
+        side_u = str(side).upper()
+        if side_u == "BUY":
+            edge_c = (float(mid) - float(price)) * 100.0
+            cross_c = (
+                (float(mid) - float(best_bid)) * 100.0
+                if best_bid is not None
+                else 0.0
+            )
+        else:
+            edge_c = (float(price) - float(mid)) * 100.0
+            cross_c = (
+                (float(best_ask) - float(mid)) * 100.0
+                if best_ask is not None
+                else 0.0
+            )
+        daily_reward = 0.0
+        try:
+            daily_reward = float(getattr(self, "daily_reward_rate", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            daily_reward = 0.0
+        reward_c = 0.0
+        if daily_reward > 0.0 and size > 0.0 and horizon is not None and horizon > 0.0:
+            # The whole published pool attributed to this quote's shares is an
+            # upper bound on its reward over the priced horizon; using it only
+            # makes the front gate more permissive, never less.
+            reward_c = daily_reward * (float(horizon) / 86400.0) / float(size) * 100.0
+        budget_c = max(0.0, cross_c) + max(0.0, reward_c)
+        allowed = worst_case is not None and worst_case <= budget_c
+        basis = {
+            "token": str(tok).upper(),
+            "side": side_u,
+            "front_price": round(float(price), 6),
+            "mid": round(float(mid), 6),
+            "tick": tick,
+            "horizon_s": horizon,
+            "worst_case_cents": None if worst_case is None else round(worst_case, 4),
+            "edge_cents": round(edge_c, 4),
+            "cross_cents": round(cross_c, 4),
+            "reward_cents": round(reward_c, 4),
+            "budget_cents": round(budget_c, 4),
+            "allowed": allowed,
+        }
+        key = (
+            str(getattr(self, "condition_id", "") or ""),
+            basis["token"],
+            side_u,
+            basis["worst_case_cents"],
+            basis["budget_cents"],
+            allowed,
+        )
+        if key not in _FRONT_QUEUE_LOGGED:
+            _FRONT_QUEUE_LOGGED.add(key)
+            if allowed:
+                logger.info(
+                    f"[QUEUE FRONT] {basis['token']} {side_u} at {price:.4f}: "
+                    f"measured worst-case tail {worst_case:.2f}c <= budget "
+                    f"{budget_c:.2f}c (cross {cross_c:.2f}c + reward "
+                    f"{reward_c:.4f}c; edge {edge_c:.2f}c, tick={tick:g}, "
+                    f"horizon={horizon}s); front placement authorized"
+                )
+            else:
+                reason = (
+                    "no measured high-quantile tail"
+                    if worst_case is None
+                    else f"measured worst-case tail {worst_case:.2f}c > budget {budget_c:.2f}c"
+                )
+                logger.info(
+                    f"[QUEUE FRONT] {basis['token']} {side_u} at {price:.4f} refused: "
+                    f"{reason} (cross {cross_c:.2f}c + reward {reward_c:.4f}c; "
+                    f"edge {edge_c:.2f}c, tick={tick:g}, horizon={horizon}s); "
+                    "joining the touch instead"
+                )
+        return allowed, basis
+
+    def _queue_aware_quote_price(
+        self,
+        tok: str,
+        side: str,
+        price: float,
+        *,
+        mid: float | None = None,
+        size: float | None = None,
+    ) -> float | None:
+        """Rest the quote behind the measured touch, unless the tail pays for the front.
+
+        A buy above the best bid (or a sell below the best ask) becomes the
+        front of its queue: ``queue_ahead == 0`` and every print fills it.
+        The user's rule is to rest **behind** the existing touch, so such a
+        price is replaced by the best bid/ask (joining it, ``queue_ahead > 0``)
+        unless ``_front_queue_authorized`` prices the measured worst-case tail
+        inside the quote's budget. The joined price must still score - inside
+        ``rewards_max_spread`` of the mid - or the quote is refused (``None``)
+        rather than placed out of band. A quote already at or behind the touch
+        is returned unchanged.
+        """
+        side_u = str(side).upper()
+        tok_u = str(tok).upper()
+        requested = float(price)
+        rounded = self.round_quote_price(requested, tok_u)
+        best_bid, best_ask = self.get_best_bid_ask(tok_u)
+        if best_bid is None or best_ask is None:
+            return rounded
+        mid_value = (
+            float(mid)
+            if mid is not None
+            else (float(best_bid) + float(best_ask)) / 2.0
+        )
+        if side_u == "BUY":
+            if rounded <= float(best_bid) + 1e-12:
+                return rounded
+            join = float(best_bid)
+        elif side_u == "SELL":
+            if rounded >= float(best_ask) - 1e-12:
+                return rounded
+            join = float(best_ask)
+        else:
+            return rounded
+        size_value = size if size is not None else getattr(self, "quote_size", 0.0)
+        try:
+            size_value = float(size_value or 0.0)
+        except (TypeError, ValueError):
+            size_value = 0.0
+        allowed, basis = self._front_queue_authorized(
+            tok=tok_u,
+            side=side_u,
+            price=rounded,
+            size=size_value,
+            mid=mid_value,
+            best_bid=float(best_bid),
+            best_ask=float(best_ask),
+        )
+        if allowed:
+            return rounded
+        back = self.round_quote_price(join, tok_u)
+        try:
+            max_spread = float(getattr(self, "rewards_max_spread", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            max_spread = 0.0
+        distance_c = float(order_spread_cents(back, mid_value, side_u))
+        # ``distance == max_spread`` scores exactly zero in the venue's
+        # quadratic rule, so the back must sit strictly inside the band to
+        # still earn anything; otherwise the quote is refused entirely.
+        if max_spread <= 0.0 or distance_c >= max_spread - 1e-9:
+            key = (
+                str(getattr(self, "condition_id", "") or ""),
+                tok_u,
+                side_u,
+                "no-band",
+            )
+            if key not in _FRONT_QUEUE_LOGGED:
+                _FRONT_QUEUE_LOGGED.add(key)
+                logger.warning(
+                    f"[QUEUE FRONT] {tok_u} {side_u}: front at {rounded:.4f} refused "
+                    f"and back-of-queue {back:.4f} is {distance_c:.2f}c from the "
+                    f"mid {mid_value:.4f}, outside the {max_spread:.2f}c reward "
+                    "band; refusing the quote instead of resting out of band"
+                )
+            return None
+        key = (
+            str(getattr(self, "condition_id", "") or ""),
+            tok_u,
+            side_u,
+            "back",
+        )
+        if key not in _FRONT_QUEUE_LOGGED:
+            _FRONT_QUEUE_LOGGED.add(key)
+            logger.info(
+                f"[QUEUE FRONT] {tok_u} {side_u}: {rounded:.4f} -> {back:.4f} "
+                f"(join the touch, queue_ahead > 0; {distance_c:.2f}c from the "
+                f"{mid_value:.4f} mid, inside {max_spread:.2f}c)"
+            )
+        return back
+
     def _clamp_dual_bids_no_cross(
         self,
         bid_yes: float,
@@ -865,6 +1109,25 @@ class QuotingMixin:
                 best_ask_no=best_ask_no,
                 tick=tick,
             )
+
+            # Rest behind the measured touch unless the worst-case tail pays
+            # for the front: an improved bid has queue_ahead == 0 and every
+            # seller print fills it (2026-12-10: 0.76 against a 0.73 bid, 215
+            # shares filled and unwound at a 10.5c cross). ``None`` means the
+            # back of the queue cannot score inside the reward band, so the
+            # leg is suppressed instead of rested out of band.
+            target_bid_yes = self._queue_aware_quote_price(
+                "YES", "BUY", target_bid_yes, mid=mid_yes, size=self.quote_size
+            )
+            if target_bid_yes is None:
+                suppress_bid = True
+                target_bid_yes = 0.0
+            target_bid_no = self._queue_aware_quote_price(
+                "NO", "BUY", target_bid_no, mid=mid_no, size=self.quote_size
+            )
+            if target_bid_no is None:
+                suppress_ask = True
+                target_bid_no = 0.0
 
             # Enforce the CLOB order floor at one 0.01-share count: 5 shares
             # AND $1.00 notional on each resting leg. A slice below it cannot
@@ -1061,6 +1324,21 @@ class QuotingMixin:
                 self.round_quote_price(mid_yes + ask_offset, "YES"),
                 self.round_quote_price(best_bid_yes + tick, "YES"),
             )
+
+        # Same queue-aware rule as the paired path: join the touch rather than
+        # improve it unless the measured worst-case tail pays for the front.
+        target_bid = self._queue_aware_quote_price(
+            "YES", "BUY", target_bid, mid=mid_yes, size=self.quote_size
+        )
+        if target_bid is None:
+            suppress_bid = True
+            target_bid = 0.0
+        target_ask = self._queue_aware_quote_price(
+            "YES", "SELL", target_ask, mid=mid_yes, size=self.quote_size
+        )
+        if target_ask is None:
+            suppress_ask = True
+            target_ask = 0.0
 
         bid_size = self.quote_size * bid_size_mult
         ask_size = self.quote_size * ask_size_mult

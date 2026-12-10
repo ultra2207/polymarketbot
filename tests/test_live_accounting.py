@@ -205,6 +205,10 @@ def make_engine(tmp_path, *, cash: float = 100.0, clob=None, ctf=None,
         dry_run=True,
         auto_merge_threshold=1.0,
         spread_offset_cents=0.50,
+        # A realistic reward band. The 1c provisional default makes the 0.49
+        # mid the only scorable price (the queue front), which the queue-aware
+        # placement refuses; these tests assert reservation accounting.
+        rewards_max_spread_cents=4.0,
         # The fixture market declares fees disabled; its schedule is derived
         # from that payload (a measured zero), never assumed.
         fee_schedule=schedule_for_market(
@@ -484,6 +488,9 @@ def test_locked_cash_is_counted_once_both_calibrations(tmp_path):
 
 
 def prime_yes_book(engine: RealMoneyTradingEngine) -> None:
+    # The fixture book's mid is 0.49. These accounting tests pass 0.49 as the
+    # quote price; the queue-aware placement joins the 0.48 touch instead, so
+    # the assertions below read the placed price from ``active_quotes``.
     engine._book_ts["YES"] = time.time()
     engine._best_bids["YES"] = 0.48
     engine._best_asks["YES"] = 0.50
@@ -519,7 +526,10 @@ def test_cash_ledger_place_and_fill_equity_invariant(tmp_path, includes_locked):
     assert engine.cash == pytest.approx(100.0 - reserve)
     assert engine.get_locked_cash() == pytest.approx(0.0)
     assert engine.get_cash() == pytest.approx(100.0 - reserve)
-    assert engine.get_equity() == pytest.approx(100.0)
+    # The fill is at the placed (back-of-queue) price, marked at the 0.49 mid.
+    assert engine.get_equity() == pytest.approx(
+        100.0 + qdata["size"] * (0.49 - qdata["price"])
+    )
 
 
 @pytest.mark.parametrize("includes_locked", [False, True])
@@ -650,7 +660,8 @@ def test_deposit_needs_a_settled_sync_and_a_reservation_does_not_move_equity(tmp
 
     # A resting BUY only moves notional between free and locked collateral.
     engine._set_quote("YES", "BUY", 0.49, 20.0, time.time())
-    assert engine.get_locked_cash() == pytest.approx(20.0 * 0.49)
+    placed = float(engine.active_quotes["BUY_YES"]["price"])
+    assert engine.get_locked_cash() == pytest.approx(20.0 * placed)
     assert engine.get_equity() == pytest.approx(150.0)
     engine._cancel_quote("BUY_YES")
     assert engine.get_equity() == pytest.approx(150.0)
@@ -839,7 +850,8 @@ def test_portfolio_equity_is_continuous_through_reserve_fill_cancel_replace(tmp_
 
     # 1. Reserve: a resting BUY moves cash into locked collateral.
     engine._set_quote("YES", "BUY", 0.49, 20.0, time.time())
-    assert engine.get_locked_cash() == pytest.approx(20.0 * 0.49)
+    placed = float(engine.active_quotes["BUY_YES"]["price"])
+    assert engine.get_locked_cash() == pytest.approx(20.0 * placed)
     assert snapshot_equity() == pytest.approx(100.0)
 
     # 2. Partial fill: the reservation becomes inventory at the fill price.
@@ -889,7 +901,8 @@ def test_portfolio_deposit_raises_equity_but_a_reservation_does_not(tmp_path):
     # venue read sees the reserve gone from free cash but still ours, so no new
     # capital flow is booked and equity does not move.
     engine._set_quote("YES", "BUY", 0.49, 20.0, time.time())
-    assert engine.get_locked_cash() == pytest.approx(20.0 * 0.49)
+    placed = float(engine.active_quotes["BUY_YES"]["price"])
+    assert engine.get_locked_cash() == pytest.approx(20.0 * placed)
     clob.available = float(coord.venue_free_cash)
     coord.sync_venue_balance(clob)
     telemetry = coord.get_portfolio_telemetry()

@@ -1068,26 +1068,79 @@ def _residual_inventory_text(engines: list[Any]) -> str:
     return "; ".join(parts) if parts else "none"
 
 
+def _flatten_exit_levels(engine: Any) -> int:
+    """Displayed bid levels one engine's flatten may have to sweep, both sides.
+
+    The shutdown flatten plans each measured exit against the displayed book:
+    it sells into every level inside the market's measured depth band that the
+    residual needs, and a later exit may only walk strictly below the deepest
+    price already swept (a SELL limit matches every bid at or above it). So the
+    number of exits is bounded by the number of displayed bid levels, and that
+    is a measurement of the book the exit prices against - not an assumed
+    attempt count.
+
+    ``0`` means the engine carries no readable depth snapshot; the caller then
+    budgets the established measured chain (``FLATTEN_MAX_ATTEMPTS`` attempt
+    equivalents) rather than inventing a deeper book.
+    """
+    try:
+        yes = abs(float(getattr(engine, "shares_yes", 0.0) or 0.0))
+        no = abs(float(getattr(engine, "shares_no", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        return 0
+    depth = getattr(engine, "_book_depth", None)
+    if not isinstance(depth, dict):
+        return 0
+    total = 0
+    for side, own, other in (("YES", yes, no), ("NO", no, yes)):
+        remaining = own - other
+        if remaining <= 1e-9:
+            continue
+        try:
+            levels = depth.get(side, ([], []))[0]
+        except (AttributeError, IndexError, TypeError):
+            return 0
+        absorbed = 0.0
+        for level in levels or []:
+            try:
+                price = float(level[0])
+                size = float(level[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not (0.0 < price < 1.0) or size <= 0.0:
+                continue
+            absorbed += size
+            total += 1
+            if absorbed >= remaining - 1e-9:
+                break
+    return total
+
+
 def _flatten_chain_cost_s(
-    rtt_s: float, clob_client: Any
+    rtt_s: float, clob_client: Any, levels: int
 ) -> tuple[float, float] | None:
     """Measured cost of one engine's worst-case flatten chain, plus its grace.
 
     The chain is read from ``lifecycle._flatten_one_sided``, not assumed. Per
-    attempt and per one-sided side it makes five venue calls, each of which
-    costs one measured flight on the simulated venue and at most one request
-    timeout on a live one:
+    exit level it makes four venue calls, each of which costs one measured
+    flight on the simulated venue and at most one request timeout on a live one:
 
-    * one book refresh before the flight (two token reads over REST),
+    * the measured flight paid before the book is read/refreshed (two token
+      reads over REST),
     * the exit flight itself,
-    * one book refresh after the flight (two token reads again),
     * the exit ``place_order``,
     * the terminal cancel/reconcile read (open orders + the fill record).
 
-    The complete-set merge adds one more flight (and one place call). A bound of
-    three flights per attempt let the paper run of 2026-12-09 11:16 spend its
-    whole budget before the second attempt of a partially filled exit and then
-    refuse 13.59 sellable YES as "flatten deadline reached during read/plan".
+    Reads: two tokens per book refresh plus two per reconcile. The complete-set
+    merge adds one more flight.
+
+    ``levels`` is the number of displayed bid levels the walk can consume,
+    measured from the engines' own book snapshots (:func:`_flatten_exit_levels`).
+    A chain bound of a fixed attempt count let the paper run of 2026-12-09 11:16
+    spend its whole budget before the second attempt of a partially filled exit
+    and refuse 13.59 sellable YES; conversely run 2026-12-10 20:37 repeated a
+    frozen level five times and was cancelled with 35.19 left. Pricing the
+    budget on the book it walks fixes both directions.
 
     ``None`` means a term is unmeasured (RTT, or a live client with no request
     timeout), so no deadline can be derived; the caller refuses the pathway
@@ -1111,13 +1164,15 @@ def _flatten_chain_cost_s(
         if timeout_s <= 0.0:
             return None
         rest_timeout = timeout_s
-    attempts = float(FLATTEN_MAX_ATTEMPTS)
-    sides = 2.0  # a one-sided excess can exist on YES and on NO
-    # Calls per attempt per side: 2 refreshes + exit flight + place + reconcile.
-    flights = 1.0 + 5.0 * sides * attempts
-    # REST reads per attempt per side: 2 refreshes x 2 tokens + place + 2
-    # reconcile reads (open orders, fill record).
-    reads = 7.0 * sides * attempts
+    # Unreadable depth falls back to the established attempt-equivalent bound:
+    # two sides, ``FLATTEN_MAX_ATTEMPTS`` measured chains each.
+    exit_levels = (
+        max(1, int(levels)) if int(levels) > 0 else 2 * int(FLATTEN_MAX_ATTEMPTS)
+    )
+    flights_per_level = 4.0
+    reads_per_level = 4.0
+    flights = 1.0 + flights_per_level * float(exit_levels)
+    reads = reads_per_level * float(exit_levels) + 2.0
     chain_s = flights * rtt + reads * rest_timeout
     # A task that was already inside an attempt when its deadline fired may
     # still finish its refresh/read and submit, and a task that submitted just
@@ -1131,6 +1186,7 @@ def _shutdown_flatten_bounds(
     concurrency: int,
     rtt_s: float | None,
     clob_client: Any,
+    levels: int,
 ) -> tuple[float, float, float] | None:
     """``(per_engine_s, landing_grace_s, phase_s)`` for the flatten phase.
 
@@ -1139,7 +1195,7 @@ def _shutdown_flatten_bounds(
     time an earlier wave spent. The phase waits ``waves`` chains plus one landing
     grace.
     """
-    cost = _flatten_chain_cost_s(rtt_s, clob_client)
+    cost = _flatten_chain_cost_s(rtt_s, clob_client, levels)
     if cost is None:
         return None
     chain_s, landing_grace_s = cost
@@ -1172,6 +1228,113 @@ async def _run_shutdown_calls(
                 return exc
 
     return await asyncio.gather(*[_one(fn) for fn in calls])
+
+
+def _venue_position_shares(engine: Any) -> tuple[float, float] | None:
+    """The venue's own YES/NO token balances, or ``None`` when unreadable.
+
+    The engine's share counters are its ledger, and at shutdown they lag the
+    venue by exactly the last exit that landed: run 2026-12-10 20:37 sold the
+    final 35.19 YES at 20:37:40, the flatten task was cancelled in the same
+    second, and the supervisor reported 35.19 residual (exit code 3) for a
+    position the venue no longer held. Exit code 0 is only allowed on the
+    venue's own answer, so this reads both outcome tokens' CTF balances.
+
+    ``None`` means the balance is unreadable (no chain reader, no maker
+    address, or a failed call): that is not evidence of flat inventory.
+    """
+    ctf = getattr(engine, "ctf_client", None)
+    reader = getattr(ctf, "get_position_balance", None)
+    if not callable(reader):
+        return None
+    simulated = getattr(ctf, "is_simulated", False) is True
+    addr = str(getattr(getattr(engine, "clob_client", None), "maker_address", "") or "")
+    if not addr and not simulated:
+        return None
+    try:
+        return (
+            float(reader(str(getattr(engine, "asset_id_yes", "")), addr)),
+            float(reader(str(getattr(engine, "asset_id_no", "")), addr)),
+        )
+    except Exception:  # noqa: BLE001 - an unreadable balance is not evidence of flat
+        return None
+
+
+async def _verify_shutdown_flat(
+    ctx: RunContext,
+    engines: list[Any],
+    flat_by_engine: dict[int, bool],
+    redeemed: set[int],
+    reports_by_market: dict[str, dict[str, Any]],
+    concurrency: int,
+) -> list[str]:
+    """Every reason the run is not proven safe, from the venue's own records.
+
+    An empty list is the only state that may exit 0: the venue reports no open
+    order, and every engine is either redeemed, confirmed flat by its own
+    reconciled flatten report, or reported zero position by the venue. A stale
+    engine counter is reconciled here instead of being reported as inventory
+    that does not exist - and a residual the venue does hold is named with its
+    exact size and the price levels the flatten walked, so exit code 3 is
+    actionable rather than "orders may still be live".
+    """
+    problems: list[str] = []
+    orders = await _thread_optional(
+        "Open-order read at shutdown verification",
+        ctx.clob_client.get_open_orders,
+        market=None,
+    )
+    if orders is None:
+        problems.append(
+            "open orders unconfirmed: the venue's open-order read failed"
+        )
+    elif not isinstance(orders, list):
+        problems.append(
+            f"open orders unconfirmed: unexpected payload {type(orders).__name__}"
+        )
+    elif orders:
+        problems.append(
+            "the venue still lists open order(s): "
+            + _format_open_order_ids(orders)
+        )
+
+    if not engines:
+        return problems
+    balances = await _run_shutdown_calls(
+        [lambda eng=eng: _venue_position_shares(eng) for eng in engines], concurrency
+    )
+    for engine, value in zip(engines, balances):
+        cid = str(getattr(engine, "condition_id", "?"))
+        if id(engine) in redeemed:
+            continue
+        confirmed_flat = bool(flat_by_engine.get(id(engine), False))
+        if isinstance(value, Exception) or value is None:
+            if not confirmed_flat:
+                problems.append(
+                    f"{cid[:12]} position unconfirmed: the venue balance is "
+                    "unreadable and the flatten did not report flat"
+                )
+            continue
+        yes, no = value
+        if yes + no <= 1e-9:
+            if not confirmed_flat:
+                log.info(
+                    f"[SHUTDOWN] {cid[:12]} venue reports zero position; the "
+                    "engine's share counter had not caught up with its last exit"
+                )
+            continue
+        if confirmed_flat:
+            problems.append(
+                f"{cid[:12]} venue reports YES {yes:.2f} NO {no:.2f} after the "
+                "flatten reported flat"
+            )
+            continue
+        walked = list((reports_by_market.get(cid) or {}).get("levels_walked") or [])
+        problems.append(
+            f"{cid[:12]} residual YES {yes:.2f} NO {no:.2f} | levels walked: "
+            + ("; ".join(walked) if walked else "none")
+        )
+    return problems
 
 
 async def shutdown_trading_and_flatten(
@@ -1301,8 +1464,14 @@ async def shutdown_trading_and_flatten(
             if held > 1e-9:
                 flatten_targets.append((eng, flatten_fn))
 
+        # The book each engine will walk is this run's own measurement: the
+        # widest one sets the chain, because each engine's deadline is its own.
+        exit_levels = max(
+            (_flatten_exit_levels(eng) for eng, _fn in flatten_targets),
+            default=0,
+        )
         bounds = _shutdown_flatten_bounds(
-            len(flatten_targets), concurrency, rtt_s, ctx.clob_client
+            len(flatten_targets), concurrency, rtt_s, ctx.clob_client, exit_levels
         )
         if bounds is None:
             log.warning(
@@ -1314,6 +1483,7 @@ async def shutdown_trading_and_flatten(
             chain_s, landing_grace_s, phase_s = bounds
             log.info(
                 f"[SHUTDOWN] phase=flatten targets={len(flatten_targets)} "
+                f"displayed_exit_levels={exit_levels} "
                 f"per_engine_chain_s={chain_s:.3f} phase_s={phase_s:.3f} "
                 f"landing_grace_s={landing_grace_s:.3f}"
             )
@@ -1413,22 +1583,39 @@ async def shutdown_trading_and_flatten(
     finally:
         _shutdown_phase_end("redeem", phase_started)
     redeemed = {id(record["engine"]) for record in records if record.get("redeemed")}
-    residual = [
-        eng
-        for eng in shutdown_engines
-        if id(eng) not in redeemed
-        and not flat_by_engine.get(id(eng), False)
-        and abs(float(getattr(eng, "shares_yes", 0.0) or 0.0))
-        + abs(float(getattr(eng, "shares_no", 0.0) or 0.0))
-        > 1e-9
-    ]
-    if residual:
+    # Exit 0 is a claim about the venue, not about this process's counters.
+    # Read the venue after the flatten and the redeem: the last exit can land
+    # while its chain is being cancelled, and the engine's share counter then
+    # still holds the shares the venue no longer has.
+    reports_by_market = {
+        str(report.get("condition_id") or ""): report for report in reports
+    }
+    phase_started = time.monotonic()
+    _shutdown_phase_begin("verify")
+    try:
+        problems = await _verify_shutdown_flat(
+            ctx,
+            shutdown_engines,
+            flat_by_engine,
+            redeemed,
+            reports_by_market,
+            concurrency,
+        )
+    finally:
+        _shutdown_phase_end("verify", phase_started)
+    if problems:
         log.critical(
-            "[SHUTDOWN] Residual inventory after flatten and redeem: "
-            + _residual_inventory_text(residual)
+            "[SHUTDOWN] The run is NOT confirmed safe ("
+            + f"{len(problems)} reason(s)): "
+            + " | ".join(problems)
             + f". Exiting with code {EXIT_ORDERS_UNCONFIRMED}."
         )
         ctx.exit_code = EXIT_ORDERS_UNCONFIRMED
+    else:
+        log.info(
+            "[SHUTDOWN] Venue confirms no open orders and zero inventory; "
+            "exiting with code 0."
+        )
 
 
 async def run_loop(ctx: RunContext) -> int:
