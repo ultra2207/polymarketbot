@@ -324,7 +324,7 @@ def test_live_merge_uses_supplied_token_ids_for_balance_check():
     ctf = _enabled_ctf(chain)
     tokens = ("0x" + "11" * 32, "0x" + "22" * 32)
 
-    with pytest.MonkeyPatch.context() as mp:
+    with pytest.MonkeyPatch.context():
         chain.get_transaction_count.return_value = 3
         chain.estimate_gas.return_value = 80_000
         chain.send_raw_transaction.side_effect = (
@@ -402,7 +402,7 @@ def test_live_merge_revert_returns_failure_without_crediting_usdc():
     }
     ctf = _enabled_ctf(chain)
 
-    with pytest.MonkeyPatch.context() as mp:
+    with pytest.MonkeyPatch.context():
         res = ctf.merge_positions(CONDITION_ID, 25.0)
 
     assert res.success is False

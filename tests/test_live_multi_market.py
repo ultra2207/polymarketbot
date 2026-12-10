@@ -722,7 +722,7 @@ def test_run_live_runner_async_multi_market_end_to_end(monkeypatch, tmp_path):
 
 
 def test_reprice_credits_replaceable_lock_and_enforces_budget_ceiling(tmp_path):
-    from unittest.mock import MagicMock, patch
+    from unittest.mock import MagicMock
 
     clob = MagicMock()
     clob.dry_run = False
@@ -1955,7 +1955,6 @@ def test_volatility_cooldown_rotates_even_after_accrual_and_expires_by_timestamp
 
 def test_explicit_15m_and_catalyst_markets_enter_optimistically_until_ai_confirms(tmp_path):
     """Scanner skips deterministic catalyst/near-expiry blocks, seeds explicit timestamps, and enters optimistically."""
-    from polymarketbot.live.store import save_catalyst_analysis_to_db
     from polymarketbot.live.supervisor.switch import filter_candidates_optimistic_catalyst
     from polymarketbot.strategy.reward.scanner.candidates import _screen_lp_candidate
 
@@ -2006,7 +2005,6 @@ def test_explicit_15m_and_catalyst_markets_enter_optimistically_until_ai_confirm
     )
     assert err2 == "" and cand_speech is not None
 
-    db_path = tmp_path / "cat.db"
     eng = _make_engine(
         tmp_path,
         condition_id="0xbase",
@@ -2016,8 +2014,6 @@ def test_explicit_15m_and_catalyst_markets_enter_optimistically_until_ai_confirm
         dry_run=True,
     )
     eng.close()
-    # Rename path to actual DB created by _make_engine
-    db_path = tmp_path / "live_multi.db"
     now_ts = now_utc.timestamp()
 
     # Measured fill telemetry + yield let the deterministic gate price both markets.

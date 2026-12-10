@@ -13,7 +13,6 @@ from polymarketbot.live.engine import RealMoneyTradingEngine
 from polymarketbot.live.supervisor.context import Deps, RunContext
 from polymarketbot.live.supervisor.loop import (
     _rebalance_single_engine_to_budget,
-    _supervise_rewards_rescan,
     sync_balances,
 )
 from polymarketbot.live.supervisor.portfolio import (
