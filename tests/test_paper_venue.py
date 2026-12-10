@@ -312,6 +312,29 @@ def test_paper_venue_crossing_trade_replay_fills_resting_bid() -> None:
     assert locked_before - state.locked_usdc == pytest.approx(20.0 * 0.47)
 
 
+def test_paper_venue_enforces_the_dollar_notional_floor() -> None:
+    """The venue floor is $1.00 notional, not the 5-share ``orderMinSize``.
+
+    A $1.50 order clears the protocol floor. Passing the market's share count
+    (5) as dollars made every $1-$5 order look sub-minimum and rejected it.
+    """
+    state = PaperVenueState(initial_cash=100.0, _injected_rtt_ms=5.0)
+    state.register_market(
+        "0xfloor",
+        "4001",
+        "4002",
+        tick_size=0.01,
+        fee_schedule=_zero_fee(),
+        min_size=5.0,
+    )
+    clob = PaperClobClient(state)
+    accepted = clob.place_order("4001", "BUY", 0.05, 30.0, post_only=True, min_order_usd=1.0)
+    assert accepted.success is True and accepted.status == "LIVE"
+    rejected = clob.place_order("4001", "BUY", 0.05, 30.0, post_only=True, min_order_usd=5.0)
+    assert rejected.success is False
+    assert "below min_order_usd" in (rejected.error_message or "")
+
+
 def test_paper_venue_rest_book_read_returns_the_same_book_as_the_feed() -> None:
     """The paper venue's REST book read mirrors the public ``/book`` payload."""
     state = PaperVenueState(initial_cash=1000.0, _injected_rtt_ms=1.0)

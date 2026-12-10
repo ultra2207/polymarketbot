@@ -21,6 +21,11 @@ ROUNDING_CONFIG: dict[float, tuple[int, int, int]] = {
 }
 _TICK_TOLERANCE = 1e-9
 
+#: The CLOB's per-order USDC notional floor. The market's published
+#: ``orderMinSize`` is a share count (typically 5), not this value; passing it
+#: to the venue as dollars made every $1-$5 order look sub-minimum.
+CLOB_MIN_ORDER_NOTIONAL_USD = 1.0
+
 
 def rounding_config(tick_size: float) -> tuple[int, int, int]:
     """Return (price dp, size dp, amount dp) for a market tick.

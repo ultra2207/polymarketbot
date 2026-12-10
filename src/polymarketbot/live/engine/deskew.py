@@ -15,6 +15,7 @@ from polymarketbot.live.engine.markout import RealMoneyFillRecord
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.onchain.ctf import load_measured_block_interval_s
 from polymarketbot.strategy.reward.deskew import DeSkewDecision, DeSkewPathway
+from polymarketbot.strategy.venue.clob.ticks import CLOB_MIN_ORDER_NOTIONAL_USD
 
 logger = get_logger("real_money_engine")
 
@@ -979,7 +980,7 @@ class DeskewMixin:
             tick_size=self.tick_size,
             neg_risk=self.neg_risk,
             fee_rate_bps=self.fee_rate_bps,
-            min_order_usd=self.min_order_usd,
+            min_order_usd=CLOB_MIN_ORDER_NOTIONAL_USD,
             post_only=False,
         )
         self._last_clob_rtt_ms = (time.perf_counter() - place_started) * 1000.0

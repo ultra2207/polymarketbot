@@ -185,9 +185,11 @@ class OrderMixin:
             - ``tick_size``/``neg_risk`` default to ``GET /tick-size`` and
               ``GET /neg-risk`` for the token (cached), so live orders never use a
               guessed market parameter. Dry-run uses 0.01 / False offline.
-            - ``min_order_usd`` is the market's published ``orderMinSize`` (USDC
-              notional). Supplied, a sub-minimum order is refused locally; the
-              venue's own rejection costs a signing and submit round trip.
+            - ``min_order_usd`` is the protocol's per-order USDC notional floor
+              ($1.00, ``CLOB_MIN_ORDER_NOTIONAL_USD``). The market's published
+              ``orderMinSize`` is a share count and must not be passed here.
+              Supplied, a sub-minimum order is refused locally; the venue's own
+              rejection costs a signing and submit round trip.
             - ``fee_rate_bps`` is the market's own ``fee_rate_bps``. The signed V1
               struct commits to it, so a V1 order without it is refused instead of
               being signed with a zero taker fee; the V2 struct carries no fee
