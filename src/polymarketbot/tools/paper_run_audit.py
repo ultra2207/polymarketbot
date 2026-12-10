@@ -80,13 +80,29 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
     )
 
     # Ledger identity must hold for every snapshot: equity =
-    # capital + realized + unrealized. Fees are already netted into
-    # ``realized_pnl`` by the fill and merge paths, so no separate fee term
-    # belongs in the identity.
+    # capital + external capital + realized + unrealized. Fees are already
+    # netted into ``realized_pnl`` by the fill and merge paths, so no separate
+    # fee term belongs in the identity.
+    #
+    # The capital term is required, not cosmetic: a settled reward payout (or a
+    # deposit) credits the wallet without touching the position ledger, so the
+    # run of 2026-12-10 04:29-05:33 held $43.14 of paid rewards and an equity
+    # $43.14 above capital + realized + unrealized. A pre-fix database has no
+    # ``external_flows_usd`` column, so the identity falls back to the old form
+    # and says so instead of hiding the term.
+    has_flows = "external_flows_usd" in snaps[0].keys()  # noqa: SIM118
+    if not has_flows:
+        rep.fact(
+            "portfolio_snapshots has no external_flows_usd column (pre-fix "
+            "recording); the equity identity cannot separate reward/deposit "
+            "capital from trading PnL"
+        )
     identity = 0.0
     identity_at = None
     for row in snaps:
         expected = capital + float(row["realized_pnl"]) + float(row["unrealized_pnl"])
+        if has_flows:
+            expected += float(row["external_flows_usd"] or 0.0)
         delta = abs(float(row["equity"]) - expected)
         if delta > identity:
             identity, identity_at = delta, row["id"]
@@ -137,7 +153,9 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
                 "reservation ledger is leaking into equity"
             )
 
-    # Every equity step must be explained by realized/unrealized changes.
+    # Every equity step must be explained by realized/unrealized changes or by
+    # booked capital (a settled reward payout, a deposit). Without the capital
+    # term a paid reward day reads as an unexplained jump.
     unexplained = 0.0
     unexplained_at = None
     for prev, cur in pairwise(snaps):
@@ -145,6 +163,10 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
         d_expl = (float(cur["realized_pnl"]) - float(prev["realized_pnl"])) + (
             float(cur["unrealized_pnl"]) - float(prev["unrealized_pnl"])
         )
+        if has_flows:
+            d_expl += float(cur["external_flows_usd"] or 0.0) - float(
+                prev["external_flows_usd"] or 0.0
+            )
         resid = abs(d_eq - d_expl)
         if resid > unexplained:
             unexplained, unexplained_at = resid, cur["id"]

@@ -796,6 +796,35 @@ def test_a_negative_savings_cross_never_reaches_the_venue():
     assert any("negative versus holding" in line for line in messages)
 
 
+def test_a_book_refresh_flight_is_not_logged_as_a_cross(monkeypatch):
+    """The flatten pays a round trip to re-read a book; that is not a cross.
+
+    Run 4 logged three "Tier 2 flight ... before the cross is priced" lines for
+    a run that placed no order at all, so the audit counted phantom attempts.
+    """
+    engine = _ExecEngine(shares_yes=0.0)
+    engine._last_clob_rtt_ms = 0.001
+    monkeypatch.setattr(
+        "polymarketbot.live.engine.deskew.time.sleep", lambda _s: None
+    )
+
+    from loguru import logger
+
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        flight = DeskewMixin._await_tier2_landing(
+            engine, DeSkewPathway.DIRECT_CROSS, purpose="the book is re-read"
+        )
+    finally:
+        logger.remove(sink)
+
+    assert flight is not None
+    line = next(m for m in messages if "Tier 2 flight" in m)
+    assert "before the book is re-read" in line
+    assert "cross" not in line
+
+
 def test_an_unfunded_slot_sells_its_one_sided_leg_instead_of_a_merge_buy():
     """Run 2 (2026-12-10 01:54:56): cash $0.00, 1220 NO, nothing exited.
 

@@ -112,3 +112,36 @@ def test_rotation_spec_parsing():
     assert logs._parse_size("2048") == 2048
     assert logs._parse_size("00:00") is None
     assert logs._parse_size("nonsense") is None
+
+
+def test_a_test_run_keeps_stderr_and_withholds_the_live_log_files(tmp_path, monkeypatch):
+    """Tests must not write the run's own log files.
+
+    Run 4 (2026-12-10 04:29-05:33, zero fills) appeared to have made three
+    Tier-2 crosses because the unit suite wrote them into
+    ``data/logs/polymarketbot.live.engine.deskew.log``. The file sinks are
+    withheld under pytest; stderr keeps every record.
+    """
+    monkeypatch.delenv("LOG_TEST_FILES", raising=False)
+    assert logs._under_pytest() is True
+
+    monkeypatch.setattr(logs, "LOG_DIR", tmp_path)
+    from loguru import logger
+
+    captured: list[str] = []
+    sink = logger.add(lambda message: captured.append(message), format="{message}")
+    try:
+        # A source file without sinks yet: the guard has to hold on first use.
+        logs._SINKS.pop(__file__, None)
+        log = logs.get_logger("withheld")
+        log.warning("recorded on stderr only")
+    finally:
+        logger.remove(sink)
+
+    assert any("recorded on stderr only" in line for line in captured)
+    assert list(tmp_path.iterdir()) == []
+    assert logs._APP_SINK is None
+
+    # An explicit opt-in still exercises the real sink.
+    monkeypatch.setenv("LOG_TEST_FILES", "1")
+    assert logs._under_pytest() is False

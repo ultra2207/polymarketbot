@@ -82,8 +82,9 @@ class LedgerMixin:
                     """
                     INSERT INTO portfolio_snapshots (
                         timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
-                        total_pnl, total_rewards, fees_paid, total_merges, total_splits, total_volume
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        total_pnl, total_rewards, fees_paid, external_flows_usd,
+                        total_merges, total_splits, total_volume
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         time.time(),
@@ -93,12 +94,22 @@ class LedgerMixin:
                         self._unrealized_pnl(),
                         pos.realized_pnl,
                         total_pnl_val,
-                        # Reward income credited: modelled payouts plus the maker
-                        # rebates actually booked (already inside realized_pnl).
-                        self.total_rewards_credited
+                        # Reward income actually received: modelled payouts the
+                        # simulated wallet was credited with (live mode credits
+                        # none), plus the maker rebates booked into realized.
+                        # Modelled telemetry is never cash, so a live run
+                        # reports the venue's settled counter instead.
+                        (
+                            self.total_rewards_credited
+                            if self.dry_run
+                            else float(getattr(self, "actual_rewards_usd", 0.0) or 0.0)
+                        )
                         + float(getattr(self, "rebates_credited_usd", 0.0)),
                         # Total paid: taker fees only.
                         self.fees_paid_usd,
+                        # Capital that arrived without a fill: equity carries it,
+                        # PnL does not.
+                        self._external_capital_flow(),
                         self.total_merges,
                         self.total_splits,
                         self.total_volume_traded_usd,
@@ -238,7 +249,15 @@ class LedgerMixin:
             "recent_fills": [f.to_dict() for f in self.fills_history[-5:]],
             "total_merges": self.total_merges,
             "total_splits": self.total_splits,
-            "total_rewards": round(self.total_rewards_credited, 4),
+            "total_rewards": round(
+                (
+                    self.total_rewards_credited
+                    if self.dry_run
+                    else float(getattr(self, "actual_rewards_usd", 0.0) or 0.0)
+                )
+                + float(getattr(self, "rebates_credited_usd", 0.0)),
+                4,
+            ),
             "theoretical_rewards_usd": round(self.total_rewards_credited, 4),
             "modelled_rewards": round(self.total_rewards_credited, 4),
             "actual_rewards": round(self.actual_rewards_usd, 4),

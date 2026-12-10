@@ -59,3 +59,28 @@ def test_concurrent_fee_column_migration_is_idempotent(tmp_path: Path) -> None:
         rows = conn.execute("select count(*) from portfolio_snapshots").fetchone()[0]
     assert "fees_paid" in columns
     assert rows == 0
+
+
+def test_external_flows_column_migration_is_idempotent(tmp_path: Path) -> None:
+    """A pre-fix database gains the capital column the equity identity needs."""
+    from polymarketbot.live.store import _ensure_external_flows_column
+
+    db = tmp_path / "engine.db"
+    with sqlite3.connect(db) as conn:
+        conn.executescript(_OLD_SCHEMA)
+        cur = conn.cursor()
+        _ensure_external_flows_column(cur)
+        _ensure_external_flows_column(cur)  # a sibling engine already ran it
+        conn.commit()
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(portfolio_snapshots);")}
+        conn.execute(
+            "insert into portfolio_snapshots (timestamp, cash, market_value, equity, "
+            "unrealized_pnl, realized_pnl, total_pnl, total_rewards, legacy_carry, "
+            "total_merges, total_splits, total_volume) values (0,0,0,0,0,0,0,0,0,0,0,0)"
+        )
+        flows = conn.execute(
+            "select external_flows_usd from portfolio_snapshots"
+        ).fetchone()[0]
+    assert "external_flows_usd" in columns
+    # An old row reads 0.0, never NULL: equity arithmetic stays defined.
+    assert flows == 0.0

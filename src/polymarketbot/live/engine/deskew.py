@@ -128,13 +128,20 @@ class DeskewMixin:
             raise ValueError("taker delay applies but is unmeasured")
         return float(delay_s or 0.0)
 
-    def _await_tier2_landing(self, pathway: DeSkewPathway) -> Tier2Flight | None:
+    def _await_tier2_landing(
+        self, pathway: DeSkewPathway, *, purpose: str = "the cross is priced"
+    ) -> Tier2Flight | None:
         """Pay the measured flight before the cross can land; ``None`` = refused.
 
         A taker order changes nothing at decision time: it first travels the
         measured CLOB round trip. A synthetic merge also waits for the measured
         Polygon block interval, because the merge is an on-chain call. An
         unmeasured flight refuses the cross instead of executing it at 0 ms.
+
+        ``purpose`` names what the pause is paid for. The shutdown flatten also
+        pays a CLOB round trip to re-read a book - that is not a cross, and
+        logging it as one put three phantom "Tier 2 flight" lines in run 4
+        (2026-12-10 04:29-05:33, which placed no order at all).
         """
         rtt = self._measured_clob_rtt_s()
         if rtt is None:
@@ -172,7 +179,7 @@ class DeskewMixin:
         # the actual submit/fill is logged by the caller after ``place_order``.
         logger.warning(
             f"Tier 2 flight ({pathway.value}): paying {flight.total_s:.3f}s measured "
-            f"landing time before the cross is priced "
+            f"landing time before {purpose} "
             f"(clob rtt {flight.clob_rtt_s:.3f}s + taker delay {flight.taker_delay_s:.3f}s "
             f"+ block {flight.block_s:.3f}s = {flight.total_s:.3f}s)"
         )

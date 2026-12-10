@@ -127,6 +127,29 @@ def _ensure_fees_paid_column(cur: sqlite3.Cursor) -> None:
             raise
 
 
+def _ensure_external_flows_column(cur: sqlite3.Cursor) -> None:
+    """Add ``portfolio_snapshots.external_flows_usd`` once, safely under races.
+
+    Capital that arrived without a fill (a deposit, or a settled reward payout)
+    raises equity but is not trading PnL, so a snapshot that omits it cannot be
+    reconciled: ``equity − capital`` reads as PnL it never earned. Run
+    2026-12-10 04:29-05:33 published equity $100,000.00 against cash
+    $100,043.14 for exactly this missing term.
+    """
+    cur.execute("PRAGMA table_info(portfolio_snapshots);")
+    columns = {str(row[1]) for row in cur.fetchall()}
+    if "external_flows_usd" in columns:
+        return
+    try:
+        cur.execute(
+            "ALTER TABLE portfolio_snapshots ADD COLUMN "
+            "external_flows_usd REAL NOT NULL DEFAULT 0;"
+        )
+    except sqlite3.OperationalError as exc:
+        if "duplicate column name" not in str(exc).lower():
+            raise
+
+
 def _drop_legacy_measurement_columns(cur: sqlite3.Cursor, table: str) -> None:
     """Drop columns of the removed on-chain measurement model once.
 
@@ -233,6 +256,7 @@ class StoreMixin:
                 total_pnl REAL NOT NULL,
                 total_rewards REAL NOT NULL,
                 fees_paid REAL NOT NULL DEFAULT 0,
+                external_flows_usd REAL NOT NULL DEFAULT 0,
                 total_merges INTEGER NOT NULL,
                 total_splits INTEGER NOT NULL,
                 total_volume REAL NOT NULL
@@ -243,6 +267,7 @@ class StoreMixin:
         # fees net, so the snapshots must also expose what was actually paid
         # instead of reporting zero.
         _ensure_fees_paid_column(cur)
+        _ensure_external_flows_column(cur)
         _drop_legacy_measurement_columns(cur, "portfolio_snapshots")
 
         cur.execute("""

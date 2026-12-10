@@ -1474,6 +1474,63 @@ def test_tier2_places_order_but_books_no_fill(tmp_path, monkeypatch):
     assert any(qid.startswith("DESKEW_YES_") for qid in engine.active_quotes)
 
 
+def test_a_flat_engine_writes_no_deskew_rows(tmp_path):
+    """Run 4 (2026-12-10 04:29-05:33): 0 fills, 0 positions, 0 rows is correct.
+
+    With no inventory the optimizer holds, no Tier-2 cross is decided, and no
+    attempt exists to record. Three "Tier 2 flight" lines in the run window
+    came from the unit suite writing into the live log, not from this engine.
+    """
+    from polymarketbot.strategy.reward.deskew import (
+        DynamicDeSkewOptimizer,
+        load_deskew_calibration,
+    )
+
+    calibration = load_deskew_calibration()
+    assert calibration is not None
+    engine, clob, _ = make_engine(tmp_path)
+    go_live(engine)
+    engine.cash = 3_000.0
+    engine.shares_yes = 0.0
+    engine.shares_no = 0.0
+    engine.deskew_optimizer = DynamicDeSkewOptimizer(
+        quote_size=46.75,
+        bankroll=3_000.0,
+        cash_reserve=0.0,
+        taker_fee_bps=41.0,
+        calibration=calibration,
+        mid_price=0.36,
+        time_to_resolution_days=7.0,
+        spread_cents=1.0,
+        trades_per_min=0.08,
+        rewards_min_size=200.0,
+    )
+    now = time.time()
+    engine._best_bids = {"YES": 0.35, "NO": 0.64}
+    engine._best_asks = {"YES": 0.36, "NO": 0.65}
+    engine._book_ts = {"YES": now, "NO": now}
+    engine._book_depth = {
+        "NO": ([(0.64, 5_000.0)], []),
+        "YES": ([], [(0.36, 5_000.0)]),
+    }
+
+    # A whole minute of ticks on a flat engine.
+    for tick in range(6):
+        engine.evaluate_quotes(now + tick * 10.0)
+
+    assert engine.latest_deskew_decision.pathway.value == "HOLD_STABLE"
+    assert [p for p in clob.placed if not p["post_only"]] == []
+
+    import sqlite3
+
+    conn = sqlite3.connect(tmp_path / "engine.db")
+    try:
+        rows = list(conn.execute("SELECT COUNT(*) FROM deskew_events"))
+    finally:
+        conn.close()
+    assert rows[0][0] == 0
+
+
 def _run2_aged_no_slot(tmp_path):
     """The run-2 slot at 02:47: 1220 one-sided NO, cash $0.00, an hour held."""
     from polymarketbot.strategy.reward.deskew import (
@@ -2037,6 +2094,153 @@ def test_portfolio_snapshot_reports_rebates_as_reward_income(tmp_path):
         # Equity is still driven by realized PnL: the rebate is not added twice.
         assert row[1] == pytest.approx(engine.realized_pnl, abs=1e-6)
         assert engine.realized_pnl == pytest.approx(rebate, abs=1e-6)
+    finally:
+        engine._portfolio_coordinator = None
+        engine.close()
+
+
+def test_settled_reward_income_is_cash_equity_and_a_recorded_payout(tmp_path, monkeypatch):
+    """Run 2026-12-10 04:29-05:33: $43.14 settled, equity still $100,000.00.
+
+    The wallet was flat and the venue had paid $43.14 of liquidity rewards into
+    it, so the shutdown summary read ``Equity $100000.00 | cash $100043.14``,
+    the last snapshot published the same equity, and ``reward_payouts`` held no
+    row while ``total_rewards`` showed the $35.4779 *modelled* accrual. Mark-to-
+    par equity is cash + the position's market value, a settled payout is
+    recorded once it is paid, and ``total_rewards`` is money received.
+    """
+    settled = 43.14
+    settled_day = "2026-12-09"
+
+    class _SimulatedVenue:
+        """Venue read: collateral and its own payout counter, one observation."""
+
+        is_simulated = True
+
+        def __init__(self, available: float, paid: float) -> None:
+            self.available = available
+            self.paid = paid
+
+        def get_balance(self) -> dict:
+            return {
+                "available": self.available,
+                "locked": 0.0,
+                "settled_rewards_usd": self.paid,
+            }
+
+    class _Recorder:
+        def __init__(self) -> None:
+            self.records: list[tuple[str, str]] = []
+
+        def __getattr__(self, level: str):
+            return lambda message: self.records.append((level, str(message)))
+
+    engine, _clob, _ctf = make_engine(tmp_path, cash=100_000.0)
+    go_live(engine)
+    engine.cash = 100_000.0
+    engine.trading_enabled = True
+    coord = PortfolioCoordinator(
+        budget_cap_usd=100_000.0,
+        total_wallet_usd=100_000.0,
+        venue_free_cash=100_000.0,
+        dry_run=False,
+    )
+    coord.attach_slot(
+        MarketSlot(
+            market={"condition_id": "0xCOND", "question": "Flat"},
+            engine=engine,
+            allocated_capital_usd=100_000.0,
+            quote_sz=20.0,
+            spread_off=1.0,
+        )
+    )
+    engine._portfolio_coordinator = coord
+    try:
+        anchor = coord.get_portfolio_telemetry()
+        assert anchor["equity"] == pytest.approx(100_000.0)
+        assert anchor["market_value"] == pytest.approx(0.0)
+
+        recorder = _Recorder()
+        monkeypatch.setattr("polymarketbot.live.supervisor.portfolio.log", recorder)
+        # The venue paid a completed UTC day into the wallet.
+        engine.sync_rewards(
+            force=True,
+            total_data={
+                "reward_income_usd": settled,
+                "maker_rebates_usd": 0.0,
+                "source": "simulated",
+            },
+            daily_data={
+                "date": settled_day,
+                "daily_combined_usd": 0.0,
+                "source": "simulated",
+                "settled_breakdown": [
+                    {"date": settled_day, "condition_id": "0xCOND", "earned_usd": settled}
+                ],
+            },
+        )
+        coord.sync_venue_balance(_SimulatedVenue(100_000.0 + settled, settled))
+        telemetry = coord.get_portfolio_telemetry()
+
+        # Equity is cash + market value, and the payout is capital, not PnL.
+        assert telemetry["cash"] == pytest.approx(100_000.0 + settled)
+        assert telemetry["market_value"] == pytest.approx(0.0)
+        assert telemetry["equity"] == pytest.approx(100_000.0 + settled)
+        assert telemetry["equity"] == pytest.approx(
+            telemetry["cash"] + telemetry["market_value"]
+        )
+        assert telemetry["total_pnl"] == pytest.approx(0.0, abs=1e-9)
+        # total_rewards is the money received, never the modelled accrual.
+        assert telemetry["total_rewards"] == pytest.approx(settled)
+        assert telemetry["modelled_rewards"] == pytest.approx(0.0)
+
+        row = engine._conn.execute(
+            "SELECT cash, market_value, equity, total_pnl, total_rewards, "
+            "external_flows_usd FROM portfolio_snapshots ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        assert float(row[0]) == pytest.approx(100_000.0 + settled)
+        assert float(row[1]) == pytest.approx(0.0)
+        assert float(row[2]) == pytest.approx(100_000.0 + settled)
+        assert float(row[3]) == pytest.approx(0.0, abs=1e-9)
+        assert float(row[4]) == pytest.approx(settled)
+        # The payout is published as capital: equity − capital is not PnL.
+        assert float(row[5]) == pytest.approx(settled)
+        # The shutdown summary prints the ledger the snapshot published.
+        assert float(row[2]) == pytest.approx(telemetry["equity"])
+        assert float(row[0]) == pytest.approx(telemetry["cash"])
+
+        paid = engine._conn.execute(
+            "SELECT date, condition_id, usd FROM reward_payouts"
+        ).fetchall()
+        assert len(paid) == 1
+        assert paid[0][0] == settled_day
+        assert paid[0][1] == "0xCOND"
+        assert float(paid[0][2]) == pytest.approx(settled)
+        # The payout is booked exactly once, not once per reward sync.
+        coord.sync_venue_balance(_SimulatedVenue(100_000.0 + settled, settled))
+        assert coord.get_portfolio_telemetry()["equity"] == pytest.approx(
+            100_000.0 + settled
+        )
+
+        # Today's accrual is not money: it must not become a payout row.
+        engine.sync_rewards(
+            force=True,
+            total_data={
+                "reward_income_usd": settled,
+                "maker_rebates_usd": 0.0,
+                "source": "simulated",
+            },
+            daily_data={
+                "date": "2026-12-10",
+                "daily_combined_usd": 41.425,
+                "source": "simulated",
+                "market_breakdown": [{"condition_id": "0xCOND", "earned_usd": 41.425}],
+            },
+        )
+        assert (
+            engine._conn.execute("SELECT count(*) FROM reward_payouts").fetchone()[0] == 1
+        )
+        assert not [rec for rec in recorder.records if rec[0] == "critical"]
     finally:
         engine._portfolio_coordinator = None
         engine.close()

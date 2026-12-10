@@ -202,6 +202,14 @@ class PortfolioCoordinator:
     #: cash before the final-order-state poll booked the 1711-share fill).
     _last_reconciled_rebates_usd: float | None = field(default=None, init=False, repr=False)
     _last_reconciled_venue_rebates_usd: float | None = field(default=None, init=False, repr=False)
+    #: Venue-settled reward payouts already booked as external capital. A
+    #: liquidity-reward payout credits the wallet and is never written to the
+    #: position ledger, so equity must follow it here or every snapshot reads
+    #: equity short by exactly the reward cash (run 2026-12-10 04:29-05:33:
+    #: cash $100,043.14, ``reward_payouts`` empty, equity $100,000.00).
+    _last_reconciled_settled_rewards_usd: float | None = field(
+        default=None, init=False, repr=False
+    )
     #: Columns of the last published ``portfolio_snapshots`` row, so a reader of
     #: an unchanged ledger does not re-publish it (see
     #: :meth:`_publish_ledger_snapshot`).
@@ -629,9 +637,25 @@ class PortfolioCoordinator:
                         )
                     except (TypeError, ValueError):
                         venue_rebates_total = None
+                    # A simulated venue publishes its cumulative settled reward
+                    # payouts in the same balanced read as the collateral, so a
+                    # payout and the cash it paid can never be seen in two
+                    # different reads (one would look like an unexplained gain).
+                    raw_settled = (
+                        bal.get("settled_rewards_usd")
+                        if isinstance(bal, dict)
+                        else None
+                    )
+                    try:
+                        venue_settled_rewards_total = (
+                            None if raw_settled is None else float(raw_settled)
+                        )
+                    except (TypeError, ValueError):
+                        venue_settled_rewards_total = None
                     self._book_venue_capital_flow(
                         simulated=bool(getattr(clob_client, "is_simulated", False)),
                         venue_rebates_total=venue_rebates_total,
+                        venue_settled_rewards_total=venue_settled_rewards_total,
                     )
                 return avail
         return self.venue_free_cash
@@ -684,8 +708,29 @@ class PortfolioCoordinator:
             )
         )
 
+    def _settled_rewards_total(self) -> float:
+        """Reward income the venue has actually paid into the wallet.
+
+        ``actual_rewards_usd`` is the venue's own payout counter, so it is
+        account-wide (not per slot): the largest live reading wins, and a
+        detached slot's last reading is carried. Modelled epoch accruals are
+        *not* included — they are telemetry and never credited to cash.
+        """
+        live = max(
+            (
+                float(getattr(s.engine, "actual_rewards_usd", 0.0) or 0.0)
+                for s in self.slots
+            ),
+            default=0.0,
+        )
+        return max(live, float(self.carried_actual_rewards_usd))
+
     def _book_venue_capital_flow(
-        self, *, simulated: bool, venue_rebates_total: float | None = None
+        self,
+        *,
+        simulated: bool,
+        venue_rebates_total: float | None = None,
+        venue_settled_rewards_total: float | None = None,
     ) -> None:
         """Reconcile a venue collateral read against the position ledger.
 
@@ -696,14 +741,25 @@ class PortfolioCoordinator:
         merge and a reservation all move both by the same amount, so a residual
         is never a mark difference — it is capital or a booking error.
 
-        - Reward income (the reward accrual grew by the residual) is capital:
-          booked into ``external_flows_usd`` on a real venue so equity follows it.
-          A maker rebate is reward income too. The simulated exchange credits it
-          to the venue's cash when it matches the trade, while the engine books
-          the fill on a later order-state poll, so ``venue_rebates_total`` (the
-          venue's own cumulative rebate counter) covers that venue-first window.
-          The same rebate is counted once: the larger of the ledger and venue
-          rebate deltas, since both describe the same fills.
+        - A settled reward payout is capital, and it is booked as such before any
+          residual is classified: the position ledger never writes a liquidity
+          reward, so the venue's own cumulative payout counter is the only
+          record that the wallet grew. Booking it here is what makes
+          ``equity == cash + market value`` hold: run 2026-12-10 04:29-05:33
+          settled $43.14 into a simulated wallet and every snapshot still read
+          equity $100,000.00 against cash $100,043.14. A payout can land one
+          balance read before or after its counter, so the counter is read
+          inside the same balanced read (``get_balance`` returns it) and the
+          booked amount is removed from the residual it explains.
+        - A maker rebate is reward income too, but it *is* booked by the ledger
+          (``_apply_fill`` adds it to cash and realized), so it must never be
+          booked here as capital: that would count it twice. The simulated
+          exchange credits it to the venue's cash when it matches the trade,
+          while the engine books the fill on a later order-state poll, so
+          ``venue_rebates_total`` (the venue's own cumulative rebate counter)
+          covers that venue-first window. The same rebate is counted once: the
+          larger of the ledger and venue rebate deltas, since both describe the
+          same fills.
         - A residual in a window that also had a venue action (a fill, a BUY
           reservation placement, a cancel/amend/release or a landing) is
           settlement timing: informational, and it is *not* booked as capital.
@@ -723,9 +779,37 @@ class PortfolioCoordinator:
         # reserve again would overcount the collateral.
         collateral = self._current_venue_free_locked() + locked
         trading_cash = self._portfolio_trading_cash()
+        # A settled reward payout is capital the position ledger never books:
+        # the wallet grew and ``realized_pnl`` did not. Book exactly the
+        # counter's increase, from the same read as the collateral, so the
+        # amount is measured once and can never drift with a residual. The
+        # simulated venue's counter is cumulative settled cash; a real venue's
+        # ``actual_rewards_usd`` is today's accrual, so this term is only used
+        # for the simulated wallet — a real payout lands in the unexplained
+        # residual below and is booked there, where the wallet is the truth.
+        settled_delta = 0.0
+        if simulated:
+            settled_now = (
+                float(venue_settled_rewards_total)
+                if venue_settled_rewards_total is not None
+                else self._settled_rewards_total()
+            )
+            previous_settled = self._last_reconciled_settled_rewards_usd
+            if previous_settled is not None:
+                settled_delta = max(0.0, settled_now - previous_settled)
+            self._last_reconciled_settled_rewards_usd = max(
+                settled_now, float(previous_settled or 0.0)
+            )
+            if settled_delta > _CASH_RECONCILIATION_TOLERANCE_USD:
+                self.external_flows_usd += settled_delta
+                log.info(
+                    f"[CASH RECONCILIATION] ${settled_delta:+.4f} of settled reward "
+                    "income paid into the wallet; booked as external capital "
+                    "(equity follows, PnL does not)."
+                )
         residual = (collateral - self._last_venue_collateral) - (
             trading_cash - self._last_trading_cash
-        )
+        ) - settled_delta
         rewards_now = self._rewards_credited_total()
         rewards_delta = (
             0.0
@@ -759,8 +843,9 @@ class PortfolioCoordinator:
                 if simulated:
                     log.info(
                         f"[CASH RECONCILIATION] ${residual:+.4f} of reward income "
-                        "credited to the simulated venue (ledger is authoritative; "
-                        "no external flow booked for a simulated account)."
+                        "credited to the simulated venue: a maker rebate the "
+                        "ledger books on its own fill (settled payouts are "
+                        "already booked), so no external flow here."
                     )
                 else:
                     self.external_flows_usd += residual
@@ -945,6 +1030,7 @@ class PortfolioCoordinator:
                 self._last_reconciled_venue_actions = self._venue_actions
                 self._last_reconciled_rewards_usd = self._rewards_credited_total()
                 self._last_reconciled_rebates_usd = self._rebates_credited_total()
+                self._last_reconciled_settled_rewards_usd = self._settled_rewards_total()
             equity = (
                 self.initial_equity_usd
                 + self.external_flows_usd
@@ -974,6 +1060,11 @@ class PortfolioCoordinator:
             # counters is what made the 2026-12-09 11:16 snapshot read
             # fees_paid $4.9555 against $6.7872 paid, and realized_pnl 7.7368
             # against an equity that also carried the detached slot's -1.3738.
+            # Reward income the account actually received. The venue's settled
+            # payout counter is account-wide, and a maker rebate is added only
+            # as the ledger's own credit so one rebate is never counted twice.
+            settled_rew = max(actual_total_rew, self.carried_actual_rewards_usd)
+            rebates_total = rebates_credited + self.carried_rebates_credited_usd
             telemetry = {
                 **primary_t,
                 "equity": round(equity, 2),
@@ -996,24 +1087,22 @@ class PortfolioCoordinator:
                 "active_quotes": all_quotes,
                 "total_merges": total_merges + self.carried_merges,
                 "total_splits": total_splits + self.carried_splits,
-                "total_rewards": round(
-                    total_modelled_rewards + self.carried_rewards_credited_usd, 4
-                ),
+                # Reward income actually received: venue-settled payouts plus
+                # the maker rebates the ledger credited. Modelled epoch accruals
+                # are a projection, never cash, so they are published under
+                # ``modelled_rewards`` only — reporting them here made the run
+                # of 2026-12-10 04:29-05:33 read total_rewards $35.4779 against
+                # $43.14 settled into the wallet with ``reward_payouts`` empty.
+                "total_rewards": round(settled_rew + rebates_total, 4),
                 "modelled_rewards": round(
                     total_modelled_rewards + self.carried_rewards_credited_usd, 4
                 ),
-                "actual_rewards": round(
-                    max(actual_total_rew, self.carried_actual_rewards_usd), 4
-                ),
-                "actual_rewards_usd": round(
-                    max(actual_total_rew, self.carried_actual_rewards_usd), 4
-                ),
+                "actual_rewards": round(settled_rew, 4),
+                "actual_rewards_usd": round(settled_rew, 4),
                 "actual_rebates_usd": round(
                     max(actual_rebates, self.carried_actual_rebates_usd), 4
                 ),
-                "rebates_credited_usd": round(
-                    rebates_credited + self.carried_rebates_credited_usd, 4
-                ),
+                "rebates_credited_usd": round(rebates_total, 4),
                 "actual_daily_rewards_usd": round(
                     max(actual_day_rew, self.carried_actual_daily_rewards_usd), 4
                 ),
@@ -1066,16 +1155,20 @@ class PortfolioCoordinator:
             float(telemetry.get("unrealized_pnl") or 0.0),
             float(telemetry.get("realized_pnl") or 0.0),
             float(telemetry.get("total_pnl") or 0.0),
-            # Reward income credited this run: modelled epoch payouts plus the
-            # maker rebates actually booked. Rebates are already inside
-            # realized_pnl, so this column reports income and never feeds
+            # Reward income actually received this run: venue-settled payouts
+            # plus the maker rebates the ledger booked. Rebates are already
+            # inside realized_pnl, so this column reports income and never feeds
             # total_pnl; leaving them out made every snapshot read
             # total_rewards=0.0 while $0.3656 of rebates had been credited
-            # (run 2026-12-09 09:44-09:58).
-            float(telemetry.get("modelled_rewards") or 0.0)
-            + float(telemetry.get("rebates_credited_usd") or 0.0),
+            # (run 2026-12-09 09:44-09:58). Modelled epoch accruals are not
+            # cash and are published as ``modelled_rewards`` only.
+            float(telemetry.get("total_rewards") or 0.0),
             # Total paid: taker fees only.
             float(telemetry.get("fees_paid") or 0.0),
+            # Capital that arrived without a fill (a deposit, or a settled
+            # reward payout). It raises equity and is never PnL, so a snapshot
+            # without it reads as trading gain it never earned.
+            float(telemetry.get("external_flows_usd") or 0.0),
             float(int(telemetry.get("total_merges") or 0)),
             float(int(telemetry.get("total_splits") or 0)),
             float(telemetry.get("total_volume_usd") or 0.0),
@@ -1087,8 +1180,9 @@ class PortfolioCoordinator:
                 """
                 INSERT INTO portfolio_snapshots (
                     timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
-                    total_pnl, total_rewards, fees_paid, total_merges, total_splits, total_volume
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    total_pnl, total_rewards, fees_paid, external_flows_usd,
+                    total_merges, total_splits, total_volume
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (time.time(), *columns),
             )

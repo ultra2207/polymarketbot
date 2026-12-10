@@ -341,3 +341,57 @@ def test_paper_venue_rest_book_read_returns_the_same_book_as_the_feed() -> None:
     assert [
         (float(level["price"]), float(level["size"])) for level in no_book["asks"]
     ] == [(0.52, 100.0), (0.53, 50.0)]
+
+
+def test_paper_venue_records_a_settled_reward_day_as_money_received() -> None:
+    """A paid reward day is cash and a payout; today's accrual is neither.
+
+    Run 2026-12-10 04:29-05:33: the venue had paid $43.14 of rewards into the
+    wallet, yet ``reward_payouts`` was empty and the snapshot's ``total_rewards``
+    reported $35.4779 of *modelled* accrual. The venue now keeps the per-market
+    split of the days it actually paid, so a payout can be recorded as money
+    received, and the balance read publishes the cumulative counter under the
+    same lock as the cash it credited.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from polymarketbot.strategy.reward.accrual import RewardDayAccrual
+
+    paid = 43.14
+    now = time.time()
+    yesterday = datetime.fromtimestamp(now, UTC).date() - timedelta(days=1)
+    day_start = datetime(
+        yesterday.year, yesterday.month, yesterday.day, tzinfo=UTC
+    ).timestamp()
+
+    state = PaperVenueState(initial_cash=100_000.0, _injected_rtt_ms=1.0)
+    state.rtt_probe = None
+    accrual = RewardDayAccrual("0xcid1")
+    accrual.record(day_start, paid)  # anchors the clock at the day's start
+    accrual.record(day_start + 86_400.0, paid)  # one full UTC day at that rate
+    state.day_accruals["0xcid1"] = accrual
+    assert accrual.pending_utc_day(yesterday) == pytest.approx(paid)
+    state.last_accrual_ts = now - 60.0
+
+    summary = state.reward_summary(now=now)
+
+    assert summary["total_settled_usd"] == pytest.approx(paid)
+    assert summary["daily_combined_usd"] == pytest.approx(0.0)
+    assert summary["settled_breakdown"] == [
+        {
+            "date": yesterday.isoformat(),
+            "condition_id": "0xcid1",
+            "earned_usd": pytest.approx(paid),
+        }
+    ]
+    # The payout is in the wallet, and the counter travels with it.
+    assert state.free_usdc == pytest.approx(100_000.0 + paid)
+    balance = PaperClobClient(state).get_balance()
+    assert float(balance["available"]) == pytest.approx(100_000.0 + paid)
+    assert float(balance["settled_rewards_usd"]) == pytest.approx(paid)
+
+    # Settling is once per day: a second read reports the same money, not more.
+    again = state.reward_summary(now=now + 60.0)
+    assert again["total_settled_usd"] == pytest.approx(paid)
+    assert again["settled_breakdown"] == summary["settled_breakdown"]
+    assert state.free_usdc == pytest.approx(100_000.0 + paid)

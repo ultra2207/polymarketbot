@@ -311,6 +311,23 @@ _SINK_LOCK = threading.Lock()
 _APP_SINK: int | None = None
 
 
+def _under_pytest() -> bool:
+    """Whether this process is a test run, which must not write the live logs.
+
+    Test suites build real engines, so their Tier-2 lines landed in the same
+    ``data/logs/polymarketbot.live.*.log`` files a run writes. The run-4 audit
+    (2026-12-10 04:29-05:33, zero fills) counted three "Tier 2 flight" lines
+    that were three unit tests, not the run, and reported a phantom de-skew.
+    Stderr keeps every record; only the files are withheld. ``LOG_TEST_FILES=1``
+    opts a test back in when it is exercising the sink itself.
+    """
+    if os.environ.get("LOG_TEST_FILES"):
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return True
+    return "pytest" in sys.modules
+
+
 def _source_slug(frame: Any) -> tuple[str, str]:
     """Return ``(absolute_source_path, unique_slug)`` for a caller frame.
 
@@ -339,6 +356,8 @@ def _add_app_sink() -> None:
     """Create the aggregate sink exactly once per process."""
     global _APP_SINK
     if _APP_SINK is not None:
+        return
+    if _under_pytest():
         return
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
@@ -439,28 +458,29 @@ def get_logger(
                     filter=only_stderr,
                 )
             file_id: int | None = None
-            try:
-                LOG_DIR.mkdir(parents=True, exist_ok=True)
-                sink = _RotatingFileSink(LOG_DIR / f"{log_name}.log")
-                sink._ensure_open()
-                file_id = logger.add(
-                    sink,
-                    level=effective_level,
-                    format=_FORMAT,
-                    # One enqueue thread per source file is dozens of threads in
-                    # the paper trader. The per-file sinks are low-volume; write
-                    # synchronously and keep the aggregate app.log asynchronous.
-                    # The sink itself is locked, so synchronous writes from
-                    # several threads are still safe.
-                    enqueue=False,
-                    filter=only_file,
-                )
-            except OSError as exc:
-                # Same contract as the aggregate sink: a read-only checkout
-                # degrades to stderr instead of raising on first log call.
-                sys.stderr.write(
-                    f"loguru: per-file sink for {log_name!r} unavailable ({exc})\n"
-                )
+            if not _under_pytest():
+                try:
+                    LOG_DIR.mkdir(parents=True, exist_ok=True)
+                    sink = _RotatingFileSink(LOG_DIR / f"{log_name}.log")
+                    sink._ensure_open()
+                    file_id = logger.add(
+                        sink,
+                        level=effective_level,
+                        format=_FORMAT,
+                        # One enqueue thread per source file is dozens of threads in
+                        # the paper trader. The per-file sinks are low-volume; write
+                        # synchronously and keep the aggregate app.log asynchronous.
+                        # The sink itself is locked, so synchronous writes from
+                        # several threads are still safe.
+                        enqueue=False,
+                        filter=only_file,
+                    )
+                except OSError as exc:
+                    # Same contract as the aggregate sink: a read-only checkout
+                    # degrades to stderr instead of raising on first log call.
+                    sys.stderr.write(
+                        f"loguru: per-file sink for {log_name!r} unavailable ({exc})\n"
+                    )
             _SINKS[source] = [sid for sid in (stderr_id, file_id) if sid is not None]
 
     return logger.bind(name=label, _sink=log_name)

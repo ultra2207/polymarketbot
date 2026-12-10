@@ -8,7 +8,7 @@ import time
 from typing import Any
 
 from polymarketbot.logs import get_logger
-from polymarketbot.strategy.reward.deskew import DeSkewPathway
+from polymarketbot.strategy.reward.deskew import DeSkewDecision, DeSkewPathway
 from polymarketbot.strategy.venue.clob import ClobAPIError
 
 logger = get_logger("real_money_engine")
@@ -329,6 +329,14 @@ class LifecycleMixin:
             # CLOB flight, then price against the book that exists on arrival.
             flight = self._await_tier2_landing(DeSkewPathway.DIRECT_CROSS)
             if flight is None:
+                bid_now, _ask_now = self.get_best_bid_ask(tok)
+                self._record_flatten_cross(
+                    tok,
+                    remaining,
+                    float(bid_now) if bid_now is not None else 0.0,
+                    time.time(),
+                    "shutdown flatten refused: no measured CLOB flight",
+                )
                 report["reasons"].append(
                     f"{tok} exit refused: no measured flight; {remaining:.2f} shares left"
                 )
@@ -404,7 +412,9 @@ class LifecycleMixin:
         reader = getattr(self.clob_client, "get_order_book", None)
         if not callable(reader):
             return "book refresh unavailable: the venue client exposes no REST book read"
-        flight = self._await_tier2_landing(DeSkewPathway.DIRECT_CROSS)
+        flight = self._await_tier2_landing(
+            DeSkewPathway.DIRECT_CROSS, purpose="the book is re-read"
+        )
         if flight is None:
             return "book refresh refused: no measured CLOB flight"
         report["budget_s"] = float(report["budget_s"]) + float(flight.total_s)
@@ -556,6 +566,38 @@ class LifecycleMixin:
                 )
         return (float(limit_price), float(size), float(mid)), None
 
+    def _record_flatten_cross(
+        self, token_side: str, size: float, price: float, ts: float, outcome: str
+    ) -> None:
+        """Persist a shutdown flatten cross like any other Tier-2 attempt.
+
+        The flatten is the emergency exit, so it belongs in ``deskew_events``
+        with its outcome. It used to pay a CLOB flight, log it as a Tier-2
+        cross, and write nothing: run 2 (2026-12-10 02:51:14) and run 4 both
+        ended with zero rows for crosses that did happen or were refused.
+        """
+        self._record_deskew_attempt(
+            DeSkewDecision(
+                pathway=DeSkewPathway.DIRECT_CROSS,
+                urgency_level="CRITICAL_PANIC",
+                target_token=str(token_side).upper(),
+                action_side="SELL",
+                order_type="MARKET_TAKER",
+                target_price=float(price),
+                target_size=float(size),
+                expected_cost_bps=0.0,
+                synthetic_savings_cents=0.0,
+                reason=(
+                    "shutdown flatten: the residual inventory has to leave "
+                    "before the venue closes"
+                ),
+            ),
+            ts,
+            outcome=outcome,
+            price=price,
+            size=size,
+        )
+
     def _execute_flatten_exit(
         self,
         token_side: str,
@@ -571,6 +613,9 @@ class LifecycleMixin:
             # modelled fill is the paper path this stack already uses.
             fee = self._taker_fee(size, limit_price)
             self._apply_fill(tok, "SELL", size, limit_price, fee_usd=fee, ts=ts, is_taker=True)
+            self._record_flatten_cross(
+                tok, size, limit_price, ts, "simulated shutdown flatten (dry-run)"
+            )
             logger.warning(
                 f"[DRY-RUN] Shutdown flatten SELL {size:.2f} {tok} @ "
                 f"${limit_price:.3f} | modelled fill"
@@ -594,12 +639,20 @@ class LifecycleMixin:
             post_only=False,
         )
         if not res.success:
+            self._record_flatten_cross(
+                tok,
+                size,
+                limit_price,
+                ts,
+                f"shutdown flatten rejected by the venue: {res.error_message}",
+            )
             logger.warning(
                 f"[SHUTDOWN] Flatten {self.condition_id[:12]}: exit order "
                 f"{size:.2f} {tok} @ ${limit_price:.3f} rejected by the venue: "
                 f"{res.error_message}"
             )
             return 0.0, 0.0, 0.0
+        self._record_flatten_cross(tok, size, limit_price, ts, "shutdown flatten approved")
 
         qid = f"SHUTDOWN_FLAT_{tok}_{time.time_ns()}"
         self.active_quotes[qid] = {

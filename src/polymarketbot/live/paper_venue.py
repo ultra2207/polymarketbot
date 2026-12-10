@@ -191,6 +191,9 @@ class PaperVenueState:
     last_accrual_ts: float = field(default_factory=time.time)
     total_rebates_usd: float = 0.0
     total_rewards_settled_usd: float = 0.0
+    #: Paid reward days, ``{"YYYY-MM-DD": {condition_id: usd}}``. A pending
+    #: accrual is not money; only a day the venue actually paid belongs here.
+    settled_days: dict[str, dict[str, float]] = field(default_factory=dict)
     _injected_rtt_ms: float | None = None
     _last_probe_ts: float = 0.0
     _rtt_refresh_s: float = 60.0
@@ -412,10 +415,21 @@ class PaperVenueState:
             }
         )
         for day_key in completed_days:
-            day_total = sum(acc.pop_utc_day(day_key) for acc in self.day_accruals.values())
+            # Pop every market's accrual for the day: the floor applies to the
+            # day's account-wide total, so a market that contributes to a paid
+            # day must still stop accruing it.
+            per_market = {
+                acc.condition_id: acc.pop_utc_day(day_key)
+                for acc in self.day_accruals.values()
+            }
+            day_total = sum(per_market.values())
             if day_total >= PROTOCOL_MIN_DAILY_PAYOUT_USD:
                 self.free_usdc += day_total
                 self.total_rewards_settled_usd += day_total
+                # The venue paid this day: keep the per-market split so the
+                # payout can be recorded as money received (reward_payouts)
+                # rather than as an accrual that may never be paid.
+                self.settled_days[day_key.isoformat()] = per_market
 
     def on_book(self, asset_id: str, bids: list[Any], asks: list[Any], ts: float | None = None) -> None:
         now = float(ts if ts is not None else time.time())
@@ -503,6 +517,19 @@ class PaperVenueState:
                 "total_settled_usd": round(self.total_rewards_settled_usd, 6),
                 "maker_rebates_usd": round(self.total_rebates_usd, 6),
                 "market_breakdown": breakdown,
+                # Money the venue already paid, per UTC day and market. An
+                # accrual for today is unpaid (`market_breakdown`), so it can
+                # never be recorded as a payout.
+                "settled_breakdown": [
+                    {
+                        "date": day,
+                        "condition_id": cid,
+                        "earned_usd": round(usd, 6),
+                    }
+                    for day, rows in sorted(self.settled_days.items())
+                    for cid, usd in sorted(rows.items())
+                    if usd > 0.0
+                ],
                 "source": "simulated",
             }
 
@@ -543,6 +570,11 @@ class PaperClobClient:
             return {
                 "available": round(float(self.state.free_usdc), 6),
                 "locked": round(float(self.state.locked_usdc), 6),
+                # Cumulative reward payouts paid into ``available``, read under
+                # the same lock so a payout and the cash it paid are one atomic
+                # observation: the portfolio books the payout as capital from
+                # exactly this number.
+                "settled_rewards_usd": round(float(self.state.total_rewards_settled_usd), 6),
             }
 
     def get_allowances(self) -> dict[str, Any]:

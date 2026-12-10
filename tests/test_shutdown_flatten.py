@@ -101,6 +101,70 @@ def test_flatten_one_sided_exits_at_displayed_depth(tmp_path, shares, price) -> 
         engine.close()
 
 
+def _deskew_rows(db_path) -> list[tuple]:
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cur = conn.execute(
+            "SELECT pathway, urgency, target_token, action_side, price, size, reason "
+            "FROM deskew_events ORDER BY id"
+        )
+        try:
+            return list(cur.fetchall())
+        finally:
+            cur.close()
+    finally:
+        conn.close()
+
+
+def test_the_flatten_cross_is_recorded_in_deskew_events(tmp_path) -> None:
+    """The shutdown exit is a Tier-2 cross and belongs in the audit table.
+
+    Run 2 (2026-12-10 02:51:14) and run 4 both flattened through this path; the
+    flight was logged as a Tier-2 cross and ``deskew_events`` stayed empty.
+    """
+    state, _clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=133.0, no=0.0, yes_cost=0.44)
+        _seed_book(engine, state, bid=0.44, ask=0.46)
+
+        report = engine.flatten_inventory()
+
+        assert report["flat"] is True
+        rows = _deskew_rows(tmp_path / "shutdown_flatten.db")
+        assert len(rows) == 1
+        pathway, urgency, token, side, price, size, reason = rows[0]
+        assert (pathway, token, side) == ("DIRECT_CROSS", "YES", "SELL")
+        assert urgency == "CRITICAL_PANIC"
+        assert size == pytest.approx(133.0)
+        assert price == pytest.approx(0.44)
+        assert reason.startswith("shutdown flatten approved")
+        assert "shutdown flatten: the residual inventory" in reason
+    finally:
+        engine.close()
+
+
+def test_a_flat_engine_flattens_nothing_and_writes_nothing(tmp_path) -> None:
+    """Run 4 (04:29-05:33): zero fills, zero positions, so zero crosses.
+
+    Nothing to flatten is not an attempt: no order, no flight, no row. The
+    audit must read the empty table as "the engine was flat", not as a missing
+    recorder.
+    """
+    _state, _clob, engine = _build(tmp_path)
+    try:
+        assert engine.shares_yes == 0.0 and engine.shares_no == 0.0
+
+        report = engine.flatten_inventory()
+
+        assert report["flat"] is True
+        assert report["filled_yes"] == 0.0 and report["filled_no"] == 0.0
+        assert _deskew_rows(tmp_path / "shutdown_flatten.db") == []
+    finally:
+        engine.close()
+
+
 def test_shutdown_sequence_flattens_two_one_sided_markets(tmp_path) -> None:
     """Cancel-all then flatten, per engine, for both G3k one-sided positions."""
     for index, (shares, price) in enumerate(((190.0, 0.26), (133.0, 0.44))):

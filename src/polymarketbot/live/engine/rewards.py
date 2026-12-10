@@ -82,10 +82,13 @@ class RewardMixin:
                     self.actual_market_reward_usd = float(
                         breakdown_map.get(self.condition_id, 0.0)
                     )
-                # Only a real venue answer is persisted; an unavailable or
-                # simulated response writes nothing (never a fabricated zero).
-                if source not in ("", "unavailable", "simulated"):
+                # A settled payout is money received whether the venue is real
+                # or simulated, so both persist it; a real venue reports the
+                # day's distribution as ``market_breakdown`` and a simulated one
+                # as ``settled_breakdown`` (today's accrual there is unpaid).
+                if source not in ("", "unavailable"):
                     self._record_reward_payouts(daily_data, source)
+                if source not in ("", "unavailable", "simulated"):
                     sess_id = getattr(self, "_active_reward_session_id", None)
                     if sess_id is not None and hasattr(self, "update_reward_market_session_accrued"):
                         self.update_reward_market_session_accrued(
@@ -115,42 +118,98 @@ class RewardMixin:
             logger.debug(f"Failed to sync ground-truth rewards: {e}")
 
     def _record_reward_payouts(self, daily_data: dict[str, Any], source: str) -> None:
-        """Persist venue-reported per-market daily payouts (idempotent)."""
+        """Persist the per-market reward payouts the venue actually paid.
+
+        Two venue shapes carry the same money:
+
+        - ``settled_breakdown``: ``[{date, condition_id, earned_usd}]`` for days
+          already paid (the simulated venue). A day's pending accrual is not
+          money and never appears here.
+        - ``market_breakdown`` plus ``date``: one day's per-market distribution
+          as the real CLOB reports it. The simulated venue's
+          ``market_breakdown`` is *today's unpaid accrual*, so it is recorded
+          only for a real source.
+
+        Rows are idempotent on ``(date, condition_id, source)`` and a zero or
+        unparsable row writes nothing.
+        """
+        observed_ts = time.time()
+        settled = daily_data.get("settled_breakdown")
+        if isinstance(settled, list):
+            for row in settled:
+                if not isinstance(row, dict):
+                    continue
+                self._insert_reward_payout_row(
+                    date=str(row.get("date") or ""),
+                    condition_id=row.get("condition_id"),
+                    usd=row.get("earned_usd", row.get("usd")),
+                    source=source,
+                    observed_ts=observed_ts,
+                )
+            return
+        if source == "simulated":
+            return
         breakdown = daily_data.get("market_breakdown")
         if not isinstance(breakdown, list):
             return
         date = str(daily_data.get("date") or time.strftime("%Y-%m-%d", time.gmtime()))
-        observed_ts = time.time()
         for row in breakdown:
             if not isinstance(row, dict):
                 continue
-            condition = row.get("condition_id") or row.get("asset_address")
-            usd = row.get("earned_usd")
-            if usd is None:
-                usd = row.get("earnings_usd")
-            if not condition or usd is None:
-                continue
-            try:
-                usd_value = float(usd)
-            except (TypeError, ValueError):
-                continue
-            self._insert_reward_payout(
+            self._insert_reward_payout_row(
                 date=date,
-                condition_id=str(condition),
-                usd=usd_value,
+                condition_id=row.get("condition_id") or row.get("asset_address"),
+                usd=(
+                    row.get("earned_usd")
+                    if row.get("earned_usd") is not None
+                    else row.get("earnings_usd")
+                ),
                 source=source,
                 observed_ts=observed_ts,
             )
+
+    def _insert_reward_payout_row(
+        self,
+        *,
+        date: str,
+        condition_id: Any,
+        usd: Any,
+        source: str,
+        observed_ts: float,
+    ) -> None:
+        """Write one payout row when the venue supplied a real (non-zero) one."""
+        if not date or not condition_id or usd is None:
+            return
+        try:
+            usd_value = float(usd)
+        except (TypeError, ValueError):
+            return
+        if usd_value <= 0.0:
+            return
+        self._insert_reward_payout(
+            date=date,
+            condition_id=str(condition_id),
+            usd=usd_value,
+            source=source,
+            observed_ts=observed_ts,
+        )
 
     def credit_reward(self, amount: float, condition_id: str, note: str = "") -> None:
         """Credit modelled rewards to simulated cash only.
 
         In live mode the modelled epoch payout is telemetry: crediting it would
         mask trading losses in the daily-loss and drawdown breakers.
+
+        A reward payout is capital, not trading PnL, so the simulated credit is
+        also booked as an external flow: equity is
+        ``anchor + external flows + realized + unrealized``, and leaving the
+        credit out of it published an equity short by every reward dollar the
+        cash balance already held.
         """
         amt = float(amount)
         if self.dry_run:
             self.cash += amt
+            self.external_flows_usd += amt
             return
         logger.info(
             f"[REWARD TELEMETRY] Modelled reward ${amt:.6f} for {condition_id[:12]} "
