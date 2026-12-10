@@ -1095,3 +1095,77 @@ def test_tier2_cross_refuses_when_the_whole_book_cannot_clear_the_minimum(tmp_pa
     refusal = next(line for line in messages if "below min_order_usd" in line)
     assert "displayed depth 5.00 @ $0.315" in refusal
     assert "$5.00" in refusal
+
+
+def _tier2_buy_decision(size: float, price: float):
+    from polymarketbot.strategy.reward.deskew import DeSkewDecision, DeSkewPathway
+
+    return DeSkewDecision(
+        pathway=DeSkewPathway.SYNTHETIC_MERGE,
+        urgency_level="HIGH",
+        target_token="YES",
+        action_side="BUY",
+        order_type="MARKET_TAKER",
+        target_price=float(price),
+        target_size=float(size),
+        expected_cost_bps=0.0,
+        synthetic_savings_cents=0.4,
+        reason="run 7 stale bid after the hedge",
+    )
+
+
+def test_a_tier2_buy_cross_cancels_its_resting_bids_even_when_cash_covers_it(tmp_path) -> None:
+    """Run 7 (2026-12-10 12:47): the hedge left the same-token bid resting.
+
+    The synthetic-merge hedge bought YES 1,302 @ 0.2272 to pair the NO
+    inventory. The engine's own YES bid stayed live because the cross was
+    affordable, filled 1,262 @ 0.233 six seconds later as a *new* one-sided
+    position, and the forced exit at 0.222 cost ~$15. A Tier-2 BUY cross
+    replaces this engine's bids by design, so they must be cancelled whether
+    or not the cross needs their collateral.
+    """
+    state, clob, engine = _deskew_engine(tmp_path)
+    try:
+        _seed_inventory(engine, state, no=1_302.0, yes=0.0, no_cost=0.786)
+        _seed_deskew_book(
+            engine,
+            state,
+            bids=[(0.202, 500.0)],
+            asks=[(0.244, 5_000.0)],
+        )
+        placed = clob.place_order(
+            token_id=YES_TOKEN,
+            side="BUY",
+            price=0.233,
+            size=1_262.0,
+            tick_size=0.01,
+            neg_risk=False,
+            fee_rate_bps=0.0,
+            min_order_usd=5.0,
+            post_only=True,
+        )
+        assert placed.success
+        engine.active_quotes["resting_yes"] = {
+            "quote_id": "resting_yes",
+            "order_id": placed.order_id,
+            "side": "BUY",
+            "token_side": "YES",
+            "price": 0.233,
+            "size": 1_262.0,
+            "market": engine.condition_id,
+            "is_taker": False,
+        }
+
+        # The book moves so the hedge crosses a deeper ask.
+        _seed_deskew_book(
+            engine,
+            state,
+            bids=[(0.202, 500.0)],
+            asks=[(0.228, 5_000.0)],
+        )
+
+        decision = _tier2_buy_decision(1_302.0, 0.228)
+        assert engine._execute_tier2_taker_deskew(decision, time.time()) is True
+        assert "resting_yes" not in engine.active_quotes
+    finally:
+        engine.close()

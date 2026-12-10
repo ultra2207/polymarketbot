@@ -813,16 +813,17 @@ class DeskewMixin:
 
         # Approve the cross before paying the measured flight. Sleeping the
         # ~1.6 s flight first meant every capital refusal still cost that sleep
-        # on every quote tick. When the only thing standing between the cross
-        # and the cash gate is the engine's own resting bids on this market
-        # (the same-token bid and the opposite leg it completes), those bids are
-        # cancelled first: their reserved collateral is recycled capital, not
-        # new capital. The headroom is recomputed by the gate below, after the
-        # cancellations have released into the venue free balance.
-        if target_side == "BUY" and (
-            target_size * target_price
-            > self._taker_buy_headroom(target_token, target_size, target_price) + 1e-9
-        ):
+        # on every quote tick. A Tier-2 BUY cross replaces this engine's own
+        # bids on the market (the same-token bid and the opposite leg it
+        # completes) by design, so they are cancelled unconditionally: their
+        # reserved collateral is recycled capital, and a bid left resting after
+        # the cross completes the pair fills again as a fresh one-sided
+        # position. Run 7 (2026-12-10 12:47): the hedge bought YES 1,302 @
+        # 0.2272, the resting YES bid stayed and filled 1,262 @ 0.233 six
+        # seconds later, and the forced exit at 0.222 cost ~$15. The headroom is
+        # recomputed by the gate below, after the cancellations have released
+        # into the venue free balance.
+        if target_side == "BUY":
             self._cancel_replaced_tier2_quotes(target_token, target_side)
         refusal = self._taker_risk_refusal(
             target_token, target_side, target_size, target_price
