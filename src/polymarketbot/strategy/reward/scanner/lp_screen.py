@@ -264,6 +264,34 @@ def _write_universe_disk(
     return True
 
 
+def _read_partial_universe() -> tuple[list[dict[str, Any]], str] | None:
+    """A truncated census and its resume cursor, regardless of TTL.
+
+    A fetch that hits its time budget persists the pages it collected and the
+    cursor it stopped at. The next fetch resumes from that cursor instead of
+    re-reading the pages already on disk, so a universe larger than one budget
+    completes across consecutive scans instead of truncating forever.
+    """
+    try:
+        path = Path(state.UNIVERSE_CACHE_PATH)
+        if not path.exists():
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    truncation = payload.get("truncation")
+    cursor = payload.get("cursor")
+    if not truncation or not cursor:
+        return None
+    rows = payload.get("rows")
+    if not isinstance(rows, list):
+        return None
+    markets = [m for m in (_market_from_universe_row(r) for r in rows) if m]
+    return markets, str(cursor)
+
+
 def _read_universe_disk() -> dict[str, Any] | None:
     """Load a fresh (< ``state.UNIVERSE_DISK_TTL_SECONDS``) census, or ``None``."""
     try:
@@ -559,7 +587,10 @@ def find_optimal_lp_markets(
     # and states the error below the cursor; no path truncates silently.
     truncation: tuple[str, str | None] | None = None
 
-    def _fetch_universe() -> (
+    def _fetch_universe(
+        seed_markets: list[dict[str, Any]] | None = None,
+        seed_cursor: str | None = None,
+    ) -> (
         tuple[
             list[dict[str, Any]],
             int,
@@ -579,13 +610,18 @@ def find_optimal_lp_markets(
         no rate-based stop and no pool cap: the measured feed scatters paying
         pools across every page.
 
+        ``seed_markets``/``seed_cursor`` resume a census that a previous fetch
+        truncated: the pages already collected are kept and pagination
+        continues from the stored cursor, so a universe larger than one budget
+        completes across consecutive scans.
+
         ``measured`` is False when the session handed back something that is not
         a real HTTP response (an offline/stubbed session): those rows still drive
         this scan, but they are never persisted to the shared census file, so a
         fixture or a dry run cannot poison the universe a live process loads.
         """
-        markets: list[dict[str, Any]] = []
-        cursor: str | None = None
+        markets: list[dict[str, Any]] = list(seed_markets or [])
+        cursor: str | None = seed_cursor
         seen: set[str] = set()
         page_count = 0
         truncated: tuple[str, str | None] | None = None
@@ -723,7 +759,17 @@ def find_optimal_lp_markets(
                 state._UNIVERSE_CACHE_MAX_ENTRIES,
             )
         else:
-            fetched = _fetch_universe()
+            partial = _read_partial_universe()
+            seed_markets, seed_cursor = (
+                partial if partial is not None else (None, None)
+            )
+            if seed_cursor is not None:
+                logger.info(
+                    f"[SCANNER UNIVERSE RESUME] resuming the truncated census from "
+                    f"cursor {seed_cursor!r} with {len(seed_markets)} pools already "
+                    "collected; pagination continues where the last fetch stopped"
+                )
+            fetched = _fetch_universe(seed_markets, seed_cursor)
             if fetched is None:
                 stale = state._cache_get_stale(state._SCANNER_CACHE, cache_key)
                 if stale is not None:
