@@ -49,6 +49,7 @@ from polymarketbot.strategy.reward.marginal import (
     evaluate_market_payout,
     marginal_total_yield,
 )
+from polymarketbot.strategy.reward.capital_curve import dynamic_scan_size
 from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
 from polymarketbot.strategy.reward.switching import (
     calculate_switching_cost,
@@ -1295,6 +1296,11 @@ def live_lp_scan_kwargs(
         "exclude_catalysts": False,
         "max_dust_mid_shift_ratio": 1.0,
         "use_live_microstructure": True,
+        # Measured near set from the capital curve: at this bankroll only this
+        # many markets can reach the water level, so only they need the
+        # per-market trades measurement. ``None`` (no curve yet) keeps the
+        # scanner's time-bounded default rather than reading a guessed zero.
+        "flow_candidate_limit": dynamic_scan_size(float(bankroll_usd)),
     }
 
 

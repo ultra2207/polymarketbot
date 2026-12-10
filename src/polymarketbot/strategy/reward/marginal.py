@@ -172,6 +172,56 @@ def marginal_total_yield(
     )
 
 
+def marginal_total_yield_concave(
+    capital: float,
+    daily_pool: float,
+    competing_score: float,
+    alpha: float,
+    stay_fraction: float,
+    fill_flow_usd_per_day: float,
+) -> float:
+    """Bounded fill: ``(P stay + F) alpha D / (D + alpha c)^2``.
+
+    ``fill_flow_usd_per_day`` is the market's *total* measured fill PnL per
+    day, not a per-dollar yield. Sharing it through the same queue ratio as
+    the reward makes the total concave and caps it at ``P stay + F`` as
+    capital grows. The previous linear ``fill_yield * c`` term made the
+    marginal fill yield constant, so the KKT deployed every dollar forever at
+    that yield and the reported net grew without bound.
+    """
+    denom = float(competing_score) + float(alpha) * float(capital)
+    if denom <= 0.0:
+        return 0.0
+    return (
+        (float(daily_pool) * float(stay_fraction) + float(fill_flow_usd_per_day))
+        * float(alpha)
+        * float(competing_score)
+        / (denom * denom)
+    )
+
+
+def evaluate_market_total_yield_concave(
+    capital: float,
+    daily_pool: float,
+    competing_score: float,
+    alpha: float,
+    stay_fraction: float,
+    fill_flow_usd_per_day: float,
+) -> float:
+    """Bounded total: ``(P stay + F) alpha c / (D + alpha c)``."""
+    if capital <= 0.0:
+        return 0.0
+    denom = float(competing_score) + float(alpha) * float(capital)
+    if denom <= 0.0:
+        return 0.0
+    return (
+        (float(daily_pool) * float(stay_fraction) + float(fill_flow_usd_per_day))
+        * float(alpha)
+        * float(capital)
+        / denom
+    )
+
+
 def fill_side(cand: dict[str, Any]) -> tuple[float, float] | None:
     """``(stay_fraction, fill_yield)`` for a candidate, or ``None`` when unpriced.
 
@@ -187,6 +237,28 @@ def fill_side(cand: dict[str, Any]) -> tuple[float, float] | None:
     if stay is None or fill is None:
         return None
     return float(stay), float(fill)
+
+
+def fill_flow_usd_per_day(cand: dict[str, Any]) -> float:
+    """Bounded fill PnL/day at the candidate's measured reference order.
+
+    ``fill_yield_usd_per_usd_per_day`` is a per-dollar yield measured at the
+    candidate's reference quote; multiplying by that reference recovers the
+    finite fill flow the measured book supports. The KKT shares this flow
+    through the queue ratio instead of treating it as a constant per-dollar
+    yield, which is what made capital unbounded.
+    """
+    side = fill_side(cand)
+    if side is None:
+        return 0.0
+    reference = float(cand.get("capital_required") or 0.0)
+    if not math.isfinite(reference) or reference <= 0.0:
+        reference = float(cand.get("quote_size") or 0.0) * float(
+            cand.get("capital_per_share") or 1.0
+        )
+    if not math.isfinite(reference) or reference <= 0.0:
+        return 0.0
+    return float(side[1]) * reference
 
 
 def allocation_for_capital(
@@ -218,8 +290,13 @@ def allocation_for_capital(
         )
         return None
     roi_pct = (payout / cap) * 100.0 if cap > 0 else 0.0
-    stay, fill = _fill_side_of(m)
-    fill_usd = fill * cap
+    stay, _fill_yield = _fill_side_of(m)
+    fill_flow = float(m.get("fill_flow") or 0.0)
+    fill_usd = (
+        fill_flow * float(m["alpha"]) * cap / (float(m["D"]) + float(m["alpha"]) * cap)
+        if cap > 0.0
+        else 0.0
+    )
     cand_dict = m["cand"]
     allocation = MarketAllocation(
         condition_id=cand_dict.get("condition_id", ""),

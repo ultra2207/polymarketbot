@@ -35,7 +35,9 @@ Three things make the result the venue's, not the algebra's:
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, NamedTuple
+
+import numpy as np
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.allocator_candidates import (
@@ -46,8 +48,7 @@ from polymarketbot.strategy.reward.allocator_candidates import (
 from polymarketbot.strategy.reward.marginal import (
     _fill_side_of,
     allocation_for_capital,
-    evaluate_market_total_yield,
-    marginal_total_yield,
+    marginal_total_yield_concave,
 )
 from polymarketbot.strategy.reward.models import (
     MarketAllocation,
@@ -65,51 +66,106 @@ _LAMBDA_REL_TOL = 1e-12
 """Relative width at which the ``lambda`` bracket is resolved."""
 
 
-def _market_cap_at(market: dict[str, Any], lam: float) -> float:
-    """``c_i(lambda)``: the capital this market takes at shadow price ``lam``.
+class _MarketArrays(NamedTuple):
+    """The solver's market records as contiguous arrays.
+
+    The KKT hot loop evaluates ``c_i(lambda)`` for every market at every
+    bisection step. Doing that through dict lookups costs ~1.6 s for the
+    ~8k-market universe; the same arithmetic on float64 arrays is two orders
+    of magnitude cheaper. The lot/active-set pass still walks the funded
+    markets individually - it is small by construction.
+    """
+
+    P: np.ndarray
+    D: np.ndarray
+    alpha: np.ndarray
+    stay: np.ndarray
+    fill: np.ndarray
+    c_min: np.ndarray
+    c_max: np.ndarray
+
+
+def _market_arrays(markets: list[dict[str, Any]]) -> _MarketArrays:
+    n = len(markets)
+    if n == 0:
+        empty = np.empty(0, dtype=np.float64)
+        return _MarketArrays(empty, empty, empty, empty, empty, empty, empty)
+    sides = [_fill_side_of(market) for market in markets]
+    return _MarketArrays(
+        P=np.fromiter((float(m["P"]) for m in markets), dtype=np.float64, count=n),
+        D=np.fromiter((float(m["D"]) for m in markets), dtype=np.float64, count=n),
+        alpha=np.fromiter(
+            (float(m["alpha"]) for m in markets), dtype=np.float64, count=n
+        ),
+        stay=np.fromiter((side[0] for side in sides), dtype=np.float64, count=n),
+        fill=np.fromiter(
+            (float(m.get("fill_flow") or 0.0) for m in markets),
+            dtype=np.float64,
+            count=n,
+        ),
+        c_min=np.fromiter(
+            (float(m["c_min"]) for m in markets), dtype=np.float64, count=n
+        ),
+        c_max=np.fromiter(
+            (
+                float(m["c_max"]) if m.get("c_max") is not None else math.inf
+                for m in markets
+            ),
+            dtype=np.float64,
+            count=n,
+        ),
+    )
+
+
+def _take(a: _MarketArrays, index: np.ndarray) -> _MarketArrays:
+    return _MarketArrays(
+        a.P[index],
+        a.D[index],
+        a.alpha[index],
+        a.stay[index],
+        a.fill[index],
+        a.c_min[index],
+        a.c_max[index],
+    )
+
+
+def _caps_at(a: _MarketArrays, lam: float) -> np.ndarray:
+    """``c_i(lambda)`` for every market, vectorised.
 
     ``lambda <= fill_i`` means the accrual cannot beat the market's own fill
     yield, so the marginal condition is satisfied by the market's largest
-    admissible slice rather than by an interior point.
+    admissible slice rather than by an interior point. A bid that is always
+    filled (``stay <= 0``) accrues nothing and is funded only when its fill
+    yield is positive.
     """
-    stay, fill = _fill_side_of(market)
-    cap_max = float(market["c_max"]) if market.get("c_max") is not None else math.inf
-    excess = lam - fill
-    if stay <= 0.0:
-        # A bid that is always filled accrues nothing: the only reason to fund
-        # it is a positive measured fill yield, which the linear term carries
-        # below the market's own fill price and nowhere else.
-        return cap_max if fill > 0.0 else 0.0
-    if excess <= 0.0:
-        return cap_max
-    base = market["P"] * market["alpha"] * market["D"] * stay / excess
-    if base <= 0.0:
-        return 0.0
-    cap = (math.sqrt(base) - market["D"]) / market["alpha"]
-    return max(0.0, min(cap, cap_max))
+    p_eff = a.P * a.stay + a.fill
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        base = p_eff * a.alpha * a.D / lam
+        cap = (np.sqrt(np.maximum(base, 0.0)) - a.D) / a.alpha
+    cap = np.clip(cap, 0.0, a.c_max)
+    return np.where(p_eff > 0.0, cap, 0.0)
 
 
-def _demand(markets: list[dict[str, Any]], lam: float) -> float:
-    return sum(_market_cap_at(market, lam) for market in markets)
+def _demand_at(a: _MarketArrays, lam: float) -> float:
+    return float(_caps_at(a, lam).sum())
 
 
-def _lambda_ceiling(markets: list[dict[str, Any]]) -> float:
+def _lambda_ceiling_at(a: _MarketArrays) -> float:
     """``lambda`` above which no market wants any capital.
 
     ``dR/dc`` at zero capital is ``P alpha stay / D`` (the fill term is the
     constant offset), so the highest such value empties every demand.
     """
-    ceiling = 0.0
-    for market in markets:
-        stay, fill = _fill_side_of(market)
-        at_zero = market["P"] * market["alpha"] * stay / market["D"] + fill
-        ceiling = max(ceiling, at_zero)
-    return ceiling
+    if a.P.size == 0:
+        return 0.0
+    with np.errstate(divide="ignore", invalid="ignore"):
+        at_zero = (a.P * a.stay + a.fill) * a.alpha / a.D
+    return float(np.max(at_zero))
 
 
-def _solve_lambda(
-    markets: list[dict[str, Any]], budget: float
-) -> tuple[float, list[float]]:
+def _solve_lambda_at(
+    a: _MarketArrays, budget: float
+) -> tuple[float, np.ndarray]:
     """``(lambda, c_i(lambda))``: the marginal condition solved for ``budget``.
 
     The bracket runs from ``lambda = 0`` - where demand is largest and every
@@ -117,34 +173,34 @@ def _solve_lambda(
     demand. Demand is strictly decreasing in ``lambda`` on that bracket, so a
     plain bisection solves the marginal condition.
     """
-    if not markets:
-        return 0.0, []
-    lam_hi = _lambda_ceiling(markets)
-    if _demand(markets, 0.0) <= budget:
+    if a.P.size == 0:
+        return 0.0, np.empty(0, dtype=np.float64)
+    lam_hi = _lambda_ceiling_at(a)
+    if _demand_at(a, 0.0) <= budget:
         # The budget cannot be fully placed at a positive marginal yield:
         # every market is already at (or past) its own yield maximum.
-        return 0.0, [_market_cap_at(market, 0.0) for market in markets]
+        return 0.0, _caps_at(a, 0.0)
     lam_lo = 0.0
     for _ in range(_LAMBDA_BISECTIONS):
         mid = 0.5 * (lam_lo + lam_hi)
-        if _demand(markets, mid) > budget:
+        if _demand_at(a, mid) > budget:
             lam_lo = mid
         else:
             lam_hi = mid
         if lam_hi - lam_lo <= _LAMBDA_REL_TOL * max(lam_hi, 1e-18):
             break
-    return lam_hi, [_market_cap_at(market, lam_hi) for market in markets]
+    return lam_hi, _caps_at(a, lam_hi)
 
 
 def water_level_caps(
     markets: list[dict[str, Any]], budget: float
 ) -> list[float]:
     """``c_i(lambda)`` for every market, with ``lambda`` solved for ``budget``."""
-    return _solve_lambda(markets, budget)[1]
+    return _solve_lambda_at(_market_arrays(markets), budget)[1].tolist()
 
 
-def _active_set(
-    markets: list[dict[str, Any]], budget: float
+def _active_set_at(
+    a: _MarketArrays, markets: list[dict[str, Any]], budget: float
 ) -> tuple[float, list[tuple[dict[str, Any], float]]]:
     """Exact KKT allocation with the activation lot as a barrier.
 
@@ -153,18 +209,16 @@ def _active_set(
     it at the lot would buy a dollar whose marginal yield is under the water
     level) and ``lambda`` is re-solved for the remainder.
     """
-    active = list(markets)
-    while active:
-        lam, caps = _solve_lambda(active, budget)
-        starved = [
-            index
-            for index, (market, cap) in enumerate(zip(active, caps))
-            if cap + 1e-9 < float(market["c_min"])
-        ]
-        if not starved:
-            return lam, list(zip(active, caps))
-        dropped = set(starved)
-        active = [market for index, market in enumerate(active) if index not in dropped]
+    index = np.arange(len(markets))
+    while index.size:
+        sub = _take(a, index)
+        lam, caps = _solve_lambda_at(sub, budget)
+        starved = caps + 1e-9 < sub.c_min
+        if not starved.any():
+            return lam, [
+                (markets[int(i)], float(cap)) for i, cap in zip(index, caps)
+            ]
+        index = index[~starved]
     return 0.0, []
 
 
@@ -184,12 +238,13 @@ def _spend_lattice_residual(
         return slices, max(0.0, remaining)
     order = sorted(
         range(len(slices)),
-        key=lambda index: marginal_total_yield(
+        key=lambda index: marginal_total_yield_concave(
             float(slices[index][1]),
             slices[index][0]["P"],
             slices[index][0]["D"],
             slices[index][0]["alpha"],
-            *_fill_side_of(slices[index][0]),
+            _fill_side_of(slices[index][0])[0],
+            float(slices[index][0].get("fill_flow") or 0.0),
         ),
         reverse=True,
     )
@@ -198,15 +253,15 @@ def _spend_lattice_residual(
         notch = SHARE_GRID * pair_capital_per_share(market)
         if notch <= 0.0 or notch > remaining + 1e-9:
             continue
-        stay, fill = _fill_side_of(market)
+        stay, _fill_yield = _fill_side_of(market)
         if (
-            marginal_total_yield(
+            marginal_total_yield_concave(
                 float(capital) + notch,
                 market["P"],
                 market["D"],
                 market["alpha"],
                 stay,
-                fill,
+                float(market.get("fill_flow") or 0.0),
             )
             <= 0.0
         ):
@@ -226,6 +281,7 @@ def solve_water_filling(
     cash_reserve: float,
     *,
     max_active_markets: int | None = None,
+    trace: list[dict[str, Any]] | None = None,
 ) -> PortfolioAllocationResult:
     """Exact KKT water-filling for the separable concave allocation.
 
@@ -243,7 +299,18 @@ def solve_water_filling(
         ranked = sorted(free, key=_marginal_at_lot, reverse=True)
         free = ranked[: int(max_active_markets)]
 
-    lam, pairs = _active_set(free, budget)
+    arrays = _market_arrays(free)
+    lam, pairs = _active_set_at(arrays, free, budget)
+    if trace is not None:
+        trace.append(
+            {
+                "budget": round(budget, 6),
+                "free": len(free),
+                "lambda": lam,
+                "demand_at_lambda": _demand_at(arrays, lam),
+                "funded_at_lambda": len(pairs),
+            }
+        )
     slices: list[list[Any]] = []
     for market, cap in pairs:
         value, shares = integer_slice_capital(market, cap)
@@ -314,20 +381,15 @@ def solve_water_filling(
 
 
 def _marginal_at_lot(market: dict[str, Any]) -> float:
-    stay, fill = _fill_side_of(market)
-    return marginal_total_yield(
-        float(market["c_min"]), market["P"], market["D"], market["alpha"], stay, fill
+    stay, _fill_yield = _fill_side_of(market)
+    return marginal_total_yield_concave(
+        float(market["c_min"]),
+        market["P"],
+        market["D"],
+        market["alpha"],
+        stay,
+        float(market.get("fill_flow") or 0.0),
     )
-
-
-def _marginal_at_zero(market: dict[str, Any]) -> float:
-    """``dE/dc`` at zero capital: ``P alpha stay / D + fill``.
-
-    ``marginal_total_yield`` reports 0 for non-positive capital, so an
-    incremental slice (``c_min == 0``) needs the limit evaluated directly.
-    """
-    stay, fill = _fill_side_of(market)
-    return market["P"] * market["alpha"] * stay / market["D"] + fill
 
 
 def _viable_markets(
@@ -345,36 +407,32 @@ def _viable_markets(
     markout exceeds its spread can have a positive accrual and still lose
     money on every fill.
     """
-    viable: list[dict[str, Any]] = []
-    non_positive_marginal = 0
-    for market in parsed_candidates:
-        if float(market["c_min"]) > budget:
-            continue
-        if market["P"] <= 0.0 or market["D"] <= 0.0 or market["alpha"] <= 0.0:
-            continue
-        at_lot = (
-            _marginal_at_lot(market)
-            if float(market["c_min"]) > 0.0
-            else _marginal_at_zero(market)
-        )
-        if at_lot <= 0.0:
-            non_positive_marginal += 1
-            continue
-        if market["c_min"] <= 0.0:
-            viable.append(market)
-            continue
-        total_at_lot = evaluate_market_total_yield(
-            market["c_min"],
-            market["P"],
-            market["D"],
-            market["alpha"],
-            *_fill_side_of(market),
-            reward_floor_capital=float(market.get("c_reward") or 0.0),
-        )
-        entry_cost = float(market.get("amortized_entry_cost_usd") or 0.0)
-        if total_at_lot is None or (total_at_lot - entry_cost) <= 0.0:
-            continue
-        viable.append(market)
+    if not parsed_candidates:
+        return [], 0
+    a = _market_arrays(parsed_candidates)
+    c = a.c_min
+    with np.errstate(divide="ignore", invalid="ignore"):
+        denom = a.D + a.alpha * c
+        p_eff = a.P * a.stay + a.fill
+        at_lot = p_eff * a.alpha * a.D / (denom * denom)
+        at_zero = p_eff * a.alpha / a.D
+        total_at_lot = p_eff * a.alpha * c / denom
+    entry = np.fromiter(
+        (float(m.get("amortized_entry_cost_usd") or 0.0) for m in parsed_candidates),
+        dtype=np.float64,
+        count=len(parsed_candidates),
+    )
+    marginal = np.where(c > 0.0, at_lot, at_zero)
+    base = (c <= budget) & (a.P > 0.0) & (a.D > 0.0) & (a.alpha > 0.0)
+    positive = base & (marginal > 0.0)
+    # A zero activation lot is an incremental slice above existing capital:
+    # the scalar path admitted it on its marginal alone, without the lot-level
+    # total-yield test (its total is zero by construction).
+    viable_mask = np.where(
+        c <= 0.0, positive, positive & ((total_at_lot - entry) > 0.0)
+    )
+    non_positive_marginal = int((base & (marginal <= 0.0)).sum())
+    viable = [m for m, keep in zip(parsed_candidates, viable_mask) if keep]
     if non_positive_marginal:
         log.info(
             f"allocator: refused {non_positive_marginal}/"

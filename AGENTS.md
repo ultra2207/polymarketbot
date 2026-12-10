@@ -37,11 +37,13 @@ runs have already wasted hours here.
   timers (e.g. 15–30s) when waiting on background subagents or long tasks. Wait
   and check on a ~3-minute (180s) cadence to prevent wasting LLM context tokens,
   relying on reactive notifications to wake execution when subagents finish.
-- **Run only the tests that cover the files you changed.** The full suite is a
-  ~90-second default this repo kept paying for; it is not a verification step for
-  a one-function edit. Run the targeted test files (or the single test) for the
-  code touched, plus a bounded smoke of the changed path. Run the full suite only
-  when the user explicitly asks for it.
+- **The paper trader is the test for live.** The unit-test suite was deleted
+  deliberately (standing instruction: "the only real test is the paper trader").
+  Do not add or keep unit tests for verification. Verify a change by running the
+  paper trader on the changed path (`polymarketbot.paper.main`, bounded
+  `--duration`) and reading its dashboard, its per-module logs and
+  `data/paper_engine.db`, or by the narrowest bounded smoke of the changed path
+  when the paper trader cannot reach it.
 
 
 ## Where code lives
@@ -139,6 +141,11 @@ executing, not after it times out.**
   the same market are perfectly anti-correlated, not independent.
 - Optimisations are measured, not assumed. `GROUP BY ALL` over list columns made
   the PMXT reducer 65 % slower than the four subqueries it replaced.
+- **The paper trader is the end-to-end test for live.** The unit-test suite was
+  deleted deliberately (standing instruction: "the only real test is the paper
+  trader"). A change is verified by a bounded paper-trader run on the changed
+  path — its dashboard, `data/logs/polymarketbot.paper.main.log` and the
+  `data/paper_engine.db` snapshots — not by a unit-test suite.
 
 ## Ground-Truth Protocol Re-baselining & Multi-Agent Audit Workflow
 

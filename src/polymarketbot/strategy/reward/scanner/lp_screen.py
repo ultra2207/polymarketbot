@@ -447,6 +447,7 @@ def find_optimal_lp_markets(
     use_live_microstructure: bool = False,
     fetch_budget_s: float | None = _FETCH_TIME_BUDGET_S,
     trades_budget_s: float | None = _TRADES_STAGE_BUDGET_S,
+    flow_candidate_limit: int | None = None,
 ) -> list[dict[str, Any]]:
     """Scan the paying reward universe and publish every measurable candidate.
 
@@ -503,6 +504,14 @@ def find_optimal_lp_markets(
     ``trades_unmeasured``; the scan logs the measured/unmeasured split. Every
     other stage runs unbounded, and every scan logs its measured per-stage
     durations (``[SCANNER STAGE TIMING]``).
+
+    ``flow_candidate_limit`` is the steady state's measured cutoff: the capital
+    curve (``polymarketbot.strategy.reward.capital_curve``) reports how many
+    markets can reach the water level at the current bankroll, and only that
+    near set is worth the per-market ``/v2/trades`` measurement. The rest are
+    still audited, still published and still priced by the solver, using the
+    static fill table's own measured error bound; the limit bounds measurement
+    spend, not the universe.
     """
     if bankroll_usd is None or float(bankroll_usd) <= 0.0:
         logger.warning(
@@ -1437,6 +1446,13 @@ def find_optimal_lp_markets(
             ),
             reverse=True,
         )
+        # ``flow_candidate_limit`` is the capital curve's measured near set:
+        # the markets whose marginal yield can actually reach the water level
+        # at the current bankroll. Only those are worth a per-market trades
+        # measurement; everything below keeps the static fill table (its own
+        # measured error bound) and stays in the universe for the solver.
+        if flow_candidate_limit is not None and int(flow_candidate_limit) > 0:
+            ranked_for_flow = ranked_for_flow[: int(flow_candidate_limit)]
         deadline = (
             None
             if trades_budget_s is None

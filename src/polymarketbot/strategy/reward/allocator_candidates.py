@@ -17,6 +17,7 @@ from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.marginal import (
     _fill_side_of,
     calculate_alpha,
+    fill_flow_usd_per_day,
     fill_side,
     marginal_total_yield,
 )
@@ -568,6 +569,7 @@ def parse_candidates(
             "pair_sum": float(pair_sum),
             "existing_capital_usd": float(existing_cap),
             "fill_side": fill_side(cand),
+            "fill_flow": fill_flow_usd_per_day(cand),
         })
     if not log_summary:
         return parsed_candidates, unmeasured
