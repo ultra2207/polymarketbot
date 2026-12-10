@@ -1290,6 +1290,12 @@ def live_lp_scan_kwargs(
     floors expiry at the measured fill horizon. ``max_dust_mid_shift_ratio`` is
     the documented ghost-book policy (ratio 1.0).
     """
+    scan_size = dynamic_scan_size(float(bankroll_usd))
+    log.info(
+        f"[SCAN POLICY] bankroll ${float(bankroll_usd):,.2f} -> scan "
+        f"{scan_size if scan_size is not None else 'time-bounded default'} "
+        "markets (next capital-curve checkpoint funded*1.1+100)"
+    )
     return {
         "bankroll_usd": float(bankroll_usd),
         "limit_output": limit_output,
@@ -1300,7 +1306,7 @@ def live_lp_scan_kwargs(
         # many markets can reach the water level, so only they need the
         # per-market trades measurement. ``None`` (no curve yet) keeps the
         # scanner's time-bounded default rather than reading a guessed zero.
-        "flow_candidate_limit": dynamic_scan_size(float(bankroll_usd)),
+        "flow_candidate_limit": scan_size,
     }
 
 

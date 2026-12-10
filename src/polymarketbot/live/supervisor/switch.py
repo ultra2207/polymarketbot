@@ -22,6 +22,7 @@ from polymarketbot.live.runner_market import (
     rebind_engine_to_market,
     resolve_candidate_market_details,
 )
+from polymarketbot.strategy.reward.capital_curve import dynamic_scan_interval
 from polymarketbot.live.store import (
     get_cached_catalyst_analyses_bulk,
     measured_switch_costs,
@@ -986,7 +987,13 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         sync_feed_token_map(ctx)
 
     force_rebalance = bool(getattr(ctx, "budget_rebalance_needed", False)) or removed_any
-    if not force_rebalance and (now - ctx.last_market_switch_scan) < MARKET_STATUS_INTERVAL:
+    bankroll = float(getattr(ctx, "trading_bankroll", 0.0) or 0.0)
+    scan_interval = dynamic_scan_interval(bankroll)
+    log.info(
+        f"[SCAN POLICY] multi-market re-scan interval {scan_interval:.0f}s "
+        f"for bankroll ${bankroll:,.2f}"
+    )
+    if not force_rebalance and (now - ctx.last_market_switch_scan) < scan_interval:
         return
     ctx.last_market_switch_scan = now
     ctx.budget_rebalance_needed = False

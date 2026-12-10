@@ -367,8 +367,13 @@ def build_switching_engine(
 
     from polymarketbot.strategy.reward.capital_curve import dynamic_scan_interval
 
+    interval = dynamic_scan_interval(float(bankroll_usd))
+    log.info(
+        f"[SCAN POLICY] bankroll ${float(bankroll_usd):,.2f} -> re-scan "
+        f"interval {interval:.0f}s (max(60, 2x last measured pass))"
+    )
     config = SwitchingConfig(
-        scan_interval_seconds=dynamic_scan_interval(float(bankroll_usd)),
+        scan_interval_seconds=interval,
         round_trip_latency_seconds=persisted_clob_rtt_s(),
     )
     switcher = OpportunisticSwitchingEngine(
