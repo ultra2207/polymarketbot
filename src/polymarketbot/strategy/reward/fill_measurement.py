@@ -9,6 +9,7 @@ cache, which lives here and nowhere else.
 
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass
 from typing import Any
@@ -47,7 +48,51 @@ class MarketFillYield:
         return max(0.0, 1.0 - self.p_fill)
 
 
+def markout_tail_cents(tick: float, horizon_s: float | None = None) -> float | None:
+    """Worst measured adverse markout (cents/share) for this tick.
+
+    Reads the same artifact as ``_markout_table`` and returns the largest
+    measured ``max_markout_usd_per_share`` over cells with this tick and
+    ``horizon_s <= horizon_s`` (all cells when the horizon is omitted). A cell
+    that predates the tail fields falls back to ``p99`` and then to
+    ``mean + 1.96*stderr``; no value is invented when the artifact is absent.
+    """
+    key = (float(tick), None if horizon_s is None else float(horizon_s))
+    cached = _MARKOUT_TAIL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        from polymarketbot.strategy.reward.measurement import DEFAULT_MAKER_MARKOUT_PATH
+
+        payload = json.loads(DEFAULT_MAKER_MARKOUT_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    values: list[float] = []
+    for cell in payload.get("cells") or []:
+        try:
+            if abs(float(cell["tick"]) - float(tick)) > 1e-12:
+                continue
+            if horizon_s is not None and float(cell["horizon_s"]) > float(horizon_s) + 1e-9:
+                continue
+            for field in ("max_markout_usd_per_share", "p99_markout_usd_per_share"):
+                value = cell.get(field)
+                if value is not None:
+                    values.append(float(value))
+                    break
+            else:
+                mean = cell.get("mean_markout_usd_per_share")
+                if mean is not None:
+                    values.append(float(mean) + 1.96 * float(cell.get("stderr") or 0.0))
+        except (TypeError, ValueError, KeyError):
+            continue
+    tail = max(values) * 100.0 if values else None
+    if tail is not None:
+        _MARKOUT_TAIL_CACHE[key] = tail
+    return tail
+
+
 _QUOTE_FILL_HORIZON: Any = None
+_MARKOUT_TAIL_CACHE: dict[tuple[float, float | None], float] = {}
 _QUOTE_FILL_HORIZON_TRIED = False
 _MAKER_MARKOUT: Any = None
 _MAKER_MARKOUT_TRIED = False

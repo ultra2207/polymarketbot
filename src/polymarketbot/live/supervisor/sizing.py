@@ -13,6 +13,7 @@ from polymarketbot.fill_model import queue_fill_multiplier
 from polymarketbot.live.runner_market import _coerce_float
 from polymarketbot.live.supervisor.markets import _compute_competing_score
 from polymarketbot.logs import get_logger
+from polymarketbot.strategy.reward.fill_measurement import markout_tail_cents
 from polymarketbot.strategy.reward.regime import (
     measure_live_trades_per_min_cached,
     measure_regimes,
@@ -434,6 +435,7 @@ def reward_bounded_pair_size(
     queue_ratio: float | None = None,
     queue_level_size_shares: float | None = None,
     quote_size_shares: float | None = None,
+    tail_markout_cents: float | None = None,
 ) -> tuple[float, str]:
     """Largest symmetric pair the measured reward/queue economics can carry.
 
@@ -552,6 +554,16 @@ def reward_bounded_pair_size(
     markout_ucb_cents = max(0.0, markout_cents) + (
         FILL_RISK_Z * markout_stderr_cents
     )
+    if tail_markout_cents is not None:
+        # The measured worst-case per-fill drift, not just the mean's upper
+        # confidence bound. A single 23c reprice on a 232-share resting bid
+        # (2026-12-10 17:08) is the risk this term exists to price.
+        markout_ucb_cents = max(markout_ucb_cents, max(0.0, float(tail_markout_cents)))
+    tail_note = (
+        f" tail={float(tail_markout_cents):.2f}c"
+        if tail_markout_cents is not None
+        else ""
+    )
     markout_usd = markout_ucb_cents / 100.0
     per_share_daily_cost = fills_per_day * (
         markout_usd + max(0.0, float(maker_fee_usd_per_share))
@@ -567,7 +579,7 @@ def reward_bounded_pair_size(
         return 0.0, (
             f"expected marginal fill cost ${per_share_daily_cost:.6g}/share/day "
             f"(P(fill)<={p_fill_risk:.4g} at 95%, {queue_note}, "
-            f"markout<={markout_ucb_cents:.2f}c) "
+            f"markout<={markout_ucb_cents:.2f}c{tail_note}) "
             f"exceeds the ${pool:g}/day pool against score {competing:g}; no size pays"
         )
     shares = math.floor(break_even * 100.0 + 1e-6) / 100.0
@@ -583,7 +595,7 @@ def reward_bounded_pair_size(
         f"${per_share_daily_cost * shares:.2f}/day fill risk "
         f"(P(fill)={p_fill_point:.4g} point / {p_fill_risk:.4g} 95% UCB, "
         f"{queue_note}, "
-        f"markout={markout_cents:.2f}c point / {markout_ucb_cents:.2f}c 95% UCB, "
+        f"markout={markout_cents:.2f}c point / {markout_ucb_cents:.2f}c 95% UCB{tail_note}, "
         f"{fills_per_day:.2f} fills/day)"
     )
 
@@ -715,6 +727,13 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
                 f"ratio {q_ratio:.3g} at level {float(q_level or 0.0):.0f}sh "
                 f"for {float(ctx.quote_sz):.0f}sh."
             )
+        tail_cents = markout_tail_cents(
+            float(ctx.market["tick_size_cents"]) / 100.0,
+            float(measured["fill_rows"].horizon_s),
+        )
+        tail_cents = max(
+            tail_cents or 0.0, float(ctx.market.get("range_1h_cents") or 0.0)
+        ) or None
         reward_cap, cap_reason = reward_bounded_pair_size(
             mid_price=float(ctx.market["mid_price"]),
             max_spread_cents=float(ctx.max_spr),
@@ -729,6 +748,7 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
             queue_ratio=q_ratio,
             queue_level_size_shares=q_level,
             quote_size_shares=float(ctx.quote_sz),
+            tail_markout_cents=tail_cents,
         )
         if reward_cap <= 0.0:
             log.critical(

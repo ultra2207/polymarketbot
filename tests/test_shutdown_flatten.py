@@ -595,13 +595,20 @@ def test_audit_parser_documents_only_venue_bound_exit_refusals(tmp_path) -> None
     assert documented == {"0x025b744b6c", "0x0a2b9c4d11"}
 
 
-def test_flatten_sells_into_a_complement_mirrored_bid(tmp_path) -> None:
+def test_flatten_sells_into_a_complement_mirrored_bid(tmp_path, monkeypatch) -> None:
     """Run 2026-12-09 13:56:32: a $0.210 YES bid with 0 parsed levels.
 
     Only the NO book had arrived. A YES bid at $0.210 *is* a NO ask at $0.790,
     so the exit must mirror that displayed depth (1330 shares, ~$279) instead
     of refusing a sellable position because the YES side had no snapshot.
+
+    The measured-tail cross bound is patched out here: this test pins the
+    mirrored-depth path, and its wide 50c spread is exactly what the new
+    ``test_flatten_refuses_a_cross_wider_than_the_measured_tail`` covers.
     """
+    import polymarketbot.live.engine.lifecycle as lifecycle_mod
+
+    monkeypatch.setattr(lifecycle_mod, "markout_tail_cents", lambda *a, **k: 30.0)
     state, _clob, engine = _build(tmp_path)
     try:
         _seed_inventory(engine, state, yes=1330.0, no=0.0, yes_cost=0.30)
@@ -620,6 +627,32 @@ def test_flatten_sells_into_a_complement_mirrored_bid(tmp_path) -> None:
         assert report["proceeds_usd"] == pytest.approx(1330.0 * 0.21)
         assert engine.cash == pytest.approx(cash_before + 1330.0 * 0.21)
         assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0)
+    finally:
+        engine.close()
+
+
+def test_flatten_refuses_a_cross_wider_than_the_measured_tail(tmp_path) -> None:
+    """A 25c cross against a 9c measured worst markout carries the inventory.
+
+    Run 2026-12-10 17:09: the flatten sold 232.88 NO at 0.5917 against a 0.69
+    mid. The cross cost (9.8c) exceeded the measured worst markout (6.5c then,
+    9.0c now); carrying marked at the mid was the cheaper exit.
+    """
+    state, _clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=1330.0, no=0.0, yes_cost=0.30)
+        now = time.time()
+        no_bids = [(0.29, 1500.0)]
+        no_asks = [(0.79, 1500.0)]
+        state.on_book(NO_TOKEN, bids=no_bids, asks=no_asks, ts=now)
+        engine.on_book_update("NO", no_bids, no_asks, timestamp=now)
+
+        report = engine.flatten_inventory()
+
+        assert report["filled_yes"] == pytest.approx(0.0)
+        assert report["residual_yes"] == pytest.approx(1330.0)
+        assert engine.shares_yes == pytest.approx(1330.0)
+        assert any("exceeds the measured worst markout" in r for r in report["reasons"])
     finally:
         engine.close()
 

@@ -9,6 +9,7 @@ from typing import Any
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.deskew import DeSkewDecision, DeSkewPathway
+from polymarketbot.strategy.reward.fill_measurement import markout_tail_cents
 from polymarketbot.strategy.venue.clob import ClobAPIError
 from polymarketbot.strategy.venue.clob.ticks import CLOB_MIN_ORDER_NOTIONAL_USD
 
@@ -408,6 +409,24 @@ class LifecycleMixin:
                 )
                 return
             limit_price, size, mid = plan
+            # Do not pay more to leave than the worst measured adverse drift.
+            # 2026-12-10 17:09: the shutdown flatten sold 232.88 NO at 0.5917
+            # against a 0.69 mid (9.8c) when the measured worst markout was
+            # 6.5c; carrying the inventory marked at the mid cost $23 less.
+            tail_cents = markout_tail_cents(
+                float(getattr(self, "tick_size", 0.01) or 0.01)
+            )
+            cross_cents = max(0.0, (float(mid) - float(limit_price)) * 100.0)
+            if tail_cents is not None and cross_cents > tail_cents + 1e-9:
+                self._record_flatten_refusal(
+                    tok,
+                    remaining,
+                    report,
+                    f"{tok} exit refused: cross {cross_cents:.2f}c exceeds the "
+                    f"measured worst markout {tail_cents:.2f}c; carrying "
+                    f"{remaining:.2f} shares",
+                )
+                return
             # The deadline bounds *starting* work. This plan was already paid
             # for (two book refreshes and a measured flight), the order is
             # submitted immediately, and the supervisor deliberately lets a

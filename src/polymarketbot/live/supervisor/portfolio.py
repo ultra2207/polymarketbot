@@ -38,6 +38,7 @@ from polymarketbot.risk.manager import RiskManager
 from polymarketbot.risk.models import RiskConfig, RiskStatus
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
+from polymarketbot.strategy.reward.fill_measurement import markout_tail_cents
 from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
 from polymarketbot.strategy.reward.switching import (
     calculate_switching_cost,
@@ -1648,6 +1649,12 @@ def size_market_for_allocation(
                 f"{q_ratio:.3g} at level {float(q_level or 0.0):.0f}sh "
                 f"for {float(raw_size):.0f}sh."
             )
+        tail_cents = markout_tail_cents(
+            float(tick_c) / 100.0, float(measured_inputs["fill_rows"].horizon_s)
+        )
+        tail_cents = max(
+            tail_cents or 0.0, float(market.get("range_1h_cents") or 0.0)
+        ) or None
         reward_cap, cap_reason = _sizing_mod.reward_bounded_pair_size(
             mid_price=mid,
             max_spread_cents=float(market["max_spread"]),
@@ -1664,6 +1671,7 @@ def size_market_for_allocation(
             queue_ratio=q_ratio,
             queue_level_size_shares=q_level,
             quote_size_shares=float(raw_size),
+            tail_markout_cents=tail_cents,
         )
         if reward_cap <= 0.0:
             log.warning(

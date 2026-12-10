@@ -796,6 +796,10 @@ def _run_context(monkeypatch, *, allocation_usd: float, configured_size: float):
     monkeypatch.setattr(
         sizing_mod, "measure_spread_inputs", lambda **kwargs: _run_measured_inputs()
     )
+    monkeypatch.setattr(sizing_mod, "markout_tail_cents", lambda *a, **k: None)
+    from polymarketbot.live.supervisor import portfolio as portfolio_mod
+
+    monkeypatch.setattr(portfolio_mod, "markout_tail_cents", lambda *a, **k: None)
     args = SimpleNamespace(
         daily_reward=None,
         max_spread=None,
@@ -919,6 +923,34 @@ def test_queue_shield_tightens_the_reward_bound() -> None:
     # the same book with the whole level ahead of us.
     assert front < deep
     assert "queue x" in front_reason and "queue x" in deep_reason
+
+
+def test_markout_tail_is_measured() -> None:
+    from polymarketbot.strategy.reward.fill_measurement import markout_tail_cents
+
+    tail = markout_tail_cents(0.01)
+    assert tail is not None and tail > 0.0
+
+
+def test_markout_tail_tightens_the_reward_bound() -> None:
+    from polymarketbot.live.supervisor.sizing import reward_bounded_pair_size
+
+    inputs = {
+        "mid_price": 0.655,
+        "max_spread_cents": 3.5,
+        "spread_offset_cents": 1.5,
+        "tick_size_cents": 1.0,
+        "daily_reward_pool": _RUN_DAY_POOL,
+        "competing_score": _RUN_COMPETING,
+        "maker_fee_usd_per_share": 0.0,
+        "trades_per_min": 2.0,
+        "fill_rows": _run_fill_policy(),
+        "min_floor_size": 20.0,
+    }
+    base, _ = reward_bounded_pair_size(**inputs)
+    tailed, reason = reward_bounded_pair_size(**inputs, tail_markout_cents=8.0)
+    assert tailed < base
+    assert "tail=8.00c" in reason
 
 
 def _run2_fill_policy(*, p_fill: float, p_fill_ci_high: float):

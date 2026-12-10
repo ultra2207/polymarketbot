@@ -612,10 +612,12 @@ def _markout_evaluate(
     ticks: Sequence[float],
     min_flow: float,
     stale_after_s: float,
-) -> dict[tuple[float, float], list[float]]:
+) -> dict[tuple[float, float], dict]:
     """Markout, entry slip and fill delay for every (horizon, tick) fill sample."""
-    cells: dict[tuple[float, float], list[float]] = {
-        (h, t): [0.0, 0.0, 0.0, 0.0, 0.0] for h in horizons for t in ticks
+    cells: dict[tuple[float, float], dict] = {
+        (h, t): {"n": 0.0, "sum": 0.0, "sq": 0.0, "slip": 0.0, "delay": 0.0, "drifts": []}
+        for h in horizons
+        for t in ticks
     }
     max_h = max(horizons)
     for asset, (ts, bid) in series.items():
@@ -676,11 +678,12 @@ def _markout_evaluate(
                     slip = float(quote_value) - entry[good]
                     delay = fill_ts[good] - grid[sel][filled][good]
                     cell = cells[(horizon, tick)]
-                    cell[0] += float(good.sum())
-                    cell[1] += float(drift.sum())
-                    cell[2] += float(np.square(drift).sum())
-                    cell[3] += float(slip.sum())
-                    cell[4] += float(delay.sum())
+                    cell["n"] += float(good.sum())
+                    cell["sum"] += float(drift.sum())
+                    cell["sq"] += float(np.square(drift).sum())
+                    cell["slip"] += float(slip.sum())
+                    cell["delay"] += float(delay.sum())
+                    cell["drifts"].extend(drift.tolist())
     return cells
 
 
@@ -706,8 +709,10 @@ def measure_markout(
     parts = _partitions("clob_events", hours)
     if not parts:
         raise FileNotFoundError(f"no clob_events partitions under {TAPE_DIR / 'clob_events'}")
-    totals: dict[tuple[float, float], list[float]] = {
-        (h, t): [0.0, 0.0, 0.0, 0.0, 0.0] for h in horizons for t in ticks
+    totals: dict[tuple[float, float], dict] = {
+        (h, t): {"n": 0.0, "sum": 0.0, "sq": 0.0, "slip": 0.0, "delay": 0.0, "drifts": []}
+        for h in horizons
+        for t in ticks
     }
     hours_done = 0
     for part in parts:
@@ -718,8 +723,10 @@ def measure_markout(
             series, prints, grid_s, horizons, ticks, min_flow, stale_after_s
         )
         for key, values in hour_cells.items():
-            for i, value in enumerate(values):
-                totals[key][i] += value
+            total = totals[key]
+            for field in ("n", "sum", "sq", "slip", "delay"):
+                total[field] += values[field]
+            total["drifts"].extend(values["drifts"])
         hours_done += 1
         log.info(
             f"markout {Path(part).parent.name}/{Path(part).name}: {len(series):,} tokens "
@@ -727,15 +734,35 @@ def measure_markout(
         )
 
     by_cell = []
-    for (horizon, tick), (n, drift_sum, drift_sq, slip_sum, delay_sum) in sorted(
-        totals.items()
-    ):
+    for (horizon, tick), total in sorted(totals.items()):
+        n = total["n"]
+        drift_sum = total["sum"]
+        drift_sq = total["sq"]
+        slip_sum = total["slip"]
+        delay_sum = total["delay"]
         count = int(n)
         mean_drift = (drift_sum / count) if count else None
         stderr = None
         if count > 1 and mean_drift is not None:
             variance = max(0.0, drift_sq / count - mean_drift * mean_drift)
             stderr = float(np.sqrt(variance / count))
+        drifts = np.asarray(total["drifts"], dtype=float)
+        tail: dict[str, float | None] = {
+            "p95_markout_usd_per_share": None,
+            "p99_markout_usd_per_share": None,
+            "max_markout_usd_per_share": None,
+            "cvar95_markout_usd_per_share": None,
+        }
+        if drifts.size:
+            p95 = float(np.quantile(drifts, 0.95))
+            p99 = float(np.quantile(drifts, 0.99))
+            worst = drifts[drifts >= p95]
+            tail = {
+                "p95_markout_usd_per_share": p95,
+                "p99_markout_usd_per_share": p99,
+                "max_markout_usd_per_share": float(drifts.max()),
+                "cvar95_markout_usd_per_share": float(worst.mean()) if worst.size else p95,
+            }
         by_cell.append(
             {
                 "horizon_s": horizon,
@@ -745,6 +772,7 @@ def measure_markout(
                 "stderr": stderr,
                 "ci_low": (mean_drift - 1.96 * stderr) if stderr is not None else None,
                 "ci_high": (mean_drift + 1.96 * stderr) if stderr is not None else None,
+                **tail,
                 "mean_entry_slip_usd_per_share": (slip_sum / count) if count else None,
                 "mean_fill_delay_s": (delay_sum / count) if count else None,
                 # Per-cell provenance: a merged artifact may hold cells measured

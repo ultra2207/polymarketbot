@@ -739,6 +739,9 @@ class TestSupervisorWiring:
                 "fill_rows": table,
             },
         )
+        monkeypatch.setattr(
+            supervisor_sizing, "markout_tail_cents", lambda *a, **k: None
+        )
         assert supervisor_sizing.apply_quote_sizing(ctx) is None
         assert len(calls) == 1
         assert calls[0]["fill_rows"] is table
