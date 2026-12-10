@@ -104,7 +104,7 @@ def _paged_get(pages: list[list[dict]]):
     return fake_get, requested_cursors
 
 
-def test_safety_bound_hands_every_paying_pool_within_it_to_the_solver() -> None:
+def test_fetches_to_exhaustion_regardless_of_the_deprecated_cap() -> None:
     """4000 paying pools, 500 per page: eight pages, every pool fetched."""
     pools = [_expired_market(i) for i in range(4000)]
     pages = [pools[i : i + 500] for i in range(0, len(pools), 500)]
@@ -118,35 +118,37 @@ def test_safety_bound_hands_every_paying_pool_within_it_to_the_solver() -> None:
         )
 
     assert ranked == []
-    # Every page inside the safety bound was requested: nothing was cut at the
-    # deprecated 3000 cap and the feed ended by exhaustion, not by the bound.
+    # Every page was requested: nothing was cut at the deprecated 3000 cap and
+    # the feed ended by exhaustion, not by the safety wall.
     assert requested_cursors == [None, "1", "2", "3", "4", "5", "6", "7"]
     telemetry = scanner_state.GLOBAL_SCANNER_TELEMETRY
     assert telemetry.reward_pools_fetched == 4000
     assert telemetry.universe_truncated is False
 
 
-def test_stops_at_the_first_page_that_pays_nothing_in_a_9500_pool_feed() -> None:
-    """9500 published pools, but the tail pays nothing: the scan stops there."""
-    paying = [_expired_market(i) for i in range(3500)]
-    unpaid = [_zero_rate_market(i) for i in range(3500, 9500)]
-    pools = paying + unpaid
-    pages = [pools[i : i + 500] for i in range(0, len(pools), 500)]
+def test_fetches_past_a_zero_rate_page_to_the_positives_after_it() -> None:
+    """A mid-universe zero page is not a tail: the paying pools after it count."""
+    pools = [
+        _expired_market(0),
+        _zero_rate_market(1),
+        _zero_rate_market(2),
+        _expired_market(3),  # pays, and sits *after* the zero page
+        _expired_market(4),
+    ]
+    pages = [[pools[0], pools[1]], [pools[2]], [pools[3], pools[4]]]
     fake_get, requested_cursors = _paged_get(pages)
 
     with patch("requests.Session.get", side_effect=fake_get):
         find_optimal_lp_markets(bankroll_usd=44.71, limit_output=None)
 
     telemetry = scanner_state.GLOBAL_SCANNER_TELEMETRY
-    # Seven paying pages were fetched; page eight (cursor "7") is the stop and
-    # its rows were not appended.
-    assert requested_cursors == [None, "1", "2", "3", "4", "5", "6", "7"]
-    assert telemetry.reward_pools_fetched == 3500
+    assert requested_cursors == [None, "1", "2"]
+    assert telemetry.reward_pools_fetched == 5
     assert telemetry.universe_truncated is False
 
 
-def test_safety_bound_bounds_a_9500_pool_feed_that_all_claims_to_pay() -> None:
-    """A feed claiming a positive rate on every row stops at the 4000-pool wall."""
+def test_fetches_all_pages_of_a_9500_pool_feed_that_ends_at_lte() -> None:
+    """The whole 9500-pool fixture is fetched; the feed ends by exhaustion."""
     pools = [_expired_market(i) for i in range(9500)]
     pages = [pools[i : i + 500] for i in range(0, len(pools), 500)]
     fake_get, requested_cursors = _paged_get(pages)
@@ -155,10 +157,26 @@ def test_safety_bound_bounds_a_9500_pool_feed_that_all_claims_to_pay() -> None:
         find_optimal_lp_markets(bankroll_usd=44.71, limit_output=None)
 
     telemetry = scanner_state.GLOBAL_SCANNER_TELEMETRY
-    # Eight pages = 4000 pools, including the pool at rank 3500; the tail still
-    # claims a rate, so the scan publishes itself as a truncated prefix.
-    assert requested_cursors == [None, "1", "2", "3", "4", "5", "6", "7"]
-    assert telemetry.reward_pools_fetched == 4000
+    # 19 pages, no truncation: the 12000-pool safety wall was never reached.
+    assert requested_cursors == [None] + [str(i) for i in range(1, 19)]
+    assert telemetry.reward_pools_fetched == 9500
+    assert telemetry.universe_truncated is False
+
+
+def test_safety_wall_bounds_a_feed_that_never_ends() -> None:
+    """A feed that never runs out stops at the documented 12000-pool wall."""
+    pools = [_expired_market(i) for i in range(13_000)]
+    pages = [pools[i : i + 500] for i in range(0, len(pools), 500)]
+    fake_get, requested_cursors = _paged_get(pages)
+
+    with patch("requests.Session.get", side_effect=fake_get):
+        find_optimal_lp_markets(bankroll_usd=44.71, limit_output=None)
+
+    telemetry = scanner_state.GLOBAL_SCANNER_TELEMETRY
+    # 24 pages = 12000 pools; the wall fires with a live cursor, so the scan
+    # publishes itself as a truncated prefix.
+    assert requested_cursors == [None] + [str(i) for i in range(1, 24)]
+    assert telemetry.reward_pools_fetched == 12_000
     assert telemetry.universe_truncated is True
 
 

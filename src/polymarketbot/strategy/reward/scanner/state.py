@@ -43,11 +43,11 @@ class ScannerTelemetry:
     # cadence can be attributed to a stage instead of inferred from a warning.
     last_scan_duration_s: float = 0.0
     last_stage_durations_s: dict[str, float] = field(default_factory=dict)
-    # Pagination stops at the tail of the paying universe (the server orders
-    # rate_per_day DESC, so a page with no positive rate ends it); the
-    # 4000-pool safety bound is the only path that truncates. These two publish
-    # the size of the universe that reached the solver and whether it was a
-    # prefix, so a dashboard can alarm on a non-global solve.
+    # Pagination runs to cursor exhaustion (the reward feed is not ordered by
+    # rate, so there is no rate-based stop); the 12000-pool safety wall is the
+    # only path that truncates. These two publish the size of the universe that
+    # reached the solver and whether it was a prefix, so a dashboard can alarm
+    # on a non-global solve.
     reward_pools_fetched: int = 0
     universe_truncated: bool = False
 

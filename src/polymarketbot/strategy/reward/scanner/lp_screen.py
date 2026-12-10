@@ -38,44 +38,26 @@ logger = get_logger("rewards_scanner")
 # scanner can raise. Protocol constant, not a policy bound.
 _PROTOCOL_PAGE_SIZE = 500
 
-# The economic stop rule for pagination: the server orders ``rate_per_day DESC``,
-# so the first page whose best pool publishes no positive reward rate marks the
-# tail of the paying universe. Every pool at or below that cursor earns nothing,
-# so stopping there loses no opportunity and needs no cap (a reward pool cannot
-# pay a maker nothing and still be worth quoting).
-#
-# ``_UNIVERSE_POOL_SAFETY_BOUND`` is a *safety* bound, not the economic rule: it
-# exists so a pathological feed (e.g. one that reports a positive rate for every
-# row) cannot make one scan unbounded. When it is what stops the fetch the scan
-# logs ``[SCANNER SAFETY BOUND]`` and marks the universe as a truncated prefix -
-# it never cuts a page that still publishes a positive reward rate silently.
-_UNIVERSE_POOL_SAFETY_BOUND = 4_000
+# ``_UNIVERSE_POOL_SAFETY_BOUND`` is a safety wall, not an economic rule.
+# Measured 2026-12-10 on a 5000-pool feed: the endpoint's paging order is NOT
+# ``rate_per_day DESC`` - paying pools are scattered (page 1 had 61 positives,
+# page 8 had 134, page 10 had 67) and only 1099 of 5000 paid a total of
+# $8048.51/day. So a page with no positive rate says nothing about the pages
+# after it, and a zero-page stop would silently skip paying pools. The fetch
+# therefore runs to cursor exhaustion and this wall only exists so a
+# pathological feed cannot make one scan unbounded. When it is what stops the
+# scan, the scan logs ``[SCANNER SAFETY BOUND]`` with the cursor and publishes
+# the universe as a truncated prefix with its error bound; it never truncates
+# silently. Exhaustion (no cursor / ``LTE=``) is complete, not truncated.
+_UNIVERSE_POOL_SAFETY_BOUND = 12_000
 
 # The ``/v2/trades`` window is the one stage whose request count grows with the
 # measured universe while its rate ceiling is fixed by the venue (documented
-# ~30 req/s for that endpoint). The stage therefore runs against a time budget:
-# candidates the budget does not reach are published with ``trades_unmeasured``
-# and priced by the static fill table, and the scan logs the exact measured /
-# unmeasured split. No candidate is dropped for speed. The default leaves the
-# full scan inside a ~30 s cadence at the measured 4000-pool universe.
+# 300 req/10s = 30 req/s for that endpoint). The stage therefore runs against a
+# time budget: candidates the budget does not reach are published with
+# ``trades_unmeasured`` and priced by the static fill table, and the scan logs
+# the exact measured / unmeasured split. No candidate is dropped for speed.
 _TRADES_STAGE_BUDGET_S = 20.0
-
-
-def _page_reward_rate(page: list[Any]) -> float:
-    """The best ``rate_per_day`` on one reward page; absent rate counts as zero."""
-    best = 0.0
-    for row in page:
-        if not isinstance(row, dict):
-            continue
-        rate = 0.0
-        for cfg in row.get("rewards_config") or []:
-            if isinstance(cfg, dict):
-                try:
-                    rate += float(cfg.get("rate_per_day") or 0.0)
-                except (TypeError, ValueError):
-                    continue
-        best = max(best, rate)
-    return best
 
 
 # Documented policy for the ghost-book gate, in units of the market's own paying
@@ -243,20 +225,24 @@ def find_optimal_lp_markets(
     bankroll refuses the scan instead of returning a ranked universe priced on
     nothing.
 
-    Universe policy. The venue orders the reward endpoint ``rate_per_day DESC``,
-    so pagination runs to the first page whose best pool publishes no positive
-    reward rate: everything under that cursor pays nothing, and cutting it
-    loses no opportunity. That economic stop is the rule; the
-    ``_UNIVERSE_POOL_SAFETY_BOUND``-pool bound is a safety wall for a feed that
-    claims a positive rate for every row. Neither stop is silent: the zero-rate
-    stop is logged with the page, pool count and page max rate, and the safety
-    bound logs ``[SCANNER SAFETY BOUND]`` and publishes the universe as a
-    truncated prefix. ``max_candidates`` is deprecated and advisory only: it no
-    longer stops the fetch, and a value that would have truncated the universe
-    is logged with the number of pools it would have cut. A caller that needs a
+    Universe policy. The reward endpoint's paging order is not by reward rate
+    (measured 2026-12-10: a 5000-pool feed scattered its 1099 paying pools
+    across every page, with a zero-rate page in the middle of paying ones), so
+    pagination runs to cursor exhaustion and there is no rate-based stop. The
+    ``_UNIVERSE_POOL_SAFETY_BOUND``-pool wall is a safety bound, not an
+    economic rule: when it stops the scan it logs ``[SCANNER SAFETY BOUND]``
+    with the cursor and publishes the universe as a truncated prefix with its
+    error bound. Exhaustion is complete, not truncated, and nothing is ever cut
+    silently. ``max_candidates`` is deprecated and advisory only: it no longer
+    stops the fetch, and a value that would have truncated the universe is
+    logged with the number of pools it would have cut. A caller that needs a
     hard wall-clock bound passes ``fetch_budget_s``; when that budget expires
     the scan logs the exact pools fetched, the cursor it stopped at, and the
     (unbounded) error below that cursor.
+
+    Zero-rate pools are refused by the screen (``daily_pool <= 0``) before any
+    L2 audit, so the audit and trade-window work scales with the paying pools
+    rather than with the raw page count.
 
     Pre-solve gates. No economic filter runs here except the measured ones that
     make a candidate *unpriceable*: an unreadable venue tick, an unmeasured
@@ -329,12 +315,11 @@ def find_optimal_lp_markets(
     # cursor it stopped at). Every path that sets it logs the exact pool count
     # and states the error below the cursor; no path truncates silently.
     truncation: tuple[str, str | None] | None = None
-    # Pagination stops for one economic reason - the server orders
-    # ``rate_per_day DESC``, so the first page whose best pool pays nothing ends
-    # the paying universe - plus a documented safety wall that only fires on a
-    # feed claiming a positive rate for every row. Both stops are logged.
+    # Pagination runs to cursor exhaustion: the measured feed is not ordered by
+    # reward rate, so only exhaustion (or the documented safety wall, or a
+    # caller's fetch budget) ends the fetch, and every one of those is logged.
     logger.info(
-        "Querying the paying reward universe from Polymarket CLOB "
+        "Querying the reward universe from Polymarket CLOB "
         f"(page_size={_PROTOCOL_PAGE_SIZE}, safety_bound={_UNIVERSE_POOL_SAFETY_BOUND} pools)..."
     )
     try:
@@ -380,35 +365,24 @@ def find_optimal_lp_markets(
             page_data = payload.get("data", []) or []
             if not page_data:
                 break
-            page_max_rate = _page_reward_rate(page_data)
-            if page_max_rate <= 0.0:
-                # Economic stop: a page whose best pool publishes no positive
-                # reward rate marks the tail of the paying universe. Nothing
-                # that can pay is cut, and the stop names what it measured.
-                logger.info(
-                    f"Reward universe ends after {pages} page(s) / {len(raw_markets)} pools: "
-                    f"page {pages + 1} publishes no positive reward rate "
-                    f"(page max rate_per_day={page_max_rate:.6f}, absent rate counts as zero) "
-                    "and the server orders rate DESC, so every pool below this cursor pays "
-                    "nothing. No paying pool was cut."
-                )
-                break
+            # No rate-based stop: the measured feed scatters positive-rate pools
+            # across every page, so a page that pays nothing is not a tail.
             raw_markets.extend(page_data)
             pages += 1
             next_cursor = payload.get("next_cursor")
             if not next_cursor or next_cursor == "LTE=" or next_cursor in seen_cursors:
                 break
             if len(raw_markets) >= _UNIVERSE_POOL_SAFETY_BOUND:
-                # Safety wall, not the economic rule: the tail still claims a
-                # positive rate, so this is a truncated prefix and is published
-                # as one with the cursor it stopped at.
+                # Safety wall, not an economic rule: everything below the cursor
+                # was never measured, so this scan is a prefix and says so.
                 truncation = ("safety_bound", next_cursor)
                 logger.error(
                     f"[SCANNER SAFETY BOUND] stopped at the documented "
                     f"{_UNIVERSE_POOL_SAFETY_BOUND}-pool safety bound after {pages} page(s) / "
                     f"{len(raw_markets)} pools in {time.monotonic() - fetch_started:.2f}s, cursor "
-                    f"{next_cursor!r}; page {pages} max rate_per_day={page_max_rate:.6f}, so the "
-                    "tail still pays and the universe below this cursor is unmeasured."
+                    f"{next_cursor!r}. Every pool below that cursor is unmeasured: the error "
+                    "bound is an unknown number of reward pools of unknown rate, so the solve "
+                    "is not provably global."
                 )
                 break
             seen_cursors.add(str(next_cursor))
@@ -447,7 +421,7 @@ def find_optimal_lp_markets(
         state.GLOBAL_SCANNER_TELEMETRY.universe_truncated = truncation is not None
     if truncation is None:
         logger.info(
-            f"Fetched the full paying reward universe: {len(raw_markets)} pools in "
+            f"Fetched the reward universe to cursor exhaustion: {len(raw_markets)} pools in "
             f"{pages} page(s), {fetch_elapsed:.2f}s."
         )
     else:
