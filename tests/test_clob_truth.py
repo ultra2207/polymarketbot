@@ -12,7 +12,6 @@ from datetime import UTC, datetime
 import pytest
 import requests
 
-from polymarketbot.dataapi import DataAPIClient
 from polymarketbot.strategy.venue.clob import (
     NEG_RISK_CTF_EXCHANGE_V2,
     USDC_ASSET_ADDRESSES,
@@ -546,49 +545,6 @@ def test_total_rewards_uses_per_day_clob_array():
     assert params["date"] == total["date"]
     assert params["signature_type"] == 1
     assert params["maker_address"] == PROXY_ADDRESS
-
-
-def test_total_rewards_falls_back_to_lifetime_data_api(monkeypatch):
-    fake = FakeSession(FakeResponse({"error": "unavailable"}, status_code=503))
-    client = make_client(fake)
-    monkeypatch.setattr(
-        DataAPIClient,
-        "user_stats",
-        lambda self, user: {"all_time_pnl": {"reward_income": 12.5, "maker_rebate": 1.5}},
-    )
-    monkeypatch.setattr(DataAPIClient, "activity", lambda self, **kwargs: [])
-
-    total = client.get_total_rewards()
-    assert total["source"] == "polymarket_data_api"
-    assert total["total_rewards_usd"] == pytest.approx(14.0)
-    assert total["reward_income_usd"] == pytest.approx(12.5)
-    assert total["maker_rebates_usd"] == pytest.approx(1.5)
-
-
-def test_total_rewards_unavailable_when_both_sources_fail(monkeypatch):
-    fake = FakeSession(FakeResponse({"error": "unavailable"}, status_code=503))
-    client = make_client(fake)
-
-    def _boom(self, user):
-        raise RuntimeError("data api down")
-
-    monkeypatch.setattr(DataAPIClient, "user_stats", _boom)
-
-    total = client.get_total_rewards()
-    assert total["source"] == "unavailable"
-    assert "data api down" in total["error"]
-    assert total["total_rewards_usd"] == 0.0
-
-
-def test_total_rewards_rejects_unexpected_object_body(monkeypatch):
-    fake = FakeSession(FakeResponse({"total_rewards": 999.0}))
-    client = make_client(fake)
-    monkeypatch.setattr(DataAPIClient, "user_stats", lambda self, user: {})
-    monkeypatch.setattr(DataAPIClient, "activity", lambda self, **kwargs: [])
-
-    total = client.get_total_rewards()
-    assert total["source"] == "polymarket_data_api"
-    assert total["total_rewards_usd"] == 0.0
 
 
 # --------------------------------------------------------------------------

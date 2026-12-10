@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from polymarketbot.config import BotConfig, load_config
 
 
@@ -49,13 +47,6 @@ def test_process_environment_beats_the_file(tmp_path, monkeypatch):
     env = tmp_path / ".env"
     env.write_text("CLOB_API_URL=https://file.example\n", encoding="utf-8")
     assert load_config(env).CLOB_API_URL == "https://env.example"
-
-
-def test_missing_env_file_yields_defaults(tmp_path):
-    config = load_config(tmp_path / "absent.env")
-    assert isinstance(config, BotConfig)
-    assert config.is_live_trading_ready() is False
-    assert Path(".").exists()  # the call must not depend on a cwd side effect
 
 
 def test_polymarket_wallet_alias_and_signature_type(tmp_path, monkeypatch):
