@@ -210,3 +210,32 @@ def load_fill_model(path: Path | None = None) -> FillModel:
 def get_fill_model() -> FillModel:
     """Process-wide cached measured fill model."""
     return load_fill_model()
+
+
+def queue_fill_multiplier(
+    queue_ratio: float | None,
+    level_size_shares: float | None = None,
+    quote_size: float | None = None,
+) -> float:
+    """Relative fill-rate multiplier from the measured queue-ratio model.
+
+    Returns ``p_fill(ratio, size) / base_rate``: the same queue adjustment the
+    scanner applies to a measured fills/day. The model is print-conditional, so
+    the result is relative to the calibration's base rate, not an absolute
+    probability. ``None`` (an unmeasured ladder) leaves the depth-table rate
+    unchanged at ``1.0``.
+    """
+    if queue_ratio is None:
+        return 1.0
+    model = get_fill_model()
+    base = float(model.base_rate)
+    if base <= 0.0:
+        return 1.0
+    if level_size_shares is not None and float(level_size_shares) > 0.0:
+        p_q = model.p_fill(
+            float(queue_ratio),
+            max(float(quote_size or 0.0), float(level_size_shares)),
+        )
+    else:
+        p_q = model.p_fill_by_ratio(float(queue_ratio))
+    return float(p_q) / base

@@ -1625,6 +1625,29 @@ def size_market_for_allocation(
         and measured_inputs.get("fill_rows") is not None
         and "trades_per_min" in measured_inputs
     ):
+        from polymarketbot.strategy.reward.scanner.venue import (
+            estimate_pair_bid_queue_exposure,
+        )
+
+        q_ratio, q_level = estimate_pair_bid_queue_exposure(
+            yes_token=market.get("token_yes"),
+            no_token=market.get("token_no"),
+            mid_yes=mid,
+            spread_cents=float(spread_off),
+            quote_size=float(raw_size),
+            tick_size=float(tick_c) / 100.0,
+        )
+        if q_ratio is None:
+            log.warning(
+                f"[PORTFOLIO KKT] {cid_short} queue shield unmeasured "
+                "(no cached L2 ladder); sizing on the depth table alone."
+            )
+        else:
+            log.info(
+                f"[PORTFOLIO KKT] {cid_short} queue shield ratio "
+                f"{q_ratio:.3g} at level {float(q_level or 0.0):.0f}sh "
+                f"for {float(raw_size):.0f}sh."
+            )
         reward_cap, cap_reason = _sizing_mod.reward_bounded_pair_size(
             mid_price=mid,
             max_spread_cents=float(market["max_spread"]),
@@ -1638,6 +1661,9 @@ def size_market_for_allocation(
             trades_per_min=float(measured_inputs["trades_per_min"]),
             fill_rows=measured_inputs["fill_rows"],
             min_floor_size=min_sz,
+            queue_ratio=q_ratio,
+            queue_level_size_shares=q_level,
+            quote_size_shares=float(raw_size),
         )
         if reward_cap <= 0.0:
             log.warning(

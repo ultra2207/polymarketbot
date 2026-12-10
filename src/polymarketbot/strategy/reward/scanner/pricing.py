@@ -10,6 +10,7 @@ from __future__ import annotations
 import threading
 from typing import Any
 
+from polymarketbot.fill_model import queue_fill_multiplier
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.regime import MarketRegime
 from polymarketbot.strategy.reward.scoring import (
@@ -330,16 +331,7 @@ def calculate_expected_yield(
     # meet our resting order - so a market with no such flow in the measured
     # cells was refused above rather than given a fill share.
     fills_per_day = p_fill * (_SECONDS_PER_DAY / priced_horizon_s)
-    if queue_ratio is not None:
-        from polymarketbot.fill_model import get_fill_model
-
-        fm = get_fill_model()
-        if fm.base_rate > 0.0:
-            if level_size_shares is not None and float(level_size_shares) > 0.0:
-                p_q = fm.p_fill(float(queue_ratio), max(quote_size, float(level_size_shares)))
-            else:
-                p_q = fm.p_fill_by_ratio(float(queue_ratio))
-            fills_per_day = fills_per_day * (p_q / fm.base_rate)
+    fills_per_day *= queue_fill_multiplier(queue_ratio, level_size_shares, quote_size)
     # One fill cannot take more shares than the market's own measured average
     # print, and cannot exceed what we display.
     shares_per_fill = min(quote_size, regime.mean_trade_size_shares)

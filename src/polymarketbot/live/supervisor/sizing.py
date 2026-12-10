@@ -9,6 +9,7 @@ import requests
 import yaml
 
 from polymarketbot import fees as fees_config
+from polymarketbot.fill_model import queue_fill_multiplier
 from polymarketbot.live.runner_market import _coerce_float
 from polymarketbot.live.supervisor.markets import _compute_competing_score
 from polymarketbot.logs import get_logger
@@ -430,6 +431,9 @@ def reward_bounded_pair_size(
     trades_per_min: float,
     fill_rows: Any,
     min_floor_size: float,
+    queue_ratio: float | None = None,
+    queue_level_size_shares: float | None = None,
+    quote_size_shares: float | None = None,
 ) -> tuple[float, str]:
     """Largest symmetric pair the measured reward/queue economics can carry.
 
@@ -460,6 +464,13 @@ def reward_bounded_pair_size(
     allocation as the only bound. Refuses when ``s*`` lies below the venue lot
     or earns less than the protocol's daily payout floor: resting there takes
     fill risk for no payable reward.
+
+    The fill rate is additionally scaled by the measured L3 queue model
+    (``queue_fill_multiplier``): ``queue_ratio`` is the most fill-exposed leg's
+    ``q_ahead / (q_ahead + our size)`` at the intended quote distance. A quote
+    at the front of the level raises the measured fills/day; a deep queue ahead
+    lowers it. ``None`` means the ladder was not cached and the depth table is
+    used unchanged.
     """
     pool = float(daily_reward_pool)
     competing = float(competing_score)
@@ -518,6 +529,15 @@ def reward_bounded_pair_size(
     )
     raw_fills = p_fill_risk * (SECONDS_PER_DAY / horizon)
     fills_per_day = min(raw_fills, prints_per_day) if prints_per_day > 0.0 else 0.0
+    queue_multiplier = queue_fill_multiplier(
+        queue_ratio, queue_level_size_shares, quote_size_shares
+    )
+    fills_per_day *= queue_multiplier
+    queue_note = (
+        f"queue x{queue_multiplier:.3g} (ratio {queue_ratio:.3g})"
+        if queue_ratio is not None
+        else "queue unmeasured (depth table only)"
+    )
     markout_cents = float(row.adverse_markout_cents)
     markout_stderr_cents = max(
         0.0, float(getattr(row, "adverse_markout_stderr_cents", 0.0) or 0.0)
@@ -546,7 +566,8 @@ def reward_bounded_pair_size(
     if break_even <= 0.0:
         return 0.0, (
             f"expected marginal fill cost ${per_share_daily_cost:.6g}/share/day "
-            f"(P(fill)<={p_fill_risk:.4g} at 95%, markout<={markout_ucb_cents:.2f}c) "
+            f"(P(fill)<={p_fill_risk:.4g} at 95%, {queue_note}, "
+            f"markout<={markout_ucb_cents:.2f}c) "
             f"exceeds the ${pool:g}/day pool against score {competing:g}; no size pays"
         )
     shares = math.floor(break_even * 100.0 + 1e-6) / 100.0
@@ -561,6 +582,7 @@ def reward_bounded_pair_size(
         f"{a * shares:.2f}/{a * shares + competing:.2f} -> ${gross:.2f}/day against "
         f"${per_share_daily_cost * shares:.2f}/day fill risk "
         f"(P(fill)={p_fill_point:.4g} point / {p_fill_risk:.4g} 95% UCB, "
+        f"{queue_note}, "
         f"markout={markout_cents:.2f}c point / {markout_ucb_cents:.2f}c 95% UCB, "
         f"{fills_per_day:.2f} fills/day)"
     )
@@ -670,6 +692,29 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
     # $7,200 pair merely because the KKT slice handed out $10,917 of capital.
     # An operator-stated size bypasses this (allow_resize=False below).
     if measured is not None and ctx.args.quote_size is None:
+        from polymarketbot.strategy.reward.scanner.venue import (
+            estimate_pair_bid_queue_exposure,
+        )
+
+        q_ratio, q_level = estimate_pair_bid_queue_exposure(
+            yes_token=ctx.market.get("token_yes"),
+            no_token=ctx.market.get("token_no"),
+            mid_yes=float(ctx.market["mid_price"]),
+            spread_cents=float(ctx.spread_off),
+            quote_size=float(ctx.quote_sz),
+            tick_size=float(ctx.market["tick_size_cents"]) / 100.0,
+        )
+        if q_ratio is None:
+            log.warning(
+                f"[SIZING] {ctx.market['condition_id'][:12]} queue shield unmeasured "
+                "(no cached L2 ladder); sizing on the depth table alone."
+            )
+        else:
+            log.info(
+                f"[SIZING] {ctx.market['condition_id'][:12]} queue shield "
+                f"ratio {q_ratio:.3g} at level {float(q_level or 0.0):.0f}sh "
+                f"for {float(ctx.quote_sz):.0f}sh."
+            )
         reward_cap, cap_reason = reward_bounded_pair_size(
             mid_price=float(ctx.market["mid_price"]),
             max_spread_cents=float(ctx.max_spr),
@@ -681,6 +726,9 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
             trades_per_min=float(measured["trades_per_min"]),
             fill_rows=measured["fill_rows"],
             min_floor_size=float(ctx.min_sz or 0.0),
+            queue_ratio=q_ratio,
+            queue_level_size_shares=q_level,
+            quote_size_shares=float(ctx.quote_sz),
         )
         if reward_cap <= 0.0:
             log.critical(

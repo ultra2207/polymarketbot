@@ -877,6 +877,50 @@ def test_reward_bound_caps_the_pair_to_the_measured_break_even() -> None:
     assert "fill risk" in reason
 
 
+def test_queue_fill_multiplier_orders_the_shield() -> None:
+    from polymarketbot.fill_model import queue_fill_multiplier
+
+    front = queue_fill_multiplier(0.0, 20_000.0, 34.0)
+    deep = queue_fill_multiplier(1.0, 20_000.0, 34.0)
+    assert 0.0 < deep < front
+    assert queue_fill_multiplier(None) == 1.0
+
+
+def test_queue_shield_tightens_the_reward_bound() -> None:
+    from polymarketbot.live.supervisor.sizing import reward_bounded_pair_size
+
+    inputs = {
+        "mid_price": 0.655,
+        "max_spread_cents": 3.5,
+        "spread_offset_cents": 1.5,
+        "tick_size_cents": 1.0,
+        "daily_reward_pool": _RUN_DAY_POOL,
+        "competing_score": _RUN_COMPETING,
+        "maker_fee_usd_per_share": 0.0,
+        "trades_per_min": 2.0,
+        "fill_rows": _run_fill_policy(),
+        "min_floor_size": 20.0,
+    }
+    base, _ = reward_bounded_pair_size(**inputs)
+    front, front_reason = reward_bounded_pair_size(
+        **inputs,
+        queue_ratio=0.0,
+        queue_level_size_shares=20_000.0,
+        quote_size_shares=34.0,
+    )
+    deep, deep_reason = reward_bounded_pair_size(
+        **inputs,
+        queue_ratio=1.0,
+        queue_level_size_shares=20_000.0,
+        quote_size_shares=34.0,
+    )
+    assert base > 0.0
+    # Front of the level is the most fill-exposed reading: a tighter cap than
+    # the same book with the whole level ahead of us.
+    assert front < deep
+    assert "queue x" in front_reason and "queue x" in deep_reason
+
+
 def _run2_fill_policy(*, p_fill: float, p_fill_ci_high: float):
     from polymarketbot.strategy.sizing import FillPolicyRow, FillPolicyTable
 

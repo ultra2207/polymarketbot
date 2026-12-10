@@ -50,10 +50,9 @@ Usage
                                                    [--out data/derived/fill_model.json]
                                                    [--min-obs 100]
 
-Input is **not** derivable from this checkout: the producer of
-``data/derived/l3_queue`` (``polymarketbot.data.l3_queue``) was deleted in commit
-999ec0a, so this tool can re-fit an existing tree but cannot build one from the tape.
-An empty ``--root`` is an error, not a zero-observation model.
+Input is produced by ``python -m polymarketbot.data.l3_queue`` from the raw CLOB
+tape (``polymarketbot.data.l3`` replays it into per-level queue telemetry). An
+empty ``--root`` is an error, not a zero-observation model.
 """
 
 from __future__ import annotations
