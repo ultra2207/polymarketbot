@@ -365,8 +365,10 @@ def build_switching_engine(
         return None
     from polymarketbot.live.engine.deskew import persisted_clob_rtt_s
 
+    from polymarketbot.strategy.reward.capital_curve import dynamic_scan_interval
+
     config = SwitchingConfig(
-        scan_interval_seconds=MARKET_STATUS_INTERVAL,
+        scan_interval_seconds=dynamic_scan_interval(float(bankroll_usd)),
         round_trip_latency_seconds=persisted_clob_rtt_s(),
     )
     switcher = OpportunisticSwitchingEngine(

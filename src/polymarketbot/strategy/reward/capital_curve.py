@@ -45,12 +45,6 @@ SCAN_OUT = Path("data/derived/reward_market_measurements.json")
 CURVE_JSONL = Path("data/derived/kkt_capital_curve.jsonl")
 CURVE_OUT = Path("data/derived/kkt_capital_curve.json")
 
-#: A funded market's nearest rival is the one whose marginal at its activation
-#: lot is just under the water level; the scan must carry enough of them that
-#: a book moving mid-scan does not starve the solve. Two times the funded set
-#: is the measured margin, capped by the universe itself.
-_NEAR_MARGIN = 2.0
-
 
 def log_spaced(lo: float, hi: float, points: int) -> list[float]:
     """``points`` levels from ``lo`` to ``hi`` inclusive, geometric spacing.
@@ -252,10 +246,11 @@ def dynamic_scan_size(
 ) -> int | None:
     """The measured scan size the steady state should carry at ``capital_usd``.
 
-    Interpolates ``near`` (the markets whose marginal at their activation lot
-    is at or above the solved water level) between the two nearest persisted
-    levels, then multiplies by the measured near margin.  ``None`` when no
-    curve exists: the caller keeps its own policy rather than reading a zero.
+    Uses the **next** checkpoint's ``funded`` count (at $75 the $100 row), so
+    the scan never under-covers a budget that is about to be reached: the
+    funded set at the current capital plus an 11% churn margin and a
+    100-market discovery buffer. ``None`` when no curve exists: the caller
+    keeps its own policy rather than reading a zero.
     """
     if not curve_path.exists():
         return None
@@ -264,23 +259,23 @@ def dynamic_scan_size(
     if not rows:
         return None
     capital = max(0.0, float(capital_usd))
-    lower = rows[0]
-    upper = rows[-1]
-    for row in rows:
-        if float(row["capital"]) <= capital:
-            lower = row
-        if float(row["capital"]) >= capital:
-            upper = row
-            break
-    if float(lower["capital"]) == float(upper["capital"]):
-        near = float(lower.get("near") or 0.0)
-    else:
-        span = math.log(float(upper["capital"]) / float(lower["capital"]))
-        position = math.log(max(capital, 1e-9) / float(lower["capital"])) / span
-        near = float(lower.get("near") or 0.0) + position * (
-            float(upper.get("near") or 0.0) - float(lower.get("near") or 0.0)
-        )
-    return max(1, int(math.ceil(near * _NEAR_MARGIN)))
+    row = next((r for r in rows if float(r["capital"]) >= capital), rows[-1])
+    funded = float(row.get("funded") or 0.0)
+    return max(1, int(math.ceil(funded * 1.1 + 100.0)))
+
+
+def dynamic_scan_interval(
+    capital_usd: float, curve_path: Path = CURVE_OUT
+) -> float:
+    """Re-scan cadence for ``capital_usd``.
+
+    60 s at the steady state; longer as the scan set grows so the pass
+    completes inside its own interval instead of overlapping the next.
+    """
+    size = dynamic_scan_size(capital_usd, curve_path)
+    if size is None:
+        return 60.0
+    return max(60.0, 60.0 * math.ceil(size / 1000.0))
 
 
 def main(argv: list[str] | None = None) -> int:

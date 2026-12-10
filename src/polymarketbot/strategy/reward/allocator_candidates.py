@@ -492,13 +492,16 @@ def parse_candidates(
             if lot_shares > 0:
                 pair_sum = reward_floor / lot_shares
         lot_capital = float(lot_shares) * float(pair_sum)
-        # The reward campaign pays on a per-market share count
-        # (rewards_min_size): a resting pair below it scores zero. The CLOB
-        # floor (5 shares / $1) remains the venue feasibility bound, but the
-        # economic unit of investment is the reward-eligible lot, so the
-        # activation is the larger of the two. The measured fill side is
-        # adverse, so a sub-reward fill-only slice is never optimal.
-        reward_lot_shares = math.ceil(float(min_sz) * 100.0 - 1e-9) / 100.0
+        # The activation lower bound is the larger of the venue's minimum
+        # limit order (``MINIMUM_LIMIT_ORDER_SHARES``, 5 shares) and the reward
+        # campaign's scoring threshold (``rewards_min_size``): below the
+        # threshold the pair's score would be zero, so the optimizer must fund
+        # at least that many shares. Both are named parameters, not literals.
+        from polymarketbot.strategy.sizing import MINIMUM_LIMIT_ORDER_SHARES
+
+        reward_lot_shares = math.ceil(
+            max(MINIMUM_LIMIT_ORDER_SHARES, float(min_sz)) * 100.0 - 1e-9
+        ) / 100.0
         reward_lot_capital = reward_lot_shares * float(pair_sum)
         required_capital = max(lot_capital, reward_lot_capital) if lot_shares > 0 else reward_floor
         if already_active and existing_cap > 0.0:

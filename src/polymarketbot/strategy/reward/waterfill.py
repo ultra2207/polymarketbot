@@ -205,21 +205,87 @@ def _active_set_at(
     """Exact KKT allocation with the activation lot as a barrier.
 
     Returns the shadow price ``lambda`` and the funded ``(market, capital)``
-    pairs. A market whose exact allocation is below its lot is dropped (funding
-    it at the lot would buy a dollar whose marginal yield is under the water
-    level) and ``lambda`` is re-solved for the remainder.
+    pairs. In the mixed regime a market whose continuous cap is below its lot
+    is refused (its marginal at the lot is already under the water level) and
+    ``lambda`` is re-solved for the remainder. When **every** market is
+    starved the budget is below the lots and no funded market can set
+    ``lambda``; then the budget is spent on whole lots in marginal-at-lot
+    order. That is what lets a $40 budget fund two 20-share units instead of
+    funding nothing.
     """
     index = np.arange(len(markets))
+    continuous: list[tuple[dict[str, Any], float]] = []
+    lam = 0.0
     while index.size:
         sub = _take(a, index)
         lam, caps = _solve_lambda_at(sub, budget)
         starved = caps + 1e-9 < sub.c_min
-        if not starved.any():
-            return lam, [
-                (markets[int(i)], float(cap)) for i, cap in zip(index, caps)
-            ]
-        index = index[~starved]
-    return 0.0, []
+        if starved.all():
+            # No market can take its continuous cap: fall through to the
+            # whole-lot comparison over the **full** universe, not this subset.
+            break
+        for pos in np.flatnonzero(~starved):
+            continuous.append((markets[int(index[pos])], float(caps[pos])))
+        index = index[starved]
+    # The barrier's mixed allocation can still be worse than whole lots when
+    # the budget sits between two lot counts; compare the lattice-achievable
+    # rewards and take the better.
+    lot_lam, lot_pairs = _fund_whole_lots(markets, budget)
+    if _lattice_reward(lot_pairs, budget) > _lattice_reward(continuous, budget):
+        return lot_lam, lot_pairs
+    return lam, continuous
+
+
+def _fund_whole_lots(
+    markets: list[dict[str, Any]], budget: float
+) -> tuple[float, list[tuple[dict[str, Any], float]]]:
+    """Spend a below-lot budget on whole activation lots, best marginal first."""
+    ranked = sorted(markets, key=_marginal_at_lot, reverse=True)
+    funded: list[tuple[dict[str, Any], float]] = []
+    remaining = float(budget)
+    for market in ranked:
+        lot = float(market["c_min"])
+        if lot <= remaining + 1e-9:
+            funded.append((market, lot))
+            remaining -= lot
+    lam = _marginal_at_lot(funded[-1][0]) if funded else 0.0
+    return lam, funded
+
+
+def _reward_at(market: dict[str, Any], capital: float) -> float:
+    """Total daily yield of ``capital`` in ``market`` (the concave reward term)."""
+    p_eff = float(market["P"]) * _fill_side_of(market)[0] + float(
+        market.get("fill_flow") or 0.0
+    )
+    alpha = float(market["alpha"])
+    d = float(market["D"])
+    c = max(0.0, float(capital))
+    return p_eff * alpha * c / (d + alpha * c)
+
+
+def _total_reward(pairs: list[tuple[dict[str, Any], float]]) -> float:
+    return sum(_reward_at(market, cap) for market, cap in pairs)
+
+
+def _lattice_reward(
+    pairs: list[tuple[dict[str, Any], float]], budget: float
+) -> float:
+    """Reward of the 0.01-share slices these caps actually buy.
+
+    A tiny continuous cap still locks a whole lot, so an allocation whose
+    quantized capital exceeds the budget is infeasible; return ``-inf``.
+    """
+    total = 0.0
+    spent = 0.0
+    for market, cap in pairs:
+        value, shares = integer_slice_capital(market, cap)
+        if value <= 0.0 or shares <= 0.0:
+            continue
+        spent += value
+        total += _reward_at(market, value)
+    if spent > budget + 1e-6:
+        return float("-inf")
+    return total
 
 
 def _spend_lattice_residual(

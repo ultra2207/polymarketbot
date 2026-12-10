@@ -43,13 +43,18 @@ from polymarketbot.logs import get_logger
 
 logger = get_logger("strategy.sizing")
 
-#: The CLOB's per-order share floor. Gamma publishes it as ``orderMinSize`` (5,
-#: a share count, never dollars); the value is fixed by the venue's order rules.
-CLOB_MIN_ORDER_SHARES = 5.0
-#: The CLOB's per-order notional floor in USD. Protocol constant, mirrored in
-#: :mod:`polymarketbot.strategy.venue.clob.ticks`; defined here so the sizing
+#: The venue's minimum limit order in **shares**. Gamma publishes it as
+#: ``orderMinSize`` (5, a share count, never dollars); the value is fixed by the
+#: venue's order rules. This is the parameter the allocator's lower bound and
+#: the CLOB lot both read.
+MINIMUM_LIMIT_ORDER_SHARES = 5.0
+#: The venue's minimum limit order notional in USD. Protocol constant, mirrored
+#: in :mod:`polymarketbot.strategy.venue.clob.ticks`; defined here so the sizing
 #: math does not import the venue package (which imports this module).
-CLOB_MIN_ORDER_NOTIONAL_USD = 1.0
+MINIMUM_LIMIT_ORDER_NOTIONAL_USD = 1.0
+# Back-compat aliases: the CLOB floor is the same protocol minimum.
+CLOB_MIN_ORDER_SHARES = MINIMUM_LIMIT_ORDER_SHARES
+CLOB_MIN_ORDER_NOTIONAL_USD = MINIMUM_LIMIT_ORDER_NOTIONAL_USD
 
 
 class SizingInputsUnmeasured(ValueError):
@@ -204,29 +209,33 @@ def minimum_pair_shares(
     min_order_usd: float = 0.0,
     leg_prices: Sequence[float] = (),
 ) -> float:
-    """Smallest 0.01-share count that clears the CLOB order floor.
+    """Smallest 0.01-share count that clears the venue and reward floors.
 
-    The CLOB order floor is 5 shares AND $1.00 notional per order::
+    The venue's minimum limit order is 5 shares AND $1.00 notional per order,
+    and the reward campaign's ``rewards_min_size`` is a scoring threshold in
+    shares. The activation lower bound is the larger of the two share floors::
 
-        n = max(5, max over legs of 1.00 / leg_price)
+        n = max(MINIMUM_LIMIT_ORDER_SHARES, rewards_min_size,
+                max over legs of MINIMUM_LIMIT_ORDER_NOTIONAL_USD / leg_price)
 
     rounded up on the 0.01-share grid (12.34 valid, 12.345 not). The market's
-    published order minimum carries the 5 (shares, not $5). The reward
-    campaign's ``rewards_min_size`` is a scoring threshold in shares, not an
-    order floor, so it does not raise this lot - the allocator prices it as
-    the reward-eligible lot separately.
+    published order minimum carries the 5 (shares, not $5); both floors and
+    the $1.00 notional are module parameters so no caller hardcodes them.
 
     Returns ``0`` when a leg price is not a usable per-share price; the caller
     must treat that as "this lot cannot be computed" and refuse to quote
     rather than invent a size.
     """
-    # The CLOB order floor is 5 shares AND $1.00 notional per order. The
-    # market's published order minimum carries the 5 (shares, not $5), and the
-    # $1.00 value is the protocol constant. ``rewards_min_size`` is the reward
-    # campaign's scoring threshold in shares - the allocator prices it
-    # separately as the reward-eligible lot, so it must not raise the order
-    # floor here.
-    floor = max(CLOB_MIN_ORDER_SHARES, float(min_order_usd or 0.0))
+    # The venue's minimum limit order is 5 shares AND $1.00 notional per order.
+    # The reward campaign's ``rewards_min_size`` is a scoring threshold in
+    # shares; the lower bound is the larger share floor, and the $1.00 is the
+    # protocol constant, so every term is a named parameter rather than a
+    # literal.
+    floor = max(
+        MINIMUM_LIMIT_ORDER_SHARES,
+        float(min_order_usd or 0.0),
+        float(rewards_min_size or 0.0),
+    )
     if leg_prices:
         for raw_price in leg_prices:
             price = float(raw_price)
@@ -234,7 +243,7 @@ def minimum_pair_shares(
                 return 0.0
             # The notional floor is dollars, not shares: one order must be worth
             # at least $1.00, so a cheap leg needs more shares for the same lot.
-            floor = max(floor, CLOB_MIN_ORDER_NOTIONAL_USD / price)
+            floor = max(floor, MINIMUM_LIMIT_ORDER_NOTIONAL_USD / price)
     # Shares are fractional at 2 decimal places (12.34 is valid, 12.345 is
     # not), so the lot is rounded up on the 0.01 grid.
     return math.ceil(floor * 100.0 - 1e-9) / 100.0
