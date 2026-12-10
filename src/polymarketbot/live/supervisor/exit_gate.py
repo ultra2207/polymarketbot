@@ -343,10 +343,21 @@ def _resolution_ts(
     from polymarketbot.strategy.reward.market_end import resolve_market_end
 
     gamma_row = market.get("raw_market")
-    if not isinstance(gamma_row, dict):
-        gamma_row = market if any(
-            key in market for key in ("endDate", "end_date", "endDateIso", "end_date_iso")
-        ) else None
+    date_keys = ("endDate", "end_date", "endDateIso", "end_date_iso")
+    if isinstance(gamma_row, dict):
+        # A resolved market can carry a minimal ``raw_market`` plus its own
+        # authoritative ``end_date_iso`` at the top level. Preferring the
+        # bare dict dropped the only date the market had.
+        if not any(gamma_row.get(key) for key in date_keys):
+            top_level = {
+                key: market[key]
+                for key in date_keys
+                if market.get(key) is not None
+            }
+            if top_level:
+                gamma_row = {**gamma_row, **top_level}
+    elif any(market.get(key) for key in date_keys):
+        gamma_row = market
     try:
         estimate = resolve_market_end(
             question, gamma_row, now, question_hint_ts=explicit_ts
@@ -571,7 +582,13 @@ def _modelled_share(
         market, ("daily_pool", "daily_reward", "rewards_daily_rate", "rate_per_day", "daily_reward_rate")
     )
     competing = _first_num(
-        market, ("conservative_competing_score", "competing_score", "competing_depth")
+        market,
+        (
+            "conservative_competing_score",
+            "competing_score",
+            "competing_depth",
+            "competing_score_override",
+        ),
     )
     max_spread = _first_num(market, ("max_spread", "rewards_max_spread", "max_spread_cents"))
     offset = _first_num(market, ("spread_offset_cents",))
@@ -804,7 +821,13 @@ def _modelled_marginal_yield_per_dollar_day(
         return None
     pool = _first_num(market, ("daily_pool", "daily_reward", "rate_per_day", "daily_reward_rate"))
     competing = _first_num(
-        market, ("conservative_competing_score", "competing_score", "competing_depth")
+        market,
+        (
+            "conservative_competing_score",
+            "competing_score",
+            "competing_depth",
+            "competing_score_override",
+        ),
     )
     max_spread = _first_num(market, ("max_spread", "rewards_max_spread", "max_spread_cents"))
     offset = _first_num(market, ("spread_offset_cents",))

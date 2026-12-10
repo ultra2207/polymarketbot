@@ -587,6 +587,16 @@ def find_optimal_lp_markets(
     cached_universe = state._cache_get_fresh(
         state._UNIVERSE_CACHE, _UNIVERSE_CACHE_KEY, state.UNIVERSE_CACHE_TTL_SECONDS
     )
+    if cached_universe is not None:
+        # The in-process TTL starts at promotion, not at measurement: a census
+        # promoted just before the disk TTL expires would otherwise serve for
+        # another in-process TTL. Bound the total age by the census's own
+        # fetched_at so a 3600 s disk census can never serve at 3900 s.
+        if (
+            time.time() - float(cached_universe.get("fetched_at") or 0.0)
+            >= state.UNIVERSE_DISK_TTL_SECONDS
+        ):
+            cached_universe = None
     universe_age_s: float | None = None
     universe_source = "refresh"
     if cached_universe is not None:

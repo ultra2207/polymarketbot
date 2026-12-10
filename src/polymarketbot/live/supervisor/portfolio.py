@@ -40,9 +40,14 @@ from polymarketbot.risk.manager import RiskManager
 from polymarketbot.risk.models import RiskConfig, RiskStatus
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
+from polymarketbot.strategy.reward.allocator_candidates import parse_candidates
 from polymarketbot.strategy.reward.fill_measurement import (
     markout_tail_cents,
     markout_worst_case_cents,
+)
+from polymarketbot.strategy.reward.marginal import (
+    evaluate_market_payout,
+    marginal_total_yield,
 )
 from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
 from polymarketbot.strategy.reward.switching import (
@@ -1610,16 +1615,180 @@ def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
     return _apply_measured_fill_side(enriched)
 
 
+def _gate_at_allocation(
+    cand: Mapping[str, Any], allocation_usd: float, now: float
+) -> str | None:
+    """The exit gate's verdict on ``cand`` at the slice it would actually rest.
+
+    The gate prices the flatten and adverse loss against the capital that is
+    at risk. A candidate that passes at its scanner's provisional lot can still
+    fail once the KKT funds it at a multiple of that lot, which is exactly the
+    divergence that let the first solve open markets the switch then drained.
+    Pricing the resting slice at ``capital / pair_cost`` shares reproduces the
+    live slot's own quote sizing.
+    """
+    allocation = float(allocation_usd)
+    if not math.isfinite(allocation) or allocation <= 0.0:
+        return "non_positive_allocation"
+    view = dict(cand)
+    pair_cost = _coerce_float(cand.get("capital_per_share")) or 1.0
+    existing = _coerce_float(cand.get("existing_capital_usd")) or 0.0
+    resting = allocation + max(0.0, existing) if cand.get("already_active") else allocation
+    if pair_cost > 0.0:
+        view["quote_size"] = resting / pair_cost
+    view["allocated_capital_usd"] = resting
+    return gate_exit_reason(view, now)
+
+
+def _gate_market_at_size(
+    market: Mapping[str, Any],
+    allocation_usd: float,
+    quote_size: float,
+    now: float,
+    *,
+    candidate: Mapping[str, Any] | None = None,
+) -> str | None:
+    """The gate on a resolved market at the exact sizing the cap produced.
+
+    The resolved market carries the venue's book and lot; the scan candidate
+    carries the measured yield and explicit event that the gate also needs.
+    Neither alone is the whole picture, so the candidate is the base and the
+    resolved market overrides every field it actually measured.
+    """
+    view: dict[str, Any] = dict(candidate) if candidate else {}
+    view.update(market)
+    view["allocated_capital_usd"] = float(allocation_usd)
+    view["quote_size"] = float(quote_size)
+    return gate_exit_reason(view, now)
+
+
+def _net_basis_at_lot(market: dict[str, Any]) -> tuple[float, float, float, float, float]:
+    """``(capital, reward, fill, net, marginal)`` USD/day for one parsed market."""
+    capital = float(market.get("c_min") or 0.0)
+    side = market.get("fill_side")
+    stay, fill = (float(side[0]), float(side[1])) if side else (1.0, 0.0)
+    payout = evaluate_market_payout(
+        capital,
+        market["P"],
+        market["D"],
+        market["alpha"],
+        reward_floor_capital=capital,
+    ) or 0.0
+    reward = float(payout) * stay
+    fill_usd = fill * capital
+    if capital > 0.0:
+        marginal = marginal_total_yield(
+            capital, market["P"], market["D"], market["alpha"], stay, fill
+        )
+    else:
+        marginal = market["P"] * market["alpha"] * stay / market["D"] + fill
+    return capital, reward, fill_usd, reward + fill_usd, marginal
+
+
+def _log_kkt_gate_and_idle(
+    *,
+    total_candidates: int,
+    valid: list[dict[str, Any]],
+    rejected: Mapping[str, str],
+    plans: list[dict[str, Any]],
+    result: Any,
+    budget_usd: float,
+) -> None:
+    """State the gate's valid set once per solve, and any net-max idle cash."""
+    reasons: dict[str, list[str]] = {}
+    for cid, reason in rejected.items():
+        reasons.setdefault(reason, []).append(cid)
+    if reasons:
+        detail = "; ".join(
+            f"{reason}={len(cids)}[{','.join(c[:12] for c in cids[:5])}"
+            f"{',...' if len(cids) > 5 else ''}]"
+            for reason, cids in sorted(reasons.items())
+        )
+    else:
+        detail = "none"
+    allocated = sum(float(p.get("allocated_capital_usd") or 0.0) for p in plans)
+    idle = max(0.0, float(budget_usd) - allocated)
+    log.info(
+        f"[PORTFOLIO KKT] Exit gate: valid={len(valid)}/{total_candidates} "
+        f"candidates, excluded={len(rejected)} ({detail}); "
+        f"funded={len(plans)}, allocated=${allocated:.2f}, idle=${idle:.2f}."
+    )
+
+    lam = getattr(result, "shadow_yield_floor_usd_per_usd_per_day", None)
+    if idle <= 1e-9 or (lam is not None and float(lam) > 0.0):
+        return
+    funded_cids = {str(p.get("condition_id") or "") for p in plans}
+    unfunded = [
+        item
+        for item in valid
+        if str(item.get("condition_id") or "") not in funded_cids
+    ]
+    parsed: list[dict[str, Any]] = []
+    try:
+        parsed, _unmeasured = parse_candidates(
+            unfunded, float(budget_usd), log_summary=False
+        )
+    except Exception as exc:  # noqa: BLE001 - observability must never fail a solve
+        log.debug(f"[PORTFOLIO KKT] Net-max basis unavailable: {exc}")
+    best = None
+    if parsed:
+        best = max(parsed, key=lambda m: _net_basis_at_lot(m)[4])
+    last = min(plans, key=lambda p: float(p.get("expected_net_daily") or 0.0), default=None)
+    if last is not None:
+        alloc = last.get("allocation")
+        cand = last.get("candidate") or {}
+        stay = _coerce_float(cand.get("stay_fraction"))
+        last_basis = (
+            f"last funded {str(last.get('condition_id') or '')[:12]} "
+            f"reward=${float(getattr(alloc, 'daily_reward_payout', 0.0) or 0.0):.4f}/day "
+            f"stay={stay if stay is not None else float('nan'):.4f} "
+            f"fill-risk=${float(getattr(alloc, 'expected_fill_yield_usd_per_day', 0.0) or 0.0):.4f}/day "
+            f"net=${float(last.get('expected_net_daily') or 0.0):.4f}/day"
+        )
+    else:
+        last_basis = "last funded none"
+    if best is not None:
+        cap, reward, fill_usd, net, marginal = _net_basis_at_lot(best)
+        side = best.get("fill_side")
+        stay = float(side[0]) if side else 1.0
+        best_basis = (
+            f"best unfunded {str(best['cand'].get('condition_id') or '')[:12]} at lot "
+            f"${cap:.2f}: reward=${reward:.4f}/day stay={stay:.4f} "
+            f"fill-risk=${fill_usd:.4f}/day net=${net:.4f}/day "
+            f"marginal=${marginal:.4f}/$ /day"
+        )
+    else:
+        best_basis = "best unfunded none (no gate-valid fundable lot)"
+    log.info(
+        f"[PORTFOLIO KKT] Net-max stopped with ${idle:.2f} idle "
+        f"(marginal water level ${float(lam or 0.0):.6f}/$ /day <= 0): "
+        f"{last_basis}; {best_basis}."
+    )
+
+
 def solve_portfolio_kkt(
     *,
     candidates: list[dict[str, Any]],
     budget_usd: float,
     skip_neg_risk: bool,
     excluded_conditions: set[str] | None = None,
+    now: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Run KKT water-filling across calm candidates and return funded plans."""
+    """Run KKT water-filling across calm candidates and return funded plans.
+
+    The candidate set is the *exit-gate valid* set, not the raw scan: every
+    candidate is priced at its scanner lot first, then every funded slice is
+    re-priced at the capital the KKT actually assigns to it. A slice the gate
+    rejects at its assignment is removed and the same marginal solve is run on
+    the remaining budget, so the capital it would have locked is redeployed to
+    the next-best valid market instead of being stranded. The loop ends when
+    no funded slice fails the gate; the gate's valid-set size and every
+    exclusion reason are stated once per solve.
+    """
+    solve_now = time.time() if now is None else float(now)
     excluded = excluded_conditions or set()
-    enriched: list[dict[str, Any]] = []
+    base: list[dict[str, Any]] = []
+    rejected: dict[str, str] = {}
     for c in candidates:
         cid = str(c.get("condition_id") or "")
         if not cid or cid in excluded:
@@ -1628,31 +1797,78 @@ def solve_portfolio_kkt(
         if skip_neg_risk and bool(raw.get("neg_risk") if isinstance(raw, dict) else False):
             continue
         item = _enrich_candidate_for_kkt(c)
-        if item is not None:
-            enriched.append(item)
-    if not enriched or budget_usd <= 0.0:
-        return []
-    allocator = LiquidityRewardsAllocator(reserve_pct=0.0)
-    result = allocator.optimize_allocation_milp(
-        enriched,
-        bankroll_usd=float(budget_usd),
-        use_endogenous_reserve=False,
-    )
-    by_cid = {str(item.get("condition_id") or ""): item for item in enriched}
-    plans: list[dict[str, Any]] = []
-    for alloc in result.allocations:
-        if alloc.allocated_capital <= 0.0:
+        if item is None:
             continue
-        cand = by_cid.get(alloc.condition_id) or {}
-        plans.append(
-            {
-                "condition_id": alloc.condition_id,
-                "allocation": alloc,
-                "candidate": cand,
-                "allocated_capital_usd": float(alloc.allocated_capital),
-                "expected_net_daily": float(alloc.expected_total_yield_usd_per_day),
-            }
+        reason = gate_exit_reason(item, solve_now)
+        if reason is not None:
+            rejected[cid] = reason
+            continue
+        base.append(item)
+    total_candidates = len(base) + len(rejected)
+    if not base or budget_usd <= 0.0:
+        _log_kkt_gate_and_idle(
+            total_candidates=total_candidates,
+            valid=base,
+            rejected=rejected,
+            plans=[],
+            result=None,
+            budget_usd=float(budget_usd),
         )
+        return []
+
+    allocator = LiquidityRewardsAllocator(reserve_pct=0.0)
+    active = list(base)
+    result = None
+    plans: list[dict[str, Any]] = []
+    while active:
+        result = allocator.optimize_allocation_milp(
+            active,
+            bankroll_usd=float(budget_usd),
+            use_endogenous_reserve=False,
+        )
+        by_cid = {str(item.get("condition_id") or ""): item for item in active}
+        plans = []
+        for alloc in result.allocations:
+            if alloc.allocated_capital <= 0.0:
+                continue
+            cand = by_cid.get(alloc.condition_id) or {}
+            plans.append(
+                {
+                    "condition_id": alloc.condition_id,
+                    "allocation": alloc,
+                    "candidate": cand,
+                    "allocated_capital_usd": float(alloc.allocated_capital),
+                    "expected_net_daily": float(alloc.expected_total_yield_usd_per_day),
+                }
+            )
+        if not plans:
+            break
+        failed = False
+        for plan in plans:
+            cid = str(plan.get("condition_id") or "")
+            reason = _gate_at_allocation(
+                plan["candidate"], float(plan["allocated_capital_usd"]), solve_now
+            )
+            if reason is not None:
+                rejected[cid] = reason
+                failed = True
+        if not failed:
+            break
+        active = [item for item in active if str(item.get("condition_id") or "") not in rejected]
+        if not active:
+            # Every funded slice failed the gate at the capital the solve
+            # assigned; there is no valid market left to redeploy into.
+            result = None
+            plans = []
+
+    _log_kkt_gate_and_idle(
+        total_candidates=total_candidates,
+        valid=active,
+        rejected=rejected,
+        plans=plans,
+        result=result,
+        budget_usd=float(budget_usd),
+    )
     return plans
 
 
@@ -2052,6 +2268,7 @@ def plan_live_portfolio(
                     budget_usd=remaining_budget,
                     skip_neg_risk=skip_neg_risk,
                     excluded_conditions=base_excluded | unviable_cids,
+                    now=now,
                 ),
             )
             if not plans:
@@ -2080,6 +2297,23 @@ def plan_live_portfolio(
                     if sized is None:
                         continue
                     quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
+                    gate_reason = _gate_market_at_size(
+                        existing["market"],
+                        effective_cap,
+                        quote_sz,
+                        now,
+                        candidate=cand_by_cid.get(cid) or plan.get("candidate"),
+                    )
+                    if gate_reason is not None:
+                        log.info(
+                            f"[PORTFOLIO KKT] Exit gate drops {cid[:12]} at "
+                            f"${effective_cap:.2f}/{quote_sz:.0f}sh: {gate_reason}; "
+                            "freeing its slice to the next valid market."
+                        )
+                        accepted_by_cid.pop(cid, None)
+                        unviable_cids.add(cid)
+                        progressed = True
+                        continue
                     if effective_cap > old_cap + 1e-6:
                         slack_remaining = max(0.0, slack_remaining - max(0.0, effective_cap - target_cap))
                         existing["allocated_capital_usd"] = float(effective_cap)
@@ -2192,6 +2426,22 @@ def plan_live_portfolio(
                         progressed = True
                         continue
                     quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
+                    gate_reason = _gate_market_at_size(
+                        market,
+                        effective_cap,
+                        quote_sz,
+                        now,
+                        candidate=plan.get("candidate"),
+                    )
+                    if gate_reason is not None:
+                        log.info(
+                            f"[PORTFOLIO KKT] Exit gate drops {cid[:12]} at "
+                            f"${effective_cap:.2f}/{quote_sz:.0f}sh: {gate_reason}; "
+                            "freeing its slice to the next valid market."
+                        )
+                        unviable_cids.add(cid)
+                        progressed = True
+                        continue
                     slack_used = max(0.0, effective_cap - float(plan["allocated_capital_usd"]))
                     slack_remaining = max(0.0, slack_remaining - slack_used)
                     market["expected_payout_usd"] = plan["expected_net_daily"]
@@ -2319,6 +2569,15 @@ def _active_slot_candidate(
         "stay_fraction",
         "fill_yield_usd_per_usd_per_day",
         "fill_horizon_s",
+        # Gate inputs the slot market carries: without them the re-solve would
+        # drop an already-open market as unpriceable instead of judging it.
+        "explicit_event_ts",
+        "explicit_event_utc",
+        "explicit_event_source",
+        "daily_reward_payout",
+        "net_yield_per_dollar",
+        "conservative_net_daily",
+        "net_expected_yield",
         # The cap path's own fresh ladder + tail measurement for this slot, so
         # every re-solve prices exactly the market the sizer will price.
         "measured_queue_ratio",
@@ -2636,6 +2895,7 @@ def rebalance_active_portfolio(
             candidates=active_cands,
             budget_usd=target_budget,
             skip_neg_risk=False,
+            now=now,
         )
         plan_by_cid = {p["condition_id"]: p for p in plans}
         for slot in active_slots:
@@ -2681,6 +2941,7 @@ def rebalance_active_portfolio(
             candidates=pool,
             budget_usd=float(budget),
             skip_neg_risk=skip_neg_risk,
+            now=now,
         )
 
     def _apply_growth(plan: dict[str, Any]) -> float | None:
@@ -2711,6 +2972,8 @@ def rebalance_active_portfolio(
 def _slot_live_daily_yield(
     slot: MarketSlot,
     scan_by_cid: dict[str, dict[str, Any]],
+    *,
+    now: float | None = None,
 ) -> float | None:
     """Measure live expected daily yield (USD/day) on ``slot`` using refreshed D."""
     cap = float(slot.allocated_capital_usd)
@@ -2729,7 +2992,12 @@ def _slot_live_daily_yield(
         # cap prices, or the rotation comparison prices a different market than
         # the one being resized.
         _apply_measured_fill_side(cand)
-        plans = solve_portfolio_kkt(candidates=[cand], budget_usd=cap, skip_neg_risk=False)
+        plans = solve_portfolio_kkt(
+            candidates=[cand],
+            budget_usd=cap,
+            skip_neg_risk=False,
+            now=now,
+        )
         if plans:
             return float(plans[0]["expected_net_daily"])
     eng = getattr(slot, "engine", None)
@@ -2814,7 +3082,7 @@ def rotate_crowded_slots(
 
     slot_yields: list[tuple[float, MarketSlot]] = []
     for slot in active_slots:
-        y_slot = _slot_live_daily_yield(slot, scan_by_cid)
+        y_slot = _slot_live_daily_yield(slot, scan_by_cid, now=now)
         if y_slot is not None:
             slot_yields.append((y_slot / max(float(slot.allocated_capital_usd), 1e-6), slot))
     if not slot_yields:
@@ -2838,13 +3106,14 @@ def rotate_crowded_slots(
                 )
                 break
         cap = float(slot.allocated_capital_usd)
-        y_now = _slot_live_daily_yield(slot, scan_by_cid)
+        y_now = _slot_live_daily_yield(slot, scan_by_cid, now=now)
         if y_now is None:
             continue
         best_plans = solve_portfolio_kkt(
             candidates=pool_new,
             budget_usd=cap,
             skip_neg_risk=skip_neg_risk,
+            now=now,
         )
         if not best_plans:
             continue

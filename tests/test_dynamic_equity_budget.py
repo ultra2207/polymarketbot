@@ -107,6 +107,11 @@ def _slot(
         "min_size": min_size,
         "order_min_usd": order_min_usd,
         "daily_reward": daily_reward,
+        "p_fill": 0.0,
+        "stay_fraction": 1.0,
+        "fill_yield_usd_per_usd_per_day": 0.0,
+        "explicit_event_ts": 1_900_000_000.0,
+        "explicit_event_source": "question_date",
     }
     return MarketSlot(
         market=mkt,
@@ -147,6 +152,11 @@ def test_lr_growth_prefers_existing_when_delta_below_new_fixed_min_cost_and_open
             "capital_per_share": 0.96,
             "score_per_usd": 1.0 / 0.96,
             "order_min_usd": 5.0,
+            "p_fill": 0.0,
+            "stay_fraction": 1.0,
+            "fill_yield_usd_per_usd_per_day": 0.0,
+            "explicit_event_ts": 1_900_000_000.0,
+            "explicit_event_source": "question_date",
         }
 
         # Case 1a: +$40 LR payout (wallet 1000 -> 1040, deployable 850 -> 884, +$34 free).
@@ -329,6 +339,11 @@ def test_crowding_rotation_drains_crowded_slot_and_ignores_minor_noise(tmp_path)
             "order_min_usd": 5.0,
             "days_left": 30.0,
             "yes_token": "yw",
+            "p_fill": 0.0,
+            "stay_fraction": 1.0,
+            "fill_yield_usd_per_usd_per_day": 0.0,
+            "explicit_event_ts": 1_900_000_000.0,
+            "explicit_event_source": "question_date",
         }
         # First verify tiny yield gain is rejected by 2.5% crossing friction
         rotated_none = rotate_crowded_slots(

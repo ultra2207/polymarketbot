@@ -215,6 +215,9 @@ def test_kkt_water_filling_splits_sub_floor_portfolio():
             "p_fill": 0.0,
             "stay_fraction": 1.0,
             "fill_yield_usd_per_usd_per_day": 0.0,
+            "net_yield_per_dollar": 0.04,
+            "explicit_event_ts": 1_800_000_000.0 + 30.0 * 86_400.0,
+            "explicit_event_source": "question_date",
             "raw_market": {"neg_risk": False, "orderMinSize": 5.0},
         },
         {
@@ -233,6 +236,9 @@ def test_kkt_water_filling_splits_sub_floor_portfolio():
             "p_fill": 0.0,
             "stay_fraction": 1.0,
             "fill_yield_usd_per_usd_per_day": 0.0,
+            "net_yield_per_dollar": 0.04,
+            "explicit_event_ts": 1_800_000_000.0 + 30.0 * 86_400.0,
+            "explicit_event_source": "question_date",
             "raw_market": {"neg_risk": False, "orderMinSize": 5.0},
         },
     ]
@@ -2098,6 +2104,9 @@ def test_sub_dollar_pool_and_bricked_slot_fixes(tmp_path) -> None:
                 "competing_score": 100.0,
                 "real_mid": 0.50,
                 "spread_offset_cents": 1.0,
+                "p_fill": 0.3,
+                "fill_horizon_s": 60.0,
+                "net_yield_per_dollar": 0.04,
             }
         ],
         budget_usd=40.0,

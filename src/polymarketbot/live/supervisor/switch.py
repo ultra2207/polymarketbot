@@ -36,6 +36,7 @@ from polymarketbot.live.supervisor.kkt_cache import (
 )
 from polymarketbot.live.supervisor.portfolio import (
     _enrich_candidate_for_kkt,
+    _gate_market_at_size,
     active_cooldown_cids,
     apply_candidate_metadata_to_market,
     extract_engine_cooldown_window,
@@ -692,6 +693,7 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
             budget_usd=float(ctx.trading_bankroll or 0.0),
             skip_neg_risk=skip_neg_risk,
             excluded_conditions=excluded,
+            now=now,
         )
         cache = getattr(ctx, "kkt_cache", None)
         if cache is None:
@@ -845,6 +847,20 @@ async def _deploy_replacement_plan(
                 cache.invalidate_candidate(cid, now=now)
             return None
         quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
+        gate_reason = _gate_market_at_size(
+            mkt, effective_cap, quote_sz, now, candidate=cand
+        )
+        if gate_reason is not None:
+            log.info(
+                f"[PORTFOLIO] Exit gate rejects replacement {cid[:12]} at "
+                f"${effective_cap:.2f}/{quote_sz:.0f}sh: {gate_reason}; its freed "
+                "capital is re-solved to the next valid candidate."
+            )
+            ctx.switch_excluded_conditions.add(cid)
+            cache = getattr(ctx, "kkt_cache", None)
+            if cache is not None:
+                cache.invalidate_candidate(cid, now=now)
+            return None
         eng = await asyncio.to_thread(
             build_engine_for_market,
             ctx,
@@ -969,7 +985,7 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         ctx.engine = ctx.slots[0].engine
         sync_feed_token_map(ctx)
 
-    force_rebalance = bool(getattr(ctx, "budget_rebalance_needed", False))
+    force_rebalance = bool(getattr(ctx, "budget_rebalance_needed", False)) or removed_any
     if not force_rebalance and (now - ctx.last_market_switch_scan) < MARKET_STATUS_INTERVAL:
         return
     ctx.last_market_switch_scan = now
