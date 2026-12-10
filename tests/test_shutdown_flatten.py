@@ -967,3 +967,131 @@ def test_run_5_synthetic_merge_then_shutdown_ends_flat(tmp_path, capsys) -> None
             assert f"NO {report['residual_no']:.2f}" in out
         finally:
             engine.close()
+
+
+# ---------------------------------------------------------------------------
+# Tier-2 cross sweep against the venue minimum
+# ---------------------------------------------------------------------------
+
+
+def _tier2_sell_decision(size: float, price: float):
+    from polymarketbot.strategy.reward.deskew import DeSkewDecision, DeSkewPathway
+
+    return DeSkewDecision(
+        pathway=DeSkewPathway.DIRECT_CROSS,
+        urgency_level="CRITICAL_PANIC",
+        target_token="YES",
+        action_side="SELL",
+        order_type="MARKET_TAKER",
+        target_price=float(price),
+        target_size=float(size),
+        expected_cost_bps=0.0,
+        synthetic_savings_cents=0.25,
+        reason="run 6 displayed-depth sweep",
+    )
+
+
+def _deskew_engine(tmp_path):
+    """The paper venue plus an engine ready to take one Tier-2 cross."""
+    state, clob, engine = _build(tmp_path, min_order_usd=5.0)
+    # The run's fitted share cap admitted its 1306-share inventory exit; the
+    # harness quote size (10) would clamp every cross to 10 shares first.
+    engine.risk_manager.config.max_quote_size_shares = 5_000.0
+    engine.trading_enabled = True
+    engine._last_clob_rtt_ms = 0.001
+    engine._deskew_order = None
+    engine._last_deskew_attempt_ts = -1e9
+    return state, clob, engine
+
+
+def _seed_deskew_book(engine, state, *, bids, asks) -> None:
+    """The same L2 book on the venue and in the engine's snapshot."""
+    now = time.time()
+    state.on_book(YES_TOKEN, bids=bids, asks=asks, ts=now)
+    engine._book_depth = {"YES": (list(bids), list(asks))}
+    engine._best_bids = {"YES": float(bids[0][0])}
+    engine._best_asks = {"YES": float(asks[0][0])}
+    engine._book_ts = {"YES": now}
+
+
+def test_tier2_cross_sweeps_the_displayed_bids_past_a_thin_touch(tmp_path) -> None:
+    """Run 6 (2026-12-10 12:07-12:11): 5 shares at the touch, 1,295 below it.
+
+    The cross was capped at the size resting *at* the best bid - 5 shares, $1.58
+    at $0.315 - so the venue rejected it "below min_order_usd" on three
+    flights. A taker SELL is a sweep: one order at the deepest level the
+    residual needs sells the whole 1,300 through the successive levels.
+    """
+    from loguru import logger
+
+    state, _clob, engine = _deskew_engine(tmp_path)
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        _seed_inventory(engine, state, yes=1_300.0, no=0.0, yes_cost=0.315)
+        cash_before = state.free_usdc
+        _seed_deskew_book(
+            engine,
+            state,
+            bids=[(0.315, 5.0), (0.31, 1_295.0)],
+            asks=[(0.325, 5_000.0)],
+        )
+
+        decision = _tier2_sell_decision(1_300.0, 0.315)
+        assert engine._execute_tier2_taker_deskew(decision, time.time()) is True
+    finally:
+        logger.remove(sink)
+
+    # One order for the whole residual, limited at the deepest level it needs.
+    assert engine._deskew_order is not None
+    assert float(engine._deskew_order["size"]) == pytest.approx(1_300.0)
+    assert float(engine._deskew_order["price"]) == pytest.approx(0.31)
+    assert len([q for q in engine.active_quotes.values() if q.get("is_taker")]) == 1
+
+    # The venue matched it against both displayed levels, not a 5-share slice:
+    # 5 @ 0.315 + 1,295 @ 0.31, and the inventory left the venue in one order.
+    assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0)
+    assert state.free_usdc == pytest.approx(
+        cash_before + 5.0 * 0.315 + 1_295.0 * 0.31
+    )
+    assert not any("min_order_usd" in line for line in messages)
+    assert not any("taker order rejected" in line for line in messages)
+
+
+def test_tier2_cross_refuses_when_the_whole_book_cannot_clear_the_minimum(tmp_path) -> None:
+    """5 shares at the touch and nothing deeper cannot clear a $5.00 minimum.
+
+    Nothing is sent: no sub-minimum order, no flight, and the refusal names the
+    displayed notional and the minimum that bound it.
+    """
+    from loguru import logger
+
+    state, _clob, engine = _deskew_engine(tmp_path)
+    messages: list[str] = []
+    sink = logger.add(lambda message: messages.append(str(message)), level="WARNING")
+    try:
+        _seed_inventory(engine, state, yes=1_300.0, no=0.0, yes_cost=0.315)
+        cash_before = state.free_usdc
+        _seed_deskew_book(
+            engine,
+            state,
+            bids=[(0.315, 5.0)],
+            asks=[(0.325, 5_000.0)],
+        )
+
+        decision = _tier2_sell_decision(1_300.0, 0.315)
+        assert engine._execute_tier2_taker_deskew(decision, time.time()) is True
+    finally:
+        logger.remove(sink)
+
+    assert engine._deskew_order is None
+    assert [q for q in engine.active_quotes.values() if q.get("is_taker")] == []
+    # The venue never saw the order: balances, cash and the order history are
+    # untouched, so no flight was paid into a rejection.
+    assert state.erc1155_balances[YES_TOKEN] == pytest.approx(1_300.0)
+    assert state.free_usdc == pytest.approx(cash_before)
+    assert list(state.terminal_orders.values()) == []
+
+    refusal = next(line for line in messages if "below min_order_usd" in line)
+    assert "displayed depth 5.00 @ $0.315" in refusal
+    assert "$5.00" in refusal

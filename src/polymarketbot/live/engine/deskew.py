@@ -245,46 +245,112 @@ class DeskewMixin:
                 depth += level_size
         return depth
 
-    def _depth_bounded_taker_size(
+    def _taker_cross_plan(
         self, target_size: float, target_token: str, target_side: str, price: float
-    ) -> tuple[float, str | None]:
-        """Order size capped by the displayed depth at the executable price.
+    ) -> tuple[float, float, str | None]:
+        """``(size, limit_price, refusal)`` for a Tier-2 taker sweep.
 
-        A taker order larger than the depth resting at its limit fills only
-        that slice and leaves the rest of an emergency exit silently unfilled.
-        The returned size is what the book can absorb; the caller re-decides
-        the residual on the next interval. A ``None`` refusal keeps an
-        oversized order from firing into an unmeasured book.
+        A taker order is a sweep, not a single hit on the touch: every level at
+        or better than the limit the order is placed at gets matched, so the
+        size the book can absorb is the cumulative displayed depth inside the
+        measured band, and the limit is the deepest level that depth needs.
+        Capping the order at the size resting *at the touch* was run 6's
+        sub-minimum chunk (2026-12-10 12:07-12:11: "Tier 2 size bounded by
+        displayed depth: target 1306.06 -> 5.00 SELL YES @ $0.315", then "Tier 2
+        taker order rejected: below min_order_usd" on $1.58 of notional).
+
+        ``price`` stays the touch: it is the slippage and cash measurement. The
+        returned limit is what the order must be placed at, and the notional at
+        that limit is the venue's own ``min_order_usd`` test - a cross that
+        cannot clear it is refused here, before any flight is paid, instead of
+        being sent for the venue to reject. ``None`` depth keeps an oversized
+        order from firing into an unmeasured book.
         """
         size = max(0.0, float(target_size))
+        touch = float(price)
+        side = str(target_side).upper()
+        token = str(target_token).upper()
         if size <= 0.0:
-            return 0.0, "no size left for the Tier 2 cross"
-        depth = self._displayed_executable_depth(target_token, target_side, price)
+            return 0.0, touch, "no size left for the Tier 2 cross"
+        depth = self._displayed_executable_depth(target_token, target_side, touch)
         if depth is None:
             quote_size = max(0.0, float(getattr(self, "quote_size", 0.0) or 0.0))
             if quote_size <= 0.0:
-                return 0.0, (
-                    f"displayed depth at ${float(price):.3f} is unmeasured and the "
+                return 0.0, touch, (
+                    f"displayed depth at ${touch:.3f} is unmeasured and the "
                     "engine carries no fitted quote size to bound the cross"
                 )
             if size > quote_size + 1e-9:
-                return 0.0, (
-                    f"displayed depth at ${float(price):.3f} is unmeasured and "
+                return 0.0, touch, (
+                    f"displayed depth at ${touch:.3f} is unmeasured and "
                     f"{size:.2f} shares exceed the fitted quote size {quote_size:.2f}"
                 )
-            return size, None
+            return size, touch, None
         if depth <= 0.0:
-            return 0.0, (
-                f"no displayed depth at the executable ${float(price):.3f} "
-                f"for {str(target_side).upper()} {str(target_token).upper()}"
+            return 0.0, touch, (
+                f"no displayed depth at the executable ${touch:.3f} "
+                f"for {side} {token}"
             )
-        if size > depth + 1e-9:
+        tick = max(1e-6, float(getattr(self, "tick_size", 0.0) or 0.0))
+        tolerance = max(1e-9, tick / 2.0)
+        # Never walk further than one measured reward-band width past the touch:
+        # the same band the shutdown flatten exits inside, so no price is
+        # invented and the sweep cannot dump through an empty vacuum.
+        band = max(
+            0.05, float(getattr(self, "rewards_max_spread", 4.5) or 4.5) / 100.0
+        )
+        bids, asks = (getattr(self, "_book_depth", {}) or {}).get(token, ([], []))
+        levels = bids if side == "SELL" else asks
+        walked: list[tuple[float, float]] = []
+        for level in levels:
+            try:
+                level_price = float(level[0])
+                level_size = float(level[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not (math.isfinite(level_price) and math.isfinite(level_size)):
+                continue
+            if level_size <= 0.0:
+                continue
+            if side == "SELL":
+                in_band = touch - band - tolerance <= level_price <= touch + tolerance
+            else:
+                in_band = touch - tolerance <= level_price <= touch + band + tolerance
+            if in_band:
+                walked.append((level_price, level_size))
+        walked.sort(key=lambda lv: -lv[0] if side == "SELL" else lv[0])
+        absorbed = 0.0
+        limit_price = touch
+        for level_price, level_size in walked:
+            absorbed += level_size
+            limit_price = level_price
+            if absorbed >= size - 1e-9:
+                break
+        absorbed = min(size, absorbed)
+        if absorbed <= 0.0:
+            return 0.0, touch, (
+                f"no displayed depth at the executable ${touch:.3f} "
+                f"for {side} {token}"
+            )
+        # The limit stays the displayed level price: it is already a marketable
+        # value the venue accepts, and re-gridding it to the tick would move the
+        # limit off the level the sweep has to match.
+        limit_price = float(limit_price)
+        min_order_usd = float(getattr(self, "min_order_usd", 0.0) or 0.0)
+        if min_order_usd > 0.0:
+            notional = absorbed * limit_price
+            if notional + 1e-9 < min_order_usd:
+                return 0.0, limit_price, (
+                    f"displayed depth {absorbed:.2f} @ ${limit_price:.3f} = "
+                    f"${notional:.4f} notional is below min_order_usd "
+                    f"${min_order_usd:.2f}; no cross can clear the venue minimum"
+                )
+        if absorbed < size - 1e-9:
             logger.warning(
-                f"Tier 2 size bounded by displayed depth: target {size:.2f} -> "
-                f"{depth:.2f} {str(target_side).upper()} "
-                f"{str(target_token).upper()} @ ${float(price):.3f}"
+                f"Tier 2 sweep bounded by displayed depth: target {size:.2f} -> "
+                f"{absorbed:.2f} {side} {token} @ limit ${limit_price:.3f}"
             )
-        return min(size, depth), None
+        return absorbed, limit_price, None
 
     def _landing_slippage_refusal(
         self,
@@ -349,8 +415,8 @@ class DeskewMixin:
 
         The cross is an emergency inventory exit, so its size is the inventory
         the optimizer sized, bounded only by measured and configured limits: the
-        displayed depth at the executable price (:meth:`_depth_bounded_taker_size`,
-        applied by the caller), the configured quote-size and inventory caps,
+        displayed depth the sweep can walk (:meth:`_taker_cross_plan`, applied by
+        the caller), the configured quote-size and inventory caps,
         and the shares actually owned when shorting is disabled. A multiple of
         the resting quote size is deliberately *not* one of them: a one-sided
         11255-share fill on 2026-12-10 was clamped to two quotes per 30 s
@@ -534,6 +600,8 @@ class DeskewMixin:
             return "risk_halt"
         if "free cash" in text:
             return "free_cash"
+        if "min_order_usd" in text:
+            return "below_venue_min"
         if "depth" in text:
             return "displayed_depth"
         if "slippage" in text:
@@ -729,7 +797,7 @@ class DeskewMixin:
                 f"Tier 2 de-skew skipped: size after caps is {target_size:.4f} for {target_token}"
             )
             return True
-        target_size, depth_refusal = self._depth_bounded_taker_size(
+        target_size, _decision_limit, depth_refusal = self._taker_cross_plan(
             target_size, target_token, target_side, target_price
         )
         if depth_refusal is not None:
@@ -841,7 +909,7 @@ class DeskewMixin:
                 f"{intended_size:.4f} for {target_token}"
             )
             return True
-        target_size, depth_refusal = self._depth_bounded_taker_size(
+        target_size, cross_limit, depth_refusal = self._taker_cross_plan(
             intended_size, target_token, target_side, target_price
         )
         if depth_refusal is not None:
@@ -856,6 +924,10 @@ class DeskewMixin:
                 depth_refusal, intended_size, target_price, ts, at_landing=True
             )
             return True
+        # The order is placed at the sweep's limit - the deepest level the
+        # residual needs - so the venue matches every level above it. The touch
+        # stays what the slippage and sizing gates measured.
+        target_price = cross_limit
         refusal = self._taker_risk_refusal(
             target_token, target_side, target_size, target_price
         )
@@ -978,7 +1050,7 @@ class DeskewMixin:
         if decision_price is None:
             return
         decision_spread = self._executable_spread(target_token)
-        target_size, refusal = self._depth_bounded_taker_size(
+        target_size, _decision_limit, refusal = self._taker_cross_plan(
             intended_size, target_token, target_side, decision_price
         )
         if refusal is not None or target_size <= 0.0:
@@ -1004,7 +1076,7 @@ class DeskewMixin:
         if slippage_refusal is not None:
             logger.warning(f"[DRY-RUN] Tier 2 cross refused: {slippage_refusal}")
             return
-        target_size, refusal = self._depth_bounded_taker_size(
+        target_size, cross_limit, refusal = self._taker_cross_plan(
             intended_size, target_token, target_side, target_price
         )
         if refusal is not None or target_size <= 0.0:
@@ -1012,6 +1084,9 @@ class DeskewMixin:
                 f"[DRY-RUN] Tier 2 cross refused: {refusal or 'no executable depth'}"
             )
             return
+        # The simulated cross is booked at the sweep's limit, the worst price it
+        # can pay, exactly like the live order it models.
+        target_price = cross_limit
         if target_side == "BUY":
             target_size = venue_lot_shares(target_size, round_up=True)
         self._record_deskew_attempt(
