@@ -269,12 +269,24 @@ def dynamic_scan_interval(
 ) -> float:
     """Re-scan cadence for ``capital_usd``.
 
-    60 s at the steady state; longer as the scan set grows so the pass
-    completes inside its own interval instead of overlapping the next.
+    Measured: the last scan pass's duration times a 2x safety factor, floored
+    at the 60 s steady-state cadence, so the next pass completes inside its
+    own interval instead of overlapping. Until a pass has been measured the
+    fallback scales with the scan size.
     """
     size = dynamic_scan_size(capital_usd, curve_path)
     if size is None:
         return 60.0
+    from polymarketbot.strategy.reward.scanner import state as _scanner_state
+
+    telemetry = getattr(_scanner_state, "GLOBAL_SCANNER_TELEMETRY", None)
+    last = (
+        float(getattr(telemetry, "last_scan_duration_s", 0.0) or 0.0)
+        if telemetry
+        else 0.0
+    )
+    if last > 0.0:
+        return max(60.0, 2.0 * last)
     return max(60.0, 60.0 * math.ceil(size / 1000.0))
 
 
