@@ -26,6 +26,22 @@ for the curve).  A missing reward, sigma or size is unidentifiable and returns
 ``None``; the caller then refuses the variance term rather than inventing a
 coefficient.
 
+That inversion is only identified **once**, at the measured allocation: it is
+how ``data/derived/exit_gamma.json`` is derived.  Re-evaluating it at the
+*decision* point, with the same held ``q`` and the same ``sigma_p_hour`` the
+penalty is about to use, is an algebraic identity:
+
+    0.5 * gamma * sigma^2 * q^2 = 0.5 * marginal * q
+
+which removes the measured sigma from the decision entirely.  The decision
+therefore uses a *measured constant* risk aversion (the persisted artifact, or
+the labeled ``configs/risk.yaml`` appetite when the artifact is missing), so
+the position's own current sigma stays in the variance term and a high-variance
+market binds sooner.  :func:`gamma_per_usd_from_kkt` defaults to the
+``purpose="decision"`` policy and returns ``None`` for it, which makes the
+caller fall through to the measured constant instead of fabricating a
+sigma-free coefficient; artifact derivation passes ``purpose="artifact"``.
+
 ``risk_appetite_gamma_per_usd`` is the documented fallback: when the KKT
 inversion is unidentifiable, the stated ``configs/risk.yaml`` appetite is
 converted to a coefficient at the measured size, sigma and remaining life.
@@ -82,6 +98,7 @@ def gamma_per_usd_from_kkt(
     marginal_reward_per_share_usd_hour: float | None,
     sigma_p_hour: float | None,
     inventory_shares: float | None,
+    purpose: str = "decision",
 ) -> float | None:
     """Invert ``dR/dq = gamma * sigma^2 * q`` for the risk-aversion coefficient.
 
@@ -90,10 +107,22 @@ def gamma_per_usd_from_kkt(
     payoff model's contract standard deviation per hour, and
     ``inventory_shares`` the allocated share count ``q*``.
 
+    ``purpose="artifact"`` is the allocation-time derivation written to
+    ``data/derived/exit_gamma.json``.  ``purpose="decision"`` (the default)
+    returns ``None``: inverting at the decision's own held size and sigma is an
+    identity that cancels sigma out of ``0.5*gamma*sigma^2*q^2``, so a decision
+    must use the measured constant coefficient instead.
+
     Returns ``None`` when any input is missing or non-positive: the inversion
     is not identified, and zero/negative marginal reward does not pin down a
     positive risk-aversion coefficient.
     """
+    if purpose not in ("artifact", "decision"):
+        raise ValueError(f"purpose must be 'artifact' or 'decision', got {purpose!r}")
+    if purpose == "decision":
+        # See the module docstring: this is an identity, not a measured
+        # coefficient. The caller must fall through to a measured constant.
+        return None
     raw = (marginal_reward_per_share_usd_hour, sigma_p_hour, inventory_shares)
     if any(value is None for value in raw):
         return None

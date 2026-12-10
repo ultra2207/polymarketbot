@@ -15,7 +15,10 @@ from polymarketbot.live.engine.markout import RealMoneyFillRecord
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.onchain.ctf import load_measured_block_interval_s
 from polymarketbot.strategy.reward.deskew import DeSkewDecision, DeSkewPathway
-from polymarketbot.strategy.venue.clob.ticks import CLOB_MIN_ORDER_NOTIONAL_USD
+from polymarketbot.strategy.sizing import (
+    CLOB_MIN_ORDER_NOTIONAL_USD,
+    CLOB_MIN_ORDER_SHARES,
+)
 
 logger = get_logger("real_money_engine")
 
@@ -102,11 +105,44 @@ class DeskewMixin:
         )
 
     def _measured_clob_rtt_s(self) -> float | None:
-        """This engine's own last placement round trip, else the persisted p50."""
-        last_ms = getattr(self, "_last_clob_rtt_ms", None)
-        if last_ms is not None and float(last_ms) > 0.0:
-            return float(last_ms) / 1000.0
-        return persisted_clob_rtt_s()
+        """This engine's own flight, the client's sample, or a fresh probe.
+
+        The persisted ``data/derived/clob_rtt.json`` p50 is not a substitute:
+        it is a different process's sample on a different network. A dry-run
+        adapter has no wire to pay, so it is zero; a live client that exposes no
+        usable measurement returns ``None`` and the cross is refused rather than
+        executed at zero latency.
+        """
+        client = getattr(self, "clob_client", None)
+        if getattr(self, "dry_run", True) or getattr(client, "dry_run", False):
+            return 0.0
+        for value in (
+            getattr(self, "_last_clob_rtt_ms", None),
+            getattr(client, "last_clob_rtt_ms", None),
+        ):
+            seconds = self._rtt_seconds(value)
+            if seconds is not None:
+                return seconds
+        probe = getattr(client, "measure_clob_rtt_ms", None)
+        if callable(probe):
+            try:
+                seconds = self._rtt_seconds(probe())
+            except Exception as exc:  # noqa: BLE001 - a failed probe is unmeasured
+                logger.warning(f"CLOB round-trip measurement failed: {exc}")
+                seconds = None
+            if seconds is not None:
+                return seconds
+        return None
+
+    @staticmethod
+    def _rtt_seconds(value: object) -> float | None:
+        """Positive measured milliseconds as seconds, or ``None``."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        milliseconds = float(value)
+        if not math.isfinite(milliseconds) or milliseconds <= 0.0:
+            return None
+        return milliseconds / 1000.0
 
     def _taker_delay_s(self) -> float:
         """Published taker hold this market applies to a marketable order, or 0.
@@ -337,15 +373,24 @@ class DeskewMixin:
         # value the venue accepts, and re-gridding it to the tick would move the
         # limit off the level the sweep has to match.
         limit_price = float(limit_price)
-        min_order_usd = float(getattr(self, "min_order_usd", 0.0) or 0.0)
-        if min_order_usd > 0.0:
-            notional = absorbed * limit_price
-            if notional + 1e-9 < min_order_usd:
-                return 0.0, limit_price, (
-                    f"displayed depth {absorbed:.2f} @ ${limit_price:.3f} = "
-                    f"${notional:.4f} notional is below min_order_usd "
-                    f"${min_order_usd:.2f}; no cross can clear the venue minimum"
-                )
+        # ``min_order_usd`` is the legacy attribute name for the venue's
+        # published ``orderMinSize``, a SHARE count (Gamma publishes 5), not
+        # dollars. The venue enforces both a share floor and a $1 notional
+        # floor per order, so check the sweep against each in its own unit.
+        published_shares = float(getattr(self, "min_order_usd", 0.0) or 0.0)
+        min_order_shares = max(CLOB_MIN_ORDER_SHARES, published_shares)
+        notional = absorbed * limit_price
+        if absorbed + 1e-9 < min_order_shares:
+            return 0.0, limit_price, (
+                f"displayed depth {absorbed:.2f} shares is below the venue "
+                f"minimum {min_order_shares:.2f} shares; no cross clears it"
+            )
+        if notional + 1e-9 < CLOB_MIN_ORDER_NOTIONAL_USD:
+            return 0.0, limit_price, (
+                f"displayed depth {absorbed:.2f} @ ${limit_price:.3f} = "
+                f"${notional:.4f} notional is below the ${CLOB_MIN_ORDER_NOTIONAL_USD:.2f} "
+                "venue minimum; no cross can clear it"
+            )
         if absorbed < size - 1e-9:
             logger.warning(
                 f"Tier 2 sweep bounded by displayed depth: target {size:.2f} -> "

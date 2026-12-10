@@ -43,6 +43,14 @@ from polymarketbot.logs import get_logger
 
 logger = get_logger("strategy.sizing")
 
+#: The CLOB's per-order share floor. Gamma publishes it as ``orderMinSize`` (5,
+#: a share count, never dollars); the value is fixed by the venue's order rules.
+CLOB_MIN_ORDER_SHARES = 5.0
+#: The CLOB's per-order notional floor in USD. Protocol constant, mirrored in
+#: :mod:`polymarketbot.strategy.venue.clob.ticks`; defined here so the sizing
+#: math does not import the venue package (which imports this module).
+CLOB_MIN_ORDER_NOTIONAL_USD = 1.0
+
 
 class SizingInputsUnmeasured(ValueError):
     """A quote distance was requested without every measured input.
@@ -120,7 +128,7 @@ def derive_quote_size(
     reserve_pct: float | None = None,
     cycles_budget: float | None = None,
     quote_size: float | None = None,
-    default_min_size: float = 5.0,
+    default_min_size: float = CLOB_MIN_ORDER_SHARES,
     order_min_usd: float | None = None,
 ) -> float:
     """Derive maker quote size dynamically from bankroll and price.
@@ -176,7 +184,7 @@ def derive_quote_size(
         leg_prices=[min(p_yes, p_no)],
     )
     if floor_shares <= 0:
-        floor_shares = max(5.0, float(default_min_size or 0.0))
+        floor_shares = max(CLOB_MIN_ORDER_SHARES, float(default_min_size or 0.0))
 
     affordable = math.floor(avail_cash / combined_price * 100.0 + 1e-6) / 100.0
     if affordable + 1e-9 < floor_shares:
@@ -218,13 +226,15 @@ def minimum_pair_shares(
     # campaign's scoring threshold in shares - the allocator prices it
     # separately as the reward-eligible lot, so it must not raise the order
     # floor here.
-    floor = max(5.0, float(min_order_usd or 0.0))
+    floor = max(CLOB_MIN_ORDER_SHARES, float(min_order_usd or 0.0))
     if leg_prices:
         for raw_price in leg_prices:
             price = float(raw_price)
             if not 0.0 < price < 1.0:
                 return 0.0
-            floor = max(floor, 1.0 / price)
+            # The notional floor is dollars, not shares: one order must be worth
+            # at least $1.00, so a cheap leg needs more shares for the same lot.
+            floor = max(floor, CLOB_MIN_ORDER_NOTIONAL_USD / price)
     # Shares are fractional at 2 decimal places (12.34 is valid, 12.345 is
     # not), so the lot is rounded up on the 0.01 grid.
     return math.ceil(floor * 100.0 - 1e-9) / 100.0

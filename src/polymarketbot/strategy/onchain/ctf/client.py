@@ -7,6 +7,7 @@ safety gates and the public class the rest of the bot imports.
 from __future__ import annotations
 
 import os
+from typing import Any
 
 from polymarketbot.logs import get_logger
 from polymarketbot.risk.fast_signer import private_key_to_address
@@ -31,6 +32,17 @@ from .rlp import _parse_private_key
 from .submission import CtfSubmissionMixin
 
 logger = get_logger("ctf_client")
+
+# Signature types this client has a settlement broadcast path for.
+# ``0`` is the legacy EOA path: the signer owns the positions and pays POL.
+# ``3`` is the Deposit Wallet path: the wallet owns the positions, the signer
+# authorises the batch, and the Polymarket Relayer sponsors it. Every other
+# type (1 proxy, 2 Gnosis Safe, ...) needs a wallet-specific payload this
+# client does not build, so merge/redeem refuse instead of broadcasting a
+# reverting call. Neg-risk pairs use exactly the same two paths through the
+# adapter's ``mergePositions``, so a neg-risk market may only be traded when
+# one of these is live.
+SUPPORTED_SETTLEMENT_SIGNATURE_TYPES = (0, 3)
 
 
 class PolygonCtfClient(
@@ -148,6 +160,8 @@ class PolygonCtfClient(
         self.receipt_timeout_s = RECEIPT_TIMEOUT_S
         self.receipt_poll_interval_s = RECEIPT_POLL_INTERVAL_S
         self.receipt_rebroadcast_wait_s = RECEIPT_REBROADCAST_WAIT_S
+        # Filled by :meth:`measure_settlement_flight` before a live broadcast.
+        self.last_settlement_flight: Any = None
 
         if self.dry_run:
             logger.info(
@@ -166,6 +180,25 @@ class PolygonCtfClient(
     def uses_relayer(self) -> bool:
         """True when settlement is submitted through the gasless relayer."""
         return bool(self.relayer is not None and not self.dry_run)
+
+    @property
+    def settlement_signature_supported(self) -> bool:
+        """True when ``signature_type`` has a settlement broadcast path here."""
+        return self.signature_type in SUPPORTED_SETTLEMENT_SIGNATURE_TYPES
+
+    @property
+    def neg_risk_settlement_available(self) -> bool:
+        """True when this account can close a neg-risk pair on-chain.
+
+        A neg-risk pair merges through ``NegRiskAdapter.mergePositions`` on the
+        direct EOA path and through the gasless CTF adapter batch on the Deposit
+        Wallet path - both of which are the *same* two broadcast paths a plain
+        pair uses. The only additional gate is the signature type: an account
+        this client cannot sign for has no neg-risk settlement either. Callers
+        that admit a market on a looser test (any configured relayer, or any
+        credential) let a neg-risk market trade and then refuse at merge time.
+        """
+        return self.settlement_signature_supported and self.is_settlement_enabled
 
     @property
     def is_settlement_enabled(self) -> bool:
@@ -189,7 +222,7 @@ class PolygonCtfClient(
             return "client is in dry-run mode"
         if self._private_key_bytes is None:
             return "no valid POLY_PRIVATE_KEY available for signing"
-        if self.signature_type not in (0, 3):
+        if not self.settlement_signature_supported:
             return (
                 f"signature_type={self.signature_type} settlement requires a "
                 "wallet-specific relayer payload; this client implements the "
@@ -216,4 +249,34 @@ class PolygonCtfClient(
             "live settlement requested (dry_run=False) but no valid "
             "POLY_PRIVATE_KEY is configured; refusing to simulate"
         )
+
+    def measure_settlement_flight(self) -> Any:
+        """Measured latency a settlement call pays before it can land.
+
+        A merge or redeem cannot change state before one RPC round trip is
+        spent and before the next Polygon block is produced. Both components
+        are measured from the endpoint the write is sent to and stored on
+        ``last_settlement_flight``; a component that cannot be measured is
+        reported as a gap and contributes no time, so the caller reads the gap
+        instead of assuming the latency away.
+
+        Before this existed, settlement timing was asserted rather than
+        measured: the receipt poll was the only clock, and nothing recorded how
+        long the broadcast itself needed.
+        """
+        from polymarketbot.strategy.onchain.settlement import measure_onchain_flight
+
+        flight = measure_onchain_flight(self.chain_client)
+        if not flight.measured:
+            logger.warning(
+                "Settlement flight unmeasured: " + "; ".join(flight.gaps)
+                + " (the broadcast still runs; a pending receipt is resolved by hash)"
+            )
+        else:
+            logger.info(
+                f"Measured settlement flight {flight.total_s:.3f}s "
+                f"(rpc {flight.rpc_rtt_s:.3f}s + block {flight.block_interval_s:.3f}s)"
+            )
+        self.last_settlement_flight = flight
+        return flight
 

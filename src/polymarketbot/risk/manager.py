@@ -14,12 +14,14 @@ Enforces:
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from pathlib import Path
 from typing import Any
 
 from polymarketbot.logs import get_logger
@@ -27,6 +29,7 @@ from polymarketbot.risk.contracts import RiskAction
 from polymarketbot.risk.models import (
     CircuitBreakerEvent,
     CircuitBreakerReason,
+    HedgeCalibration,
     MarketRiskState,
     PortfolioRiskState,
     RiskConfig,
@@ -34,6 +37,96 @@ from polymarketbot.risk.models import (
 )
 
 logger = get_logger("risk_management")
+
+#: The tape fit that owns the synthetic-hedge thresholds (drift toxicity,
+#: median spread, and the q_soft/q_hard bankroll fractions). Same artifact the
+#: de-skew optimizer consumes, so the risk gate and the execution path price the
+#: same measurement.
+DESKEW_CALIBRATION_PATH = (
+    Path(__file__).resolve().parents[3] / "data" / "derived" / "deskew_calibration.json"
+)
+
+#: One cached read per (path, mtime). Every slot constructs a RiskManager; the
+#: fit must be parsed once, and a refit (new mtime) must be visible.
+_HEDGE_CALIBRATION_CACHE: dict[tuple[str, int], HedgeCalibration | None] = {}
+_HEDGE_CALIBRATION_LOGGED: set[tuple[str, str, int]] = set()
+
+
+def _log_hedge_calibration_once(state: str, target: Path, message: str) -> None:
+    try:
+        stamp = target.stat().st_mtime_ns
+    except OSError:
+        stamp = -1
+    key = (state, str(target), stamp)
+    if key in _HEDGE_CALIBRATION_LOGGED:
+        return
+    _HEDGE_CALIBRATION_LOGGED.add(key)
+    logger.warning(message)
+
+
+def load_hedge_calibration(path: str | Path | None = None) -> HedgeCalibration | None:
+    """Fitted synthetic-hedge thresholds, or ``None`` when they were never fitted.
+
+    ``None`` is a refusal, not a default: inventory urgency and the cross
+    tolerance move real inventory at a measured cost, so they may only be
+    priced from the fit. Missing or non-numeric fields are a broken artifact
+    and are treated the same way (logged once).
+    """
+    target = Path(path or DESKEW_CALIBRATION_PATH)
+    try:
+        stamp = target.stat().st_mtime_ns
+    except OSError:
+        stamp = -1
+    cache_key = (str(target), stamp)
+    if cache_key in _HEDGE_CALIBRATION_CACHE:
+        return _HEDGE_CALIBRATION_CACHE[cache_key]
+
+    result: HedgeCalibration | None = None
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        _log_hedge_calibration_once(
+            "missing", target,
+            f"No de-skew calibration at {target}; synthetic hedging is disabled",
+        )
+        payload = None
+    except (OSError, ValueError) as exc:
+        _log_hedge_calibration_once(
+            "unreadable", target,
+            f"De-skew calibration {target} unreadable ({exc}); synthetic hedging is disabled",
+        )
+        payload = None
+
+    if isinstance(payload, dict):
+        diagnostics = payload.get("diagnostics")
+        diagnostics = diagnostics if isinstance(diagnostics, dict) else {}
+        fields = {
+            "drift_toxicity_cents": payload.get("drift_toxicity_cents"),
+            "median_spread_cents": diagnostics.get("median_spread_dollars"),
+            "q_soft_bankroll_fraction": payload.get("q_soft_bankroll_fraction"),
+            "q_hard_risk_fraction": payload.get("q_hard_risk_fraction"),
+        }
+        try:
+            values = {name: float(value) for name, value in fields.items()}
+        except (TypeError, ValueError):
+            values = {}
+        if not values or not all(math.isfinite(v) for v in values.values()):
+            _log_hedge_calibration_once(
+                "incomplete", target,
+                f"De-skew calibration {target} is missing a finite hedge threshold "
+                f"({fields}); synthetic hedging is disabled",
+            )
+        else:
+            result = HedgeCalibration(
+                drift_toxicity_cents=values["drift_toxicity_cents"],
+                # The artifact publishes the measured spread in dollars.
+                median_spread_cents=values["median_spread_cents"] * 100.0,
+                q_soft_bankroll_fraction=values["q_soft_bankroll_fraction"],
+                q_hard_risk_fraction=values["q_hard_risk_fraction"],
+            )
+
+    _HEDGE_CALIBRATION_CACHE[cache_key] = result
+    return result
 
 
 @dataclass(frozen=True)
@@ -337,6 +430,15 @@ class RiskManager:
         # Unquote callbacks
         self._unquote_callbacks: list[Callable[[str | None, str], None]] = []
 
+        # Tape fit that owns the synthetic-hedge thresholds. Loaded once per
+        # process (cached by artifact mtime); ``None`` means the hedge regime
+        # refuses to act rather than price a constant.
+        self.hedge_calibration: HedgeCalibration | None = load_hedge_calibration()
+
+    def set_hedge_calibration(self, calibration: HedgeCalibration | None) -> None:
+        """Replace the synthetic-hedge thresholds (e.g. after a live refit)."""
+        self.hedge_calibration = calibration
+
     def set_micro_risk(self, engine: Any) -> None:
         """Attach the unified microstructure risk engine used by ``validate_quote``."""
         self._micro = engine
@@ -591,6 +693,7 @@ class RiskManager:
         event_id: str | None = None,
         current_event_inventory_usd: float | None = None,
         current_event_cost: float | None = None,
+        inventory_provider: Any | None = None,
     ) -> tuple[bool, str, float, float]:
         """Comprehensive pre-trade risk check on a proposed virtual or live quote.
 
@@ -612,6 +715,18 @@ class RiskManager:
         and every forgotten position/cash field widened the limit rather than
         narrowing it. ``tick_size`` is accepted for callers that have it and is
         unused here: this gate does not round prices, the placement path does.
+
+        ``inventory_provider`` is the engine that owns the wallet. When given,
+        its ``portfolio_inventory_value()`` / ``event_inventory_value(event_id)``
+        / ``event_position_cost(event_id)`` are the exposure numbers for the
+        aggregate caps: with several slots on one wallet, the per-engine values
+        below are slices, and a per-engine event number would let every
+        correlated outcome spend the whole event cap on its own. The provider
+        and ``portfolio_inventory_cap_usd()`` are optional so standalone
+        callers keep gating on their own account.
+
+        Only BUY quotes can increase exposure, so the aggregate reads are
+        resolved for BUY only (SELL is bounded by owned shares).
 
         Returns:
             (is_allowed, reason, approved_size, approved_price)
@@ -663,6 +778,43 @@ class RiskManager:
         # 5. Position Limits
         side_norm = side.upper()
         if side_norm == "BUY":
+            # Wallet-level aggregates. The values the caller passes describe
+            # this engine's slice; the provider sums every slot on the wallet.
+            # A provider that cannot answer refuses the quote instead of
+            # silently falling back to the per-engine slice.
+            portfolio_inventory = current_portfolio_inventory_usd
+            portfolio_cap = float(self.config.max_portfolio_inventory_usd)
+            event_inventory = current_event_inventory_usd
+            event_cost = current_event_cost
+            if inventory_provider is not None:
+                try:
+                    portfolio_inventory = float(
+                        inventory_provider.portfolio_inventory_value()
+                    )
+                    cap_fn = getattr(
+                        inventory_provider, "portfolio_inventory_cap_usd", None
+                    )
+                    if callable(cap_fn):
+                        provider_cap = cap_fn()
+                        if provider_cap is not None:
+                            portfolio_cap = float(provider_cap)
+                    if event_id:
+                        event_inventory = float(
+                            inventory_provider.event_inventory_value(event_id)
+                        )
+                        cost_fn = getattr(
+                            inventory_provider, "event_position_cost", None
+                        )
+                        if callable(cost_fn):
+                            event_cost = float(cost_fn(event_id))
+                except (AttributeError, TypeError, ValueError) as exc:
+                    return (
+                        False,
+                        f"inventory provider cannot aggregate wallet exposure: {exc}",
+                        0.0,
+                        price,
+                    )
+
             # Per-token max shares
             shares_headroom = max(0.0, self.config.max_position_shares_per_token - current_pos_shares)
             candidate_size = min(candidate_size, shares_headroom)
@@ -672,8 +824,18 @@ class RiskManager:
             max_shares_by_cost = cost_headroom / max(1e-4, approved_price)
             candidate_size = min(candidate_size, max_shares_by_cost)
 
-            # Portfolio total inventory exposure (configured)
-            inv_headroom = max(0.0, self.config.max_portfolio_inventory_usd - current_portfolio_inventory_usd)
+            # Portfolio inventory exposure: this engine's slice against its own
+            # cap, and the wallet total against the summed slot caps. The
+            # tighter of the two wins, so a provider can only tighten.
+            own_inv_headroom = max(
+                0.0,
+                self.config.max_portfolio_inventory_usd
+                - current_portfolio_inventory_usd,
+            )
+            wallet_inv_headroom = max(
+                0.0, float(portfolio_cap) - portfolio_inventory
+            )
+            inv_headroom = min(own_inv_headroom, wallet_inv_headroom)
             max_shares_by_inv = inv_headroom / max(1e-4, approved_price)
             candidate_size = min(candidate_size, max_shares_by_inv)
 
@@ -682,11 +844,11 @@ class RiskManager:
             if (
                 event_id
                 and self.config.max_event_inventory_usd is not None
-                and current_event_inventory_usd is not None
+                and event_inventory is not None
             ):
                 event_inv_headroom = max(
                     0.0,
-                    self.config.max_event_inventory_usd - current_event_inventory_usd,
+                    self.config.max_event_inventory_usd - event_inventory,
                 )
                 candidate_size = min(
                     candidate_size, event_inv_headroom / max(1e-4, approved_price)
@@ -694,11 +856,11 @@ class RiskManager:
             if (
                 event_id
                 and self.config.max_event_position_cost_usd is not None
-                and current_event_cost is not None
+                and event_cost is not None
             ):
                 event_cost_headroom = max(
                     0.0,
-                    self.config.max_event_position_cost_usd - current_event_cost,
+                    self.config.max_event_position_cost_usd - event_cost,
                 )
                 candidate_size = min(
                     candidate_size, event_cost_headroom / max(1e-4, approved_price)
@@ -888,22 +1050,52 @@ class RiskManager:
     ) -> tuple[bool, str, float]:
         """Evaluate whether to trigger an active synthetic taker hedge on complementary asset (Regime B).
 
+        Every threshold comes from the de-skew fit (``hedge_calibration``):
+        inventory urgency is the fitted ``q_hard`` scaled by this manager's
+        bankroll and the fill price, toxicity is the fitted adverse-markout
+        quantile, and the cross tolerance is the measured median spread. An
+        explicit config value overrides a threshold; when neither exists the
+        hedge is refused rather than priced from a constant.
+
         Returns:
             (should_cross, reason, target_hedge_size)
         """
         if not self.config.enable_synthetic_hedging:
             return False, "synthetic_hedging_disabled", 0.0
 
+        calibration = self.hedge_calibration
+        bankroll = float(self.config.total_bankroll_usd)
+
+        q_urgency = self.config.q_urgency_threshold_shares
+        if q_urgency is None:
+            if calibration is None:
+                return False, "hedge_calibration_unmeasured", 0.0
+            q_urgency = calibration.q_hard_shares(
+                bankroll_usd=bankroll, mid_price=fill_price
+            )
+
+        toxic_cents = self.config.toxic_markout_threshold_cents
+        if toxic_cents is None:
+            if calibration is None:
+                return False, "hedge_calibration_unmeasured", 0.0
+            toxic_cents = calibration.drift_toxicity_cents
+
+        cross_spread_cents = self.config.max_synthetic_cross_spread_cents
+        if cross_spread_cents is None:
+            if calibration is None:
+                return False, "hedge_calibration_unmeasured", 0.0
+            cross_spread_cents = calibration.median_spread_cents
+
         abs_q = abs(current_inventory_q)
-        is_urgent_inventory = abs_q >= self.config.q_urgency_threshold_shares
-        is_toxic_markout = recent_markout_loss_cents >= self.config.toxic_markout_threshold_cents
+        is_urgent_inventory = abs_q >= float(q_urgency)
+        is_toxic_markout = recent_markout_loss_cents >= float(toxic_cents)
 
         if not (is_urgent_inventory or is_toxic_markout):
             return False, "inventory_within_passive_bounds", 0.0
 
         # Check combined basis: fill_price + complementary_ask <= 1.00 + tolerance
         combined_basis = fill_price + complementary_best_ask
-        max_acceptable_basis = 1.00 + (self.config.max_synthetic_cross_spread_cents / 100.0)
+        max_acceptable_basis = 1.00 + (float(cross_spread_cents) / 100.0)
 
         if combined_basis <= max_acceptable_basis:
             reason = f"urgent_hedge: basis {combined_basis:.4f} <= max {max_acceptable_basis:.4f}"

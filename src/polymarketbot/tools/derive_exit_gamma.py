@@ -218,6 +218,7 @@ def derive(
         marginal_reward_per_share_usd_hour=marginal_share_hour,
         sigma_p_hour=sigma,
         inventory_shares=inventory_shares,
+        purpose="artifact",
     )
     if gamma is None:
         raise SystemExit("gamma inversion returned no coefficient")

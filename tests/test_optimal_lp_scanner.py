@@ -101,7 +101,10 @@ def test_find_optimal_lp_markets_filters():
                     {"token_id": "100000000000000000000000000000000000000000000000000000000000002", "outcome": "NO", "price": "0.50"},
                 ],
             },
-            # 2. Market with extreme odds (diverged to 0.95 / 0.05) -> should be excluded
+            # 2. Market with extreme odds (diverged to 0.95 / 0.05). The old
+            #    12-88c comfort band excluded this before the solve; the band is
+            #    gone, so it must reach the allocator like every other measured
+            #    market and be refused there if its yield does not pay.
             {
                 "condition_id": "0x_diverged",
                 "question": "Already Decided",
@@ -114,7 +117,7 @@ def test_find_optimal_lp_markets_filters():
                     {"token_id": "100000000000000000000000000000000000000000000000000000000000004", "outcome": "NO", "price": "0.05"},
                 ],
             },
-            # 3. Valid sweet spot market -> should pass and rank high
+            # 3. Valid sweet spot market -> should pass and rank by payout
             {
                 "condition_id": "0x_sweet_spot",
                 "question": "Valid Sweet Spot Market",
@@ -139,11 +142,14 @@ def test_find_optimal_lp_markets_filters():
 
         ranked = find_optimal_lp_markets(bankroll_usd=150.0, min_days_to_expiry=7.0)
 
-        assert len(ranked) == 1
-        assert ranked[0]["condition_id"] == "0x_sweet_spot"
-        assert ranked[0]["clears_floor"] is True
-        assert ranked[0]["real_daily_payout"] > 1.00
-        assert ranked[0]["daily_roi_pct"] > 0.0
+        # The expiry gate still runs (min_days_to_expiry=7.0); the midpoint band
+        # does not. Both surviving markets reach the allocator.
+        assert [c["condition_id"] for c in ranked] == ["0x_diverged", "0x_sweet_spot"]
+        for cand in ranked:
+            assert cand["clears_floor"] is True
+            assert cand["real_daily_payout"] > 1.00
+            assert cand["daily_roi_pct"] > 0.0
+        assert ranked[0]["real_mid"] == 0.60
 
 
 def test_scanner_5s_ttl_caching_and_telemetry():

@@ -273,10 +273,19 @@ class MergeMixin:
                     return None
 
         if route is SettlementRoute.CTF_MERGE:
+            merge_kwargs = {}
+            if getattr(self.ctf_client, "is_simulated", False) is not True:
+                # Defense in depth: the client refuses a neg-risk condition on
+                # this call, so a route misclassified from stale Gamma metadata
+                # cannot sign a plain CTF merge on an adapter-owned question.
+                # The paper venue settles against its own ledger - it has no
+                # contract route to confuse and its call takes no such flag.
+                merge_kwargs["neg_risk"] = bool(getattr(self, "neg_risk", False))
             res = self.ctf_client.merge_positions(
                 condition_id=self.condition_id,
                 amount_shares=sets_to_merge,
                 token_ids=(self.asset_id_yes, self.asset_id_no),
+                **merge_kwargs,
             )
         else:
             uses_relayer = bool(getattr(self.ctf_client, "uses_relayer", False))

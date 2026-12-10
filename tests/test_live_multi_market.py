@@ -743,6 +743,8 @@ def test_reprice_credits_replaceable_lock_and_enforces_budget_ceiling(tmp_path):
     clob.cancel_order.return_value = True
     clob.get_order.return_value = {"status": "CANCELED", "size_matched": "0"}
     clob.get_open_orders.return_value = []
+    # A maker action now pays a measured round trip; the fixture states one.
+    clob.last_clob_rtt_ms = 50.0
 
     eng = RealMoneyTradingEngine(
         condition_id="0xcap_test",
@@ -1881,7 +1883,13 @@ def test_plan_live_portfolio_iteratively_reallocates_and_propagates_fill_side(mo
     slots = plan_live_portfolio(ctx, find_markets=_scanner)
     assert observed_scan_kwargs.get("limit_output") is None
     assert observed_scan_kwargs.get("exclude_catalysts") is False
-    assert observed_scan_kwargs.get("min_days_to_expiry") == 0.0
+    # The cluster scan no longer pre-filters the universe: expiry is floored by
+    # the measured fill horizon inside the scanner, and the deprecated
+    # candidate-count / touch-spread / net-yield gates are not passed at all.
+    assert "min_days_to_expiry" not in observed_scan_kwargs
+    assert "max_candidates" not in observed_scan_kwargs
+    assert "max_touch_spread_ratio" not in observed_scan_kwargs
+    assert "require_positive_net" not in observed_scan_kwargs
 
     # Because 0xdropped_lot is rejected by order_min_usd=$500 > slice, pass 2 reallocates the full $600 cleanly.
     assert {s["market"]["condition_id"] for s in slots} == {"0xviable_a", "0xviable_b"}
@@ -2040,8 +2048,10 @@ def test_explicit_15m_and_catalyst_markets_enter_optimistically_until_ai_confirm
     )
     kept, missing = filter_candidates_optimistic_catalyst(ctx, [cand_15m, cand_speech], now=now_ts)
     # The explicit 15M window is inside the measured flatten lead: excluded.
-    # The distant speech market is safe: kept.  No coordinator -> no backfill list.
-    assert {c["condition_id"] for c in kept} == {"0xspeech"}
+    # The speech market resolves at the venue close (2026-12-12T00:00Z, ~75 h),
+    # inside the deterministic gate's measured flatten lead, so it is correctly
+    # drained too. No coordinator -> no backfill list.
+    assert {c["condition_id"] for c in kept} == set()
     assert missing == []
 
 def test_sub_dollar_pool_and_bricked_slot_fixes(tmp_path) -> None:

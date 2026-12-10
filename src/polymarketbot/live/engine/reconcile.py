@@ -61,6 +61,14 @@ class ReconcileMixin:
                         f"Startup cancel of order {order_id} was not acknowledged; verifying venue state"
                     )
             self.active_quotes.clear()
+            pending_orders = getattr(self, "pending_orders", None)
+            if pending_orders:
+                logger.warning(
+                    f"Startup reconciliation: dropping {len(pending_orders)} locally "
+                    "tracked order(s) whose placement outcome was never confirmed; "
+                    "the venue no longer lists any order for this market"
+                )
+                pending_orders.clear()
 
             still_open = [
                 oid
@@ -79,13 +87,16 @@ class ReconcileMixin:
             addr = str(getattr(self.clob_client, "maker_address", "") or "")
             route, _meta = self._resolve_settlement_route()
             if route is SettlementRoute.UNSUPPORTED:
-                logger.critical(
-                    "Startup reconciliation: settlement route for "
-                    f"{self.condition_id[:14]} is unsupported; keeping the persisted "
-                    f"local inventory (YES {self.shares_yes:.4f}, NO {self.shares_no:.4f}) "
-                    "instead of assuming zero"
+                # No route means the on-chain inventory cannot be read. Keeping
+                # the persisted balances would let a fresh database believe it
+                # is flat while tokens exist on chain, so startup fails closed.
+                raise RuntimeError(
+                    "Startup reconciliation refused: the settlement route for "
+                    f"{self.condition_id[:14]} is unsupported, so the on-chain "
+                    f"position cannot be verified (persisted local inventory: "
+                    f"YES {self.shares_yes:.4f}, NO {self.shares_no:.4f})"
                 )
-            elif route is SettlementRoute.CTF_MERGE:
+            if route is SettlementRoute.CTF_MERGE:
                 self.shares_yes = float(
                     self.ctf_client.get_position_balance(self.asset_id_yes, addr)
                 )

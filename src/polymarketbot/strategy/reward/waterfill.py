@@ -1,9 +1,35 @@
-"""Exact KKT water-filling fallback for the reward allocator.
+"""Exact, lot-aware KKT water-filling: the production reward solve.
 
-The allocator's MILP linearises a concave share function; this module inverts
-its marginal condition in closed form, which is the exact optimum for the
-budget-constrained separable problem. It runs when OR-Tools is unavailable or
-does not converge, and it is the reference the MILP is checked against.
+The payout ``R_i(c) = P_i * alpha_i * c / (D_i + alpha_i * c)`` is concave and
+increasing, so for a budget ``B`` the budget-constrained optimum equalises the
+*total* marginal yield of every funded market::
+
+    dE_i/dc = R_i'(c) * stay_i + fill_i = lambda,    sum_i c_i = B
+
+``R_i'`` is closed form, so this inverts to::
+
+    c_i(lambda) = (sqrt(P_i alpha_i D_i stay_i / (lambda - fill_i)) - D_i) / alpha_i
+
+and ``lambda`` is found by bisection on the marginal condition alone - no
+linearisation, no segment grid, no integer programme. The queue shield and the
+fill tail are already inside ``(stay_i, fill_i)``: the measured queue
+multiplier scales the fill probability (and therefore ``1 - stay``), and the
+measured tail markout is charged against the fill side, so both price the
+slice the solver chooses rather than a cap applied afterwards.
+
+Three things make the result the venue's, not the algebra's:
+
+* **Active set.** A market whose exact allocation falls below its activation
+  lot cannot take the divisible slice the water level describes; it is removed
+  and ``lambda`` is re-solved for the rest, which is the KKT condition for a
+  lot barrier.
+* **0.01-share lots.** Every slice is floored onto the venue's share grid and
+  never below the market's measured integer lot. Flooring only ever frees
+  capital, so ``sum(c) <= B`` holds by construction.
+* **Bounded residual pass.** The lattice remainder is spent on the
+  highest-marginal notch that fits, because flooring a slice can leave up to
+  one notch per market undeployed. It never exceeds one step per slice, so the
+  pass is bounded and ``sum(c) <= B`` still holds.
 """
 
 from __future__ import annotations
@@ -13,8 +39,9 @@ from typing import Any
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.allocator_candidates import (
-    quotable_shares,
-    reconcile_integer_capital,
+    SHARE_GRID,
+    integer_slice_capital,
+    pair_capital_per_share,
 )
 from polymarketbot.strategy.reward.marginal import (
     _fill_side_of,
@@ -29,116 +56,203 @@ from polymarketbot.strategy.reward.models import (
 
 log = get_logger("rewards_allocator")
 
+_LAMBDA_BISECTIONS = 120
+"""Bisection steps on the marginal condition. Each step halves the bracket, so
+this drives double-precision ``lambda`` to the representable limit; the loop
+exits earlier once the bracket is at ``_LAMBDA_REL_TOL``."""
+
+_LAMBDA_REL_TOL = 1e-12
+"""Relative width at which the ``lambda`` bracket is resolved."""
+
+
+def _market_cap_at(market: dict[str, Any], lam: float) -> float:
+    """``c_i(lambda)``: the capital this market takes at shadow price ``lam``.
+
+    ``lambda <= fill_i`` means the accrual cannot beat the market's own fill
+    yield, so the marginal condition is satisfied by the market's largest
+    admissible slice rather than by an interior point.
+    """
+    stay, fill = _fill_side_of(market)
+    cap_max = float(market["c_max"]) if market.get("c_max") is not None else math.inf
+    excess = lam - fill
+    if stay <= 0.0:
+        # A bid that is always filled accrues nothing: the only reason to fund
+        # it is a positive measured fill yield, which the linear term carries
+        # below the market's own fill price and nowhere else.
+        return cap_max if fill > 0.0 else 0.0
+    if excess <= 0.0:
+        return cap_max
+    base = market["P"] * market["alpha"] * market["D"] * stay / excess
+    if base <= 0.0:
+        return 0.0
+    cap = (math.sqrt(base) - market["D"]) / market["alpha"]
+    return max(0.0, min(cap, cap_max))
+
+
+def _demand(markets: list[dict[str, Any]], lam: float) -> float:
+    return sum(_market_cap_at(market, lam) for market in markets)
+
+
+def _lambda_ceiling(markets: list[dict[str, Any]]) -> float:
+    """``lambda`` above which no market wants any capital.
+
+    ``dR/dc`` at zero capital is ``P alpha stay / D`` (the fill term is the
+    constant offset), so the highest such value empties every demand.
+    """
+    ceiling = 0.0
+    for market in markets:
+        stay, fill = _fill_side_of(market)
+        at_zero = market["P"] * market["alpha"] * stay / market["D"] + fill
+        ceiling = max(ceiling, at_zero)
+    return ceiling
+
+
+def _solve_lambda(
+    markets: list[dict[str, Any]], budget: float
+) -> tuple[float, list[float]]:
+    """``(lambda, c_i(lambda))``: the marginal condition solved for ``budget``.
+
+    The bracket runs from ``lambda = 0`` - where demand is largest and every
+    market sits at its own yield maximum - up to the ceiling that empties the
+    demand. Demand is strictly decreasing in ``lambda`` on that bracket, so a
+    plain bisection solves the marginal condition.
+    """
+    if not markets:
+        return 0.0, []
+    lam_hi = _lambda_ceiling(markets)
+    if _demand(markets, 0.0) <= budget:
+        # The budget cannot be fully placed at a positive marginal yield:
+        # every market is already at (or past) its own yield maximum.
+        return 0.0, [_market_cap_at(market, 0.0) for market in markets]
+    lam_lo = 0.0
+    for _ in range(_LAMBDA_BISECTIONS):
+        mid = 0.5 * (lam_lo + lam_hi)
+        if _demand(markets, mid) > budget:
+            lam_lo = mid
+        else:
+            lam_hi = mid
+        if lam_hi - lam_lo <= _LAMBDA_REL_TOL * max(lam_hi, 1e-18):
+            break
+    return lam_hi, [_market_cap_at(market, lam_hi) for market in markets]
+
+
+def water_level_caps(
+    markets: list[dict[str, Any]], budget: float
+) -> list[float]:
+    """``c_i(lambda)`` for every market, with ``lambda`` solved for ``budget``."""
+    return _solve_lambda(markets, budget)[1]
+
+
+def _active_set(
+    markets: list[dict[str, Any]], budget: float
+) -> tuple[float, list[tuple[dict[str, Any], float]]]:
+    """Exact KKT allocation with the activation lot as a barrier.
+
+    Returns the shadow price ``lambda`` and the funded ``(market, capital)``
+    pairs. A market whose exact allocation is below its lot is dropped (funding
+    it at the lot would buy a dollar whose marginal yield is under the water
+    level) and ``lambda`` is re-solved for the remainder.
+    """
+    active = list(markets)
+    while active:
+        lam, caps = _solve_lambda(active, budget)
+        starved = [
+            index
+            for index, (market, cap) in enumerate(zip(active, caps))
+            if cap + 1e-9 < float(market["c_min"])
+        ]
+        if not starved:
+            return lam, list(zip(active, caps))
+        dropped = set(starved)
+        active = [market for index, market in enumerate(active) if index not in dropped]
+    return 0.0, []
+
+
+def _spend_lattice_residual(
+    slices: list[list[Any]], budget: float
+) -> tuple[list[list[Any]], float]:
+    """Give the flooring remainder to the highest-marginal notch that fits.
+
+    Flooring onto the share grid frees less than one notch per funded market,
+    so at most one extra step per slice can ever be paid for. Each slice is
+    visited once, best marginal first; anything the notches cannot absorb stays
+    undeployed rather than being pushed into a slice at a non-positive
+    marginal.
+    """
+    remaining = budget - sum(float(entry[1]) for entry in slices)
+    if remaining <= 0.0 or not slices:
+        return slices, max(0.0, remaining)
+    order = sorted(
+        range(len(slices)),
+        key=lambda index: marginal_total_yield(
+            float(slices[index][1]),
+            slices[index][0]["P"],
+            slices[index][0]["D"],
+            slices[index][0]["alpha"],
+            *_fill_side_of(slices[index][0]),
+        ),
+        reverse=True,
+    )
+    for index in order:
+        market, capital, _shares = slices[index]
+        notch = SHARE_GRID * pair_capital_per_share(market)
+        if notch <= 0.0 or notch > remaining + 1e-9:
+            continue
+        stay, fill = _fill_side_of(market)
+        if (
+            marginal_total_yield(
+                float(capital) + notch,
+                market["P"],
+                market["D"],
+                market["alpha"],
+                stay,
+                fill,
+            )
+            <= 0.0
+        ):
+            continue
+        value, shares = integer_slice_capital(market, float(capital) + notch)
+        slices[index] = [market, value, shares]
+        remaining -= notch
+        if remaining <= 1e-9:
+            break
+    return slices, max(0.0, remaining)
+
 
 def solve_water_filling(
     parsed_candidates: list[dict[str, Any]],
     bankroll_usd: float,
     usable_capital: float,
     cash_reserve: float,
+    *,
+    max_active_markets: int | None = None,
 ) -> PortfolioAllocationResult:
     """Exact KKT water-filling for the separable concave allocation.
 
-    R_i(c) = P_i * alpha_i * c / (D_i + alpha_i * c) is concave and strictly
-    increasing, so the budget-constrained optimum equalises the marginal
-    yield dR_i/dc = P_i alpha_i D_i / (D_i + alpha_i c_i)^2 = lambda across
-    every active market, with c_i >= c_i_min. The closed form inverts to
-
-        c_i(lambda) = (sqrt(P_i alpha_i D_i / lambda) - D_i) / alpha_i,
-
-    and lambda is found by bisection on sum_i c_i(lambda) = usable. Markets
-    whose c_i(lambda) falls below their activation lot are funded at the lot
-    and removed, then lambda is re-solved. Every candidate here carries a
-    measured, positive competing score - an unmeasured one is refused in
-    ``LiquidityRewardsAllocator.optimize_allocation_milp`` - so no market is
-    ever funded on a zero denominator.
-
-    This replaces the previous fallback, which put the entire bankroll into
-    a single market regardless of bankroll size.
+    This is the production solve: the marginal condition is inverted in closed
+    form and solved by bisection, so a dollar lands where its marginal yield is
+    highest instead of in a linearisation block. Every emitted slice is a
+    quotable 0.01-share lot and the slices sum to at most ``usable_capital``.
     """
-    free = [m for m in parsed_candidates if m["c_min"] <= usable_capital]
-    # A market whose activation lot does not pay for itself is not "starved"
-    # by the water level - it is unviable, and funding it at the lot would
-    # book a negative total yield. The fill term makes that reachable: a
-    # book whose measured markout exceeds its spread can have a positive
-    # accrual and still lose money on every fill.
-    viable: list[dict[str, Any]] = []
-    for m in free:
-        if m["c_min"] <= 0.0:
-            # Incremental slice above existing capital has zero lot barrier; keep if positive marginal yield at 0
-            stay, fill = _fill_side_of(m)
-            if marginal_total_yield(0.0, m["P"], m["D"], m["alpha"], stay, fill) > 0.0:
-                viable.append(m)
+    budget = max(0.0, float(usable_capital))
+    free, _refused = _viable_markets(parsed_candidates, budget)
+    if max_active_markets is not None and 0 < int(max_active_markets) < len(free):
+        # A cardinality cap is a selection, not a water level: the K markets
+        # with the highest marginal yield at their activation lot are the ones
+        # the optimum can carry, and lambda is then solved on that set.
+        ranked = sorted(free, key=_marginal_at_lot, reverse=True)
+        free = ranked[: int(max_active_markets)]
+
+    lam, pairs = _active_set(free, budget)
+    slices: list[list[Any]] = []
+    for market, cap in pairs:
+        value, shares = integer_slice_capital(market, cap)
+        if shares <= 0.0 or value <= 0.0:
             continue
-        total_at_lot = evaluate_market_total_yield(
-            m["c_min"],
-            m["P"],
-            m["D"],
-            m["alpha"],
-            *_fill_side_of(m),
-            reward_floor_capital=float(m.get("c_reward") or 0.0),
-        )
-        entry_cost = float(m.get("amortized_entry_cost_usd") or 0.0)
-        if total_at_lot is None or (total_at_lot - entry_cost) <= 0.0:
-            continue
-        viable.append(m)
-    free = viable
-    remaining = usable_capital
-    funded: list[tuple[dict[str, Any], float]] = []
+        slices.append([market, value, shares])
+    slices, idle = _spend_lattice_residual(slices, budget)
 
-    def lot_yield_density(market: dict[str, Any]) -> float:
-        """Total yield of this market's activation lot, per dollar of lot.
-
-        The lot is an indivisible cash commitment, so the unit of choice is the
-        whole lot and the value it buys is ``R(c_min)`` - not the marginal
-        ``dR/dc``, which describes a divisible allocation it cannot have.
-        """
-        lot_yield = evaluate_market_total_yield(
-            market["c_min"],
-            market["P"],
-            market["D"],
-            market["alpha"],
-            *_fill_side_of(market),
-            reward_floor_capital=float(market.get("c_reward") or 0.0),
-        )
-        if lot_yield is None:
-            return 0.0
-        if market["c_min"] <= 0.0:
-            stay, fill = _fill_side_of(market)
-            return float(marginal_total_yield(0.0, market["P"], market["D"], market["alpha"], stay, fill))
-        return max(0.0, float(lot_yield) - float(market.get("amortized_entry_cost_usd") or 0.0)) / float(market["c_min"])
-
-    while free and remaining > 1e-9:
-        caps = water_level_caps(free, remaining)
-        starved = [m for m, cap in zip(free, caps) if cap < m["c_min"]]
-        if not starved:
-            for m, cap in zip(free, caps):
-                funded.append((m, cap))
-            remaining = 0.0
-            break
-        # A market whose water level is below its activation lot cannot take
-        # the divisible allocation the KKT solution describes; a market at or
-        # above it can. Fund the divisible optimum first, then spend only the
-        # cash that optimum left idle on indivisible lots, best yield density
-        # first.
-        #
-        # The previous version funded *every* starved lot unconditionally, so a
-        # budget that could not carry all of them was over-allocated by the
-        # excess (two $60 lots on a $100 budget spent $120) and the caller's
-        # cash invariant broke after the decision to take it.
-        divisible = [(m, cap) for m, cap in zip(free, caps) if cap >= m["c_min"]]
-        for m, cap in divisible:
-            funded.append((m, cap))
-            remaining -= cap
-        divisible_ids = {id(m) for m, _cap in divisible}
-        free = [m for m in free if id(m) not in divisible_ids]
-        for m in sorted(free, key=lot_yield_density, reverse=True):
-            if m["c_min"] > remaining + 1e-9:
-                continue
-            funded.append((m, m["c_min"]))
-            remaining -= m["c_min"]
-        free = []
-
-    if not funded:
+    if not slices:
         return PortfolioAllocationResult(
             bankroll_usd=bankroll_usd,
             usable_capital=usable_capital,
@@ -153,26 +267,26 @@ def solve_water_filling(
             solver_name="KKT_WATER_FILLING",
         )
 
-    # The water level is a dollar level; the venue locks 0.01-share lots. Sum the
-    # integer notional each slice will really rest and trim the lowest-value
-    # tail if per-slice lot rounding pushed the total over the sizing cap.
-    funded = reconcile_integer_capital(funded, usable_capital, label="KKT")
+    if idle > SHARE_GRID:
+        # Sub-cent remainders are the grid's own quantisation, not idle
+        # capital; anything above a share is capital no lot asked for.
+        log.info(
+            f"allocator: KKT left ${idle:.2f} of the ${budget:.2f} budget "
+            "undeployed: no activation lot or share notch fits the remainder"
+        )
 
     allocations: list[MarketAllocation] = []
     total_allocated = 0.0
     total_payout = 0.0
-    unquotable = 0
-    for m, cap in funded:
-        cap = max(0.0, min(cap, usable_capital))
-        lot_shares = int(m.get("lot_shares") or 0)
-        shares = quotable_shares(m, cap)
-        if lot_shares > 0 and shares < lot_shares:
-            # The KKT cap is at or above the integer lot by construction; if a
-            # clamp left it below, emit nothing rather than a slice the quote
-            # path will refuse below the venue minimum.
-            unquotable += 1
+    for market, value, shares in slices:
+        # The exact slice capital is the binding quantity and it never exceeds
+        # the budget; the statement carries it at the cent the slot cap is
+        # quoted in, rounded to the nearest so a slice is never reported below
+        # the notional it rests.
+        cap = round(float(value), 2)
+        if cap <= 0.0:
             continue
-        priced = allocation_for_capital(m, cap)
+        priced = allocation_for_capital(market, cap)
         if priced is None:
             continue
         allocation, payout = priced
@@ -180,12 +294,6 @@ def solve_water_filling(
         allocations.append(allocation)
         total_allocated += cap
         total_payout += payout
-
-    if unquotable:
-        log.info(
-            f"allocator: excluded {unquotable} KKT slice(s) below a quotable "
-            "integer leg (venue reward minimum / per-leg exchange notional)"
-        )
 
     allocations.sort(key=lambda a: a.expected_total_yield_usd_per_day, reverse=True)
     daily_roi = (total_payout / total_allocated) * 100.0 if total_allocated > 0 else 0.0
@@ -201,46 +309,77 @@ def solve_water_filling(
         active_markets_count=len(allocations),
         allocations=allocations,
         solver_name="KKT_WATER_FILLING",
+        shadow_yield_floor_usd_per_usd_per_day=lam,
     )
 
 
-def water_level_caps(markets: list[dict[str, Any]], budget: float) -> list[float]:
-    """c_i(lambda) for every market, with lambda solved by bisection.
+def _marginal_at_lot(market: dict[str, Any]) -> float:
+    stay, fill = _fill_side_of(market)
+    return marginal_total_yield(
+        float(market["c_min"]), market["P"], market["D"], market["alpha"], stay, fill
+    )
 
-    The marginal condition is the **total** yield
-    ``dR/dc * stay + fill = lambda``, whose inverse is
 
-        c_i(lambda) = (sqrt(P_i alpha_i D_i stay_i / (lambda - fill_i)) - D_i) / alpha_i
+def _marginal_at_zero(market: dict[str, Any]) -> float:
+    """``dE/dc`` at zero capital: ``P alpha stay / D + fill``.
 
-    so a candidate carrying a measured fill side is sized against the yield
-    it actually keeps, and one with ``lambda <= fill`` (its accrual cannot
-    beat its own fill yield) is funded nothing.
+    ``marginal_total_yield`` reports 0 for non-positive capital, so an
+    incremental slice (``c_min == 0``) needs the limit evaluated directly.
     """
+    stay, fill = _fill_side_of(market)
+    return market["P"] * market["alpha"] * stay / market["D"] + fill
 
-    def demand(lam: float) -> list[float]:
-        out = []
-        for m in markets:
-            stay, fill = _fill_side_of(m)
-            excess = lam - fill
-            if excess <= 0.0:
-                out.append(0.0)
-                continue
-            base = m["P"] * m["alpha"] * m["D"] * stay / excess
-            cap = max(0.0, (math.sqrt(base) - m["D"]) / m["alpha"])
-            if m.get("c_max") is not None:
-                cap = min(cap, max(0.0, float(m["c_max"])))
-            out.append(cap)
-        return out
 
-    lo, hi = 1e-18, 1.0
-    guard = 0
-    while sum(demand(hi)) > budget and hi < 1e18 and guard < 200:
-        hi *= 10.0
-        guard += 1
-    for _ in range(200):
-        mid = 0.5 * (lo + hi)
-        if sum(demand(mid)) > budget:
-            lo = mid
-        else:
-            hi = mid
-    return demand(hi)
+def _viable_markets(
+    parsed_candidates: list[dict[str, Any]], budget: float
+) -> tuple[list[dict[str, Any]], int]:
+    """The markets that can pay for their own activation at this budget.
+
+    A market is funded only when its activation lot both pays for itself and
+    earns a **positive marginal yield at the lot**: a slice whose next dollar
+    loses money is past its own optimum, and giving it capital would buy
+    negative expected value. The scanner no longer drops such candidates
+    beforehand, so the refusal belongs here - with the count stated once.
+
+    The fill term makes the distinction reachable: a book whose measured
+    markout exceeds its spread can have a positive accrual and still lose
+    money on every fill.
+    """
+    viable: list[dict[str, Any]] = []
+    non_positive_marginal = 0
+    for market in parsed_candidates:
+        if float(market["c_min"]) > budget:
+            continue
+        if market["P"] <= 0.0 or market["D"] <= 0.0 or market["alpha"] <= 0.0:
+            continue
+        at_lot = (
+            _marginal_at_lot(market)
+            if float(market["c_min"]) > 0.0
+            else _marginal_at_zero(market)
+        )
+        if at_lot <= 0.0:
+            non_positive_marginal += 1
+            continue
+        if market["c_min"] <= 0.0:
+            viable.append(market)
+            continue
+        total_at_lot = evaluate_market_total_yield(
+            market["c_min"],
+            market["P"],
+            market["D"],
+            market["alpha"],
+            *_fill_side_of(market),
+            reward_floor_capital=float(market.get("c_reward") or 0.0),
+        )
+        entry_cost = float(market.get("amortized_entry_cost_usd") or 0.0)
+        if total_at_lot is None or (total_at_lot - entry_cost) <= 0.0:
+            continue
+        viable.append(market)
+    if non_positive_marginal:
+        log.info(
+            f"allocator: refused {non_positive_marginal}/"
+            f"{len(parsed_candidates)} candidate(s) whose marginal total yield at "
+            "their activation lot is not positive (the measured fill side exceeds "
+            "the accrual there); no slice is funded at a negative expected value"
+        )
+    return viable, non_positive_marginal

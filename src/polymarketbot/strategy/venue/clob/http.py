@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import statistics
 import threading
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -35,6 +37,9 @@ MARKET_STATUS_STALE_AFTER_S = 180.0
 
 LAST_KNOWN_GOOD_AGE_KEY = "_last_known_good_age_s"
 """Age (seconds) stamped on a market payload served from the last-known-good cache."""
+
+RTT_SAMPLES = 9
+"""Samples in the rolling ``GET /time`` p50 (the paper venue's ``RttProbe`` default)."""
 
 _READ_FAILURES = FailureSummary(logger)
 _STATUS_FALLBACKS = FailureSummary(logger)
@@ -204,6 +209,50 @@ class HttpMixin:
     def _read_retry_policy(self) -> RetryPolicy:
         """Retry policy for an idempotent read (overridable in tests)."""
         return default_read_retry_policy()
+
+    def measure_clob_rtt_ms(self) -> float | None:
+        """Measure one ``GET /time`` round trip and return the rolling p50 in ms.
+
+        This is the live client's own latency measurement, the number every
+        action that changes order state must pay before it can be treated as
+        landed (``last_clob_rtt_ms``). It is deliberately a single attempt:
+        a retried probe measures the retry, not the venue, and a probe that
+        answers neither way leaves the round trip unmeasured — the caller then
+        refuses the action instead of executing it at zero latency.
+
+        The persisted ``data/derived/clob_rtt.json`` p50 is not a substitute:
+        it is a different process's sample, written on a different network.
+
+        Returns:
+            The measured p50 in milliseconds, or ``None`` when the probe failed.
+        """
+        url = f"{self.base_url}/time"
+        started = time.perf_counter()
+        try:
+            response = self._get_session().get(url, timeout=self.timeout)
+        except requests.RequestException as e:
+            logger.warning(f"GET /time round-trip measurement failed: {e}")
+            return None
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        status = getattr(response, "status_code", 0)
+        if status != 200:
+            logger.warning(
+                f"GET /time round-trip measurement failed: HTTP {status}"
+            )
+            return None
+        samples = getattr(self, "_rtt_samples_ms", None)
+        if samples is None:
+            samples = []
+            self._rtt_samples_ms = samples
+        samples.append(elapsed_ms)
+        del samples[:-RTT_SAMPLES]
+        p50 = float(statistics.median(samples))
+        self._last_clob_rtt_ms = p50
+        logger.debug(
+            f"Measured CLOB round trip: {elapsed_ms:.1f} ms "
+            f"(p50 {p50:.1f} ms over {len(samples)} samples)"
+        )
+        return p50
 
     def _market_status_lkg(self) -> LastKnownGood:
         cache = getattr(self, "_status_lkg", None)

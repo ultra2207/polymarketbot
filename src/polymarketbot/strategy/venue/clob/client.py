@@ -101,6 +101,13 @@ class LiveClobClient(
         # ``retry_after_seconds``; never from a local constant.
         self._order_restricted_until: float = 0.0
 
+        # Last measured ``GET /time`` round trip (ms) and its rolling sample.
+        # ``None`` means nothing has been measured yet: an action is refused
+        # rather than executed at zero latency. Only this client's own probe
+        # writes it; the persisted ``clob_rtt.json`` p50 is not used.
+        self._last_clob_rtt_ms: float | None = None
+        self._rtt_samples_ms: list[float] = []
+
         # Enable dry_run if explicitly requested or if credentials are unconfigured/incomplete
         self.dry_run = dry_run or not self.credentials.is_fully_configured
         if self.dry_run:
@@ -172,6 +179,19 @@ class LiveClobClient(
         self._mock_orders: dict[str, dict[str, Any]] = {}
         self._mock_books: dict[str, dict[str, Any]] = {}
         self._mock_balance_usd: float = 100.0
+
+    @property
+    def last_clob_rtt_ms(self) -> float | None:
+        """Last measured ``GET /time`` round trip (ms), or ``None`` if unmeasured.
+
+        ``measure_clob_rtt_ms()`` is the only writer. A caller that must pay a
+        measured flight reads this; ``None`` means the venue has not been timed
+        yet and the action must be refused, not run at zero latency.
+        """
+        value = self._last_clob_rtt_ms
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value) if value > 0.0 else None
 
     def _derive_eoa(self) -> str:
         """Return the EOA address derived from the configured private key ('' if none)."""

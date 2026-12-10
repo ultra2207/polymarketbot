@@ -37,6 +37,13 @@ from polymarketbot.logs import get_logger
 
 log = get_logger(__name__)
 
+# The sampler's measured wall-time duty is kept under this share.  The audited
+# 10 ms-interval runs measured 59.21 s / 791 s and 41.36 s / 846 s of sampler
+# overhead (5-7 % of wall), which is a diagnostic cost, not a free timer; the
+# budget is set to the noise level of the measurement itself (2 %), and the
+# sampler halves its rate whenever it exceeds it.
+MAX_SAMPLER_DUTY = 0.02
+
 _ENABLED = False
 _PHASE_LOCK = threading.Lock()
 _PHASE_STATS: dict[str, dict[str, float]] = {}
@@ -183,9 +190,35 @@ class SamplingProfiler:
             except Exception as exc:  # noqa: BLE001 - the profiler must never break the run
                 log.debug(f"[PROFILE] sample failed: {exc}")
             self.sampler_overhead_s += time.perf_counter() - t0
+            self._throttle_to_duty_budget()
             if time.monotonic() >= next_flush:
                 next_flush = time.monotonic() + self.flush_every_s
                 self.flush()
+
+    def _throttle_to_duty_budget(self) -> None:
+        """Halve the sample rate while the measured sampler duty exceeds budget.
+
+        The two audited profile runs measured 59.21 s / 791 s and 41.36 s /
+        846 s of sampler overhead, i.e. 5-7 % of wall time, at a 10 ms interval.
+        Profiling is opt-in (``--profile``), but a diagnostic run must not be
+        mistaken for a latency measurement, so the sampler keeps itself inside
+        a measured duty budget instead of silently taxing the run.
+        """
+        elapsed = time.time() - self.started_ts
+        # A duty measured over less than one flush interval is noise; the
+        # profiler rewrites its own summary on that cadence anyway.
+        if elapsed < self.flush_every_s:
+            return
+        duty = self.sampler_overhead_s / elapsed
+        if duty <= MAX_SAMPLER_DUTY:
+            return
+        previous = self.interval_s
+        self.interval_s = previous * 2.0
+        log.info(
+            f"[PROFILE] Sampler overhead {duty:.1%} of {elapsed:.0f}s wall exceeds the "
+            f"{MAX_SAMPLER_DUTY:.0%} budget; sampling interval {previous * 1000:.1f}ms -> "
+            f"{self.interval_s * 1000:.1f}ms."
+        )
 
     def flush(self, *, final: bool = False, top_n: int = 40) -> None:
         try:
@@ -208,6 +241,10 @@ class SamplingProfiler:
                 "sample_rounds": self.total_samples,
                 "effective_rounds_per_s": round(per_s, 2),
                 "sampler_overhead_s": round(self.sampler_overhead_s, 2),
+                "sampler_overhead_pct_of_wall": round(
+                    100.0 * self.sampler_overhead_s / elapsed, 2
+                ),
+                "sample_interval_ms": round(self.interval_s * 1000.0, 2),
                 "phases": phase_snapshot(),
                 "thread_samples": dict(self.thread_counts.most_common()),
                 "top_self": _rows(self.self_counts),
@@ -222,7 +259,8 @@ class SamplingProfiler:
                     fh.write(f"{stack} {count}\n")
             log.info(
                 f"[PROFILE] {'final' if final else 'checkpoint'} flush: {self.total_samples} rounds "
-                f"over {elapsed:.0f}s, overhead {self.sampler_overhead_s:.1f}s -> {self.out_dir}"
+                f"over {elapsed:.0f}s, overhead {self.sampler_overhead_s:.1f}s "
+                f"({summary['sampler_overhead_pct_of_wall']:.1f}% of wall) -> {self.out_dir}"
             )
             if final:
                 for row in summary["top_polymarketbot_self"][:15]:

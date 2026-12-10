@@ -617,3 +617,20 @@ def test_volatility_cooldown_holds_a_fresh_position_without_quoting(tmp_path):
         assert engine.placed == []
     finally:
         engine.close()
+
+
+def test_resolution_days_counts_down_from_the_deadline():
+    """A 10-minute market prices at 10 minutes, not at the old 1-hour floor."""
+    now = 1_800_000_000.0
+    engine = object.__new__(BaseMarketMakingEngine)
+    engine.resolution_ts = now + 600.0
+    engine.days_to_resolution = 7.0
+    engine._tau_floor_s = 0.25
+
+    days = BaseMarketMakingEngine.resolution_days(engine, now=now)
+    assert days == pytest.approx(600.0 / 86_400.0)
+    # The frozen startup remainder is not consulted while a deadline exists.
+    assert days < 1.0 / 24.0
+    # Past the deadline the measured reaction floor keeps the horizon positive.
+    floored = BaseMarketMakingEngine.resolution_days(engine, now=now + 600.0)
+    assert floored == pytest.approx(0.25 / 86_400.0)

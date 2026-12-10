@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import math
 import sys
 import time
@@ -14,6 +15,7 @@ import requests
 from polymarketbot import profiling as _profiling
 from polymarketbot.live.base import (
     PullAllMicrostructureGate,
+    RiskCalibrationStaleError,
     install_risk_calibration,
     load_risk_calibration,
     reload_fit_artifacts,
@@ -63,6 +65,21 @@ EXIT_ORDERS_UNCONFIRMED = 3
 SHUTDOWN_CONCURRENCY = 16
 CANCEL_TOKENS_PER_SECOND = 80.0
 
+# Executor sizing.  Every default-executor stage the supervisor awaits is
+# blocking I/O (venue HTTP, SQLite, file writes), so the binding constraint is
+# the venue's own rate budget, not CPU.  Two pools keep the 5 s order sync from
+# queueing behind a scan that was measured at 9-46 s:
+#  * VENUE_POOL_WORKERS matches the per-signer cancel bucket (same derivation as
+#    SHUTDOWN_CONCURRENCY): 80 cancel tokens/s * the measured CLOB p50
+#    (183.71 ms) = 14.7 in flight, so 16 is the widest fan-out inside budget.
+#    Order/fill sync and quote evaluation run here, and nowhere else.
+#  * BACKGROUND_POOL_WORKERS is the default pool (so unmodified ``to_thread``
+#    call sites land on it) and equals the largest background fan-out the
+#    supervisor schedules at once: the 12-way waitlist micro validation plus the
+#    single scan worker, the single KKT solve worker and two telemetry reads.
+VENUE_POOL_WORKERS = SHUTDOWN_CONCURRENCY
+BACKGROUND_POOL_WORKERS = 16
+
 
 def init_state(ctx: RunContext) -> None:
     """Reset the per-run session and every timer/latch before the first tick."""
@@ -74,10 +91,15 @@ def init_state(ctx: RunContext) -> None:
     # sweep on tick 1 before the first order is placed.
     ctx.last_reward_refresh = ctx.start_time if getattr(ctx, "comp_score", None) is not None else 0.0
     ctx.last_market_check = 0.0
-    # The rewards re-scan reuses the market-lifecycle cadence (60 s) and waits
-    # one full interval before its first pass so startup selection is not redone.
+    # The rewards re-scan is scheduled with the market-lifecycle floor interval
+    # and waits one full interval before its first pass so startup selection is
+    # not redone.  The floor is not a cadence promise: scans measured 9-46 s and
+    # were observed at 30-77 s gaps, and a running scan is never stacked on.
     ctx.last_market_switch_scan = ctx.start_time
     ctx.rescan_task = None
+    ctx._rescan_started_ts = None
+    ctx._last_rescan_finished_ts = None
+    ctx.venue_pool = None
     ctx.kkt_cache_task = None
     ctx.last_kkt_cache_refresh = ctx.start_time
     ctx.rescan_plan_budget_usd = None
@@ -140,8 +162,22 @@ def _apply_pull_all_gate(ctx: RunContext, engines: list[Any], reason: str) -> No
 
 
 def _restore_calibration_gate(ctx: RunContext, engines: list[Any]) -> None:
-    """Rebuild the measured gate from the now-validated artifact."""
-    calibration = load_risk_calibration(allow_stale=True)
+    """Rebuild the measured gate, but only from a fresh (non-stale) artifact.
+
+    The monitor's own inspection path loads the artifact with
+    ``allow_stale=True`` so it can validate or refit the coefficients; that
+    provisional copy must never be *installed*.  Installing it would re-enable
+    quoting on an old fit after the engine's construction already refused it as
+    stale, so this path asks for a strict load and stays pulled on refusal.
+    """
+    try:
+        calibration = load_risk_calibration(strict=True)
+    except RiskCalibrationStaleError as exc:
+        log.error(
+            "[CALIBRATION] the monitor validated the coefficients but the "
+            f"artifact is stale and will not be installed; staying pulled ({exc})"
+        )
+        return
     if calibration is None:
         log.error(
             "[CALIBRATION] the monitor validated the coefficients but "
@@ -152,8 +188,8 @@ def _restore_calibration_gate(ctx: RunContext, engines: list[Any]) -> None:
         install_risk_calibration(engine, calibration)
     ctx._micro_pulled = False
     log.info(
-        "[CALIBRATION] gate restored from the artifact "
-        f"(provisional={bool(calibration.stale)}, engines={len(engines)})"
+        "[CALIBRATION] gate restored from a fresh artifact "
+        f"(age-measured stale={bool(calibration.stale)}, engines={len(engines)})"
     )
 
 
@@ -218,7 +254,7 @@ async def sync_orders(ctx: RunContext, now: float) -> None:
         if len(engines) <= 1:
             for eng in engines:
                 try:
-                    await asyncio.to_thread(eng.sync_live_orders_and_fills, timestamp=now)
+                    await feed.venue_call(ctx, eng.sync_live_orders_and_fills, timestamp=now)
                 except Exception as exc:  # noqa: BLE001 - keep the last confirmed state and keep looping
                     log.error(f"Order/fill sync failed; keeping the last confirmed state: {exc}")
         else:
@@ -227,7 +263,7 @@ async def sync_orders(ctx: RunContext, now: float) -> None:
             async def _sync_one(eng: Any) -> None:
                 async with sem:
                     try:
-                        await asyncio.to_thread(eng.sync_live_orders_and_fills, timestamp=now)
+                        await feed.venue_call(ctx, eng.sync_live_orders_and_fills, timestamp=now)
                     except Exception as exc:  # noqa: BLE001 - keep the last confirmed state and keep looping
                         log.error(f"Order/fill sync failed; keeping the last confirmed state: {exc}")
 
@@ -300,6 +336,37 @@ def _rebalance_single_engine_to_budget(ctx: RunContext, now: float) -> None:
         min_floor_size=min_floor_size,
         allow_resize=True,
     )
+    # ``fit_pair_to_budget`` returns zero when the slice cannot fund the
+    # reward-eligible lot.  Installing that as ``quote_sz`` would re-introduce a
+    # sub-lot quote, which startup sizing already refuses (a sub-lot earns no
+    # reward and can still pay fees), so the single-engine path must drain
+    # instead: stop new quoting, keep resting orders and the inventory exit
+    # reachable (``halt_trading(cancel=False)`` is the drain idiom).
+    reward_lot = float(getattr(ctx, "min_sz", None) or min_floor_size or min_sz)
+    if pair_size <= 0.0 or pair_size + 1e-9 < reward_lot:
+        drain_reason = (
+            "budget rebalance: the slice cannot fund the reward lot "
+            f"(${float(ctx.trading_bankroll):.2f} slice, {reward_lot:.2f}-share lot, "
+            f"pair mid {mid:.4f}, spread {spread_off:.1f}c)"
+        )
+        ctx._budget_drain_halt = drain_reason
+        halt = getattr(eng, "halt_trading", None)
+        if callable(halt):
+            halt(drain_reason, cancel=False)
+        log.error(
+            f"[BUDGET REBALANCE] {drain_reason}; stopping new quotes (drain) "
+            "instead of quoting below the reward lot."
+        )
+        return
+    previous_drain = getattr(ctx, "_budget_drain_halt", None)
+    if previous_drain:
+        # Only clear the drain this function set; a feed-stale or operator halt
+        # has its own resume path and must not be undone from here.
+        if str(getattr(eng, "halt_reason", "") or "") == str(previous_drain):
+            resume = getattr(eng, "resume_trading", None)
+            if callable(resume) and resume():
+                log.info("[BUDGET REBALANCE] the slice funds the reward lot again; quoting resumed.")
+        ctx._budget_drain_halt = None
     ctx.quote_sz = float(pair_size)
     mkt["quote_size"] = float(pair_size)
     sync_engine_capital_limits(
@@ -309,6 +376,10 @@ def _rebalance_single_engine_to_budget(ctx: RunContext, now: float) -> None:
         quote_size=float(pair_size),
         spread_offset_cents=spread_off,
         now=now,
+        # The risk gate sums portfolio inventory across every slot on the
+        # wallet, so the ceiling is the account book (the deployable budget),
+        # not one slice's allocation.
+        account_portfolio_cap_usd=float(ctx.trading_bankroll),
     )
 
 
@@ -865,8 +936,10 @@ async def render_tick(ctx: RunContext, now: float) -> None:
                 log.info(line)
                 ctx._last_status_line = line
         if getattr(ctx, "portfolio", None) is not None and getattr(ctx, "slots", None):
+            # The snapshot writer does SQLite plus a full JSON dump of every slot
+            # and quote; on the loop that stalls the feed and the quoting tick.
             try:
-                ctx.portfolio.flush_portfolio_ledger(force=True)
+                await asyncio.to_thread(ctx.portfolio.flush_portfolio_ledger, force=True)
             except Exception as exc:  # noqa: BLE001
                 log.warning(f"[PORTFOLIO] Periodic ledger flush failed: {exc}")
         ctx.last_render = now
@@ -877,13 +950,36 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
     task = getattr(ctx, "rescan_task", None)
     if task is not None:
         if not task.done():
+            # Never start a second full-universe scan on top of a running one.
+            # Log the first skip of each episode with the measured elapsed time:
+            # the refresh interval is a floor, not a promise (scans measured
+            # 9-46 s, so 30-77 s gaps are the real cadence).
+            if not getattr(ctx, "_rescan_busy_logged", False):
+                ctx._rescan_busy_logged = True
+                started = getattr(ctx, "_rescan_started_ts", None)
+                running_for = f" ({now - started:.0f}s so far)" if started else ""
+                log.info(
+                    "[PORTFOLIO SCAN] Previous full-universe scan is still running"
+                    f"{running_for}; this refresh is skipped until it finishes."
+                )
             return
+        ctx._rescan_busy_logged = False
         ctx.rescan_task = None
         ctx.rescan_plan_budget_usd = None
         if not task.cancelled():
             exc = task.exception()
             if exc is not None:
                 log.error(f"[MARKET SWITCH] Background rewards rescan failed: {exc}")
+        finished_ts = time.time()
+        started_ts = getattr(ctx, "_rescan_started_ts", None)
+        previous_ts = getattr(ctx, "_last_rescan_finished_ts", None)
+        duration_txt = f"{finished_ts - started_ts:.1f}s" if started_ts else "unknown"
+        gap_txt = f"{finished_ts - previous_ts:.1f}s" if previous_ts else "first scan"
+        log.info(
+            f"[PORTFOLIO SCAN] Scan took {duration_txt}; measured gap since the "
+            f"previous completion: {gap_txt}."
+        )
+        ctx._last_rescan_finished_ts = finished_ts
     slots = getattr(ctx, "slots", None)
     is_portfolio = getattr(ctx, "portfolio", None) is not None and bool(slots)
     has_draining_slot = bool(is_portfolio and any(getattr(s, "draining", False) for s in slots))
@@ -895,6 +991,8 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
         )
     )
     rebalance_due = bool(getattr(ctx, "budget_rebalance_needed", False))
+    # Floor interval only: `last_market_switch_scan` is stamped when a scan
+    # *finishes* (switch.py), so the effective cadence is interval + duration.
     due = (now - ctx.last_market_switch_scan) >= switch.MARKET_STATUS_INTERVAL
     if is_portfolio:
         should_run = has_draining_slot or has_unfundable_slot or rebalance_due or due
@@ -902,6 +1000,8 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
         should_run = ctx.switcher is not None and (due or rebalance_due)
     if should_run and ctx.running:
         ctx.rescan_plan_budget_usd = float(ctx.trading_bankroll)
+        ctx._rescan_started_ts = now
+        ctx._rescan_busy_logged = False
         ctx.rescan_task = asyncio.create_task(switch.rewards_rescan(ctx, now, feed_stale))
 
 
@@ -1181,6 +1281,10 @@ async def shutdown_trading_and_flatten(
     phase_started = time.monotonic()
     _shutdown_phase_begin("flatten")
     reports: list[dict[str, Any]] = []
+    # The flatten report is the measured post-flatten state; engine share
+    # counters can lag it (a merge/sell settles asynchronously), so a report
+    # saying flat=True is authoritative for that engine.
+    flat_by_engine: dict[int, bool] = {}
     ctx.flatten_reports = reports
     try:
         flatten_targets: list[tuple[Any, Any]] = []
@@ -1232,16 +1336,27 @@ async def shutdown_trading_and_flatten(
                         return
                     if isinstance(report, dict):
                         reports.append(report)
-                        emit = log.info if report.get("flat") else log.warning
+                        # Reports from older engines may omit the boolean; the
+                        # measured residual fields are then the evidence.
+                        is_flat = report.get("flat")
+                        if is_flat is None:
+                            is_flat = (
+                                abs(float(report.get("residual_yes") or 0.0))
+                                + abs(float(report.get("residual_no") or 0.0))
+                                <= 1e-9
+                            )
+                        is_flat = bool(is_flat)
+                        flat_by_engine[id(eng)] = is_flat
+                        emit = log.info if is_flat else log.warning
                         for reason in report.get("reasons") or []:
                             emit(f"[SHUTDOWN] Residual held: {reason}")
-                    log.info(
-                        "[SHUTDOWN] Inventory flatten: merged "
-                        f"{float(report.get('merged_sets') or 0.0):.2f} sets | "
-                        f"residual YES {float(report.get('residual_yes') or 0.0):.2f} "
-                        f"NO {float(report.get('residual_no') or 0.0):.2f} | "
-                        f"cost ${float(report.get('realized_cost_usd') or 0.0):.4f}"
-                    )
+                        emit(
+                            "[SHUTDOWN] Inventory flatten: merged "
+                            f"{float(report.get('merged_sets') or 0.0):.2f} sets | "
+                            f"residual YES {float(report.get('residual_yes') or 0.0):.2f} "
+                            f"NO {float(report.get('residual_no') or 0.0):.2f} | "
+                            f"cost ${float(report.get('realized_cost_usd') or 0.0):.4f}"
+                        )
 
             tasks = {
                 asyncio.create_task(_flatten_one(eng, fn)): eng
@@ -1274,6 +1389,46 @@ async def shutdown_trading_and_flatten(
                 )
     finally:
         _shutdown_phase_end("flatten", phase_started)
+
+    # A flatten cannot sell a resolved market's residual (below the venue
+    # minimum, no displayed depth, trading stopped). Resolved tokens redeem for
+    # par on-chain, so retiring them here is the difference between "inventory
+    # left behind" and a genuinely safe exit.
+    phase_started = time.monotonic()
+    _shutdown_phase_begin("redeem")
+    try:
+        if not getattr(ctx, "settlement_available", False):
+            log.info(
+                "[SHUTDOWN] phase=redeem skipped: on-chain settlement is "
+                "unavailable for this account; residual stays on chain."
+            )
+            records = []
+        else:
+            records = await lifecycle.redeem_resolved_positions_on_shutdown(
+                ctx, shutdown_engines
+            )
+    except Exception as exc:  # noqa: BLE001 - redemption must not mask the exit path
+        log.error(f"[SHUTDOWN REDEEM] resolved-position redeem failed: {exc}")
+        records = []
+    finally:
+        _shutdown_phase_end("redeem", phase_started)
+    redeemed = {id(record["engine"]) for record in records if record.get("redeemed")}
+    residual = [
+        eng
+        for eng in shutdown_engines
+        if id(eng) not in redeemed
+        and not flat_by_engine.get(id(eng), False)
+        and abs(float(getattr(eng, "shares_yes", 0.0) or 0.0))
+        + abs(float(getattr(eng, "shares_no", 0.0) or 0.0))
+        > 1e-9
+    ]
+    if residual:
+        log.critical(
+            "[SHUTDOWN] Residual inventory after flatten and redeem: "
+            + _residual_inventory_text(residual)
+            + f". Exiting with code {EXIT_ORDERS_UNCONFIRMED}."
+        )
+        ctx.exit_code = EXIT_ORDERS_UNCONFIRMED
 
 
 async def run_loop(ctx: RunContext) -> int:
@@ -1433,6 +1588,21 @@ async def run_loop(ctx: RunContext) -> int:
 
         with live_ctx as live:
             ctx._rich_live = live
+            # The process-wide default pool is ``min(32, cpu+4)`` = 5 on this
+            # 1-CPU box, which is what made a 46 s scan starve the 5 s order
+            # sync.  Install the two measured pools described above: the venue
+            # pool for order/fill sync + quote evaluation, and the default
+            # (background) pool for scan, KKT solve, micro validation, telemetry
+            # and ledger writes.
+            venue_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=VENUE_POOL_WORKERS, thread_name_prefix="venue-io"
+            )
+            ctx.venue_pool = venue_pool
+            asyncio.get_running_loop().set_default_executor(
+                concurrent.futures.ThreadPoolExecutor(
+                    max_workers=BACKGROUND_POOL_WORKERS, thread_name_prefix="supervisor-io"
+                )
+            )
             try:
                 with _profiling.phase("run_loop_setup/start_feed_and_enable"):
                     await feed.start_and_enable(ctx)
@@ -1598,7 +1768,16 @@ async def run_loop(ctx: RunContext) -> int:
             ctx.l2_session.close()
         except Exception as exc:  # noqa: BLE001 - best-effort session close at shutdown
             log.debug(f"L2 session close failed: {exc}")
-        write_final_summary(ctx.final_telemetry)
+        venue_pool = getattr(ctx, "venue_pool", None)
+        if venue_pool is not None:
+            # No venue stage runs after this point; drop the pool's idle threads
+            # without waiting on a straggler that already holds a socket.
+            venue_pool.shutdown(wait=False, cancel_futures=False)
+            ctx.venue_pool = None
+        try:
+            await asyncio.to_thread(write_final_summary, ctx.final_telemetry)
+        except Exception as exc:  # noqa: BLE001 - the summary must not change the exit code
+            log.warning(f"Final summary write failed: {exc}")
         if ctx.exit_code != 0:
             log.critical(
                 "[SHUTDOWN] Inventory/orders are NOT confirmed safe; exit code "

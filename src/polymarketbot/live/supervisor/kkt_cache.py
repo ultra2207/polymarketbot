@@ -15,6 +15,7 @@ import math
 import os
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
@@ -38,6 +39,12 @@ log = get_logger("real_money_trader")
 DEFAULT_WAITLIST_CATALYST_LIMIT: int | None = None
 DEFAULT_KKT_CACHE_REFRESH_INTERVAL_S = 30.0
 DEFAULT_COMPETING_DRIFT_RATIO = 2.5
+#: Solves retained per cid/metric for the measured noise estimate and the
+#: cadence median. 32 solves is ~16 min at the observed 30 s refresh: long
+#: enough for a stable successive-change mean, short enough that ~1,080 cids x
+#: 4 metrics stay bounded instead of growing for the whole run (millions of
+#: floats/day unbounded).
+_HISTORY_DEPTH = 32
 
 #: Operator override for the derived waitlist budget (whole markets).
 _WAITLIST_LIMIT_ENV = "POLYMARKET_CATALYST_WAITLIST_LIMIT"
@@ -209,14 +216,14 @@ class ContinuousKktCache:
 
     latest: CachedKktBook | None = None
     _invalidated_until: dict[str, float] = field(default_factory=dict)
-    # Observed solve-to-solve yield rate per cid; length is however many solves the run
-    # has recorded (no preset N), and the mean absolute successive change is the noise.
-    _rate_history: dict[str, list[float]] = field(default_factory=dict)
+    # Observed solve-to-solve yield rate per cid, retained for one bounded
+    # history window; the mean absolute successive change is the noise.
+    _rate_history: dict[str, deque[float]] = field(default_factory=dict)
     # Screen hysteresis: per-cid metric snapshots + the solve timestamps they came from.
-    _screen_history: dict[str, dict[str, list[float]]] = field(default_factory=dict)
+    _screen_history: dict[str, dict[str, deque[float]]] = field(default_factory=dict)
     _screen_last: dict[str, dict[str, Any]] = field(default_factory=dict)
     _screen_last_ts: dict[str, float] = field(default_factory=dict)
-    _solve_ts: list[float] = field(default_factory=list)
+    _solve_ts: deque[float] = field(default_factory=lambda: deque(maxlen=_HISTORY_DEPTH))
     _screen_retained: tuple[str, ...] = ()
     _version: int = 0
     _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
@@ -259,7 +266,7 @@ class ContinuousKktCache:
         return bool(cand.get("clears_floor", True))
 
     def _metric_noise(self, cid: str, metric: str) -> float:
-        values = (self._screen_history.get(str(cid)) or {}).get(metric) or []
+        values = list((self._screen_history.get(str(cid)) or {}).get(metric) or ())
         if len(values) < 2:
             return 0.0
         deltas = [abs(b - a) for a, b in zip(values, values[1:])]
@@ -267,7 +274,7 @@ class ContinuousKktCache:
 
     def _measured_cadence(self) -> float | None:
         """Median observed interval between solves; None until at least two are recorded."""
-        ts = self._solve_ts
+        ts = list(self._solve_ts)
         if len(ts) < 2:
             return None
         gaps = sorted(b - a for a, b in zip(ts, ts[1:]) if b > a)
@@ -302,11 +309,18 @@ class ContinuousKktCache:
             metrics = self._screen_metrics(cand)
             hist = self._screen_history.setdefault(cid, {})
             for metric, value in metrics.items():
-                hist.setdefault(metric, []).append(value)
+                hist.setdefault(metric, deque(maxlen=_HISTORY_DEPTH)).append(value)
             self._screen_last[cid] = cand
             self._screen_last_ts[cid] = ts
 
         cadence = self._measured_cadence()
+        if len(self._solve_ts) == _HISTORY_DEPTH:
+            log.info(
+                f"[KKT] Skin-in-the-game histories at their retained depth "
+                f"({_HISTORY_DEPTH} solves per cid/metric, ~"
+                f"{0.0 if cadence is None else cadence * _HISTORY_DEPTH:.0f}s window); "
+                "older noise deltas are evicted, not accumulated."
+            )
         retained: list[str] = []
         stale = degraded = 0
         degraded_detail: list[str] = []
@@ -317,6 +331,11 @@ class ContinuousKktCache:
                 last_ts = float(self._screen_last_ts.get(cid) or 0.0)
                 if ts - last_ts > 1.5 * cadence:
                     stale += 1
+                    # Evict churned cids so the history is bounded by the live
+                    # universe, not by every market the run ever scanned.
+                    self._screen_history.pop(cid, None)
+                    self._screen_last.pop(cid, None)
+                    self._screen_last_ts.pop(cid, None)
                     continue
                 if not self._screen_passes(last):
                     degraded += 1
@@ -360,13 +379,13 @@ class ContinuousKktCache:
                 f"candidate(s) (stale={stale}, degraded={degraded}, "
                 f"cadence={'n/a' if cadence is None else f'{cadence:.0f}s'}"
                 + (f", e.g. {'; '.join(degraded_detail[:2])}" if degraded_detail else "")
-                + ")."
+                + f", history_depth={_HISTORY_DEPTH})."
             )
         return new, stats
 
     def _rate_noise(self, cid: str) -> float:
         """Mean absolute solve-to-solve change in this cid's yield rate (USD/USD/day)."""
-        rates = self._rate_history.get(str(cid)) or []
+        rates = list(self._rate_history.get(str(cid)) or ())
         if len(rates) < 2:
             return 0.0
         deltas = [abs(b - a) for a, b in zip(rates, rates[1:])]
@@ -478,8 +497,9 @@ class ContinuousKktCache:
         waitlist.sort(key=lambda item: item["marginal_yield"], reverse=True)
 
         for cid, item in allocs_by_cid.items():
-            self._rate_history.setdefault(cid, []).append(float(item.get("marginal_yield") or 0.0))
-
+            self._rate_history.setdefault(cid, deque(maxlen=_HISTORY_DEPTH)).append(
+                float(item.get("marginal_yield") or 0.0)
+            )
         # ---- measured switching-cost hysteresis -------------------------------------------
         # A solve that merely reallocates the same capital must not churn the selected set.
         # An incumbent is dropped only when the best new allocation's marginal-yield
@@ -564,6 +584,12 @@ class ContinuousKktCache:
                     f"{float(payback_horizon_seconds):.0f}s, journal_priced="
                     f"{len(switch_costs)} cid(s), noise={sum(1 for c in retained_cids if self._rate_noise(c) > 0.0)} cid(s))."
                 )
+        # Bound the rate history to the markets this solve still ranks (after the
+        # hysteresis priced its incumbents); a cid that left the universe has no
+        # future solve to compare against.
+        live_cids = set(cands_by_cid) | set(allocs_by_cid) | set(retained_cids)
+        for stale_cid in [c for c in self._rate_history if c not in live_cids]:
+            self._rate_history.pop(stale_cid, None)
         with self._lock:
             self._version += 1
             # Prune expired invalidations on full rebuild
@@ -810,11 +836,16 @@ def micro_validate_candidate(
     cand: dict[str, Any],
     *,
     http_session: requests.Session,
-    min_mid: float = 0.10,
-    max_mid: float = 0.90,
     max_competing_drift_ratio: float = DEFAULT_COMPETING_DRIFT_RATIO,
 ) -> dict[str, Any] | None:
-    """Fast (~100ms) single-market live L2 check verifying cache accuracy before deployment."""
+    """Fast (~100ms) single-market live L2 check verifying cache accuracy before deployment.
+
+    Only *measurement* refusals remain: an unreadable book, an unmeasured mid,
+    an unmeasurable score, or a competing score that has drifted beyond the
+    measured ratio. The historical 12-88c mid comfort band is gone - it was a
+    second hard gate on the money path, and the KKT allocator's own marginal
+    condition already prices where a market's capital belongs.
+    """
     from polymarketbot.strategy.reward.scanner import get_real_l2_score
     from polymarketbot.strategy.reward.scanner import state as scanner_state
 
@@ -830,7 +861,7 @@ def micro_validate_candidate(
             scanner_state._BOOK_CACHE.pop(no_tok, None)
 
     score_y, _qy, mid_y = get_real_l2_score(http_session, yes_tok, max_spr)
-    if score_y is None or mid_y is None or not (min_mid <= float(mid_y) <= max_mid):
+    if score_y is None or mid_y is None:
         return None
 
     total_score = float(score_y)

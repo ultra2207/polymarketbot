@@ -23,6 +23,24 @@ from polymarketbot.strategy.reward.marginal import (
 
 log = get_logger("rewards_allocator")
 
+SHARE_GRID = 0.01
+"""The venue's fractional-share grid: sizes carry two decimals, so 0.01 shares
+is the smallest step a funded slice can take."""
+
+
+def pair_capital_per_share(m: dict[str, Any]) -> float:
+    """USD one share of the plan locks: the pair cost, or its $1.00 upper bound.
+
+    ``0.0`` means the number is unusable (non-finite or non-positive), which is
+    missing data for every caller rather than a zero-cost share.
+    """
+    pair_sum = float(m.get("pair_sum") or 0.0)
+    if not math.isfinite(pair_sum) or pair_sum <= 0.0:
+        pair_sum = float(m.get("capital_per_share") or 1.0)
+    if not math.isfinite(pair_sum) or pair_sum <= 0.0:
+        return 0.0
+    return pair_sum
+
 
 def quotable_shares(m: dict[str, Any], cap: float) -> float:
     """0.01-share leg count a funded slice can rest at the venue.
@@ -32,14 +50,33 @@ def quotable_shares(m: dict[str, Any], cap: float) -> float:
     at 2 decimal places (12.34 valid, 12.345 not), so the count is floored on
     the 0.01 grid and the slice's notional is ``shares x pair_sum``.
     """
-    pair_sum = float(m.get("pair_sum") or 0.0)
-    if not math.isfinite(pair_sum) or pair_sum <= 0.0:
-        pair_sum = float(m.get("capital_per_share") or 1.0)
+    pair_sum = pair_capital_per_share(m)
     if pair_sum <= 0.0:
         return 0.0
     existing = max(0.0, float(m.get("existing_capital_usd") or 0.0))
     total = max(0.0, float(cap)) + existing
     return math.floor(total / pair_sum * 100.0 + 1e-6) / 100.0
+
+
+def integer_slice_capital(m: dict[str, Any], cap: float) -> tuple[float, float]:
+    """``(slice capital, shares)`` this market can actually rest for ``cap``.
+
+    The solve grants a dollar slice; the venue locks ``shares x pair_sum`` on
+    the 0.01-share grid and refuses a size below the market's measured integer
+    lot. The slice capital is what that lot takes out of the budget: the whole
+    integer notch above ``existing_capital_usd`` for an active slot, the whole
+    pair for a new one. Unrounded, because a 0.01-share notch is worth less
+    than one cent at any pair cost below $1.00.
+    """
+    pair_sum = pair_capital_per_share(m)
+    if pair_sum <= 0.0:
+        return 0.0, 0.0
+    lot_shares = float(m.get("lot_shares") or 0.0)
+    existing = max(0.0, float(m.get("existing_capital_usd") or 0.0))
+    shares = max(quotable_shares(m, cap), lot_shares)
+    if shares <= 0.0:
+        return 0.0, 0.0
+    return max(0.0, shares * pair_sum - existing), shares
 
 
 def _slice_marginal_value(m: dict[str, Any], cap: float) -> float:
@@ -73,17 +110,20 @@ def reconcile_integer_capital(
     1. price every funded slice at its 0.01-share count (never below the
        market's lot, so no slice is shrunk below quotability),
     2. sum the notional each slice will really lock,
-    3. if that total exceeds ``usable_capital``, drop the funded slices with
-       the lowest solver value (marginal yield) until it fits.
+    3. when that total exceeds ``usable_capital``, re-solve on the fixed lot
+       grid: the budget cut falls on the slice with the lowest marginal yield,
+       which gives up whole 0.01-share notches down to its own lot before any
+       whole slice is removed. Dropping a $19 slice to save 9c of overage was
+       the previous behaviour and it gave away the yield the slice still
+       earned; a notch costs exactly the capital it frees.
 
-    Returns the surviving ``(market, slice capital)`` pairs. The trim
-    and the measured slack are logged once per solve.
+    Returns the surviving ``(market, slice capital)`` pairs, each floored to
+    the cent the slot cap is reported in so the summed result stays inside the
+    cap. The cut and its measured slack are logged once per solve.
     """
-    entries: list[tuple[dict[str, Any], float, float, float, float]] = []
+    entries: list[list[float | dict[str, Any]]] = []
     for m, cap in funded:
-        pair_sum = float(m.get("pair_sum") or 0.0)
-        if not math.isfinite(pair_sum) or pair_sum <= 0.0:
-            pair_sum = float(m.get("capital_per_share") or 1.0)
+        pair_sum = pair_capital_per_share(m)
         if pair_sum <= 0.0:
             continue
         lot_shares = float(m.get("lot_shares") or 0.0)
@@ -91,57 +131,101 @@ def reconcile_integer_capital(
         existing = max(0.0, float(m.get("existing_capital_usd") or 0.0))
         integer_notional = float(shares) * pair_sum
         # The capital this solve consumes: the whole notch above existing
-        # capital for an active slot, the whole pair for a new one. Rounded to
-        # the cent the slot cap is reported in, so the reconciled sum is the
-        # sum of what is actually emitted.
-        slice_capital = round(max(0.0, integer_notional - existing), 2)
+        # capital for an active slot, the whole pair for a new one.
+        slice_capital = max(0.0, integer_notional - existing)
         entries.append(
-            (m, slice_capital, shares, integer_notional, _slice_marginal_value(m, cap))
+            [m, slice_capital, shares, lot_shares, _slice_marginal_value(m, cap)]
         )
 
-    total_integer = sum(entry[1] for entry in entries)
+    def total_capital() -> float:
+        return sum(float(entry[1]) for entry in entries)
+
     granted = sum(float(cap) for _m, cap in funded)
-    slack = total_integer - granted
     eps = 1e-9
-    if total_integer <= float(usable_capital) + eps:
+    if total_capital() <= float(usable_capital) + eps:
+        slack = total_capital() - granted
         if abs(slack) > 1e-9:
             log.info(
                 f"allocator: {label} integer lot reconciliation: integer notional "
-                f"${total_integer:.2f} vs ${float(usable_capital):.2f} cap "
+                f"${total_capital():.2f} vs ${float(usable_capital):.2f} cap "
                 f"(rounding slack {slack:+.2f}); no trim"
             )
-        return [(m, round(slice_capital, 2)) for m, slice_capital, *_ in entries]
+        return [
+            (m, math.floor(float(capital) * 100.0 + 1e-6) / 100.0)
+            for m, capital, *_ in entries
+        ]
 
-    # Lowest solver value first: dropping those loses the least reward yield.
-    trimmed: list[tuple[str, float, float, float]] = []
-    entries.sort(key=lambda entry: entry[4])
-    while entries and total_integer > float(usable_capital) + eps:
-        m, slice_capital, shares, _notional, value = entries.pop(0)
-        total_integer -= slice_capital
-        trimmed.append(
+    # Lowest marginal yield first: that is where the shadow price of the cut
+    # binds, so a notch taken there costs the least reward yield.
+    order = sorted(range(len(entries)), key=lambda i: float(entries[i][4]))
+    overflow = total_capital() - float(usable_capital)
+    shrunk: list[tuple[str, float, float, float]] = []
+    for i in order:
+        if overflow <= eps:
+            break
+        m, capital, shares, lot_shares, value = entries[i]
+        pair_sum = pair_capital_per_share(m)
+        notch = SHARE_GRID * pair_sum
+        notches_available = math.floor(
+            (float(shares) - float(lot_shares)) / SHARE_GRID + 1e-9
+        )
+        if notch <= 0.0 or notches_available <= 0:
+            continue
+        notches_taken = min(notches_available, math.floor(overflow / notch + 1e-9))
+        if notches_taken <= 0:
+            continue
+        reduction = notches_taken * notch
+        entries[i][1] = float(capital) - reduction
+        entries[i][2] = float(shares) - notches_taken * SHARE_GRID
+        overflow -= reduction
+        shrunk.append(
             (
                 str(m["cand"].get("condition_id") or ""),
-                value,
-                shares,
-                slice_capital,
+                float(value),
+                float(shares) - notches_taken * SHARE_GRID,
+                reduction,
             )
         )
-    ids = ",".join(cid or "?" for cid, *_ in trimmed[:12])
-    if len(trimmed) > 12:
-        ids += f",+{len(trimmed) - 12}"
-    values = sorted(item[1] for item in trimmed)
+
+    # A slice already at its lot cannot give up a notch; only those are removed.
+    removed: list[tuple[str, float, float, float]] = []
+    for i in order:
+        if overflow <= eps:
+            break
+        m, capital, shares, lot_shares, value = entries[i]
+        if float(shares) > float(lot_shares) + 1e-9:
+            continue
+        entries[i][1] = 0.0
+        entries[i][2] = 0.0
+        overflow -= float(capital)
+        removed.append(
+            (str(m["cand"].get("condition_id") or ""), float(value), float(shares), float(capital))
+        )
+
+    kept = [
+        (m, math.floor(float(capital) * 100.0 + 1e-6) / 100.0)
+        for m, capital, shares, *_rest in entries
+        if float(shares) > 0.0 and float(capital) > 0.0
+    ]
+    total = sum(capital for _m, capital in kept)
+    parts = []
+    if shrunk:
+        parts.append(f"shrunk {len(shrunk)} lowest-value slice(s) by notches")
+    if removed:
+        parts.append(f"removed {len(removed)} slice(s) already at their lot")
+    ids = ",".join(
+        cid or "?"
+        for cid, *_ in (removed + shrunk)[:12]
+    )
+    if len(removed) + len(shrunk) > 12:
+        ids += f",+{len(removed) + len(shrunk) - 12}"
     log.info(
         f"allocator: {label} integer lot reconciliation: integer notional "
-        f"${total_integer + sum(item[3] for item in trimmed):.2f} vs "
-        f"${float(usable_capital):.2f} cap (rounding slack {slack:+.2f}); trimmed "
-        f"{len(trimmed)} lowest-value slice(s) "
-        f"(marginal yield {values[0]:.6f}-{values[-1]:.6f}/USD/day) to "
-        f"${total_integer:.2f}; ids={ids}"
+        f"${total + overflow:.2f} vs ${float(usable_capital):.2f} cap "
+        f"(rounding slack {total + overflow - granted:+.2f}); "
+        + ("; ".join(parts) if parts else "no trim")
+        + f" to ${total:.2f}; ids={ids}"
     )
-    kept = [
-        (m, round(slice_capital, 2))
-        for m, slice_capital, *_ in entries
-    ]
     return kept
 
 
@@ -422,7 +506,6 @@ def parse_candidates(
             denom_shift = d + eff_alpha * existing_cap
             p_eff = p * (d / denom_shift) if denom_shift > 0.0 else 0.0
             d_eff = denom_shift
-            c_floor = 0.0
             # The slot must already cover the live integer pair lot. When the
             # book moved the floor above its allocation, a token increment
             # cannot make it quotable: require the whole gap, so the solve

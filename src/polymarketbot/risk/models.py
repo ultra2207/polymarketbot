@@ -58,6 +58,43 @@ class CircuitBreakerEvent:
         }
 
 
+#: Price-domain clamp for the fitted inventory thresholds. Below ten cents a
+#: binary leg's bounded variance explodes (``p(1-p)``) and the dollar-per-share
+#: denominator of the threshold stops being meaningful; the same structural
+#: clamp is used by ``DynamicThresholdCalculator``. This is a domain bound, not
+#: a tuned constant.
+MIN_THRESHOLD_PRICE = 0.10
+
+
+@dataclass(frozen=True)
+class HedgeCalibration:
+    """Tape-fitted thresholds for the synthetic-hedge regime.
+
+    Read from ``data/derived/deskew_calibration.json``, the same fit that
+    drives the de-skew optimizer. Inventory urgency and the synthetic-cross
+    tolerance were hand-set constants (60 shares, 1.5c, 0.5c); each is a
+    measurement of the tape, so the risk gate consumes the fit instead.
+    """
+
+    #: ``1 - alpha`` quantile of the measured adverse markout, in cents.
+    drift_toxicity_cents: float
+    #: Measured median spread of the fitted tape, in cents.
+    median_spread_cents: float
+    #: Fitted threshold fractions the de-skew optimizer scales by bankroll.
+    q_soft_bankroll_fraction: float
+    q_hard_risk_fraction: float
+
+    def q_soft_shares(self, *, bankroll_usd: float, mid_price: float) -> float:
+        """Fitted Tier-1 passive-fade threshold, in shares."""
+        price = max(MIN_THRESHOLD_PRICE, float(mid_price))
+        return float(self.q_soft_bankroll_fraction) * max(0.0, float(bankroll_usd)) / price
+
+    def q_hard_shares(self, *, bankroll_usd: float, mid_price: float) -> float:
+        """Fitted Tier-2 active-cross (urgency) threshold, in shares."""
+        price = max(MIN_THRESHOLD_PRICE, float(mid_price))
+        return float(self.q_hard_risk_fraction) * max(0.0, float(bankroll_usd)) / price
+
+
 @dataclass
 class RiskConfig:
     """Risk configuration calibrated for small bankroll ($300) and multi-market scaling."""
@@ -196,11 +233,16 @@ class RiskConfig:
     auto_unquote_on_disconnect: bool = True
 
     # 7. Institutional Hybrid Rebalancing & Active Synthetic Hedging (Regime B)
+    # The three thresholds below were hand-set (60 shares, 0.5c, 1.5c). Each
+    # has a measured alternative in the de-skew fit
+    # (``data/derived/deskew_calibration.json``): q_hard, the median spread and
+    # the drift toxicity quantile. ``None`` means "use the fit"; an explicit
+    # number is an operator/test override, never a default.
     enable_synthetic_hedging: bool = True
-    q_urgency_threshold_shares: float = 60.0  # Switch from passive skew to active hedge
-    max_synthetic_cross_spread_cents: float = 0.5  # Max spread crossing slippage to lock pair
-    toxic_markout_threshold_cents: float = 1.5  # 30s markout loss > 1.5c triggers emergency cross
-    markout_window_seconds: float = 30.0  # Post-fill markout window
+    q_urgency_threshold_shares: float | None = None  # None = fitted q_hard
+    max_synthetic_cross_spread_cents: float | None = None  # None = fitted median spread
+    toxic_markout_threshold_cents: float | None = None  # None = fitted drift toxicity
+    markout_window_seconds: float = 30.0  # Post-fill markout window (measurement horizon)
 
 
 @dataclass

@@ -32,6 +32,12 @@ legacy ``risk_calibration.json`` is not a source.  A breaker whose threshold
 returns ``None`` rather than guessing a constant; the exit kernel then treats
 the override as silent, never as a fabricated trigger.
 
+The breaker cut-off is the **p99** ratio, not the p95: a p95 cut-off fires on
+one normal window in twenty.  The measured *tail* those breakers protect
+against is reported separately as a **CVaR95** expected shortfall.  A caller
+must not substitute a p95 ratio or a sample maximum for either; the constants
+below name the required estimators.
+
 Deterministic evaluation order: kyle lambda, spread, pool share.  At most one
 reason is returned so an override cannot flicker between signals when two fire
 on the same sample.
@@ -46,15 +52,21 @@ KYLE_LAMBDA_SPIKE = "kyle_lambda_spike"
 SPREAD_EXPANSION = "spread_expansion"
 POOL_SHARE_SPIKE = "pool_share_spike"
 
+#: Breaker ratios are the 99th percentile of the live/baseline distribution.
+BREAKER_RATIO_QUANTILE = 0.99
+#: The tail bound reported alongside them is the 95 % conditional expectation.
+TAIL_ESTIMATOR = "cvar95"
+
 @dataclass(frozen=True)
 class MicrostructureThresholds:
     """Measured ratio cut-offs for the live circuit breakers.
 
     Every field is a ratio of the live value to the caller's measured baseline,
-    set to a high quantile of that ratio's historical distribution (for
-    example the 99th percentile over the calibration window).  ``None`` means
-    the calibration did not produce that breakers distribution; the breaker is
-    then unavailable instead of falling back to a default.
+    set to the **p99** of that ratio's historical distribution
+    (``BREAKER_RATIO_QUANTILE``) over the calibration window.  ``None`` means
+    the calibration did not produce that breaker's distribution; the breaker is
+    then unavailable instead of falling back to a default.  A p95 ratio is not
+    a spike cut and must not be passed here.
     """
 
     kyle_lambda_ratio: float | None = None

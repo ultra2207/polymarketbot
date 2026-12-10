@@ -1169,6 +1169,9 @@ def test_live_vs_dry_run_trade_update_fill_behavior():
 
         # --- 2. Live Mode (dry_run=False) ---
         clob_live = LiveClobClient(credentials=LIVE_CREDENTIALS, dry_run=False)
+        # A maker action pays a measured round trip. The fixture states the
+        # measurement instead of probing the real venue from a test.
+        clob_live._last_clob_rtt_ms = 200.0
         ctf_live = PolygonCtfClient(private_key=SAMPLE_PRIVATE_KEY, dry_run=False)
         order_sink: list = []
 
@@ -1432,6 +1435,7 @@ def test_safe_ctf_merge_complete_set_verification():
                     condition_id="0xTEST_MERGE",
                     amount_shares=10.0,
                     token_ids=(TOKEN_ID_YES, TOKEN_ID_NO),
+                    neg_risk=False,
                 )
                 assert engine.shares_yes == 0.0
                 assert engine.shares_no == 0.0
@@ -1458,6 +1462,7 @@ def test_safe_ctf_merge_complete_set_verification():
                     condition_id="0xTEST_MERGE",
                     amount_shares=12.0,
                     token_ids=(TOKEN_ID_YES, TOKEN_ID_NO),
+                    neg_risk=False,
                 )
 
                 # Case 4: The clamp lands below the threshold -> refused, never merged.
@@ -1529,6 +1534,7 @@ def test_safe_ctf_merge_complete_set_verification():
                     condition_id="0xTEST_MERGE_LIVE",
                     amount_shares=10.0,
                     token_ids=(TOKEN_ID_YES, TOKEN_ID_NO),
+                    neg_risk=False,
                 )
                 assert engine_live.shares_yes == 0.0
                 assert engine_live.shares_no == 0.0

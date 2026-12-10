@@ -547,11 +547,19 @@ class DynamicDeSkewOptimizer:
         trades_per_min: float,                 # Measured tape print rate
         rewards_min_size: float,               # Market's published reward minimum size
         time_to_expiry_seconds: float | None = None,  # Measured; defaults to days-to-resolution
+        direct_cross_flight_s: float | None = None,   # Measured: CLOB rtt + taker hold
+        synthetic_merge_flight_s: float | None = None,  # Measured: cross flight + one block
     ) -> None:
         if not (0.0 < mid_price < 1.0):
             raise ValueError(f"mid_price must be in (0, 1), got {mid_price!r}")
         if spread_cents < 0.0:
             raise ValueError(f"spread_cents must be non-negative, got {spread_cents!r}")
+        for name, value in (
+            ("direct_cross_flight_s", direct_cross_flight_s),
+            ("synthetic_merge_flight_s", synthetic_merge_flight_s),
+        ):
+            if value is not None and (not math.isfinite(float(value)) or float(value) < 0.0):
+                raise ValueError(f"{name} must be a measured non-negative seconds")
 
         self.taker_fee_bps = taker_fee_bps
         self.taker_fee = taker_fee_bps / 10_000.0
@@ -561,6 +569,15 @@ class DynamicDeSkewOptimizer:
         self.calibration = calibration
         self.rewards_min_size = rewards_min_size
         self.time_to_resolution_days = time_to_resolution_days
+        # Measured landing times. ``None`` means the caller has no measurement;
+        # the engine then refuses the unmeasured route at execution time
+        # (``_await_tier2_landing``), so an unpriced preference cannot fill.
+        self.direct_cross_flight_s = (
+            None if direct_cross_flight_s is None else float(direct_cross_flight_s)
+        )
+        self.synthetic_merge_flight_s = (
+            None if synthetic_merge_flight_s is None else float(synthetic_merge_flight_s)
+        )
 
         # Every threshold is derived from the fit and this market's measured
         # state; there is no static fallback and no default coefficient.
@@ -630,6 +647,42 @@ class DynamicDeSkewOptimizer:
         return (
             self.time_to_resolution_days if override is None else float(override)
         )
+
+    @staticmethod
+    def _normal_cvar95_multiplier() -> float:
+        """One-sided 95 % CVaR of a standard normal, in standard deviations.
+
+        ``E[Z | Z > z_95] = phi(z_95) / 0.05``. This is the expected shortfall
+        the exit prices a landing wait at, not the median move: a route whose
+        cost is only known after a block is exposed to the tail.
+        """
+        z = 1.6448536269514722  # standard normal 95th percentile
+        density = math.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi)
+        return density / 0.05
+
+    def _landing_risk_cents(
+        self,
+        mid_price: float,
+        time_to_resolution_days: float,
+        flight_s: float | None,
+    ) -> float:
+        """CVaR95 price move over a measured landing wait, in cents/share.
+
+        The bounded-variance model gives the contract's variance per day; over
+        ``flight_s`` the standard deviation is ``sqrt(var_per_day * dt_days)``.
+        Charging the 95 % CVaR of that move prices the block/taker wait the
+        synthetic merge pays and the direct cross (CLOB round trip) pays, so
+        neither route looks cheaper than the risk it actually carries. Gas is
+        not charged: the user's merge path is gasless.
+        """
+        if flight_s is None or flight_s <= 0.0:
+            return 0.0
+        variance_per_day = DynamicThresholdCalculator.calculate_bounded_variance(
+            mid_price, time_to_resolution_days
+        )
+        dt_days = float(flight_s) / 86_400.0
+        sigma = math.sqrt(max(0.0, variance_per_day * dt_days))
+        return self._normal_cvar95_multiplier() * sigma * 100.0
 
     def _holding_cost_cents(
         self,
@@ -968,10 +1021,21 @@ class DynamicDeSkewOptimizer:
             synthetic_token, synthetic_price = "YES", best_ask_yes
             side_label = "NO"
 
+        tau_days = self._resolution_days(time_to_resolution_days)
         direct_cents = direct_price * (1.0 - self.taker_fee) * 100.0
+        direct_cents -= self._landing_risk_cents(
+            mid_side, tau_days, self.direct_cross_flight_s
+        )
         synthetic_cents = (
             1.00 - (synthetic_price * (1.0 + self.taker_fee))
         ) * 100.0
+        # The synthetic merge waits for a Polygon block on top of the CLOB
+        # round trip; the wait is price risk, priced at its CVaR95 tail. Gas is
+        # not charged (the merge path is gasless), so latency is the whole
+        # fixed cost this route carries beyond the direct cross.
+        synthetic_cents -= self._landing_risk_cents(
+            mid_side, tau_days, self.synthetic_merge_flight_s
+        )
         hold_cents = mid_side * 100.0 - hold_cost_cents
         # A merge BUY is the only exit that spends cash. An unaffordable one is
         # not an alternative at all - the capital gate refuses it on every

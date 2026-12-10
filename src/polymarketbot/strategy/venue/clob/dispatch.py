@@ -11,8 +11,20 @@ from typing import Any
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.venue.clob.common import ClobAPIError, OrderPlacementResult
 from polymarketbot.strategy.venue.clob.signing import _PreparedOrder, _SignedOrder
+from polymarketbot.strategy.venue.clob.ticks import CLOB_MIN_ORDER_NOTIONAL_USD
 
 logger = get_logger("clob_client")
+
+CLOB_MIN_ORDER_SHARES = 5.0
+"""Documented CLOB per-order share floor.
+
+Every order must carry at least 5 shares *and* at least
+``CLOB_MIN_ORDER_NOTIONAL_USD`` of notional (docs.polymarket.com order
+lifecycle). The market's published ``orderMinSize`` is this share count, not a
+dollar amount. Enforced here, at the single dispatch chokepoint every
+``place_order`` caller passes through, so no caller can submit a sub-minimum
+order that the venue will reject after signing.
+"""
 
 
 def _is_order_version_mismatch(text: str) -> bool:
@@ -107,6 +119,41 @@ class DispatchMixin:
         sig = signed.signature
         payload = signed.payload
 
+        # The venue's order floor, checked before any signing or submission.
+        # Both are protocol constants (5 shares and $1.00 notional); a sub-
+        # minimum order would be rejected by the venue after a full flight.
+        if rounded_size + 1e-9 < CLOB_MIN_ORDER_SHARES:
+            logger.warning(
+                f"Order refused locally: {rounded_size:.2f} shares is below the "
+                f"CLOB floor of {CLOB_MIN_ORDER_SHARES:.0f} shares "
+                f"({side_norm} @ ${rounded_price:.4f})"
+            )
+            return self._placement_failure(
+                "ORDER_MIN_SIZE",
+                f"{rounded_size:.2f} shares is below the venue floor of "
+                f"{CLOB_MIN_ORDER_SHARES:.0f} shares",
+                side,
+                price,
+                size,
+                signature=sig,
+            )
+        notional = rounded_size * rounded_price
+        if notional + 1e-9 < CLOB_MIN_ORDER_NOTIONAL_USD:
+            logger.warning(
+                f"Order refused locally: ${notional:.4f} notional is below the "
+                f"CLOB floor of ${CLOB_MIN_ORDER_NOTIONAL_USD:.2f} "
+                f"({side_norm} {rounded_size:.2f} @ ${rounded_price:.4f})"
+            )
+            return self._placement_failure(
+                "ORDER_MIN_NOTIONAL",
+                f"order notional ${notional:.4f} is below the venue floor of "
+                f"${CLOB_MIN_ORDER_NOTIONAL_USD:.2f}",
+                side,
+                price,
+                size,
+                signature=sig,
+            )
+
         if self.dry_run:
             mock_id = f"mock_ord_{uuid.uuid4().hex[:12]}"
             logger.info(
@@ -191,7 +238,7 @@ class DispatchMixin:
                     order_version, _fast_order, payload = refreshed
                     sig = payload.get("signature") or payload.get("order", {}).get("signature", "")
                     continue
-                status = "NETWORK_ERROR" if e.status_code == 0 else "REJECTED"
+                status = "NETWORK_ERROR" if e.status_code == 0 or e.status_code >= 500 else "REJECTED"
                 if e.status_code in _RESTART_STATUSES:
                     # Restart / throttle / restricted mode, not a rejection of the
                     # order. Honour the server's own retry delay so the next ticks

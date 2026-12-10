@@ -292,33 +292,26 @@ class OnchainMixin:
                 self._settlement_inflight.discard(self.condition_id)
 
     def trigger_ctf_split(self, amount_usdc: float) -> dict[str, Any]:
-        """Split collateral into YES+NO. Only simulated: no on-chain split exists here."""
-        if not self.dry_run:
-            message = (
-                "CTF split is not implemented for live trading; refusing to mutate live "
-                "inventory or cash"
-            )
-            logger.error(message)
-            return {
-                "success": False,
-                "error": message,
-                "amount_split": 0.0,
-                "cash_after": self.cash,
-            }
+        """Refuse to split collateral: this engine has no split broadcast path.
 
+        A live split must call ``CTF.splitPosition`` and pay a measured Polygon
+        block before YES+NO exist. This engine implements neither, so a dry-run
+        split would mutate ``cash``/``shares_*`` instantly and report a position
+        the chain never minted (the only literally-0 ms state change left in the
+        engine). Callers get an explicit refusal in every mode instead of a
+        simulated balance; the venue's own reward lot is the intended size, so
+        no caller needs a split to quote.
+        """
         amt = float(amount_usdc)
-        self.cash -= amt
-        self.shares_yes += amt
-        self.shares_no += amt
-        self.total_splits += 1
-
-        with self._write_transaction() as cur:
-            cur.execute(
-                """
-                INSERT INTO ctf_splits (timestamp, condition_id, amount_split, cash_after)
-                VALUES (?, ?, ?, ?)
-                """,
-                (time.time(), self.condition_id, amt, self.cash),
-            )
-        self.flush_ledger()
-        return {"success": True, "amount_split": amt, "cash_after": self.cash}
+        message = (
+            "CTF split is not implemented: the engine has no splitPosition "
+            "broadcast path (no measured block wait, no dry-run simulation of "
+            "the minted pair), so it refuses to mutate inventory or cash"
+        )
+        logger.error(f"{message} (requested ${amt:.2f})")
+        return {
+            "success": False,
+            "error": message,
+            "amount_split": 0.0,
+            "cash_after": self.cash,
+        }

@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any
 from polymarketbot.live.runner_market import (
     MARKET_STATUS_INTERVAL,
     MarketSwitchBlocked,
+    _coerce_float,
     build_switching_engine,
     market_opportunity,
     neg_risk_settlement_available,
@@ -43,6 +44,7 @@ from polymarketbot.live.supervisor.portfolio import (
     solve_portfolio_kkt,
 )
 from polymarketbot.live.supervisor.sizing import (
+    _smallest_pair_unit_cost,
     fit_pair_to_budget,
     matched_pair_quote_size,
     measure_crossing_friction_pct,
@@ -795,8 +797,14 @@ async def _deploy_replacement_plan(
     build_engine_for_market: Any,
     size_market_for_allocation: Any,
     MarketSlot: Any,
-) -> bool:
-    """Resolve, size, reconcile, seed, and attach one replacement market slot concurrently."""
+) -> float | None:
+    """Resolve, size, reconcile, seed, and attach one replacement market slot concurrently.
+
+    Returns the effective capital actually deployed, or ``None`` when the plan
+    was refused (resolve, measured cap, reconcile or baseline). The caller uses
+    the difference between the plan's ask and what was deployed as capital the
+    same pass must re-solve.
+    """
     cid = plan["condition_id"]
     cand = plan["candidate"]
     session = getattr(ctx, "l2_session", None)
@@ -814,7 +822,7 @@ async def _deploy_replacement_plan(
         except (SystemExit, ValueError, KeyError, TypeError, RuntimeError, OSError) as exc:
             ctx.switch_excluded_conditions.add(cid)
             log.warning(f"[PORTFOLIO] Cannot resolve replacement {cid[:12]}: {exc}")
-            return False
+            return None
         apply_candidate_metadata_to_market(
             mkt,
             cand,
@@ -827,12 +835,15 @@ async def _deploy_replacement_plan(
             allocation_usd=float(plan["allocated_capital_usd"]),
             remaining_wallet_slack_usd=0.0,
             http_session=session,
+            # The candidate's measured score (refreshed by the waitlist
+            # micro-validation), never the older market copy.
+            competing_score_override=_coerce_float(cand.get("competing_score")),
         )
         if sized is None:
             cache = getattr(ctx, "kkt_cache", None)
             if cache is not None:
                 cache.invalidate_candidate(cid, now=now)
-            return False
+            return None
         quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
         eng = await asyncio.to_thread(
             build_engine_for_market,
@@ -848,7 +859,7 @@ async def _deploy_replacement_plan(
         except Exception as exc:  # noqa: BLE001
             log.warning(f"[PORTFOLIO] Reconcile failed for {cid[:12]}: {exc}")
             await _close_engine_quietly(eng)
-            return False
+            return None
         for tok_label, tok_id in (("YES", mkt["token_yes"]), ("NO", mkt["token_no"])):
             try:
                 snap = await asyncio.to_thread(ctx.feed.get_book_sync, tok_id)
@@ -859,7 +870,7 @@ async def _deploy_replacement_plan(
         finalize = getattr(eng, "finalize_initial_baseline", None)
         if callable(finalize) and not finalize():
             await _close_engine_quietly(eng)
-            return False
+            return None
         if ctx.recorder is not None:
             eng.event_hook = ctx.recorder.record_event
         sess_id = None
@@ -901,7 +912,7 @@ async def _deploy_replacement_plan(
             f"[PORTFOLIO] Deployed freed ${effective_cap:.2f} into {mkt['question'][:32]} "
             f"({quote_sz:.0f}sh @ {spread_off:.2f}c)."
         )
-        return True
+        return float(effective_cap)
 
 
 async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: bool) -> None:
@@ -1121,43 +1132,82 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
     )
     if free_cap < 1.0:
         return
-    plans = await asyncio.to_thread(
-        rebalance_active_portfolio,
-        ctx,
-        new_candidates=[
-            c
-            for c in filtered_cands
-            if str(c.get("condition_id") or "")
-            not in (ctx.switch_excluded_conditions | cooldown_now | active_cids)
-        ],
-        skip_neg_risk=skip_neg_risk,
-        now=now,
-    )
-    if not plans:
-        return
-
     mode = "dry_run" if (ctx.args.dry_run or not ctx.args.live) else "live"
     deploy_sem = asyncio.Semaphore(12)
-    deployed_flags = await asyncio.gather(
-        *[
-            _deploy_replacement_plan(
-                ctx,
-                plan,
-                portfolio=portfolio,
-                feed_stale=feed_stale,
-                mode=mode,
-                now=now,
-                sem=deploy_sem,
-                sync_feed_token_map=sync_feed_token_map,
-                _close_engine_quietly=_close_engine_quietly,
-                build_engine_for_market=build_engine_for_market,
-                size_market_for_allocation=size_market_for_allocation,
-                MarketSlot=MarketSlot,
-            )
-            for plan in plans
+
+    def _free_budget_now() -> float:
+        committed = sum(
+            float(s.allocated_capital_usd)
+            for s in (getattr(ctx, "slots", None) or [])
+            if not s.market_halt_done
+        )
+        return round(max(0.0, float(ctx.trading_bankroll or 0.0) - committed), 2)
+
+    min_pair_step = _smallest_pair_unit_cost(ctx)
+    remaining_cands = [
+        c
+        for c in filtered_cands
+        if str(c.get("condition_id") or "")
+        not in (ctx.switch_excluded_conditions | cooldown_now | active_cids)
+    ]
+    tried: set[str] = set()
+    deployed_any = False
+    while True:
+        plans = await asyncio.to_thread(
+            rebalance_active_portfolio,
+            ctx,
+            new_candidates=[
+                c
+                for c in remaining_cands
+                if str(c.get("condition_id") or "") not in tried
+            ],
+            skip_neg_risk=skip_neg_risk,
+            now=now,
+        )
+        if not plans:
+            break
+        deployed_caps = await asyncio.gather(
+            *[
+                _deploy_replacement_plan(
+                    ctx,
+                    plan,
+                    portfolio=portfolio,
+                    feed_stale=feed_stale,
+                    mode=mode,
+                    now=now,
+                    sem=deploy_sem,
+                    sync_feed_token_map=sync_feed_token_map,
+                    _close_engine_quietly=_close_engine_quietly,
+                    build_engine_for_market=build_engine_for_market,
+                    size_market_for_allocation=size_market_for_allocation,
+                    MarketSlot=MarketSlot,
+                )
+                for plan in plans
+            ]
+        )
+        # A plan that could not be sized retires this pass; its capital stays in
+        # the pool and the next iteration solves it out to the next-best
+        # candidate immediately, instead of idling until the next 60 s cycle.
+        tried.update(
+            str(plan.get("condition_id") or "")
+            for plan, cap in zip(plans, deployed_caps)
+            if cap is None
+        )
+        if any(cap is not None for cap in deployed_caps):
+            deployed_any = True
+        if _free_budget_now() + 1e-9 < min_pair_step:
+            break
+        active_now = {s.condition_id for s in (getattr(ctx, "slots", None) or [])}
+        pending = [
+            c
+            for c in remaining_cands
+            if str(c.get("condition_id") or "") not in tried
+            and str(c.get("condition_id") or "") not in active_now
         ]
-    )
-    if any(deployed_flags) and ctx.slots:
+        if not pending:
+            break
+        remaining_cands = pending
+    if deployed_any and ctx.slots:
         ctx.market = ctx.slots[0].market
         ctx.engine = ctx.slots[0].engine
         sync_feed_token_map(ctx)
@@ -1229,7 +1279,10 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                     f"{ctx.market['condition_id'][:12]}: {exc}"
                 )
             finally:
-                # Pace from scan completion so a 30s full-universe pass never runs back-to-back.
+                # Pace from scan completion: measured full-universe passes ran
+                # 9-46 s with 30-77 s gaps, so the next pass starts one
+                # MARKET_STATUS_INTERVAL after this one finished instead of
+                # running back-to-back.
                 ctx.last_market_switch_scan = max(now, time.time())
                 pending = list(getattr(ctx, "_pending_catalyst_enqueue", []) or [])
                 ctx._pending_catalyst_enqueue = []

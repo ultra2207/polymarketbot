@@ -14,6 +14,22 @@ from polymarketbot.logs import get_logger
 
 logger = get_logger("trading.feed")
 
+# CLOB public rate budget: 1,500 ``GET /book`` calls per 10 s window per IP
+# (docs/polymarket-mechanics.md, "Rate limits (per IP, 10 s windows)").  The
+# fallback sweep paces launches at that documented rate instead of sleeping
+# 0.1 s per token, which made a 200-token sweep cost >= 20 s of pacing alone on
+# top of ~60 s of serial round trips.
+CLOB_BOOK_REQUESTS_PER_WINDOW = 1_500
+CLOB_RATE_WINDOW_S = 10.0
+BOOK_REQUESTS_PER_SECOND = CLOB_BOOK_REQUESTS_PER_WINDOW / CLOB_RATE_WINDOW_S
+FALLBACK_LAUNCH_INTERVAL_S = 1.0 / BOOK_REQUESTS_PER_SECOND
+
+# In-flight ceiling for the sweep, derived from the same budget: saturating
+# 150 req/s at the measured CLOB p50 (183.71 ms) needs 27.6 concurrent reads,
+# so 32 covers a slower tail.  The launch pacing, not the semaphore, is what
+# keeps the sweep inside the rate budget.
+FALLBACK_MAX_INFLIGHT = 32
+
 
 class _ConnectionMixin:
     """The socket worker, its heartbeat and the REST fallback poller."""
@@ -138,18 +154,74 @@ class _ConnectionMixin:
                 tokens_to_poll = desynced if ws_healthy else list(self._subscribed_tokens)
                 if not tokens_to_poll:
                     continue
-                for tok in tokens_to_poll:
-                    if not self._running:
-                        break
-                    snapshot = await self.fetch_book(tok)
-                    if snapshot:
-                        await self._dispatch_book(snapshot)
-                        if ws_healthy:
-                            self._desync_assets.discard(tok)
-                    await asyncio.sleep(0.1)  # Courteous pacing
+                await self._sweep_books(tokens_to_poll, resync_only=ws_healthy)
 
             except asyncio.CancelledError:
                 break
             except Exception as exc:  # noqa: BLE001 - fallback poller: any failure must not stop the feed
                 logger.error(f"Error in REST fallback polling loop: {exc}")
                 await asyncio.sleep(self.fallback_poll_interval)
+
+    async def _sweep_books(self, tokens: list[str], *, resync_only: bool) -> int:
+        """Fetch every token's book concurrently, bounded by the /book rate budget.
+
+        Returns the number of books dispatched.  Launches are paced at the
+        documented budget and at most ``FALLBACK_MAX_INFLIGHT`` requests are in
+        flight, so a full 200-token sweep completes in a few seconds instead of
+        the minutes a serial ``await fetch_book`` + 0.1 s sleep per token took.
+        """
+        sem = asyncio.Semaphore(FALLBACK_MAX_INFLIGHT)
+        dispatched = 0
+        failures = 0
+        started = time.monotonic()
+
+        async def _poll(tok: str) -> None:
+            nonlocal dispatched, failures
+            async with sem:
+                if not self._running:
+                    return
+                try:
+                    snapshot = await self.fetch_book(tok)
+                except Exception as exc:  # noqa: BLE001 - one token must not abort the sweep
+                    failures += 1
+                    logger.debug(f"REST fallback fetch failed for {tok[:12]}: {exc}")
+                    return
+            if snapshot:
+                await self._dispatch_book(snapshot)
+                if resync_only:
+                    self._desync_assets.discard(tok)
+                dispatched += 1
+            else:
+                failures += 1
+
+        tasks: list[asyncio.Task[None]] = []
+        loop = asyncio.get_running_loop()
+        # Absolute launch schedule: a per-launch relative sleep accumulates the
+        # platform timer granularity (~15.6 ms on Windows) and would pace far
+        # below the venue budget; this sleeps only while ahead of schedule.
+        next_launch = loop.time()
+        try:
+            for tok in tokens:
+                if not self._running:
+                    break
+                tasks.append(asyncio.create_task(_poll(tok)))
+                next_launch += FALLBACK_LAUNCH_INTERVAL_S
+                delay = next_launch - loop.time()
+                if delay > 0.0:
+                    # Courteous pacing at the venue's own /book budget: 150 req/s.
+                    await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            for pending in tasks:
+                pending.cancel()
+            raise
+        if tasks:
+            await asyncio.gather(*tasks)
+        elapsed = time.monotonic() - started
+        if not resync_only:
+            logger.info(
+                f"REST fallback swept {len(tokens)} token(s) in {elapsed:.1f}s "
+                f"({dispatched} book(s), {failures} failed)."
+            )
+        elif failures:
+            logger.debug(f"REST fallback resync: {failures}/{len(tokens)} token(s) failed.")
+        return dispatched

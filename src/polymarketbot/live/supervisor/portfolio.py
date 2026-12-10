@@ -18,6 +18,7 @@ import requests
 
 from polymarketbot import profiling as _profiling
 from polymarketbot.fees import FeeScheduleUnreadable, schedule_for_market
+from polymarketbot.fill_model import queue_fill_multiplier
 from polymarketbot.gamma import GammaClient
 from polymarketbot.live.runner_market import (
     _coerce_float,
@@ -33,6 +34,7 @@ from polymarketbot.live.supervisor.sizing import (
     fit_pair_to_budget,
     matched_pair_quote_size,
 )
+from polymarketbot.live.store import database_write_lock, write_transaction
 from polymarketbot.logs import get_logger
 from polymarketbot.risk.manager import RiskManager
 from polymarketbot.risk.models import RiskConfig, RiskStatus
@@ -318,6 +320,25 @@ class PortfolioCoordinator:
                 self.slots.append(slot)
             engine = slot.engine
             engine._portfolio_coordinator = self
+            # Wallet-level inventories are summed across slots, so the gate's
+            # ceilings must be the account policy, not the seeded slice. The
+            # engine was constructed with its slice as the account balance;
+            # re-point the aggregate caps here before it can quote.
+            cfg = getattr(getattr(engine, "risk_manager", None), "config", None)
+            if cfg is not None:
+                account_policy = RiskConfig(
+                    total_bankroll_usd=max(
+                        0.0, float(self.total_wallet_usd or self.budget_cap_usd)
+                    )
+                )
+                # The account book is the coordinator's deployable budget; the
+                # event ceilings are the wallet policy the aggregator evaluates.
+                cfg.max_portfolio_inventory_usd = max(
+                    0.0,
+                    float(self.budget_cap_usd or self.total_wallet_usd),
+                )
+                cfg.max_event_inventory_usd = account_policy.max_event_inventory_usd
+                cfg.max_event_position_cost_usd = account_policy.max_event_position_cost_usd
             if self.locked_already_in_balance is not None:
                 engine._locked_already_in_balance = self.locked_already_in_balance
             # Anchor the quote-sizing cap at attach, not only after the first
@@ -1146,7 +1167,8 @@ class PortfolioCoordinator:
         slots = list(self.slots)
         if not slots:
             return
-        conn = getattr(slots[0].engine, "_conn", None)
+        engine = slots[0].engine
+        conn = getattr(engine, "_conn", None)
         if conn is None:
             return
         columns = (
@@ -1176,18 +1198,30 @@ class PortfolioCoordinator:
         )
         if not force and self._last_published_columns == columns:
             return
+        # The shared engine connection is written by the fill, reward-epoch and
+        # snapshot paths from different threads (and, once A9 moves the flush
+        # off the event loop, different pools). Serialise on the same
+        # process-wide per-database writer lock they use: an unlocked
+        # execute/commit here is the "SQL statements in progress" half of the
+        # 2026-12-09 13:46:55 failure.
+        lock_reader = getattr(engine, "_db_write_lock", None)
+        writer_lock = (
+            lock_reader()
+            if callable(lock_reader)
+            else database_write_lock(getattr(engine, "db_path", "default"))
+        )
         try:
-            conn.execute(
-                """
-                INSERT INTO portfolio_snapshots (
-                    timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
-                    total_pnl, total_rewards, fees_paid, external_flows_usd,
-                    total_merges, total_splits, total_volume
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (time.time(), *columns),
-            )
-            conn.commit()
+            with write_transaction(conn, writer_lock) as cur:
+                cur.execute(
+                    """
+                    INSERT INTO portfolio_snapshots (
+                        timestamp, cash, market_value, equity, unrealized_pnl, realized_pnl,
+                        total_pnl, total_rewards, fees_paid, external_flows_usd,
+                        total_merges, total_splits, total_volume
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (time.time(), *columns),
+                )
         except Exception as exc:  # noqa: BLE001
             log.warning(f"[PORTFOLIO] Snapshot insert skipped: {exc}")
             return
@@ -1237,18 +1271,22 @@ def live_lp_scan_kwargs(
     *,
     limit_output: int | None = None,
 ) -> dict[str, Any]:
-    """Canonical rewards-universe scan parameters without deterministic catalyst filters."""
+    """Canonical rewards-universe scan parameters without deterministic catalyst filters.
+
+    The universe is paginated to exhaustion and no economic filter runs outside
+    the solver: ``max_candidates``, ``max_touch_spread_ratio``,
+    ``require_positive_net`` and the mid band are deprecated/advisory in the
+    scanner, so passing them would only re-impose a hand gate the optimizer is
+    supposed to price. ``min_days_to_expiry`` is left out because the scanner
+    floors expiry at the measured fill horizon. ``max_dust_mid_shift_ratio`` is
+    the documented ghost-book policy (ratio 1.0).
+    """
     return {
         "bankroll_usd": float(bankroll_usd),
-        "max_candidates": 3000,
         "limit_output": limit_output,
-        "min_days_to_expiry": 0.0,
         "exclude_catalysts": False,
-        "max_touch_spread_ratio": 2.0,
-        "max_range_1h_cents": None,
         "max_dust_mid_shift_ratio": 1.0,
         "use_live_microstructure": True,
-        "require_positive_net": True,
     }
 
 
@@ -1376,6 +1414,145 @@ def extract_engine_cooldown_window(
     return started_ts, until_ts
 
 
+#: Seconds in the venue's reward day; the fill tables are quoted per this day.
+_SECONDS_PER_DAY = 86_400.0
+
+
+def _measured_queue_ratio(cand: Mapping[str, Any]) -> tuple[float, float, float] | None:
+    """``(queue_ratio, level_shares, quote_shares)`` already measured for ``cand``.
+
+    The cap path records the triple together, because ``queue_fill_multiplier``
+    is only meaningful at the size the ladder was read for. A ratio recorded
+    without its size is not reused.
+    """
+    ratio = _coerce_float(cand.get("measured_queue_ratio"))
+    quote_size = _coerce_float(cand.get("measured_queue_quote_size_shares"))
+    if ratio is None or quote_size is None or quote_size <= 0.0:
+        return None
+    level = _coerce_float(cand.get("measured_queue_level_shares")) or 0.0
+    return ratio, level, quote_size
+
+
+def _measure_candidate_queue(cand: dict[str, Any]) -> None:
+    """Attach the cached-ladder queue ratio when the caller holds none.
+
+    Reads the scanner's L2 ladder cache (no HTTP) at the candidate's own scan
+    quote size so the solve prices the queue shield the cap would price. A
+    missing ladder leaves the depth-table fill side unchanged and the
+    multiplier at 1.0; it never fabricates a ratio.
+    """
+    if _measured_queue_ratio(cand) is not None:
+        return
+    quote_size = _coerce_float(cand.get("quote_size"))
+    mid = _coerce_float(cand.get("real_mid", cand.get("mid_yes")))
+    tick = _coerce_float(cand.get("tick_size"))
+    spread_c = _coerce_float(cand.get("spread_offset_cents"))
+    if (
+        quote_size is None
+        or quote_size <= 0.0
+        or mid is None
+        or tick is None
+        or tick <= 0.0
+        or spread_c is None
+    ):
+        return
+    try:
+        from polymarketbot.strategy.reward.scanner.venue import (
+            estimate_pair_bid_queue_exposure,
+        )
+    except Exception:  # noqa: BLE001 - an unavailable ladder is missing data
+        return
+    ratio, level = estimate_pair_bid_queue_exposure(
+        yes_token=cand.get("yes_token") or cand.get("token_yes"),
+        no_token=cand.get("no_token") or cand.get("token_no"),
+        mid_yes=float(mid),
+        spread_cents=float(spread_c),
+        quote_size=float(quote_size),
+        tick_size=float(tick),
+    )
+    if ratio is None:
+        return
+    cand["measured_queue_ratio"] = float(ratio)
+    cand["measured_queue_level_shares"] = float(level or 0.0)
+    cand["measured_queue_quote_size_shares"] = float(quote_size)
+
+
+def _measured_mean_markout_cents(tick: float, horizon_s: float | None) -> float | None:
+    """Measured mean adverse markout at ``(tick, horizon)``, or ``None``."""
+    if horizon_s is None or horizon_s <= 0.0:
+        return None
+    try:
+        from polymarketbot.strategy.reward.fill_measurement import _markout_table
+
+        table = _markout_table()
+        if table is None:
+            return None
+        value = table.markout(float(horizon_s), float(tick))
+    except Exception:  # noqa: BLE001 - a missing artifact is missing data
+        return None
+    return None if value is None else float(value) * 100.0
+
+
+def _apply_measured_fill_side(cand: dict[str, Any]) -> dict[str, Any]:
+    """Price the measured queue shield and tail into the marginal fill side.
+
+    The KKT marginal is ``dR/dc * stay + fill_yield``. The measured L3 queue
+    multiplier scales fills/day, and fills are what convert an accruing bid
+    into inventory: both ``p_fill`` and the fill yield scale by it, keeping
+    ``stay = 1 - p_fill`` consistent. The measured tail markout raises the
+    per-fill adverse cost from the mean to the worst measured drift, exactly
+    as the cap prices ``max(markout_ucb, tail)``. Without this the allocator
+    prices a deep-queue market as if it were front-of-queue and then the cap
+    silently shrinks the slice.
+    """
+    p_raw = _coerce_float(cand.get("p_fill"))
+    stay_raw = _coerce_float(cand.get("stay_fraction"))
+    fill_raw = _coerce_float(cand.get("fill_yield_usd_per_usd_per_day"))
+    if p_raw is None or stay_raw is None or fill_raw is None or p_raw <= 0.0:
+        return cand
+    measured = _measured_queue_ratio(cand)
+    multiplier = 1.0
+    if measured is not None:
+        try:
+            multiplier = max(
+                0.0,
+                float(queue_fill_multiplier(measured[0], measured[1], measured[2])),
+            )
+        except Exception as exc:  # noqa: BLE001 - an unavailable model is missing data
+            log.debug(f"[PORTFOLIO KKT] Queue multiplier unmeasured: {exc}")
+            multiplier = 1.0
+    p_eff = min(1.0, max(0.0, p_raw * multiplier))
+    if abs(p_eff - p_raw) > 1e-12:
+        cand["p_fill"] = p_eff
+        cand["stay_fraction"] = max(0.0, 1.0 - p_eff)
+        cand["fill_yield_usd_per_usd_per_day"] = fill_raw * (p_eff / p_raw)
+    fill_eff = float(cand["fill_yield_usd_per_usd_per_day"])
+    tail_c = _coerce_float(cand.get("measured_tail_markout_cents"))
+    horizon = _coerce_float(cand.get("fill_horizon_s"))
+    mid = _coerce_float(cand.get("real_mid"))
+    tick = _coerce_float(cand.get("tick_size"))
+    spread_c = _coerce_float(cand.get("spread_offset_cents")) or 0.0
+    if (
+        tail_c is not None
+        and tail_c > 0.0
+        and horizon is not None
+        and horizon > 0.0
+        and mid is not None
+        and 0.0 < mid < 1.0
+        and tick is not None
+        and tick > 0.0
+    ):
+        quote_price = mid - spread_c / 100.0
+        adverse_c = _measured_mean_markout_cents(tick, horizon)
+        extra_c = max(0.0, tail_c - max(0.0, adverse_c or 0.0))
+        if extra_c > 0.0 and quote_price > 0.0:
+            fills_per_day = p_eff * (_SECONDS_PER_DAY / horizon)
+            cand["fill_yield_usd_per_usd_per_day"] = fill_eff - (
+                fills_per_day * (extra_c / 100.0) / quote_price
+            )
+    return cand
+
+
 def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
     """Convert a scanner candidate into exact matched-pair KKT allocator inputs."""
     raw = cand.get("raw_market") or {}
@@ -1421,7 +1598,13 @@ def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
     enriched["score_per_usd"] = 1.0 / pair_cost
     if order_min is not None and order_min > 0.0:
         enriched["order_min_usd"] = order_min
-    return enriched
+    # The measured queue shield and tail are priced from the cap's own measured
+    # triple (recorded on the market at the size actually quoted) and from the
+    # active slot's measurement below. A scan-time artifact derivation is not
+    # used here: the cap is the only stage that measured this market's ladder
+    # and horizon, and inventing the terms at scan size priced a different
+    # market than the sizer does.
+    return _apply_measured_fill_side(enriched)
 
 
 def solve_portfolio_kkt(
@@ -1655,6 +1838,23 @@ def size_market_for_allocation(
         tail_cents = max(
             tail_cents or 0.0, float(market.get("range_1h_cents") or 0.0)
         ) or None
+        # Publish what this cap actually priced so the next solve (same pass)
+        # charges the same queue shield and tail to the same market, instead of
+        # re-deriving the allocation from the scan snapshot.
+        if q_ratio is not None and float(raw_size) > 0.0:
+            market["measured_queue_ratio"] = float(q_ratio)
+            market["measured_queue_level_shares"] = float(q_level or 0.0)
+            market["measured_queue_quote_size_shares"] = float(raw_size)
+        if tail_cents is not None:
+            market["measured_tail_markout_cents"] = float(tail_cents)
+        maker_fee = measured_inputs.get("maker_fee_usd_per_share")
+        if maker_fee is None:
+            log.warning(
+                f"[PORTFOLIO KKT] {cid_short} measured fill side carries no maker fee; "
+                "refusing the slice rather than pricing its fills at zero."
+            )
+            return None
+        maker_fee_usd_per_share = float(maker_fee)
         reward_cap, cap_reason = _sizing_mod.reward_bounded_pair_size(
             mid_price=mid,
             max_spread_cents=float(market["max_spread"]),
@@ -1662,9 +1862,7 @@ def size_market_for_allocation(
             tick_size_cents=tick_c,
             daily_reward_pool=float(market["daily_reward"]),
             competing_score=float(measured_inputs["competing_score"]),
-            maker_fee_usd_per_share=float(
-                measured_inputs.get("maker_fee_usd_per_share") or 0.0
-            ),
+            maker_fee_usd_per_share=float(maker_fee_usd_per_share),
             trades_per_min=float(measured_inputs["trades_per_min"]),
             fill_rows=measured_inputs["fill_rows"],
             min_floor_size=min_sz,
@@ -1802,6 +2000,16 @@ def plan_live_portfolio(
                 if slot_info.get("comp_score") is not None:
                     orig_cand["competing_score"] = float(slot_info["comp_score"])
                     orig_cand["conservative_competing_score"] = float(slot_info["comp_score"])
+                for key in (
+                    "fill_horizon_s",
+                    "measured_queue_ratio",
+                    "measured_queue_level_shares",
+                    "measured_queue_quote_size_shares",
+                    "measured_tail_markout_cents",
+                ):
+                    value = slot_info["market"].get(key)
+                    if value is not None:
+                        orig_cand[key] = value
                 solve_pool.append(orig_cand)
             for c in startup_pool:
                 cid = str(c.get("condition_id") or "")
@@ -1837,6 +2045,9 @@ def plan_live_portfolio(
                         allocation_usd=target_cap,
                         remaining_wallet_slack_usd=slack_remaining,
                         http_session=session,
+                        # The slot's refreshed score, not the scan snapshot the
+                        # market copy still carries.
+                        competing_score_override=existing.get("comp_score"),
                     )
                     if sized is None:
                         continue
@@ -1886,6 +2097,11 @@ def plan_live_portfolio(
                     allocation_usd=float(plan_item["allocated_capital_usd"]),
                     remaining_wallet_slack_usd=0.0,
                     http_session=session,
+                    # The solved candidate's measured score (micro-validated
+                    # for waitlist entries), never the older market copy.
+                    competing_score_override=_coerce_float(
+                        (cand_i or {}).get("competing_score")
+                    ),
                 )
                 return cid_i, "ok" if sized_i is not None else "drop_size", (
                     market_i,
@@ -1935,6 +2151,9 @@ def plan_live_portfolio(
                             allocation_usd=float(plan["allocated_capital_usd"]),
                             remaining_wallet_slack_usd=slack_remaining,
                             http_session=session,
+                            competing_score_override=_coerce_float(
+                                (plan.get("candidate") or {}).get("competing_score")
+                            ),
                         )
                     if sized is None:
                         log.warning(
@@ -2063,8 +2282,22 @@ def _active_slot_candidate(
         "spread_offset_cents": float(slot.spread_off),
         "order_min_usd": _coerce_float(mkt.get("order_min_usd")) or 0.0,
         "raw_market": mkt.get("raw_market") or mkt,
+        "yes_token": mkt.get("token_yes"),
+        "no_token": mkt.get("token_no"),
+        "quote_size": _coerce_float(mkt.get("quote_size")),
     }
-    for key in ("p_fill", "stay_fraction", "fill_yield_usd_per_usd_per_day"):
+    for key in (
+        "p_fill",
+        "stay_fraction",
+        "fill_yield_usd_per_usd_per_day",
+        "fill_horizon_s",
+        # The cap path's own fresh ladder + tail measurement for this slot, so
+        # every re-solve prices exactly the market the sizer will price.
+        "measured_queue_ratio",
+        "measured_queue_level_shares",
+        "measured_queue_quote_size_shares",
+        "measured_tail_markout_cents",
+    ):
         if mkt.get(key) is not None:
             cand[key] = mkt[key]
     if as_incremental:
@@ -2072,7 +2305,58 @@ def _active_slot_candidate(
         cand["existing_capital_usd"] = float(slot.allocated_capital_usd)
     if as_drawdown:
         cand["max_capital_usd"] = float(slot.allocated_capital_usd)
-    return cand
+    _measure_candidate_queue(cand)
+    return _apply_measured_fill_side(cand)
+
+
+def plan_capital_under_caps(
+    *,
+    solve: Any,
+    candidates: list[dict[str, Any]],
+    budget_usd: float,
+    size: Any,
+    min_step_usd: float,
+) -> tuple[list[tuple[dict[str, Any], float]], list[str]]:
+    """Solve, apply each plan's measured cap, and re-solve the capital a cap frees.
+
+    ``solve(candidates, budget)`` returns ranked plans; ``size(plan)`` returns
+    the dollars the caller can actually deploy (``None``/``0`` when the
+    measured cap refuses the slice). A refused plan's capital is returned to
+    the same solve and the next-best candidate is funded immediately, so a cap
+    rejection never idles capital for a whole 60 s cycle. A candidate is tried
+    once per call, so each pass retires at least one candidate and the loop
+    terminates on the budget, the candidate set or "nothing progressed".
+    """
+    remaining = max(0.0, float(budget_usd))
+    tried: set[str] = set()
+    rejected: set[str] = set()
+    accepted: list[tuple[dict[str, Any], float]] = []
+    while remaining + 1e-9 >= float(min_step_usd):
+        pool = [
+            c
+            for c in candidates
+            if str(c.get("condition_id") or "") not in tried
+        ]
+        if not pool:
+            break
+        plans = solve(pool, remaining) or []
+        progressed = False
+        for plan in plans:
+            cid = str(plan.get("condition_id") or "")
+            if not cid or cid in tried:
+                continue
+            tried.add(cid)
+            progressed = True
+            cap = size(plan)
+            if cap is None or float(cap) <= 0.0:
+                rejected.add(cid)
+                continue
+            cap = float(cap)
+            accepted.append((plan, cap))
+            remaining = max(0.0, remaining - cap)
+        if not progressed:
+            break
+    return accepted, sorted(rejected)
 
 
 def sync_engine_capital_limits(
@@ -2083,8 +2367,14 @@ def sync_engine_capital_limits(
     quote_size: float,
     spread_offset_cents: float | None = None,
     now: float | None = None,
+    account_portfolio_cap_usd: float | None = None,
 ) -> None:
-    """Propagate updated dynamic budget & symmetric pair size into ``eng`` and risk limits."""
+    """Propagate updated dynamic budget & symmetric pair size into ``eng`` and risk limits.
+
+    ``account_portfolio_cap_usd`` is the account's deployable budget; the risk
+    gate sums portfolio inventory across every slot on the wallet, so the
+    ceiling must be the account book, not this slot's slice.
+    """
     ts = now if now is not None else time.time()
     # realized_pnl is already net of fees.
     pnl_now = float(getattr(eng, "realized_pnl", 0.0) or 0.0)
@@ -2101,9 +2391,23 @@ def sync_engine_capital_limits(
         cfg.total_bankroll_usd = cap
         cfg.max_quote_size_shares = max(float(quote_size), float(getattr(cfg, "max_quote_size_shares", 0.0) or 0.0))
         cfg.max_position_cost_per_market = cap
-        cfg.max_portfolio_inventory_usd = cap
-        cfg.max_event_inventory_usd = cap
-        cfg.max_event_position_cost_usd = cap
+        # Portfolio/event inventory is summed across every slot on the wallet
+        # (live/engine/accounting.py), so its ceiling is the account policy,
+        # never this slot's slice: a per-slot ``cap`` made an event's shared
+        # ceiling one slice's worth of capital.
+        account_policy = RiskConfig(
+            total_bankroll_usd=max(0.0, float(total_wallet_usd))
+        )
+        cfg.max_portfolio_inventory_usd = max(
+            cap,
+            float(
+                account_portfolio_cap_usd
+                if account_portfolio_cap_usd is not None
+                else cap
+            ),
+        )
+        cfg.max_event_inventory_usd = account_policy.max_event_inventory_usd
+        cfg.max_event_position_cost_usd = account_policy.max_event_position_cost_usd
         cfg.max_position_shares_per_token = max(float(quote_size), round(cap / tick, 1))
         if getattr(eng, "_portfolio_coordinator", None) is not None:
             dd_pct = float(getattr(cfg, "max_drawdown_pct", 0.10) or 0.10)
@@ -2178,6 +2482,9 @@ def apply_slot_capital_allocation(
                 quote_size=float(slot.quote_sz),
                 spread_offset_cents=float(slot.spread_off),
                 now=ts,
+                account_portfolio_cap_usd=_coerce_float(
+                    getattr(ctx, "trading_bankroll", None)
+                ),
             )
             log.info(
                 f"[PORTFOLIO BUDGET] {slot.condition_id[:12]} reward bound cannot fund "
@@ -2236,6 +2543,9 @@ def apply_slot_capital_allocation(
         quote_size=float(quote_sz),
         spread_offset_cents=float(spread_off),
         now=ts,
+        account_portfolio_cap_usd=_coerce_float(
+            getattr(ctx, "trading_bankroll", None)
+        ),
     )
     log.info(
         f"[PORTFOLIO BUDGET] Resized {slot.condition_id[:12]} "
@@ -2338,21 +2648,36 @@ def rebalance_active_portfolio(
     if not joint_cands:
         return []
 
-    plans = solve_portfolio_kkt(
+    def _solve_growth(pool: list[dict[str, Any]], budget: float) -> list[dict[str, Any]]:
+        return solve_portfolio_kkt(
+            candidates=pool,
+            budget_usd=float(budget),
+            skip_neg_risk=skip_neg_risk,
+        )
+
+    def _apply_growth(plan: dict[str, Any]) -> float | None:
+        cid = str(plan.get("condition_id") or "")
+        slot = active_by_cid.get(cid)
+        if slot is None:
+            # A new slot's measured cap is enforced when it is sized at deploy;
+            # the planned slice is the solver's ranked ask.
+            return float(plan["allocated_capital_usd"])
+        before = float(slot.allocated_capital_usd)
+        target = before + float(plan["allocated_capital_usd"])
+        if not apply_slot_capital_allocation(ctx, slot, target, now=now):
+            # The cap refused a new pair for this slice (only held inventory
+            # remains funded): its capital is free for the next candidate.
+            return None
+        return max(0.0, float(slot.allocated_capital_usd) - before)
+
+    accepted, _rejected = plan_capital_under_caps(
+        solve=_solve_growth,
         candidates=joint_cands,
         budget_usd=free_cap,
-        skip_neg_risk=skip_neg_risk,
+        size=_apply_growth,
+        min_step_usd=float(min_pair_step),
     )
-    new_slot_plans: list[dict[str, Any]] = []
-    for plan in plans:
-        cid = plan["condition_id"]
-        slot = active_by_cid.get(cid)
-        if slot is not None:
-            new_cap = float(slot.allocated_capital_usd) + float(plan["allocated_capital_usd"])
-            apply_slot_capital_allocation(ctx, slot, new_cap, now=now)
-        else:
-            new_slot_plans.append(plan)
-    return new_slot_plans
+    return [plan for plan, _cap in accepted if str(plan.get("condition_id") or "") not in active_by_cid]
 
 
 def _slot_live_daily_yield(
@@ -2372,6 +2697,10 @@ def _slot_live_daily_yield(
                     cand[k] = fresh[k]
                     if isinstance(slot.market, dict):
                         slot.market[k] = fresh[k]
+        # The scan's raw fill side must still carry the measured queue/tail the
+        # cap prices, or the rotation comparison prices a different market than
+        # the one being resized.
+        _apply_measured_fill_side(cand)
         plans = solve_portfolio_kkt(candidates=[cand], budget_usd=cap, skip_neg_risk=False)
         if plans:
             return float(plans[0]["expected_net_daily"])
@@ -2396,6 +2725,23 @@ def _measured_unquoted_seconds(slot: MarketSlot) -> float | None:
     return 2.0 * (rtt_ms / 1000.0) + float(REWARD_ELIGIBILITY_SECONDS)
 
 
+def _rotation_budget_seconds(active_slots: list[MarketSlot]) -> float | None:
+    """Measured wall-clock a multi-slot rotation battery may spend.
+
+    Draining more than one slot per scan is only safe while the extra solves
+    fit inside the window in which the venue already treats a rotated slot's
+    pair as unquoted: the measured cancel/replace round trip plus the venue's
+    eligibility reset. ``None`` means no round trip has been measured, and the
+    caller then rotates a single slot rather than assume one is free.
+    """
+    windows = [
+        window
+        for slot in active_slots
+        if (window := _measured_unquoted_seconds(slot)) is not None
+    ]
+    return max(windows) if windows else None
+
+
 def rotate_crowded_slots(
     ctx: RunContext,
     *,
@@ -2404,13 +2750,18 @@ def rotate_crowded_slots(
     now: float,
     friction_fn: Any = None,
 ) -> MarketSlot | None:
-    """Drain the weakest crowded active slot when an uncrowded candidate clears switching cost.
+    """Drain crowded active slots whose uncrowded candidate clears switching cost.
 
     Compares each active non-draining slot's live refreshed expected daily yield
     (under current ``slot.comp_score``) against the highest-yielding non-active
     candidate funded at the same capital slice. Enforces exact measured crossing
     friction + unquoted interval hurdle via ``switching.py``;
-    drains at most one slot per scan so capital transitions safely once flat.
+
+    Every crowded slot that clears its own hurdle is drained in the same scan
+    while the measured cancel/replace window still covers the extra solves: a
+    single slow competitor can crater several funded markets at once, and
+    draining one per 60 s cycle left the rest quoting into the crowd. Returns
+    the first slot drained (``None`` when none clears).
     """
     active_slots = [
         s
@@ -2443,7 +2794,21 @@ def rotate_crowded_slots(
     slot_yields.sort(key=lambda item: item[0])
 
     measure_friction = friction_fn or _sizing_mod.measure_crossing_friction_pct
+    budget_s = _rotation_budget_seconds(active_slots)
+    started = time.monotonic()
+    first_drained: MarketSlot | None = None
     for _roi, slot in slot_yields:
+        if first_drained is not None:
+            if budget_s is None:
+                # No measured round trip: one rotation is the only safe count.
+                break
+            if time.monotonic() - started >= budget_s:
+                log.info(
+                    f"[PORTFOLIO ROTATE] Rotation compute budget {budget_s:.2f}s "
+                    "(measured cancel/replace window) exhausted; remaining crowded "
+                    "slots wait for the next scan."
+                )
+                break
         cap = float(slot.allocated_capital_usd)
         y_now = _slot_live_daily_yield(slot, scan_by_cid)
         if y_now is None:
@@ -2514,5 +2879,6 @@ def rotate_crowded_slots(
                 f"(${y_now:.2f}/d, D={float(slot.comp_score or 0.0):.1f}) -> candidate {top_cid[:12]} "
                 f"(${y_cand:.2f}/d, hurdle=${hurdle_thr:.2f}/d): {reason}"
             )
-            return slot
-    return None
+            if first_drained is None:
+                first_drained = slot
+    return first_drained

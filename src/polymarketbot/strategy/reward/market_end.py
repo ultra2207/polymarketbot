@@ -26,6 +26,7 @@ Semantics
 from __future__ import annotations
 
 import calendar
+import math
 import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -39,6 +40,10 @@ SRC_QUESTION_MONTH = "question_month"
 SRC_QUESTION_QUARTER = "question_quarter"
 SRC_QUESTION_YEAR = "question_year"
 SRC_QUESTION_RELATIVE = "question_relative"
+#: An intraday clock window parsed by the scanner (e.g. "4:15PM-4:30PM ET").
+#: It is a question-derived deadline, not a venue date, so it enters through
+#: ``question_hint_ts`` and is capped by Gamma like every other question date.
+SRC_QUESTION_EXPLICIT = "question_explicit_window"
 SRC_GAMMA = "gamma_end_date"
 SRC_GAMMA_QUESTION_LATER = "gamma_end_date_question_later"
 SRC_GAMMA_QUESTION_STALE = "gamma_end_date_question_stale"
@@ -87,7 +92,7 @@ _QUARTER_RE = re.compile(r"\bQ([1-4])(?:\s*(\d{4}))?\b", re.IGNORECASE)
 _YEAR_RE = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
 _SEASON_RE = re.compile(r"\b(20\d{2})[-–](\d{2})\b")
 _START_PHRASE_RE = re.compile(
-    r"\b(on\s+or\s+after|starting|beginning|after|since|from)\b\s*$",
+    r"\b(?:on\s+or\s+after|(?:starting|beginning)(?:\s+(?:on|at|from))?|after|since|from)\b\s*$",
     re.IGNORECASE,
 )
 _WEEK_OF_RE = re.compile(r"\bweek\s+of\s*$", re.IGNORECASE)
@@ -125,8 +130,16 @@ def resolve_market_end(
     question: str | None,
     gamma_market: dict[str, Any] | None,
     now: datetime | float | int,
+    *,
+    question_hint_ts: float | None = None,
 ) -> EndEstimate:
     """Resolve the market's true resolution boundary from question + Gamma.
+
+    This is the single authority for a market's boundary.  Every other parser
+    (the scanner's candidate date, the exit gate's resolution timestamp) feeds
+    its answer in as ``question_hint_ts`` and is capped here: a hint is a
+    question-derived date, so it can refine the question deadline but never
+    extend past Gamma's ``endDate``.
 
     Parameters
     ----------
@@ -136,10 +149,26 @@ def resolve_market_end(
         Raw Gamma market row; only the date fields are read.
     now:
         Reference time as an aware ``datetime`` or POSIX timestamp.
+    question_hint_ts:
+        Optional question-derived epoch seconds (an intraday clock window the
+        day+month parser cannot express, or a scanner candidate date).  Used
+        only when it is not later than the parsed question deadline; a later
+        value would contradict the question text and is ignored.
     """
     now_dt = _as_utc(now)
     now_ts = now_dt.timestamp()
     q = _question_deadline(question or "", now_dt)
+    if question_hint_ts is not None:
+        try:
+            hint_ts = float(question_hint_ts)
+        except (TypeError, ValueError):
+            hint_ts = float("nan")
+        if math.isfinite(hint_ts) and hint_ts > 0.0:
+            if q is None or hint_ts <= q.ts:
+                # The hint refines the same question (usually the intraday
+                # clock window inside a date-only deadline); it does not add a
+                # competing source, so it keeps the question's confidence tier.
+                q = _QuestionDeadline(hint_ts, SRC_QUESTION_EXPLICIT, 0.95)
     g_ts = _gamma_end_ts(gamma_market)
 
     q_ok = q is not None and q.ts > now_ts - _STALE_GRACE.total_seconds()

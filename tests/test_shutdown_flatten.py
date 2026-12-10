@@ -359,12 +359,13 @@ def test_flatten_merges_complete_sets(tmp_path) -> None:
         engine.close()
 
 
-def test_flatten_refuses_exit_below_min_order_notional(tmp_path) -> None:
+def test_flatten_refuses_exit_below_the_venue_share_floor(tmp_path) -> None:
     state, _clob, engine = _build(tmp_path, min_order_usd=5.0)
     try:
         _seed_inventory(engine, state, yes=80.0, no=0.0, yes_cost=0.20)
-        # Only 2 displayed shares: $0.40 at the plan price is below the venue's
-        # $5 minimum, so the plan must refuse before any order is submitted.
+        # Only 2 displayed shares: below the venue's 5-share orderMinSize, so
+        # the plan must refuse before any order is submitted. orderMinSize is a
+        # SHARE count - comparing it as dollars refused sellable residuals.
         _seed_book(engine, state, bid=0.20, ask=0.22, bid_size=2.0)
 
         report = engine.flatten_inventory()
@@ -374,7 +375,7 @@ def test_flatten_refuses_exit_below_min_order_notional(tmp_path) -> None:
         assert engine.shares_yes == pytest.approx(80.0)
         assert state.orders == {}
         assert any(
-            "notional is below min_order_usd $5.00" in reason
+            "below the venue minimum min_order_usd 5.00 shares" in reason
             for reason in report["reasons"]
         )
         assert not any("filled nothing" in reason for reason in report["reasons"])
@@ -472,7 +473,13 @@ def test_shutdown_flatten_books_one_refused_and_one_accepted_exit(tmp_path) -> N
         engine_b.close()
 
 
-def test_flatten_deadline_already_passed_starts_no_exit(tmp_path) -> None:
+def test_flatten_exits_when_the_deadline_already_passed(tmp_path) -> None:
+    """A sellable residual is exited even with no flatten budget left.
+
+    The deadline bounds the wait for the displayed book to come inside the
+    measured markout tail; it must never bound the exit itself. Refusing here
+    carried 190 shares to resolution, where the loss is bounded only by 100c.
+    """
     state, _clob, engine = _build(tmp_path)
     try:
         _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
@@ -480,12 +487,11 @@ def test_flatten_deadline_already_passed_starts_no_exit(tmp_path) -> None:
 
         report = engine.flatten_inventory(deadline_ts=time.monotonic())
 
-        assert report["filled_yes"] == pytest.approx(0.0)
-        assert engine.shares_yes == pytest.approx(190.0)
-        assert state.orders == {}
-        assert any(
-            "exit refused: flatten deadline reached" in reason
-            for reason in report["reasons"]
+        assert report["filled_yes"] == pytest.approx(190.0)
+        assert engine.shares_yes == pytest.approx(0.0)
+        assert report["flat"] is True
+        assert not any(
+            "flatten deadline reached" in reason for reason in report["reasons"]
         )
     finally:
         engine.close()
@@ -603,8 +609,9 @@ def test_flatten_sells_into_a_complement_mirrored_bid(tmp_path, monkeypatch) -> 
     of refusing a sellable position because the YES side had no snapshot.
 
     The measured-tail cross bound is patched out here: this test pins the
-    mirrored-depth path, and its wide 50c spread is exactly what the new
-    ``test_flatten_refuses_a_cross_wider_than_the_measured_tail`` covers.
+    mirrored-depth path, and its wide 50c spread is exactly what
+    ``test_flatten_crosses_above_the_measured_tail_once_the_deadline_passes``
+    covers.
     """
     import polymarketbot.live.engine.lifecycle as lifecycle_mod
 
@@ -631,13 +638,26 @@ def test_flatten_sells_into_a_complement_mirrored_bid(tmp_path, monkeypatch) -> 
         engine.close()
 
 
-def test_flatten_refuses_a_cross_wider_than_the_measured_tail(tmp_path) -> None:
-    """A 25c cross against a 9c measured worst markout carries the inventory.
+def test_flatten_crosses_above_the_measured_tail_once_the_deadline_passes(
+    tmp_path, monkeypatch
+) -> None:
+    """A 25c cross against a 9c measured worst markout waits, then exits.
 
     Run 2026-12-10 17:09: the flatten sold 232.88 NO at 0.5917 against a 0.69
-    mid. The cross cost (9.8c) exceeded the measured worst markout (6.5c then,
-    9.0c now); carrying marked at the mid was the cheaper exit.
+    mid; the old check refused the cross and left the shares to resolution.
+    The cross is a bounded cost (<=100c by construction, 2-9c measured), so the
+    residual must leave once the flatten's wait budget is spent.
     """
+    import polymarketbot.live.engine.lifecycle as lifecycle_mod
+
+    horizons: list[float | None] = []
+    measured_hold = lifecycle_mod.measured_hold_horizon_s()
+
+    def _tail(_tick: float, horizon_s: float | None = None) -> float:
+        horizons.append(horizon_s)
+        return 1.0
+
+    monkeypatch.setattr(lifecycle_mod, "markout_tail_cents", _tail)
     state, _clob, engine = _build(tmp_path)
     try:
         _seed_inventory(engine, state, yes=1330.0, no=0.0, yes_cost=0.30)
@@ -647,12 +667,21 @@ def test_flatten_refuses_a_cross_wider_than_the_measured_tail(tmp_path) -> None:
         state.on_book(NO_TOKEN, bids=no_bids, asks=no_asks, ts=now)
         engine.on_book_update("NO", no_bids, no_asks, timestamp=now)
 
-        report = engine.flatten_inventory()
+        report = engine.flatten_inventory(deadline_ts=time.monotonic() + 0.02)
 
-        assert report["filled_yes"] == pytest.approx(0.0)
-        assert report["residual_yes"] == pytest.approx(1330.0)
-        assert engine.shares_yes == pytest.approx(1330.0)
-        assert any("exceeds the measured worst markout" in r for r in report["reasons"])
+        assert report["flat"] is True
+        assert report["filled_yes"] == pytest.approx(1330.0)
+        assert engine.shares_yes == pytest.approx(0.0)
+        assert state.erc1155_balances[YES_TOKEN] == pytest.approx(0.0)
+        # The bound is priced at the inventory's measured holding horizon (the
+        # de-skew fit's median round trip), not at the flatten's own wait budget
+        # and not pooled over shorter cells.
+        assert measured_hold is not None
+        assert horizons and all(h == measured_hold for h in horizons)
+        assert any(
+            "exceeds the measured CVaR95 markout" in r for r in report["reasons"]
+        )
+        assert any("flatten budget is spent" in r for r in report["reasons"])
     finally:
         engine.close()
 
@@ -708,33 +737,35 @@ def test_flatten_clears_the_run_1711_shape_beyond_two_attempts(tmp_path) -> None
 
 
 def test_flatten_sub_min_residual_is_a_documented_refusal(tmp_path) -> None:
-    """A residual worth less than $5 cannot be placed and must say so.
+    """A residual below the venue's share floor cannot be placed and must say so.
 
-    The reason carries the displayed bid, the residual notional and the venue
-    minimum, so the shutdown audit attributes the leftover shares to the venue
-    bound instead of treating them as an undocumented refusal.
+    ``orderMinSize`` is a SHARE count (5), so 3 shares can never be sold however
+    valuable they are; a $4.00 / 20-share residual can. The reason carries the
+    displayed bid, the residual size and the venue minimum, so the shutdown
+    audit attributes the leftover shares to the venue bound instead of treating
+    them as an undocumented refusal.
     """
     from polymarketbot.tools.paper_run_audit import _shutdown_exit_refusals
 
     state, _clob, engine = _build(tmp_path, min_order_usd=5.0)
     try:
-        _seed_inventory(engine, state, yes=20.0, no=0.0, yes_cost=0.20)
-        # 20 shares @ $0.20 = $4.00, below the $5 venue minimum.
-        _seed_book(engine, state, bid=0.20, ask=0.22, bid_size=20.0)
+        _seed_inventory(engine, state, yes=3.0, no=0.0, yes_cost=0.20)
+        # 3 shares is under the venue's 5-share orderMinSize.
+        _seed_book(engine, state, bid=0.20, ask=0.22, bid_size=3.0)
 
         report = engine.flatten_inventory()
 
         assert report["filled_yes"] == pytest.approx(0.0)
-        assert report["residual_yes"] == pytest.approx(20.0)
-        assert engine.shares_yes == pytest.approx(20.0)
+        assert report["residual_yes"] == pytest.approx(3.0)
+        assert engine.shares_yes == pytest.approx(3.0)
         assert state.orders == {}
         assert float(report["budget_s"]) == pytest.approx(0.0)
         reason = next(r for r in report["reasons"] if "exit refused" in r)
         assert reason.startswith("YES exit refused:")
-        assert "residual notional $4.0000" in reason
-        assert "displayed bid $0.200" in reason
-        assert "min_order_usd $5.00" in reason
-        assert "20.00 shares left" in reason
+        assert "residual 3.00 shares" in reason
+        assert "$0.6000 at displayed bid $0.200" in reason
+        assert "min_order_usd 5.00 shares" in reason
+        assert "3.00 shares left" in reason
 
         log = tmp_path / "sub_min.log"
         log.write_text(
@@ -869,11 +900,11 @@ def test_the_shutdown_merge_retires_a_pair_below_the_running_threshold(tmp_path)
 def test_sub_minimum_residual_is_carried_with_a_resolution_path(tmp_path, capsys) -> None:
     """A leg the venue can never place is carried, recorded, and explained.
 
-    NO 0.01 at $0.518 is $0.0052, far under the venue's $5.00 minimum, and with
-    no YES leg there is no complete set to merge. It must be written to
-    ``deskew_events`` (no silent refusal) and printed as a carried sub-minimum
-    residual with its protocol resolution path, not as unhandled open
-    inventory.
+    NO 0.01 is below the venue's 5-share ``orderMinSize`` (and its $0.0052 is
+    under the $1.00 per-leg notional), and with no YES leg there is no complete
+    set to merge. It must be written to ``deskew_events`` (no silent refusal)
+    and printed as a carried sub-minimum residual with its protocol resolution
+    path, not as unhandled open inventory.
     """
     from polymarketbot.live.runner_ui import write_final_summary
 
@@ -895,7 +926,8 @@ def test_sub_minimum_residual_is_carried_with_a_resolution_path(tmp_path, capsys
         assert engine.shares_no == pytest.approx(0.01)
         assert state.orders == {}
         assert any(
-            "residual notional $0.0052" in r and "min_order_usd $5.00" in r
+            "0.01 shares" in r
+            and "min_order_usd 5.00 shares" in r
             for r in report["reasons"]
         )
 
@@ -1092,10 +1124,10 @@ def test_tier2_cross_sweeps_the_displayed_bids_past_a_thin_touch(tmp_path) -> No
 
 
 def test_tier2_cross_refuses_when_the_whole_book_cannot_clear_the_minimum(tmp_path) -> None:
-    """5 shares at the touch and nothing deeper cannot clear a $5.00 minimum.
+    """4 displayed shares cannot clear the venue's 5-share order floor.
 
     Nothing is sent: no sub-minimum order, no flight, and the refusal names the
-    displayed notional and the minimum that bound it.
+    displayed depth and the share minimum that bound it.
     """
     from loguru import logger
 
@@ -1108,7 +1140,7 @@ def test_tier2_cross_refuses_when_the_whole_book_cannot_clear_the_minimum(tmp_pa
         _seed_deskew_book(
             engine,
             state,
-            bids=[(0.315, 5.0)],
+            bids=[(0.315, 4.0)],
             asks=[(0.325, 5_000.0)],
         )
 
@@ -1125,9 +1157,9 @@ def test_tier2_cross_refuses_when_the_whole_book_cannot_clear_the_minimum(tmp_pa
     assert state.free_usdc == pytest.approx(cash_before)
     assert list(state.terminal_orders.values()) == []
 
-    refusal = next(line for line in messages if "below min_order_usd" in line)
-    assert "displayed depth 5.00 @ $0.315" in refusal
-    assert "$5.00" in refusal
+    refusal = next(line for line in messages if "below the venue minimum" in line)
+    assert "displayed depth 4.00" in refusal
+    assert "5.00 shares" in refusal
 
 
 def _tier2_buy_decision(size: float, price: float):
@@ -1200,5 +1232,83 @@ def test_a_tier2_buy_cross_cancels_its_resting_bids_even_when_cash_covers_it(tmp
         decision = _tier2_buy_decision(1_302.0, 0.228)
         assert engine._execute_tier2_taker_deskew(decision, time.time()) is True
         assert "resting_yes" not in engine.active_quotes
+    finally:
+        engine.close()
+
+
+def test_flatten_tracks_a_timed_out_exit_instead_of_dropping_it(tmp_path) -> None:
+    """A POST that never answered may be resting at the venue; it is tracked.
+
+    Previously a timed-out shutdown SELL was booked as a clean refusal: no
+    pending record, no reserved collateral, and nothing to adopt when the venue
+    later listed (or filled) the order.
+    """
+    from types import SimpleNamespace
+
+    state, clob, engine = _build(tmp_path)
+    try:
+        _seed_inventory(engine, state, yes=190.0, no=0.0, yes_cost=0.26)
+        _seed_book(engine, state, bid=0.26, ask=0.28)
+        clob.place_order = lambda **_kwargs: SimpleNamespace(
+            success=False,
+            order_id="",
+            error_message="request timed out",
+            status="NETWORK_ERROR",
+        )
+
+        report = engine.flatten_inventory()
+
+        pending = engine._pending_orders()
+        assert len(pending) == 1
+        record = next(iter(pending.values()))
+        assert record["quote_id"].startswith("SHUTDOWN_FLAT_YES_")
+        assert record["token_side"] == "YES"
+        assert record["side"] == "SELL"
+        assert record["size"] == pytest.approx(190.0)
+        assert record["price"] == pytest.approx(0.26)
+        assert record["status"] == "UNKNOWN"
+        # The inventory is still on the books: the exit's outcome is unknown,
+        # not filled and not proven absent.
+        assert engine.shares_yes == pytest.approx(190.0)
+        assert any("outcome unknown" in r for r in report["reasons"])
+    finally:
+        engine.close()
+
+
+def test_cancel_all_refuses_when_the_cancel_flight_is_unmeasured(tmp_path) -> None:
+    """A cancel cannot be timed without a measured round trip, so it is refused."""
+    state, clob, engine = _build(tmp_path)
+    try:
+        engine.dry_run = False
+        engine._last_clob_rtt_ms = None
+        placed = clob.place_order(
+            token_id=YES_TOKEN,
+            side="BUY",
+            price=0.24,
+            size=10.0,
+            tick_size=0.01,
+            neg_risk=False,
+            fee_rate_bps=0.0,
+            min_order_usd=1.0,
+            post_only=True,
+        )
+        assert placed.success
+        engine.active_quotes["resting_yes"] = {
+            "quote_id": "resting_yes",
+            "order_id": placed.order_id,
+            "side": "BUY",
+            "token_side": "YES",
+            "price": 0.24,
+            "size": 10.0,
+            "market": engine.condition_id,
+            "is_taker": False,
+        }
+        # The engine's own flight measurement says nothing is measured.
+        engine._venue_rtt_s = lambda: None  # type: ignore[method-assign]
+
+        assert engine.cancel_all_quotes() is False
+        assert engine.active_quotes["resting_yes"]["status"] == "CANCELLING"
+        # The order is still live at the venue: nothing was cancelled blindly.
+        assert placed.order_id in state.orders
     finally:
         engine.close()

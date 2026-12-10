@@ -1,15 +1,23 @@
-"""The OR-Tools MILP for the reward allocator, and its piecewise linearisation.
+"""The OR-Tools MILP cross-check for the reward allocator.
 
-The payout is concave in capital, so each market's curve is approximated by
-``num_segments`` secant segments above its activation lot; the binary activates
-the market and the budget is the single coupling constraint. ``solve_milp``
-returns the funded ``(market, capital)`` pairs, or ``None`` when no solver is
-available or the solve does not converge - the caller then runs the exact KKT
-water-fill instead.
+The production solve is :func:`polymarketbot.strategy.reward.waterfill.solve_water_filling`,
+which inverts the marginal condition exactly. This linearisation is kept only as
+an optional cross-check on that result (:class:`LiquidityRewardsAllocator`
+``cross_check_milp``): the payout is concave, so each market's curve is
+approximated by ``num_segments`` secant segments above its activation lot, the
+binary activates the market and the budget is the single coupling constraint.
+
+Each market's segment width is derived from **its own** economic range - the
+capital at which its marginal yield has decayed to
+``_ECONOMIC_RANGE_DECAY`` of its value at the activation lot - never from a
+shared ``usable_capital / num_segments`` grid. A coarse shared grid prices every
+dollar in a block at the block's *average* marginal, which is what made an
+$85k solve return ~$8.5k allocations.
 """
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from ortools.linear_solver import pywraplp
@@ -19,6 +27,28 @@ from polymarketbot.strategy.reward.marginal import _fill_side_of
 
 log = get_logger("rewards_allocator")
 
+_ECONOMIC_RANGE_DECAY = 1e-4
+"""Share of a market's activation-lot marginal yield at which its economic
+range ends. ``dR/dc`` falls like ``(D + alpha c)**-2``, so this caps how far
+the top segment can reach into the flat tail; it is a property of the
+linearisation, not a capital policy, and it only bounds the cross-check."""
+
+
+def economic_capital_range(market: dict[str, Any], c_upper: float) -> float:
+    """Capital at which this market's marginal yield has decayed to the tail.
+
+    ``D_eff + alpha c`` grows to ``(D_eff + alpha c_min) / sqrt(DECAY)``, which
+    is where ``dR/dc`` keeps ``DECAY`` of its activation-lot value. The result
+    is clamped to the activation lot and to ``c_upper``.
+    """
+    d_eff = float(market["D"])
+    alpha = float(market["alpha"])
+    c_min = float(market["c_min"])
+    if alpha <= 0.0 or d_eff <= 0.0:
+        return c_upper
+    horizon = (d_eff + alpha * c_min) / math.sqrt(_ECONOMIC_RANGE_DECAY)
+    return max(c_min, min(c_upper, (horizon - d_eff) / alpha))
+
 
 def solve_milp(
     parsed_candidates: list[dict[str, Any]],
@@ -26,7 +56,11 @@ def solve_milp(
     num_segments: int,
     max_active_markets: int | None,
 ) -> list[tuple[dict[str, Any], float]] | None:
-    """Solve the allocation MILP; ``None`` means "fall back to water-filling"."""
+    """Solve the allocation MILP; ``None`` when no solver answered.
+
+    Only used as a cross-check of the exact KKT solve, so a failure is a
+    missing comparison, never a missing allocation.
+    """
     solver = pywraplp.Solver.CreateSolver("SCIP")
     if not solver:
         log.warning("SCIP solver unavailable, falling back to CBC.")
@@ -38,6 +72,7 @@ def solve_milp(
     x_vars = {}  # Binary: market active
     c_vars = {}  # Continuous: total capital
     seg_vars = {}  # Continuous: capital in piecewise segment k
+    segment_steps: dict[int, float] = {}
 
     for i, m in enumerate(parsed_candidates):
         c_upper = min(usable_capital, float(m.get("c_max") or usable_capital))
@@ -48,14 +83,16 @@ def solve_milp(
         solver.Add(c_vars[i] >= m["c_min"] * x_vars[i])
         solver.Add(c_vars[i] <= c_upper * x_vars[i])
 
-        # Piecewise linear discretization of concave payout function R_i(c)
-        # R(c) = P * (alpha * c) / (D + alpha * c)
-        c_step = max(0.0, c_upper - m["c_min"]) / max(1, num_segments)
+        # Piecewise linear discretisation of this market's own economic range:
+        # R(c) = P * (alpha * c) / (D + alpha * c), which is flat well before
+        # the whole budget, so the segments belong over [c_min, econ] only.
+        economic = economic_capital_range(m, c_upper)
+        c_step = max(0.0, economic - float(m["c_min"])) / max(1, num_segments)
+        segment_steps[i] = c_step
 
         seg_vars[i] = []
         for k in range(num_segments):
-            seg_cap = solver.NumVar(0.0, c_step, f"seg_{i}_{k}")
-            seg_vars[i].append(seg_cap)
+            seg_vars[i].append(solver.NumVar(0.0, c_step, f"seg_{i}_{k}"))
 
         # Sum of segment capitals plus base must equal c_vars[i] when active
         solver.Add(c_vars[i] == m["c_min"] * x_vars[i] + sum(seg_vars[i]))
@@ -84,22 +121,23 @@ def solve_milp(
         # Base payout at c_min minus any fixed amortized entry friction
         base_payout = P * (alpha * m["c_min"]) / (D + alpha * m["c_min"])
         entry_cost = float(m.get("amortized_entry_cost_usd") or 0.0)
-        objective.SetCoefficient(x_vars[i], base_payout * stay + fill * m["c_min"] - entry_cost)
+        objective.SetCoefficient(
+            x_vars[i], base_payout * stay + fill * m["c_min"] - entry_cost
+        )
 
-        c_upper = min(usable_capital, float(m.get("c_max") or usable_capital))
-        c_step = max(0.0, c_upper - m["c_min"]) / max(1, num_segments)
+        c_step = segment_steps[i]
         for k in range(num_segments):
             c_start = m["c_min"] + k * c_step
             c_end = c_start + c_step
             r_start = P * (alpha * c_start) / (D + alpha * c_start)
             r_end = P * (alpha * c_end) / (D + alpha * c_end)
-            slope = (r_end - r_start) / max(1e-6, c_step) if c_step > 1e-9 else 0.0
+            slope = (r_end - r_start) / c_step if c_step > 0.0 else 0.0
             objective.SetCoefficient(seg_vars[i][k], slope * stay + fill)
 
     status = solver.Solve()
 
     if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
-        log.warning("MILP solver did not converge to optimal solution, using water-filling fallback.")
+        log.warning("MILP cross-check did not converge; the exact KKT solve stands.")
         return None
 
     return [

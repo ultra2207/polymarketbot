@@ -129,11 +129,11 @@ def _reservation_price(
 
     ``r = mid - q * gamma * sigma^2`` where ``sigma^2`` is the shared
     Wright-Fisher bounded variance (:meth:`DynamicThresholdCalculator.
-    calculate_bounded_variance`). The variance's time floor is the engine's own
-    one-hour minimum horizon, passed as ``tau`` so this live path keeps its
-    measured horizon while the formula itself is the strategy's.
+    calculate_bounded_variance`). ``days_to_resolution`` is the engine's
+    remaining life recomputed from the market deadline at this quote, floored
+    at the measured reaction time (never at a fabricated hour).
     """
-    tau = max(1.0 / 24.0, float(days_to_resolution))
+    tau = float(days_to_resolution)
     variance = DynamicThresholdCalculator.calculate_bounded_variance(mid_yes, tau)
     return max(0.01, min(0.99, mid_yes - (net_q * gamma * variance)))
 
@@ -379,7 +379,7 @@ class QuotingMixin:
             holding_time_seconds=self.inventory_age_seconds(ts),
             rolling_ofi=rolling_ofi,
             micro_price_drift_cents=drift_cents,
-            time_to_resolution_days=max(1.0 / 24.0, float(self.days_to_resolution)),
+            time_to_resolution_days=self.resolution_days(ts),
             # An exit that spends cash cannot be taken by a slot that cannot
             # fund it; the optimizer routes the one that can execute.
             spendable_cash_usd=spendable_cash_usd,
@@ -519,7 +519,7 @@ class QuotingMixin:
             pos = self.get_position(self.condition_id)
             net_q = pos.shares_yes - pos.shares_no
             r_yes = _reservation_price(
-                mid_yes, net_q, self.gamma, self.days_to_resolution
+                mid_yes, net_q, self.gamma, self.resolution_days(ts)
             )
             offset = self.spread_offset_cents / 100.0
             tick = self.quote_tick_size if self.quote_tick_size > 0 else 0.001
@@ -770,7 +770,7 @@ class QuotingMixin:
             pos = self.get_position(self.condition_id)
             net_q = pos.shares_yes - pos.shares_no
             r_yes = _reservation_price(
-                mid_yes, net_q, self.gamma, self.days_to_resolution
+                mid_yes, net_q, self.gamma, self.resolution_days(ts)
             )
 
             best_bid_no, best_ask_no = self.get_best_bid_ask("NO")
@@ -783,7 +783,7 @@ class QuotingMixin:
             # the YES ask: its own mid and its own ask are the executable value.
             mid_no = (best_bid_no + best_ask_no) / 2.0
             r_no = _reservation_price(
-                mid_no, -net_q, self.gamma, self.days_to_resolution
+                mid_no, -net_q, self.gamma, self.resolution_days(ts)
             )
 
             # Inventory skew is price impact, not a policy constant: one share

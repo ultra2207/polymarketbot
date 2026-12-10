@@ -129,9 +129,37 @@ class CtfRedeemMixin:
         index_sets: list[int] | None = None,
         collateral_token: str | None = None,
         parent_collection_id: str = ZERO_BYTES32,
+        neg_risk: bool = False,
     ) -> RedeemExecutionResult:
-        """Execute or simulate on-chain CTF position redemption for resolved markets."""
+        """Execute or simulate on-chain CTF position redemption for resolved markets.
+
+        ``neg_risk`` must be True for a neg-risk question. Those positions are
+        redeemed by ``NegRiskAdapter.redeemPositions(conditionId, amounts)``,
+        not by the CTF's own call: the adapter holds the question's position
+        ledger, so a CTF ``redeemPositions`` on a neg-risk condition pays
+        nothing and reverts. This client implements only the CTF path, so it
+        refuses instead of burning gas on a call that cannot succeed.
+        """
         indices = list(index_sets or [1, 2])
+        if neg_risk:
+            message = (
+                "neg-risk positions redeem through "
+                "NegRiskAdapter.redeemPositions(conditionId, amounts); this client "
+                "implements only the CTF redeemPositions path, which cannot pay a "
+                "neg-risk condition. Sell the positions on the CLOB instead."
+            )
+            logger.error(
+                f"CTF redeemPositions refused for neg-risk condition "
+                f"{condition_id[:14]}: {message}"
+            )
+            return RedeemExecutionResult(
+                success=False,
+                tx_hash="",
+                condition_id=condition_id,
+                index_sets=indices,
+                error=message,
+                is_dry_run=bool(self.dry_run),
+            )
         try:
             calldata = self.encode_redeem_positions(
                 condition_id=condition_id,

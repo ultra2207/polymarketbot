@@ -39,6 +39,12 @@ class ScannerTelemetry:
     last_error_time: float = 0.0
     last_error_message: str = ""
     cached_candidates_count: int = 0
+    # The fetch is exhaustive by policy, so these two publish the size of the
+    # universe that actually reached the solver and whether it was a prefix.
+    # ``universe_truncated`` is only ever True with a logged reason and error
+    # bound; it exists so a dashboard can alarm on a non-global solve.
+    reward_pools_fetched: int = 0
+    universe_truncated: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         hit_ratio = (self.cache_hits / (self.total_scans or 1)) * 100.0
@@ -54,6 +60,8 @@ class ScannerTelemetry:
             "last_error_time": self.last_error_time,
             "last_error_message": self.last_error_message,
             "cached_candidates_count": self.cached_candidates_count,
+            "reward_pools_fetched": self.reward_pools_fetched,
+            "universe_truncated": self.universe_truncated,
         }
 
 

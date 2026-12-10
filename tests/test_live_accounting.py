@@ -1438,6 +1438,9 @@ def test_tier2_places_order_but_books_no_fill(tmp_path, monkeypatch):
     monkeypatch.setattr(live_deskew_mod, "load_measured_block_interval_s", lambda: 0.001)
     engine, clob, _ = make_engine(tmp_path)
     go_live(engine)
+    # The tier-2 cross pays this engine's measured flight; the persisted p50 is
+    # deliberately not a substitute, so the fixture declares its own sample.
+    engine._last_clob_rtt_ms = 0.001
     engine.cash = 100.0
     engine.shares_yes = 0.0
     engine.shares_no = 0.0
@@ -1681,6 +1684,7 @@ def test_a_drained_slot_still_crosses_its_one_sided_inventory(tmp_path):
 def test_tier2_does_not_stack_while_order_is_unresolved(tmp_path):
     engine, clob, _ = make_engine(tmp_path)
     go_live(engine)
+    engine._last_clob_rtt_ms = 0.001
     engine._book_ts["YES"] = time.time()
     engine._best_bids["YES"], engine._best_asks["YES"] = 0.48, 0.50
     engine._deskew_order = None

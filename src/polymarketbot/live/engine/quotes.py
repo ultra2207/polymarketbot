@@ -8,6 +8,7 @@ import zlib
 from typing import Any
 
 from polymarketbot.logs import get_logger
+from polymarketbot.live.engine.orders import UNKNOWN_PLACEMENT_STATUSES
 from polymarketbot.strategy.reward.scoring import (
     order_spread_cents,
     quadratic_order_score,
@@ -21,6 +22,129 @@ logger = get_logger("real_money_engine")
 
 class QuoteMixin:
     """Quote lifecycle on the live CLOB."""
+
+    def _venue_rtt_s(self) -> float | None:
+        """Measured CLOB round trip in seconds for a maker action, or ``None``.
+
+        Sources, in order: the last place/cancel flight this engine actually
+        measured, then the client's own ``GET /time`` sample
+        (``last_clob_rtt_ms``), then a fresh ``GET /time`` probe on the client.
+        The realized flight is preferred because every action refreshes it,
+        while the probe sample is only taken when nothing is measured yet. The
+        persisted ``data/derived/clob_rtt.json`` p50 is deliberately not used:
+        it is a different process's sample from a different network, not this
+        venue's round trip now.
+
+        An adapter that exposes no measurement at all (an offline/replay venue
+        double) has no flight to pay and returns ``0.0``; a real client that
+        cannot be measured returns ``None`` and the caller refuses the action.
+        """
+        client = getattr(self, "clob_client", None)
+        if getattr(self, "dry_run", True) or getattr(client, "dry_run", False):
+            # A simulated venue has no wire to pay a round trip on.
+            return 0.0
+        probe = getattr(client, "measure_clob_rtt_ms", None)
+        has_sample_surface = hasattr(client, "last_clob_rtt_ms")
+        if not callable(probe) and not has_sample_surface:
+            return 0.0
+
+        for value in (
+            getattr(self, "_last_clob_rtt_ms", None),
+            getattr(client, "last_clob_rtt_ms", None),
+        ):
+            seconds = self._rtt_seconds(value)
+            if seconds is not None:
+                return seconds
+        if callable(probe):
+            try:
+                seconds = self._rtt_seconds(probe())
+            except Exception as e:  # noqa: BLE001 - a failed probe means unmeasured
+                logger.warning(f"CLOB round-trip measurement failed: {e}")
+                seconds = None
+            if seconds is not None:
+                return seconds
+        return None
+
+    @staticmethod
+    def _rtt_seconds(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        return number / 1000.0 if number > 0.0 else None
+
+    def _wait_venue_flight(self, remaining_s: float) -> None:
+        """Sleep the unpaid remainder of one measured venue flight.
+
+        A synchronous POST already spends most of the round trip; what this
+        pays is the part of the measured flight the response did not cover, so
+        the next venue read observes the state that exists at landing time.
+        """
+        if remaining_s > 0.0:
+            time.sleep(remaining_s)
+
+    def _read_order_at_landing(self, order_id: str) -> dict[str, Any] | None:
+        """Read one order once its flight has elapsed, or ``None`` if unreadable."""
+        reader = getattr(self.clob_client, "get_order", None)
+        if not callable(reader):
+            return None
+        try:
+            info = reader(str(order_id))
+        except ClobAPIError as e:
+            logger.warning(f"Landing re-read of order {order_id} failed: {e}")
+            return None
+        return info if isinstance(info, dict) else None
+
+    def _persist_quote_row(self, qid: str, ts: float) -> None:
+        """Persist the ``LIVE`` row for a quote now resting at the venue."""
+        qdata = self.active_quotes.get(qid)
+        if not qdata:
+            return
+        with self._write_transaction() as cur:
+            cur.execute(
+                """
+                INSERT INTO active_quotes (
+                    timestamp, quote_id, condition_id, token_side, side, price, size, queue_ahead, score, status
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    qid,
+                    self.condition_id,
+                    str(qdata.get("token_side", "")),
+                    str(qdata.get("side", "")),
+                    float(qdata.get("price", 0.0)),
+                    float(qdata.get("size", 0.0)),
+                    float(qdata.get("queue_ahead", 0.0) or 0.0),
+                    float(qdata.get("score", 0.0) or 0.0),
+                    "LIVE",
+                ),
+            )
+
+    def _pending_quote_blocked(self, qid: str, ts: float) -> bool:
+        """True when an unconfirmed placement still owns ``qid``.
+
+        A POST whose response never arrived may be resting right now. Placing
+        again before it is resolved is how one quote becomes two orders, so the
+        venue is re-read first and the re-place is refused until it answers.
+        """
+        pending_of = getattr(self, "_pending_orders", None)
+        if not callable(pending_of):
+            return False
+        pending = pending_of()
+        if not any(str(p.get("quote_id", "")) == qid for p in pending.values()):
+            return False
+        resolve = getattr(self, "_resolve_pending_orders", None)
+        if callable(resolve):
+            resolve(ts)
+        still_pending = any(
+            str(p.get("quote_id", "")) == qid for p in pending.values()
+        )
+        if still_pending:
+            logger.warning(
+                f"Quote {qid} refused: an earlier placement is still unconfirmed at "
+                "the venue; not placing a duplicate"
+            )
+        return still_pending
 
     def _set_quote(
         self,
@@ -46,6 +170,8 @@ class QuoteMixin:
         requested_size = float(size)
         if requested_size <= 0.0 or not (0.0 < requested_price < 1.0):
             logger.warning(f"Quote {qid} rejected before placement: price={requested_price} size={requested_size}")
+            return
+        if self._pending_quote_blocked(qid, ts):
             return
         price = self.round_quote_price(requested_price, tok)
         token_id = self.asset_id_yes if tok == "YES" else self.asset_id_no
@@ -116,6 +242,11 @@ class QuoteMixin:
             event_id=self.event_id,
             current_event_inventory_usd=self._inventory_value(),
             current_event_cost=abs(token_pos * token_avg),
+            # The values above are this engine's slice. The provider supplies
+            # the wallet-level portfolio and event aggregates from every slot,
+            # and the gate takes the tighter of the two, so a correlated event
+            # cannot spend its cap once per outcome.
+            inventory_provider=self,
         )
         if not allowed:
             if ts - self._last_risk_block_ts >= 30.0:
@@ -250,6 +381,21 @@ class QuoteMixin:
             if float(existing.get("size_matched", 0.0) or 0.0) > prev_matched + 1e-9:
                 return
 
+        # A maker action must pay a measured round trip before it can be
+        # treated as landed. Unmeasured is refused, never executed at 0 ms.
+        venue_rtt_s = self._venue_rtt_s()
+        if venue_rtt_s is None:
+            logger.error(
+                f"Quote {qid} refused: the CLOB round trip is unmeasured "
+                "(GET /time has not answered); a maker order cannot be landed "
+                "at zero latency"
+            )
+            self._emit_event(
+                "venue_rtt_unmeasured",
+                {"quote_id": qid, "asset_id": token_id, "action": "place"},
+            )
+            return
+
         place_started = time.perf_counter()
         res = self.clob_client.place_order(
             token_id=token_id,
@@ -262,14 +408,38 @@ class QuoteMixin:
             min_order_usd=CLOB_MIN_ORDER_NOTIONAL_USD,
             post_only=True,
         )
-        place_rtt_ms = (time.perf_counter() - place_started) * 1000.0
+        place_elapsed_s = time.perf_counter() - place_started
+        place_rtt_ms = place_elapsed_s * 1000.0
 
         if not res.success:
-            logger.warning(f"Failed to place live CLOB quote {qid}: {res.error_message}")
+            unknown = getattr(res, "status", "") in UNKNOWN_PLACEMENT_STATUSES
+            if unknown:
+                self._track_unknown_placement(
+                    qid=qid,
+                    token_id=token_id,
+                    token_side=tok,
+                    side=side,
+                    price=price,
+                    size=requested_size,
+                    ts=ts,
+                    status=str(getattr(res, "status", "") or "UNKNOWN"),
+                    detail=str(res.error_message or ""),
+                )
+            else:
+                logger.warning(f"Failed to place live CLOB quote {qid}: {res.error_message}")
             self.active_quotes.pop(qid, None)
             return
 
+        # A confirmed POST measured one real round trip on this venue; a timed
+        # out one only measured the client's own timeout, so it is not stored.
+        if place_rtt_ms > 0.0:
+            self._last_clob_rtt_ms = place_rtt_ms
+
         self._reserve_cash_for_buy(requested_size, price)
+
+        # Pay the unpaid remainder of the measured flight before reading the
+        # venue again: the state that exists at landing is the state that counts.
+        self._wait_venue_flight(max(0.0, venue_rtt_s - place_elapsed_s))
 
         if pre_available is not None and not self.dry_run:
             try:
@@ -400,27 +570,28 @@ class QuoteMixin:
             },
         )
 
-        # Persist quote to SQLite
-        with self._write_transaction() as cur:
-            cur.execute(
-                """
-                INSERT INTO active_quotes (
-                    timestamp, quote_id, condition_id, token_side, side, price, size, queue_ahead, score, status
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    ts,
-                    qid,
-                    self.condition_id,
-                    tok,
-                    side,
-                    price,
-                    requested_size,
-                    round(measured_queue_ahead, 6),
-                    score,
-                    "LIVE",
-                ),
+        # Persist the quote before the landing re-read: the ledger records the
+        # order even when it fills inside its own flight.
+        self._persist_quote_row(qid, ts)
+
+        # Landing re-read: book any fill that already happened during the
+        # flight at the venue's own price, and do not leave a phantom resting
+        # quote behind for an order that filled immediately.
+        landing = self._read_order_at_landing(str(res.order_id))
+        if landing is not None:
+            fill_rec, _unreadable, _terminal = self._reconcile_order_from_record(
+                self.active_quotes[qid], landing, ts, "landing re-read"
             )
+            if fill_rec is not None:
+                self.flush_ledger()
+            matched = float(self.active_quotes[qid].get("size_matched", 0.0) or 0.0)
+            if matched >= requested_size - 1e-9:
+                self._release_reserved_cash(self.active_quotes[qid])
+                self.mark_quote_row(qid, "FILLED")
+                self.active_quotes.pop(qid, None)
+                self.micro_risk.on_cancel(token_id, str(res.order_id))
+                self.locked_cash = self._compute_locked_cash()
+        return
 
     def _should_requeue_to_back(
         self,
@@ -539,9 +710,27 @@ class QuoteMixin:
         if not order_id:
             self.active_quotes.pop(qid, None)
             return True
+        cancel_rtt_s = self._venue_rtt_s()
+        if cancel_rtt_s is None:
+            logger.error(
+                f"Cancel of {qid} order {order_id} refused: the CLOB round trip is "
+                "unmeasured, so the cancel's landing cannot be timed; keeping the "
+                "order tracked and fillable"
+            )
+            self._emit_event(
+                "venue_rtt_unmeasured",
+                {"quote_id": qid, "order_id": order_id, "action": "cancel"},
+            )
+            return False
         cancel_started = time.perf_counter()
         cancelled = self.clob_client.cancel_order(order_id)
-        cancel_rtt_ms = (time.perf_counter() - cancel_started) * 1000.0
+        cancel_elapsed_s = time.perf_counter() - cancel_started
+        cancel_rtt_ms = cancel_elapsed_s * 1000.0
+        if cancel_rtt_ms > 0.0:
+            self._last_clob_rtt_ms = cancel_rtt_ms
+        # The resting order stays live and fillable for the whole flight; read
+        # it only once that flight has been paid.
+        self._wait_venue_flight(max(0.0, cancel_rtt_s - cancel_elapsed_s))
         reconciled_fill = None
         is_terminal = False
         if hasattr(self, "_reconcile_missing_order_before_drop"):

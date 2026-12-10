@@ -19,6 +19,8 @@ from polymarketbot.strategy.reward.regime import (
     measure_regimes,
 )
 from polymarketbot.strategy.sizing import (
+    CLOB_MIN_ORDER_NOTIONAL_USD,
+    CLOB_MIN_ORDER_SHARES,
     DEFAULT_MAX_BUDGET_PCT,
     MINUTES_PER_DAY,
     SECONDS_PER_DAY,
@@ -109,6 +111,15 @@ def measure_spread_inputs(
         return None
 
     competing = _coerce_float(competing_score)
+    if competing is not None and competing > 0.0:
+        # The caller's freshly measured score is the denominator the sizing cap
+        # and the allocation both price with. Re-reading the book here would
+        # price the two against different books, so a positive override is used
+        # as given and the book is only measured when it is absent/non-positive.
+        log.debug(
+            f"[SIZING] {cid[:12]} competing score {competing:.4g} supplied by the "
+            "caller; the L2 book is not re-read."
+        )
     session = http_session
     owns_session = False
     if session is None and (competing is None or competing <= 0.0):
@@ -410,11 +421,14 @@ def matched_pair_quote_size(
     # tick), so a modeled bid can land one tick lower. Size against that floor:
     # under-sizing by a tick fails the venue's notional check on the cheap leg.
     cheap = max(min_price, min(yes_bid, no_bid) - tick)
-    # The published orderMinSize carries the 5 (shares, not $5); the $1.00
-    # notional is the protocol constant.
-    required = max(5.0, float(min_order_usd or 0.0))
+    # Two separate venue floors, never one in the other's units: the share
+    # floor is ``CLOB_MIN_ORDER_SHARES`` and the published ``orderMinSize``
+    # (a share count) can only raise it; the notional floor is
+    # ``CLOB_MIN_ORDER_NOTIONAL_USD`` dollars, which a cheap leg clears only at
+    # ``$1.00 / cheap`` shares.
+    required = max(CLOB_MIN_ORDER_SHARES, float(min_order_usd or 0.0))
     if cheap > 0.0:
-        required = max(required, 1.0 / cheap)
+        required = max(required, CLOB_MIN_ORDER_NOTIONAL_USD / cheap)
     required = math.ceil(required * 100.0 - 1e-9) / 100.0
     size = max(float(configured_size), required)
     return size, size * (yes_bid + no_bid)
@@ -619,9 +633,11 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
         )
     if ctx.quote_sz <= 0.0:
         reason = ""
-        if ctx.market.get("order_min_usd"):
+        published = float(ctx.market.get("order_min_usd") or 0.0)
+        if published > 0.0:
             reason = (
-                f": the ${float(ctx.market['order_min_usd']):.2f} per-order minimum "
+                f": the {max(CLOB_MIN_ORDER_SHARES, published):.0f}-share / "
+                f"${CLOB_MIN_ORDER_NOTIONAL_USD:.2f}-notional order floor "
                 "cannot be funded by the sizing cap"
             )
         log.critical(
@@ -765,9 +781,10 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
             )
             ctx.quote_sz = reward_cap
             quote_capped = True
-    # The venue's order minimum is a dollar notional, so the configured share
-    # count may not be placeable on the cheap leg. Raise both legs to the one
-    # count that clears it, and refuse rather than quote two unequal sizes.
+    # The venue's per-order floor is 5 shares AND $1.00 notional; the published
+    # ``orderMinSize`` is a share count. The configured share count may not be
+    # placeable on the cheap leg, so raise both legs to the one count that
+    # clears the floor, and refuse rather than quote two unequal sizes.
     order_min_usd = float(ctx.market.get("order_min_usd") or 0.0)
     mid_f = float(ctx.market["mid_price"])
     tick_f = float(ctx.market.get("tick_size") or 0.01)
@@ -798,11 +815,29 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
         min_floor_size=min_floor_size,
         allow_resize=ctx.args.quote_size is None,
     )
-    if quote_capped and pair_size <= 0.0:
+    if pair_size <= 0.0:
+        if quote_capped:
+            log.critical(
+                f"[SIZING] The venue's {min_floor_size:.0f}-share lot cannot be funded by the "
+                f"${pair_budget:.2f} reward/queue bound for "
+                f"{ctx.market['condition_id'][:12]}; refusing to quote a sub-lot pair."
+            )
+        else:
+            log.critical(
+                f"[SIZING] No matched pair fits ${pair_budget:.2f} for "
+                f"{ctx.market['condition_id'][:12]}: the {min_floor_size:.0f}-share lot "
+                f"(venue floor {CLOB_MIN_ORDER_SHARES:.0f}sh and "
+                f"${CLOB_MIN_ORDER_NOTIONAL_USD:.2f} notional per leg, or the reward lot) "
+                "is not affordable. Refusing to quote a zero/sub-lot size."
+            )
+        return 1
+    reward_lot = float(ctx.min_sz or 0.0)
+    if pair_size + 1e-9 < reward_lot:
         log.critical(
-            f"[SIZING] The venue's {min_floor_size:.0f}-share lot cannot be funded by the "
-            f"${pair_budget:.2f} reward/queue bound for "
-            f"{ctx.market['condition_id'][:12]}; refusing to quote a sub-lot pair."
+            f"[SIZING] Fitted pair {pair_size:.2f} shares is below the reward-scoring lot "
+            f"{reward_lot:.0f} shares for {ctx.market['condition_id'][:12]} "
+            f"(${pair_cost:.2f} pair inside ${pair_budget:.2f}). A sub-lot order earns no "
+            "reward and rests ineligible; refusing to quote it."
         )
         return 1
     if effective_budget > prev_budget + 1e-9:
@@ -820,7 +855,8 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
     elif pair_size > ctx.quote_sz + 1e-9:
         log.info(
             f"[SIZING] quote size raised {ctx.quote_sz:.2f} -> {pair_size:.0f} shares: "
-            f"the venue's ${order_min_usd:.2f} order minimum / full-budget fit."
+            f"the venue's {CLOB_MIN_ORDER_SHARES:.0f}-share / "
+            f"${CLOB_MIN_ORDER_NOTIONAL_USD:.2f}-notional order floor / full-budget fit."
         )
     ctx.quote_sz = pair_size
     if pair_cost > ctx.trading_bankroll + 1e-9:

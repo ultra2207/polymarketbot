@@ -33,6 +33,20 @@ _ORIG_GET_REAL_L2_SCORE = get_real_l2_score
 
 logger = get_logger("rewards_scanner")
 
+# The venue's published maximum page size for ``/rewards/markets/multi``: asking
+# for more returns at most this many rows, so a larger page is not a cap the
+# scanner can raise. Protocol constant, not a policy bound.
+_PROTOCOL_PAGE_SIZE = 500
+
+# Documented policy for the ghost-book gate, in units of the market's own paying
+# band. The gate asks one question: can the venue's *minimum scoring lot* (the
+# smallest order that earns anything) move the mid out of the band the pool pays
+# inside? If it can, the measured book depth is smaller than one paying lot, so
+# the band is not reachable at any size that scores - the pool is unquotable.
+# A ratio of exactly 1.0 is that statement with no free parameter; the scan logs
+# the measured shift, the band and the lot for every market it refuses.
+_DUST_SHIFT_BAND_RATIO_POLICY = 1.0
+
 
 @lru_cache(maxsize=32)
 def _fill_policy(tick_size_cents: float, max_spread_cents: float):
@@ -120,9 +134,9 @@ def _fetch_sponsored_metadata(session: requests.Session) -> dict[str, dict[str, 
 def find_optimal_lp_markets(
     bankroll_usd: float,
     min_days_to_expiry: float = 0.0,
-    min_mid_price: float = 0.12,
-    max_mid_price: float = 0.88,
-    max_candidates: int = 3000,
+    min_mid_price: float = 0.0,
+    max_mid_price: float = 1.0,
+    max_candidates: int | None = None,
     limit_output: int | None = 15,
     exclude_catalysts: bool = False,
     max_touch_spread_ratio: float | None = None,
@@ -132,16 +146,42 @@ def find_optimal_lp_markets(
     require_positive_net: bool = False,
     min_in_band_bid_ratio: float | None = None,
     min_in_band_bid_levels: int | None = None,
-    max_dust_mid_shift_ratio: float | None = None,
+    max_dust_mid_shift_ratio: float | None = _DUST_SHIFT_BAND_RATIO_POLICY,
     use_live_microstructure: bool = False,
+    fetch_budget_s: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Scan all reward pools and rank by Net Daily ROI (%) on deployed capital.
+    """Scan the **whole** reward universe and publish every measurable candidate.
 
     ``bankroll_usd`` is required: the scan sizes each candidate's quote from the
     capital the caller actually has (``bankroll / pair_cost`` shares per leg),
     so a default would silently quote a bankroll nobody chose. A non-positive
     bankroll refuses the scan instead of returning a ranked universe priced on
     nothing.
+
+    Universe policy. The reward endpoint is paginated to cursor exhaustion, so
+    every live pool reaches the solver. ``max_candidates`` is deprecated and
+    advisory only: it no longer stops the fetch, and a value that would have
+    truncated the universe is logged with the number of pools it would have cut.
+    A caller that needs a hard wall-clock bound passes ``fetch_budget_s``; when
+    that budget expires the scan logs the exact pools fetched, the cursor it
+    stopped at, and the (unbounded) error below that cursor. Silent truncation
+    never happens.
+
+    Pre-solve gates. No economic filter runs here except the measured ones that
+    make a candidate *unpriceable*: an unreadable venue tick, an unmeasured
+    competing score, and an expiry before the measured fill horizon. Negative
+    net yield, a mid outside the historical 12-88c comfort band, and a touch
+    spread wider than a caller's ratio are **published as measurements** and
+    left to the KKT allocator, which prices every candidate at its own marginal
+    size. ``min_mid_price``/``max_mid_price`` are deprecated: their default is
+    the full ``[0, 1]`` and no band is applied by this module.
+
+    ``max_dust_mid_shift_ratio`` is the ghost-book policy documented on
+    ``_DUST_SHIFT_BAND_RATIO_POLICY``; each refusal logs the measured shift, the
+    band and the lot. ``None`` means "no policy applied by the caller".
+    ``min_days_to_expiry`` is floored by the measured fill horizon
+    (``fill_policy.horizon_s``), because a market that ends before one accrual
+    horizon cannot collect the daily accrual the ranking prices.
     """
     if bankroll_usd is None or float(bankroll_usd) <= 0.0:
         logger.warning(
@@ -179,17 +219,35 @@ def find_optimal_lp_markets(
     session = state._get_scanner_session()
 
     url = f"{state.CLOB_REST_URL}/rewards/markets/multi"
-    logger.info(f"Querying up to {max_candidates} reward pools from Polymarket CLOB...")
     raw_markets: list[dict[str, Any]] = []
     next_cursor: str | None = None
     seen_cursors: set[str] = set()
+    pages = 0
+    fetch_started = time.monotonic()
+    # Non-None means the universe handed to the solver is a prefix: (reason,
+    # cursor it stopped at). Every path that sets it logs the exact pool count
+    # and states the error below the cursor; no path truncates silently.
+    truncation: tuple[str, str | None] | None = None
+    # The universe is paginated to exhaustion. Ordering is the server's
+    # (rate_per_day DESC) because a paging cursor needs a stable order; it does
+    # not select what the solver sees, since nothing is cut by rank.
+    logger.info(
+        "Querying the complete reward universe from Polymarket CLOB "
+        f"(page_size={_PROTOCOL_PAGE_SIZE})..."
+    )
     try:
-        while len(raw_markets) < max_candidates:
-            page_sz = min(500, max_candidates - len(raw_markets))
+        while True:
+            if (
+                fetch_budget_s is not None
+                and raw_markets
+                and (time.monotonic() - fetch_started) >= float(fetch_budget_s)
+            ):
+                truncation = ("fetch_budget", next_cursor)
+                break
             params: dict[str, Any] = {
                 "order_by": "rate_per_day",
                 "position": "DESC",
-                "page_size": page_sz,
+                "page_size": _PROTOCOL_PAGE_SIZE,
             }
             if next_cursor:
                 params["next_cursor"] = next_cursor
@@ -213,6 +271,7 @@ def find_optimal_lp_markets(
                         logger.warning("[SCANNER STALE CACHE FALLBACK] Returning stale cached candidates due to HTTP 429.")
                         return [dict(m) for m in stale]
                     return []
+                truncation = ("http_429", next_cursor)
                 break
             resp.raise_for_status()
             payload = resp.json()
@@ -220,18 +279,22 @@ def find_optimal_lp_markets(
             if not page_data:
                 break
             raw_markets.extend(page_data)
+            pages += 1
             next_cursor = payload.get("next_cursor")
             max_rate_on_page = max(
                 sum(float(cfg.get("rate_per_day", 0) or 0) for cfg in (m.get("rewards_config") or []))
                 for m in page_data
                 if isinstance(m, dict)
             )
-            if (
-                not next_cursor
-                or next_cursor == "LTE="
-                or next_cursor in seen_cursors
-                or max_rate_on_page <= 0.0
-            ):
+            if not next_cursor or next_cursor == "LTE=" or next_cursor in seen_cursors:
+                break
+            if max_rate_on_page <= 0.0:
+                # Server order is rate DESC, so an all-zero page means every
+                # pool below it publishes no rate: nothing left that can pay.
+                logger.info(
+                    f"Pagination exhausted at {len(raw_markets)} pools: page {pages} "
+                    "publishes no reward rate and the server orders by rate DESC."
+                )
                 break
             seen_cursors.add(str(next_cursor))
     except requests.exceptions.RequestException as e:
@@ -242,17 +305,51 @@ def find_optimal_lp_markets(
                 f"Network error on /rewards/markets/multi: {e}"
             )
         logger.error(f"[SCANNER NETWORK ERROR] Failed to fetch reward pools from CLOB: {e}")
-        stale = state._cache_get_stale(state._SCANNER_CACHE, cache_key)
-        if stale is not None:
-            logger.warning("[SCANNER STALE CACHE FALLBACK] Returning stale cached candidates due to network error.")
-            return [dict(m) for m in stale]
-        return []
+        if raw_markets:
+            # Keep the pages already fetched instead of throwing the universe
+            # away; the incomplete set is stated with its error below.
+            truncation = (f"network_error: {e}", next_cursor)
+        else:
+            stale = state._cache_get_stale(state._SCANNER_CACHE, cache_key)
+            if stale is not None:
+                logger.warning("[SCANNER STALE CACHE FALLBACK] Returning stale cached candidates due to network error.")
+                return [dict(m) for m in stale]
+            return []
     except (ValueError, KeyError, TypeError) as e:
         logger.error(f"Failed to fetch reward pools from CLOB: {e}")
-        stale = state._cache_get_stale(state._SCANNER_CACHE, cache_key)
-        if stale is not None:
-            return [dict(m) for m in stale]
-        return []
+        if raw_markets:
+            truncation = (f"payload_error: {e}", next_cursor)
+        else:
+            stale = state._cache_get_stale(state._SCANNER_CACHE, cache_key)
+            if stale is not None:
+                return [dict(m) for m in stale]
+            return []
+
+    fetch_elapsed = time.monotonic() - fetch_started
+    with state._TELEMETRY_LOCK:
+        state.GLOBAL_SCANNER_TELEMETRY.reward_pools_fetched = len(raw_markets)
+        state.GLOBAL_SCANNER_TELEMETRY.universe_truncated = truncation is not None
+    if truncation is None:
+        logger.info(
+            f"Fetched the complete reward universe: {len(raw_markets)} pools in "
+            f"{pages} page(s), {fetch_elapsed:.2f}s."
+        )
+    else:
+        reason, cursor_at_stop = truncation
+        logger.error(
+            f"[SCANNER UNIVERSE INCOMPLETE] {reason} after {pages} page(s) / "
+            f"{len(raw_markets)} pools in {fetch_elapsed:.2f}s, stopped at cursor "
+            f"{cursor_at_stop!r}. Pools ranked after that cursor were not fetched, so "
+            "this scan solves over a prefix of the universe: the error bound is an "
+            "unknown number of reward pools of unknown rate, and the solve is not "
+            "provably global."
+        )
+    if max_candidates is not None and len(raw_markets) > int(max_candidates):
+        logger.warning(
+            f"[SCANNER CAP IGNORED] caller max_candidates={max_candidates} would have cut "
+            f"{len(raw_markets) - int(max_candidates)} of {len(raw_markets)} fetched pools; "
+            "the full universe is retained for the solver (argument deprecated)."
+        )
 
     logger.info(f"Received {len(raw_markets)} markets. Applying risk & viability filters...")
 
@@ -330,6 +427,8 @@ def find_optimal_lp_markets(
     # venue's published value per surviving market instead of assuming one; a
     # market whose tick cannot be read has no measurable quote distance and is
     # dropped, counted in the log.
+    hydrate_rejects: Counter[str] = Counter()
+
     def hydrate_tick(cand: dict[str, Any]) -> dict[str, Any] | None:
         if cand.get("tick_size") is not None and cand.get("our_score") is not None:
             return cand
@@ -360,6 +459,31 @@ def find_optimal_lp_markets(
         # has no measured rows stays unpriced and the allocator says so.
         mid = float(cand.get("mid_yes") or 0.0)
         policy = _fill_policy(tick * 100.0, float(cand["max_spread"]))
+        # Expiry is measured; the accrual horizon it must cover is measured too
+        # (``fill_policy.horizon_s`` is the window the fill/markout table was
+        # fitted on). A market that ends before one measured horizon cannot
+        # collect the daily pool share its ROI is ranked on, so its yield is
+        # unpriceable - refuse it here with the numbers, instead of admitting a
+        # market whose ranking prices an accrual the calendar cannot deliver.
+        # ``min_days_to_expiry`` is the caller's floor on top of that.
+        if policy is not None:
+            horizon_s = float(policy.horizon_s)
+            horizon_days = horizon_s / 86_400.0
+            required_days = max(float(min_days_to_expiry), horizon_days)
+            cand["required_days_to_expiry"] = required_days
+            cand["fill_horizon_s"] = horizon_s
+            days_left = cand.get("days_left")
+            if days_left is not None and float(days_left) < required_days:
+                cand["clears_floor"] = False
+                cand["expiry_before_horizon"] = True
+                hydrate_rejects["expiry_before_horizon"] += 1
+                logger.info(
+                    f"[SCANNER EXPIRY < HORIZON] {cand['condition_id']}: "
+                    f"{float(days_left):.5f} days left < required {required_days:.5f} days "
+                    f"(measured fill horizon {horizon_s:.0f}s); the accrual the ranking "
+                    "prices cannot be collected over one measured horizon."
+                )
+                return None
         if policy is not None and 0.0 < mid < 1.0:
             fy = expected_fill_yield(
                 tick=tick,
@@ -378,12 +502,19 @@ def find_optimal_lp_markets(
     if candidates:
         with ThreadPoolExecutor(max_workers=8, thread_name_prefix="tick-hydrate") as pool:
             hydrated = list(pool.map(hydrate_tick, candidates))
-        missing_tick = sum(1 for item in hydrated if item is None)
-        candidates = [item for item in hydrated if item is not None]
+        kept = [item for item in hydrated if item is not None]
+        expiry_rejected = hydrate_rejects["expiry_before_horizon"]
+        missing_tick = len(hydrated) - len(kept) - expiry_rejected
+        candidates = kept
         if missing_tick:
             logger.info(
                 f"tick hydrate: dropped {missing_tick}/{len(hydrated)} candidates whose "
                 "venue tick could not be read (quote distance unmeasurable)"
+            )
+        if expiry_rejected:
+            logger.info(
+                f"tick hydrate: dropped {expiry_rejected}/{len(hydrated)} candidates that "
+                "expire before the measured accrual horizon"
             )
 
     def audit_market(cand: dict[str, Any]) -> dict[str, Any]:
@@ -489,6 +620,21 @@ def find_optimal_lp_markets(
         ):
             cand["clears_floor"] = False
             cand["ghost_book_rejected"] = True
+            band_cents = float(cand["max_spread"])
+            lot = float(cand.get("min_size") or 0.0)
+            cand["dust_mid_shift_ratio"] = round(dust_shift_c / band_cents, 4)
+            with state._TELEMETRY_LOCK:
+                ghost_rejects["dust_mid_shift"] += 1
+            # Documented policy (``_DUST_SHIFT_BAND_RATIO_POLICY``): a single
+            # minimum-scoring lot must not move the mid out of the paying band.
+            # Every refusal names the market and the measured numbers.
+            logger.info(
+                f"[SCANNER GHOST BOOK] {cand['condition_id']}: one {lot:.0f}-share "
+                f"scoring lot moves the mid {dust_shift_c:.3f}c >= "
+                f"{float(max_dust_mid_shift_ratio):.2f}x the {band_cents:.2f}c paying band; "
+                "measured book depth is below one paying lot, so the band is "
+                "unreachable at any size the venue scores."
+            )
             return cand
         if (
             min_in_band_bid_ratio is not None
@@ -541,25 +687,44 @@ def find_optimal_lp_markets(
         return cand
 
     scored: list[dict[str, Any]] = []
+    ghost_rejects: Counter[str] = Counter()
     futures = [state._SCAN_EXECUTOR.submit(audit_market, c) for c in candidates]
+    wide_touch = 0
     for f in as_completed(futures):
         res = f.result()
         # Only markets whose denominator and mid were actually measured can be
         # ranked: an unmeasured one has no payout to rank and no price to quote.
+        # The midpoint itself is NOT gated here: every book inside (0, 1) is
+        # quotable on both legs, and the allocator prices the ones it can fund.
         if (
             res.get("competing_score") is not None
             and res.get("real_mid") is not None
             and not res.get("ghost_book_rejected")
-            and min_mid_price <= res["real_mid"] <= max_mid_price
         ):
             touch = res.get("touch_spread_cents")
-            if (
-                max_touch_spread_ratio is not None
-                and touch is not None
-                and float(touch) > float(res["max_spread"]) * float(max_touch_spread_ratio)
-            ):
-                continue
+            band = float(res["max_spread"])
+            if touch is not None and band > 0.0:
+                # Publish the measured width relative to the paying band so the
+                # allocator's fill/markout pricing sees it. A wide touch is a
+                # cost, not a reason to erase the market from the solve.
+                res["touch_spread_ratio"] = round(float(touch) / band, 4)
+                if (
+                    max_touch_spread_ratio is not None
+                    and res["touch_spread_ratio"] > float(max_touch_spread_ratio)
+                ):
+                    wide_touch += 1
             scored.append(res)
+    if wide_touch:
+        logger.info(
+            f"{wide_touch} candidate(s) quote wider than {float(max_touch_spread_ratio or 0.0):.2f}x "
+            "the paying band (measured touch published as touch_spread_ratio); retained for "
+            "the allocator, whose marginal-yield price already charges the fill cost."
+        )
+    if ghost_rejects:
+        logger.info(
+            "Ghost-book refusals (published band unreachable at the venue's minimum lot): "
+            + ", ".join(f"{k}={v}" for k, v in ghost_rejects.most_common())
+        )
 
     if scored and (
         use_live_microstructure
@@ -609,7 +774,12 @@ def find_optimal_lp_markets(
                 except Exception as exc:  # noqa: BLE001
                     logger.debug(f"1h range check skipped for {cid[:12]}: {exc}")
                     calm_rejects["trades_error"] += 1
-                    return None
+                    # Unmeasured, not absent: keep the candidate with the fields
+                    # that were measured (payout, competing score, touch) and let
+                    # the allocator refuse what it cannot price. Dropping it here
+                    # made the universe depend on one DataAPI hiccup.
+                    cand["trades_unmeasured"] = True
+                    return cand
             pxs_1h: list[float] = []
             pxs_24h: list[float] = []
             for row in rows:
@@ -742,9 +912,14 @@ def find_optimal_lp_markets(
             # Expected fill, VPIN drift, and 1h jump overshoot losses are already
             # deducted inside conservative_net_daily (`effective_daily`).
             cand["risk_adjusted_score"] = effective_roi_pct / fee_penalty
+            # A negative net at THIS quote is not a reason to erase the market
+            # from the universe. That quote is the whole bankroll in one market
+            # (a size no allocator deploys); the KKT solve prices every candidate
+            # at its own marginal lot and refuses the ones whose marginal yield
+            # is below the k-th shadow price. The measured net is published on
+            # the candidate so the refusal happens there, at the real size.
             if require_positive_net and summary is not None and effective_daily <= 0.0:
-                calm_rejects["neg_net"] += 1
-                return None
+                calm_rejects["neg_net_retained"] += 1
             return cand
 
         try:
@@ -755,16 +930,16 @@ def find_optimal_lp_markets(
                 da_client.session.close()
             except Exception:  # noqa: BLE001, S110 - best-effort cleanup
                 pass
-        calm = [c for c in checked if c is not None]
-        if calm:
-            scored = calm
-        elif require_positive_net and any(
-            k in calm_rejects for k in ("neg_net", "range_1h", "range_24h", "trades_per_min")
-        ):
+        if calm_rejects:
             logger.info(
-                f"Live microstructure filter rejected all candidates ({dict(calm_rejects)}); returning empty set rather than negative-EV markets."
+                "Microstructure pass counters: "
+                + ", ".join(f"{k}={v}" for k, v in calm_rejects.most_common())
             )
-            scored = []
+        # A transient measurement failure never removes a market: the candidate
+        # keeps its accrued payout and unmeasured fill fields, and the allocator
+        # refuses it if it cannot be priced. Dropping it here would make the
+        # universe depend on a single DataAPI hiccup.
+        scored = [c for c in checked if c is not None]
 
     # Sort by risk-adjusted score (when active) or Daily ROI descending.
     scored.sort(

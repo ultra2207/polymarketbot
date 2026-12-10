@@ -287,6 +287,12 @@ def neg_risk_settlement_available(clob: Any, ctf_client: Any | None = None) -> b
     cross-question conversion uses that grouping id.
     """
     ctf = ctf_client if ctf_client is not None else getattr(clob, "ctf_client", None)
+    # The client owns the answer when it publishes one: it alone knows the
+    # account's signature type and whether a live broadcast path exists, so a
+    # bare ``uses_relayer`` flag must not admit an unsupported wallet.
+    available = getattr(ctf, "neg_risk_settlement_available", None)
+    if isinstance(available, bool):
+        return available
     enabled = getattr(ctf, "is_settlement_enabled", False)
     if callable(enabled):
         enabled = enabled()
@@ -448,13 +454,20 @@ def rebind_engine_to_market(
     engine.neg_risk = bool(details["neg_risk"])
     engine.event_id = details.get("event_id")
     engine.fee_rate_bps = int(details["fee_rate_bps"])
-    engine.min_order_usd = float(details["order_min_usd"])
+    # Share count (``orderMinSize``); the engine attribute is a legacy name.
+    engine.min_order_usd = float(
+        details.get("order_min_shares", details["order_min_usd"])
+    )
     # The target market's measured fee curve replaces the old market's; the
     # cached de-skew optimizer embeds that curve and its thresholds, so it must
     # be rebuilt against the new market on next use.
     engine.fee_schedule = fee_schedule
     engine._deskew_optimizer = None
     engine.days_to_resolution = float(details["days_to_resolution"])
+    end_ts = details.get("end_timestamp")
+    engine.resolution_ts = (
+        float(end_ts) if isinstance(end_ts, (int, float)) else None
+    )
     engine.competing_score_override = details.get("competing_score_override")
     engine.market_closed = False
     breakdown = getattr(engine, "actual_market_rewards_by_condition", None)
@@ -636,14 +649,10 @@ def resolve_market_details(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             )
             calm_opts: dict[str, Any] = {
-                "max_candidates": 3000,
-                "min_days_to_expiry": 0.0,
                 "exclude_catalysts": False,
-                "max_touch_spread_ratio": 2.0,
                 "max_range_1h_cents": None,
                 "max_dust_mid_shift_ratio": 1.0,
                 "use_live_microstructure": True,
-                "require_positive_net": True,
             }
             for k, v in calm_opts.items():
                 if accepts_var_kw or k in sig.parameters:
@@ -833,15 +842,16 @@ def resolve_market_details(
     if tick_size is None or tick_size <= 0.0:
         raise SystemExit(f"Cannot resolve a positive tick size for token {token_yes}.")
 
-    # The venue's own order minimum (Gamma ``orderMinSize``, in USDC). Required:
-    # a sub-minimum order is rejected by the CLOB after a full signing and
-    # submit round trip, and a guessed minimum would size the quote instead.
-    min_order_usd = GammaClient.min_order_size(raw_market)
-    if min_order_usd is None:
-        min_order_usd = GammaClient.min_order_size(detail.get("raw") or {})
-    if min_order_usd is None:
-        min_order_usd = _coerce_float(detail.get("order_min_size"))
-    if min_order_usd is None or min_order_usd <= 0.0:
+    # The venue's own order minimum (Gamma ``orderMinSize``), a SHARE count
+    # (the venue publishes 5), never a dollar notional. Required: a sub-minimum
+    # order is rejected by the CLOB after a full signing and submit round trip,
+    # and a guessed minimum would size the quote instead.
+    min_order_shares = GammaClient.min_order_size(raw_market)
+    if min_order_shares is None:
+        min_order_shares = GammaClient.min_order_size(detail.get("raw") or {})
+    if min_order_shares is None:
+        min_order_shares = _coerce_float(detail.get("order_min_size"))
+    if min_order_shares is None or min_order_shares <= 0.0:
         raise SystemExit(
             f"Market {cid} publishes no usable orderMinSize; refusing to size an "
             "order against an unknown venue minimum."
@@ -905,7 +915,13 @@ def resolve_market_details(
     if end_dt is None:
         raise SystemExit(f"Market {cid} end_date_iso is unparseable: {end_date_iso!r}")
     now_utc = datetime.now(UTC)
-    days_to_resolution = max((end_dt - now_utc).total_seconds() / 86400.0, 1.0 / 24.0)
+    days_to_resolution = (end_dt - now_utc).total_seconds() / 86400.0
+    if days_to_resolution <= 0.0:
+        # A market already past its venue close is not quoted at a fabricated
+        # minimum horizon; the operator must pick a live market.
+        raise SystemExit(
+            f"Market {cid} has already passed its end date {end_date_iso!r}."
+        )
 
     if resolved_min_size is None:
         raise SystemExit(f"Market {cid} has no rewards_min_size; supply --min-size.")
@@ -965,7 +981,12 @@ def resolve_market_details(
         "neg_risk": bool(neg_risk),
         "event_id": raw_market.get("event_id"),
         "fee_rate_bps": fee_rate_bps,
-        "order_min_usd": min_order_usd,
+        # Share count (Gamma ``orderMinSize``), never dollars. The legacy key
+        # keeps supervisor/startup/portfolio consumers working; the engine
+        # attribute is likewise still named ``min_order_usd`` (quotes.py and
+        # preflight.py read it as shares).
+        "order_min_shares": min_order_shares,
+        "order_min_usd": min_order_shares,
         "end_date_iso": end_date_iso,
         "end_timestamp": end_dt.timestamp(),
         "days_to_resolution": days_to_resolution,

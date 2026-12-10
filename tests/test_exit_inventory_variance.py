@@ -112,6 +112,7 @@ class TestGammaDerivation:
             marginal_reward_per_share_usd_hour=marginal_share_hour,
             sigma_p_hour=sigma,
             inventory_shares=shares,
+            purpose="artifact",
         )
         assert gamma == pytest.approx(0.004 / (0.0004 * 500.0))
         assert gamma * sigma * sigma * shares == pytest.approx(marginal_share_hour)
@@ -121,6 +122,51 @@ class TestGammaDerivation:
             gamma_per_usd=gamma, sigma_p_hour=sigma, inventory_shares=shares
         )
         assert penalty == pytest.approx(0.5 * marginal_share_hour * shares)
+
+    def test_kkt_inversion_is_not_a_decision_coefficient(self):
+        # Re-inverting at the decision's own held size and sigma makes the
+        # variance term identically 0.5*marginal*q, so sigma cancels. The
+        # decision path must fall through to the measured constant instead.
+        assert gamma_per_usd_from_kkt(
+            marginal_reward_per_share_usd_hour=0.004,
+            sigma_p_hour=0.02,
+            inventory_shares=500.0,
+        ) is None
+        with pytest.raises(ValueError):
+            gamma_per_usd_from_kkt(
+                marginal_reward_per_share_usd_hour=0.004,
+                sigma_p_hour=0.02,
+                inventory_shares=500.0,
+                purpose="moon",
+            )
+
+    def test_measured_gamma_keeps_sigma_in_the_exit_decision(self):
+        # A measured constant gamma, applied with the position's own sigma:
+        # halving sigma quarters the variance term and changes the verdict.
+        high_sigma = decide(
+            _inputs(
+                hourly_lr_yield_usd=0.80,
+                inventory_shares=500.0,
+                sigma_p_hour=0.02,
+                gamma_per_usd=0.02,
+            ),
+            components=(_loss(0.5),),
+            overrides=(),
+        )
+        low_sigma = decide(
+            _inputs(
+                hourly_lr_yield_usd=0.80,
+                inventory_shares=500.0,
+                sigma_p_hour=0.01,
+                gamma_per_usd=0.02,
+            ),
+            components=(_loss(0.5),),
+            overrides=(),
+        )
+        assert high_sigma.components["inventory_variance_usd_per_hour"] == pytest.approx(1.0)
+        assert low_sigma.components["inventory_variance_usd_per_hour"] == pytest.approx(0.25)
+        assert high_sigma.exit is True
+        assert low_sigma.exit is False
 
     def test_marginal_reward_per_share_conversion(self):
         converted = marginal_reward_per_share_usd_hour(

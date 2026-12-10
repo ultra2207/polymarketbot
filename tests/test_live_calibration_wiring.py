@@ -256,16 +256,50 @@ def test_tape_failure_still_starts_the_monitor(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Startup check: stale is provisional, missing still refuses live
+# Startup check: an unproven-age fit refuses live; a missing one still refuses
 # ---------------------------------------------------------------------------
-def test_provisional_gate_is_allowed_live():
+def test_provisional_gate_refuses_live_startup():
+    """An unproven-age calibration fails closed for real money."""
     from polymarketbot.live.supervisor.startup import run_startup_check
 
     engine = FakeEngine(micro_gate_active=True, micro_gate_provisional=True)
     ctx = _startup_ctx(engine=engine, paper=False)
 
+    assert asyncio.run(run_startup_check(ctx)) == 1
+    assert engine.closed is True
+
+
+def test_provisional_gate_continues_in_paper():
+    from polymarketbot.live.supervisor.startup import run_startup_check
+
+    engine = FakeEngine(micro_gate_active=True, micro_gate_provisional=True)
+    ctx = _startup_ctx(engine=engine, paper=True)
+
     assert asyncio.run(run_startup_check(ctx)) is None
     assert engine.closed is False
+
+
+def test_stale_calibration_refuses_live_startup(monkeypatch):
+    """A fit older than its measured window cannot start real money."""
+    from polymarketbot.live.base import RiskCalibrationStaleError
+    from polymarketbot.live.supervisor import startup
+
+    def _stale(*_args, **_kwargs):
+        raise RiskCalibrationStaleError("measured window ended 4.2 h ago")
+
+    monkeypatch.setattr(
+        "polymarketbot.live.base.load_risk_calibration", _stale
+    )
+    engine = FakeEngine(micro_gate_active=True)
+    ctx = _startup_ctx(engine=engine, paper=False)
+
+    assert asyncio.run(startup.run_startup_check(ctx)) == 1
+    assert engine.closed is True
+
+    paper_engine = FakeEngine(micro_gate_active=True)
+    paper_ctx = _startup_ctx(engine=paper_engine, paper=True)
+    assert asyncio.run(startup.run_startup_check(paper_ctx)) is None
+    assert paper_engine.closed is False
 
 
 def test_missing_artifact_still_refuses_live():

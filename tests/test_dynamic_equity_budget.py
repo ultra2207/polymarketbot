@@ -360,7 +360,11 @@ def test_crowding_rotation_drains_crowded_slot_and_ignores_minor_noise(tmp_path)
         assert rotated is slot_a
         assert slot_a.draining is True
         assert slot_a.drain_reason == "crowding_rotation"
-        assert slot_b.draining is False
+        # Multi-slot rotation drains every slot the same candidate out-yields
+        # inside the measured cancel/replace window; the old one-slot-per-scan
+        # return hid slot_b, which this candidate also beats on live yield.
+        assert slot_b.draining is True
+        assert slot_b.drain_reason == "crowding_rotation"
     finally:
         slot_a.engine.close()
         slot_b.engine.close()

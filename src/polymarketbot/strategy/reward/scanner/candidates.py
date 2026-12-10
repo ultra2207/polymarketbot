@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 import threading
 import time
@@ -21,7 +22,13 @@ from polymarketbot.strategy.reward.exit_model.underlying import (
     snapshot_from_klines,
     snapshot_from_yahoo_chart,
 )
+from polymarketbot.strategy.reward.market_end import (
+    SRC_NONE,
+    SRC_QUESTION_EXPLICIT,
+    resolve_market_end,
+)
 from polymarketbot.strategy.reward.scoring import quadratic_order_score
+from polymarketbot.strategy.sizing import minimum_pair_shares
 
 from .payload import (
     _MAX_REWARD_SPREAD_CENTS,
@@ -362,14 +369,6 @@ _CATALYST_QUESTION_RE = re.compile(
     re.IGNORECASE,
 )
 
-_DEADLINE_MONTH_RE = re.compile(
-    r"\b(?:by|before|on)\s+"
-    r"(January|February|March|April|May|June|July|August|September|October|November|December|"
-    r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)\s+"
-    r"(\d{1,2})(?:st|nd|rd|th)?(?:,\s*(\d{4}))?\b",
-    re.IGNORECASE,
-)
-
 _MONTH_NUM: dict[str, int] = {
     "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
     "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
@@ -404,26 +403,83 @@ _TZ_BY_ABBR: dict[str, str] = {
 }
 
 
+_START_PHRASE_RE = re.compile(
+    r"\b(?:on\s+or\s+after|(?:starting|beginning)(?:\s+(?:on|at|from))?|after|since|from)\b\s*$",
+    re.IGNORECASE,
+)
+
+
 def extract_explicit_market_event(
     question: str,
     now_utc: datetime,
     *,
     end_date: datetime | None = None,
 ) -> tuple[datetime | None, str | None]:
-    """Deterministically extract an obvious explicit date/time window when stated in ``question``.
+    """Extract the question's deterministic event window, if it states one.
 
-    Used strictly to seed an optimistic timestamp hint for the AI catalyst
-    researcher (e.g. ``December 8, 4:15PM-4:30PM ET`` on 15M crypto markets)
-    rather than blocking the market deterministically.
+    This is the scanner's *input* to the exit gate, not an authority: the gate
+    routes the result through :func:`~polymarketbot.strategy.reward.market_end.
+    resolve_market_end`, which caps it by Gamma's ``endDate``.  The same
+    resolver is used here so the scanner cannot hold a second notion of the
+    boundary:
+
+    * an intraday clock window (``December 8, 4:15PM-4:30PM ET``) is fed in as
+      ``question_hint_ts`` because the day+month parser cannot express it;
+    * otherwise the day+month semantics apply (start phrases rejected, latest
+      date wins for a range, end-of-day UTC);
+    * ``end_date`` (the venue's own close from the reward payload) is passed
+      as the Gamma row, so a question date never extends past it.
+
+    A date won purely by the venue row is labelled ``market_end_date``, which
+    the exit gate treats as "no question hint" and re-resolves itself.
     """
+    clock_window = _explicit_clock_window(question, now_utc)
+    if end_date is not None and end_date.tzinfo is None:
+        end_date = end_date.replace(tzinfo=UTC)
+    gamma_row = (
+        {"end_date_iso": end_date.astimezone(UTC).isoformat()}
+        if end_date is not None
+        else None
+    )
+    estimate = resolve_market_end(
+        question or "",
+        gamma_row,
+        now_utc,
+        question_hint_ts=clock_window.timestamp() if clock_window is not None else None,
+    )
+    if (
+        estimate.ts is not None
+        and estimate.source != SRC_NONE
+        and not estimate.source.endswith("_stale")
+    ):
+        source = estimate.source
+        if source.startswith("gamma_end_date"):
+            # The boundary came from the venue row, not the question text.
+            source = "market_end_date"
+        elif source == SRC_QUESTION_EXPLICIT:
+            # Stable scanner label for the intraday clock window.
+            source = "question_time_window"
+        return datetime.fromtimestamp(estimate.ts, tz=UTC), source
+    if end_date is not None:
+        return end_date, "market_end_date"
+    return None, None
+
+
+def _explicit_clock_window(question: str, now_utc: datetime) -> datetime | None:
+    """The latest explicit intraday clock window in ``question``, in UTC."""
     best_window: datetime | None = None
-    best_source: str | None = None
     for m in _QUESTION_DATETIME_RE.finditer(question or ""):
         month = _MONTH_NUM.get(m.group(1).lower())
         day = int(m.group(2))
         year = int(m.group(3)) if m.group(3) else now_utc.year
-        # Require either explicit clock time (group 4) or explicit deadline phrasing via _parse_question_deadline
+        # Require an explicit clock time: a bare date is the day+month parser's
+        # job (and a range's end date is not necessarily the resolution time).
         if m.group(4) is None:
+            continue
+        prefix = (question or "")[max(0, m.start() - 28):m.start()]
+        if _START_PHRASE_RE.search(prefix):
+            # "starting on December 8, 4:00PM" opens a window; it is not a
+            # deadline for the event itself.
             continue
         hour_raw = int(m.group(7) or m.group(4))
         min_raw = int(m.group(8) if m.group(7) and m.group(8) else (m.group(5) or 0))
@@ -444,50 +500,15 @@ def extract_explicit_market_event(
             except ValueError:
                 continue
         utc_dt = local_dt.astimezone(UTC)
-        if best_window is None or utc_dt < best_window:
+        # Latest window wins, matching resolve_market_end's latest-date rule.
+        if best_window is None or utc_dt > best_window:
             best_window = utc_dt
-            best_source = "question_time_window"
-    if best_window is not None:
-        return best_window, best_source
-    q_deadline = _parse_question_deadline(question, now_utc)
-    if q_deadline is not None:
-        return q_deadline, "question_date"
-    if end_date is not None:
-        return end_date, "market_end_date"
-    return None, None
+    return best_window
 
 
 def _is_catalyst_cliff_question(question: str) -> bool:
     """Return True if the question tracks a single-moment speech or box-office catalyst."""
     return bool(_CATALYST_QUESTION_RE.search(question or ""))
-
-
-def _parse_question_deadline(question: str, now_utc: datetime) -> datetime | None:
-    """Extract an explicit calendar deadline from the question text when present."""
-    matches = list(_DEADLINE_MONTH_RE.finditer(question or ""))
-    if not matches:
-        return None
-    best: datetime | None = None
-    for m in matches:
-        month = _MONTH_NUM.get(m.group(1).lower())
-        day = int(m.group(2))
-        year_str = m.group(3)
-        if month is None or not (1 <= day <= 31):
-            continue
-        year = int(year_str) if year_str else now_utc.year
-        try:
-            cand = datetime(year, month, day, 23, 59, 59, tzinfo=UTC)
-        except ValueError:
-            continue
-        # If year was omitted and the parsed month/day already passed > 180d ago, assume next year.
-        if year_str is None and (cand - now_utc).total_seconds() < -180 * 86400:
-            try:
-                cand = datetime(year + 1, month, day, 23, 59, 59, tzinfo=UTC)
-            except ValueError:
-                continue
-        if best is None or cand < best:
-            best = cand
-    return best
 
 
 def _screen_lp_candidate(
@@ -541,17 +562,23 @@ def _screen_lp_candidate(
     # Divergence / extreme probability filter (avoid markets where one side has already won)
     if mid_yes is None:
         return None, "mid_price: unmeasured (no published YES price)"
+    if not (0.0 < mid_yes < 1.0):
+        return None, f"mid_price: not a probability ({mid_yes!r})"
+    # The caller's [min_mid_price, max_mid_price] band is advisory only.  A
+    # fixed 12-88c band silently drops markets whose reward/risk the allocator
+    # can price; the optimizer rejects unprofitable sizes from measured yield
+    # and loss.  Keep the band observable without letting it gate the universe.
     if not (min_mid_price <= mid_yes <= max_mid_price):
-        return None, (
-            f"mid_price: YES mid {mid_yes:.4f} outside "
-            f"[{min_mid_price}, {max_mid_price}]"
+        logger.debug(
+            f"mid band advisory: {condition_id[:12]} YES mid {mid_yes:.4f} outside "
+            f"[{min_mid_price}, {max_mid_price}]; admitting for the optimizer"
         )
 
     # Expiry / resolution filter (avoid markets ending soon with settlement jump risk).
     # The CLOB rewards payload publishes ``end_date`` ("2028-11-08 04:59:00+00") and
     # never ``end_date_iso``; reading only the latter marked every reward market
     # "distant expiry" and let already-ended ones through to the live validator.
-    # A missing end_date keeps the historical "distant expiry" ranking behaviour;
+    # A missing expiry is unknown, not "furthest away", and is refused below;
     # validate_market_for_live() is the stricter live-trading gate.
     end_date_raw = raw_market.get("end_date_iso") or raw_market.get("end_date")
     end_date = _parse_iso_datetime(end_date_raw)
@@ -579,21 +606,34 @@ def _screen_lp_candidate(
         # ended market that omits the field out of the ranking.
         return None, "end_date_iso: missing (expiry unmeasured)"
 
-    # Capital sizing: the screen quotes both legs, and a complete pair costs
-    # exactly its two leg prices. The pair's mids sum to the $1.00 it redeems
-    # at, so ``bankroll / pair_cost`` shares per leg is what the bankroll can
-    # actually fund. The old ``0.75`` deployment / ``0.95`` headroom pair was a
-    # hand-set cash buffer applied per market on top of the allocator's own
-    # endogenous reserve, which sizes the same reserve from measured activation
-    # lots; keeping both double-counted it. The refusal below is now exact: the
-    # venue's minimum lot does not fit the bankroll, or it does.
+    # Capital sizing: the scanner publishes the *activation lot* the allocator
+    # actually funds, not the whole bankroll deployed into one market.  Sizing
+    # every candidate at ``bankroll / pair_cost`` priced the fill/markout EV at
+    # a size the KKT never deploys, so ``fill_risk_daily`` and
+    # ``conservative_net_daily`` were size-inconsistent at large bankrolls.
+    # The lot is the larger of the venue order floor (5 shares / $1.00 per leg,
+    # priced at the measured legs) and the reward campaign's ``min_size``
+    # shares, exactly as ``activation_lot_capital`` funds it.  Capital is the
+    # pair's cost at that lot: one YES plus one NO share.
     pair_cost = _pair_cost_usd(raw_market, mid_yes)
-    quote_size = max(min_size, bankroll_usd / pair_cost)
+    order_min_usd = _coerce_float(raw_market.get("orderMinSize"))
+    if order_min_usd is None:
+        order_min_usd = _coerce_float(raw_market.get("order_min_size"))
+    reward_lot_shares = math.ceil(min_size * 100.0 - 1e-9) / 100.0
+    clob_lot_shares = minimum_pair_shares(
+        rewards_min_size=min_size,
+        min_order_usd=order_min_usd or 0.0,
+        leg_prices=(mid_yes, 1.0 - mid_yes),
+    )
+    quote_size = max(reward_lot_shares, clob_lot_shares)
     capital_required = quote_size * pair_cost  # cost of buying YES + NO
-    if capital_required > bankroll_usd:
+    # Compare on the cent grid: ``(100000 / 0.99) * 0.99`` is 100000.00000000001
+    # in binary floating point and rejected every non-$1.00 pair at 100k.  The
+    # venue prices in cents, so the comparison must too.
+    if round(capital_required * 100.0) > round(bankroll_usd * 100.0):
         return None, (
-            f"capital: min lot {min_size:.0f} shares needs ${capital_required:.2f} "
-            f"> ${bankroll_usd:.2f} bankroll"
+            f"capital: activation lot {quote_size:.2f} shares needs "
+            f"${capital_required:.2f} > ${bankroll_usd:.2f} bankroll"
         )
 
     metadata = _extract_market_metadata(raw_market)
@@ -639,10 +679,7 @@ def _screen_lp_candidate(
         "spread_offset_cents": (
             tick_size * 100.0 / 2.0 if tick_size is not None else None
         ),
-        "order_min_usd": (
-            _coerce_float(raw_market.get("orderMinSize"))
-            or _coerce_float(raw_market.get("order_min_size"))
-        ),
+        "order_min_usd": order_min_usd,
         "quote_sides": 2,
         "yes_token": yes_token,
         "no_token": no_token,

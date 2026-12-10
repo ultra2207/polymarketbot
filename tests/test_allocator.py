@@ -432,3 +432,179 @@ def test_water_filling_matches_a_brute_force_cent_by_cent_optimum():
     assert analytic >= best - 1e-9
     assert analytic - best <= 1e-3
     assert result.total_allocated <= budget + 1e-9
+
+
+def _kkt_market(
+    cid: str, pool: float, competing: float, *, alpha: float = 1.0,
+    c_min: float = 5.0, lot_shares: float = 5.0, fill_side=(1.0, 0.0),
+) -> dict:
+    """A parsed solver record: the shape ``parse_candidates`` hands the solve."""
+    return {
+        "cand": {"condition_id": cid},
+        "P": pool,
+        "D": competing,
+        "alpha": alpha,
+        "c_min": c_min,
+        "c_reward": c_min,
+        "c_max": 85_000.0,
+        "pair_sum": 1.0,
+        "capital_per_share": 1.0,
+        "lot_shares": lot_shares,
+        "existing_capital_usd": 0.0,
+        "mid": 0.5,
+        "fill_side": fill_side,
+    }
+
+
+def test_kkt_funds_a_300_dollar_market_at_300_not_an_8500_block() -> None:
+    """The exact water level, not a linearisation block, sets every slice.
+
+    Market A's marginal yield falls to the common water level after $300;
+    market B's still clears it after $84,700. The previous 10-segment MILP
+    spanned the whole $85k budget, so each segment was ~$8,500 and A could only
+    be funded in blocks of that size.
+    """
+    from polymarketbot.strategy.reward.waterfill import solve_water_filling
+
+    # A: dR/dc = 4 / (2 + c)^2, so lambda = 4/302^2 = 4.386e-5 at c = $300.
+    # B: dR/dc = 315400 / (100 + c)^2, equal to the same lambda at c = $84,700.
+    markets = [
+        _kkt_market("0xA", 2.0, 2.0),
+        _kkt_market("0xB", 3154.0, 100.0),
+    ]
+    result = solve_water_filling(markets, 85_000.0, 85_000.0, 0.0)
+
+    by_cid = {a.condition_id: a for a in result.allocations}
+    assert by_cid["0xA"].allocated_capital == pytest.approx(300.0, abs=0.02)
+    assert by_cid["0xB"].allocated_capital == pytest.approx(84_700.0, abs=0.02)
+    # A lot is 0.01 shares, so one block is a cent: the old solve's smallest
+    # block was $8,500.
+    assert by_cid["0xA"].allocated_capital < 2 * 0.01 + 300.0
+    assert result.total_allocated <= 85_000.0 + 1e-9
+    for allocation in result.allocations:
+        # Every slice is a whole 0.01-share count, never a sub-lot fraction.
+        assert allocation.quote_size == pytest.approx(
+            round(allocation.quote_size, 2), abs=1e-9
+        )
+    # The KKT price of capital at the optimum is reported, not a ranking bound.
+    assert result.shadow_yield_floor_usd_per_usd_per_day == pytest.approx(
+        4 / (2.0 + 300.0) ** 2, rel=1e-3
+    )
+
+
+def test_queue_fill_probability_and_tail_change_the_split() -> None:
+    """The measured fill side moves capital, so queue and tail rebalance it.
+
+    The queue multiplier scales the fill probability and the tail markout is
+    charged against the fill, and both reach the marginal as
+    ``(stay_fraction, fill_yield)`` - the pair the live enrichment writes onto
+    the candidate before the solve. Identical markets must therefore split by
+    their measured fill side, not by rank order.
+    """
+    allocator = LiquidityRewardsAllocator(reserve_pct=0.0)
+
+    def candidate(cid: str, p_fill: float, fill_yield: float) -> dict:
+        return {
+            "condition_id": cid,
+            "question": cid,
+            "daily_pool": 50.0,
+            "competing_score": 500.0,
+            "max_spread": 4.0,
+            "min_size": 20.0,
+            "real_mid": 0.5,
+            "spread_offset_cents": 1.0,
+            "capital_per_share": 0.98,
+            "quote_size": 100.0,
+            "p_fill": p_fill,
+            "stay_fraction": 1.0 - p_fill,
+            "fill_yield_usd_per_usd_per_day": fill_yield,
+        }
+
+    def caps(first: float, second: float, second_fill: float = 0.0) -> dict[str, float]:
+        result = allocator.optimize_allocation_milp(
+            [candidate("0xA", first, 0.0), candidate("0xB", second, second_fill)],
+            bankroll_usd=1000.0,
+            use_endogenous_reserve=False,
+        )
+        return {a.condition_id: a.allocated_capital for a in result.allocations}
+
+    a_exposed = caps(0.5, 0.01)
+    b_exposed = caps(0.01, 0.5)
+    assert a_exposed["0xA"] < a_exposed["0xB"]
+    assert b_exposed["0xA"] > b_exposed["0xB"]
+    assert a_exposed["0xA"] != b_exposed["0xA"]
+
+    # A tail markout charged against the fill side (a negative fill yield)
+    # shrinks the slice that carries it; past its own break-even the market is
+    # refused outright rather than funded at a negative expected value.
+    tailed = caps(0.01, 0.5, second_fill=-0.01)
+    assert tailed["0xB"] < b_exposed["0xB"]
+    assert caps(0.01, 0.5, second_fill=-0.02) == {"0xA": pytest.approx(999.99, abs=0.02)}
+
+
+def test_live_solve_never_reaches_the_milp(monkeypatch) -> None:
+    """The linearised MILP is a cross-check, not the production solve."""
+    from polymarketbot.strategy.reward import allocator as allocator_module
+
+    def _must_not_run(*_args, **_kwargs):
+        raise AssertionError("the live allocator reached the MILP")
+
+    monkeypatch.setattr(allocator_module, "solve_milp", _must_not_run)
+    assert LiquidityRewardsAllocator().cross_check_milp is False
+
+    result = LiquidityRewardsAllocator(reserve_pct=0.0).optimize_allocation_milp(
+        [
+            {
+                "condition_id": "0xone",
+                "question": "one",
+                "daily_pool": 200.0,
+                "competing_score": 400.0,
+                "max_spread": 4.0,
+                "min_size": 20.0,
+                "real_mid": 0.5,
+                "spread_offset_cents": 1.0,
+                "capital_per_share": 0.98,
+            }
+        ],
+        bankroll_usd=1000.0,
+        use_endogenous_reserve=False,
+    )
+    assert result.solver_name == "KKT_WATER_FILLING"
+    assert result.active_markets_count == 1
+
+
+def test_integer_reconciliation_shrinks_notches_instead_of_dropping_a_slice() -> None:
+    """A cent of overage costs a cent, not a whole $50 slice.
+
+    Two slices granted $50 rest 51.54 shares at a $0.97 pair ($49.99 each) on a
+    $80 cap. The previous reconciliation dropped the lower-marginal slice
+    whole, giving away the $30 it still earned; the fixed-lot re-solve takes
+    notches off that slice down to its lot instead.
+    """
+    from polymarketbot.strategy.reward.allocator_candidates import (
+        reconcile_integer_capital,
+    )
+
+    def market(cid: str, marginal: float) -> dict:
+        return {
+            "P": 500.0,
+            "D": 100.0,
+            "alpha": 1.0,
+            "pair_sum": 0.97,
+            "capital_per_share": 0.97,
+            "lot_shares": 20,
+            "existing_capital_usd": 0.0,
+            "marginal_at_floor": marginal,
+            "cand": {"condition_id": cid},
+        }
+
+    funded = [(market("0xhigh", 1.0), 50.0), (market("0xlow", 0.9), 50.0)]
+    kept = reconcile_integer_capital(funded, 80.0, label="TEST")
+
+    assert {m["cand"]["condition_id"] for m, _cap in kept} == {"0xhigh", "0xlow"}
+    assert sum(cap for _m, cap in kept) <= 80.0 + 1e-9
+    by_cid = {m["cand"]["condition_id"]: cap for m, cap in kept}
+    # The lowest-marginal slice gives up the notches; the higher one keeps its.
+    assert by_cid["0xlow"] < by_cid["0xhigh"]
+    assert by_cid["0xhigh"] == pytest.approx(49.99, abs=0.01)
+    assert by_cid["0xlow"] < 35.0

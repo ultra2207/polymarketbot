@@ -49,6 +49,11 @@ class CtfSubmissionMixin:
             )
         target = to_address or self.ctf_address
 
+        # A broadcast cannot land before an RPC round trip and the next block.
+        # Measure both from the endpoint the write goes to and record them; the
+        # receipt poll is the confirmation clock, not the latency estimate.
+        self.measure_settlement_flight()
+
         try:
             nonce = self.chain_client.get_transaction_count(self.signer_address, "pending")
             priority_wei, max_fee_wei = self._eip1559_wire_fees()

@@ -13,6 +13,7 @@ logger = get_logger("rewards_scanner")
 
 
 _NUMERIC_TOKEN_ID_PATTERN = re.compile(r"[0-9]+")
+_DATE_ONLY_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}")
 _MIN_REWARD_SPREAD_CENTS = 0.1
 _MAX_REWARD_SPREAD_CENTS = 10.0
 _STATE_BOOLEAN_FIELDS = ("closed", "archived")
@@ -77,7 +78,7 @@ def _extract_market_metadata(raw_market: dict[str, Any]) -> dict[str, Any]:
         "neg_risk": bool(_coerce_bool(_first_present(raw_market, "neg_risk", "negRisk"))),
         "tick_size": tick_size,
         "fee_rate_bps": fee_rate_bps,
-        "end_date_iso": raw_market.get("end_date_iso"),
+        "end_date_iso": raw_market.get("end_date_iso") or raw_market.get("end_date"),
         "accepting_orders": _coerce_bool(
             _first_present(raw_market, "accepting_orders", "acceptingOrders")
         ),
@@ -136,13 +137,21 @@ def _extract_daily_pool(raw_market: dict[str, Any]) -> float | None:
 
 
 def _parse_iso_datetime(value: Any) -> datetime | None:
-    """Parse an ISO-8601 timestamp into an aware UTC datetime, or None."""
+    """Parse an ISO-8601 timestamp into an aware UTC datetime, or None.
+
+    A date-only value (``"2026-12-10"``) is the *end* of that UTC day, matching
+    ``market_end``: the venue trades through the day, so treating it as
+    midnight rejects a live market hours before its close.
+    """
     if not isinstance(value, str) or not value.strip():
         return None
+    text = value.strip()
     try:
-        parsed = datetime.fromisoformat(value.strip())
+        parsed = datetime.fromisoformat(text)
     except ValueError:
         return None
+    if _DATE_ONLY_PATTERN.fullmatch(text):
+        parsed = parsed.replace(hour=23, minute=59, second=59, microsecond=0)
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
@@ -217,7 +226,7 @@ def validate_market_for_live(
     if state_reason is not None:
         return False, state_reason
 
-    end_date_raw = raw_market.get("end_date_iso")
+    end_date_raw = raw_market.get("end_date_iso") or raw_market.get("end_date")
     end_date = _parse_iso_datetime(end_date_raw)
     if end_date is None:
         return False, f"end_date_iso: missing or unparseable ({end_date_raw!r})"

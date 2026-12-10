@@ -22,6 +22,7 @@ Unified Features:
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import time
 from collections import deque
@@ -216,6 +217,16 @@ class CalibrationFreshness:
         return self.age_s > self.max_age_s
 
 
+class RiskCalibrationStaleError(RuntimeError):
+    """A strict caller required a fresh fit, but the artifact is provisional.
+
+    Raised by :func:`load_risk_calibration` when ``strict=True`` and the
+    measured window is older than the staleness bound. Startup treats this as
+    a refusal to trade; the live monitor may still inspect the artifact with
+    ``allow_stale=True`` while it validates or refits it.
+    """
+
+
 def _utc_timestamp(value: Any) -> datetime | None:
     """Parse an ISO-8601 artifact timestamp as an aware UTC datetime."""
     if not isinstance(value, str):
@@ -263,7 +274,10 @@ def risk_calibration_freshness(
 
 
 def load_risk_calibration(
-    path: str | Path | None = None, *, allow_stale: bool = False
+    path: str | Path | None = None,
+    *,
+    allow_stale: bool = False,
+    strict: bool = False,
 ) -> RiskCalibration | None:
     """The OFI/pull/widen fit, or ``None`` when it is absent or stale.
 
@@ -273,13 +287,15 @@ def load_risk_calibration(
 
     A fit whose measured ``window.end`` is older than
     ``RISK_CALIBRATION_STALENESS_SPANS`` times its own window span is refused
-    with a logged warning.  ``allow_stale=True`` loads it anyway as a
-    PROVISIONAL gate (``RiskCalibration.stale`` is set): age alone is not
-    evidence that the regime moved, so the live monitor validates the
-    coefficients against the rolling tape and the loop pulls every quote if it
-    cannot.  The default stays strict so a batch or startup caller can never
-    silently trade an old fit.  Refit from the latest complete hourly tape
-    partitions, for example::
+    with a logged warning.  ``strict=True`` turns that refusal into a
+    :class:`RiskCalibrationStaleError` so startup can abort instead of
+    continuing on an unproven fit.  ``allow_stale=True`` is the live monitor's
+    inspection path: it loads the artifact as PROVISIONAL
+    (``RiskCalibration.stale`` is set) only so the coefficients can be
+    validated against the rolling tape; the loop must pull every quote if the
+    monitor cannot validate or refit them.  The default stays strict so a
+    batch or startup caller can never silently trade an old fit.  Refit from the
+    latest complete hourly tape partitions, for example::
 
         python -m polymarketbot.tools.fit_risk_calibration \\
             --hours 2026-12-06T20 2026-12-06T21 2026-12-06T22 \\
@@ -330,6 +346,14 @@ def load_risk_calibration(
             f"({RISK_CALIBRATION_STALENESS_SPANS:g} x its {span_s / 3600.0:.1f} h "
             "window)"
         )
+        if strict:
+            _log_calibration_once(
+                "stale-strict", target,
+                f"Risk calibration {target} is STALE: {detail}; refusing to trade",
+            )
+            raise RiskCalibrationStaleError(
+                f"risk calibration {target} is stale: {detail}"
+            )
         if not allow_stale:
             _log_calibration_once(
                 "stale", target,
@@ -828,13 +852,16 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         self.min_reprice_interval_s: float = 2.0
         self.min_reprice_ticks: int = 1
 
-        # Age alone is not a regime change: a stale fit loads PROVISIONALLY and
-        # keeps the measured gate on while the live calibration monitor checks
-        # it against the rolling tape.  A missing artifact still disables it.
+        # A stale fit is not a trading coefficient. Construction loads only a
+        # fresh artifact; a provisional one leaves the gate disabled, which
+        # makes startup refuse real-money trading (paper mode stays explicit
+        # about the disabled gate). The monitor may inspect a provisional
+        # artifact with ``allow_stale=True`` itself, but it cannot install one
+        # here.
         construction_stamp = _calibration_stamp(Path(RISK_CALIBRATION_PATH))
-        calibration = load_risk_calibration(allow_stale=True)
+        calibration = load_risk_calibration()
         self._risk_calibration_stamp = construction_stamp
-        self.micro_gate_provisional = bool(calibration is not None and calibration.stale)
+        self.micro_gate_provisional = False
         if calibration is not None:
             install_risk_calibration(self, calibration)
         else:
@@ -872,9 +899,23 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         # Quote Registry: quote_id -> dict
         self.active_quotes: dict[str, dict[str, Any]] = {}
 
-        # Real time-to-resolution for the A-S variance term. The live engine replaces
-        # this from the market's end date; the default matches the research model.
-        self.days_to_resolution: float = float(economics.days_to_resolution)
+        # Real time-to-resolution for the A-S variance term. Subclasses pass the
+        # market's measured remaining life before ``super().__init__``; keep that
+        # value (the economics file's 7-day default is not a market measurement).
+        passed_days = getattr(self, "days_to_resolution", None)
+        self.days_to_resolution: float = float(
+            economics.days_to_resolution if passed_days is None else passed_days
+        )
+        # The deadline itself, not the startup remainder: every decision
+        # recomputes the remaining life from ``time.time()`` so a multi-hour
+        # session counts down instead of pricing the startup tau forever.
+        self.resolution_ts: float | None = (
+            time.time() + self.days_to_resolution * 86_400.0
+            if math.isfinite(self.days_to_resolution) and self.days_to_resolution > 0.0
+            else None
+        )
+        # Measured lower bound for a horizon; resolved lazily from latency.
+        self._tau_floor_s: float | None = None
 
         # Epoch & Telemetry State
         self.epoch_index: int = 0
@@ -950,6 +991,109 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
     @deskew_optimizer.setter
     def deskew_optimizer(self, optimizer: DynamicDeSkewOptimizer | None) -> None:
         self._deskew_optimizer = optimizer
+
+    def _measured_vendor_rtt_s(self) -> float | None:
+        """This venue's measured CLOB round trip, or ``None`` when unmeasured.
+
+        Sources are this engine's last flight, the client's own ``GET /time``
+        sample, then a fresh probe. The persisted ``data/derived/clob_rtt.json``
+        p50 is another process's sample on another network and is never used.
+        """
+        client = getattr(self, "clob_client", None)
+        if getattr(self, "dry_run", True) or getattr(client, "dry_run", False):
+            return 0.0
+        for value in (
+            getattr(self, "_last_clob_rtt_ms", None),
+            getattr(client, "last_clob_rtt_ms", None),
+        ):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            milliseconds = float(value)
+            if math.isfinite(milliseconds) and milliseconds > 0.0:
+                return milliseconds / 1000.0
+        probe = getattr(client, "measure_clob_rtt_ms", None)
+        if callable(probe):
+            try:
+                value = probe()
+            except Exception:  # noqa: BLE001 - a failed probe is unmeasured
+                return None
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return None
+            milliseconds = float(value)
+            if math.isfinite(milliseconds) and milliseconds > 0.0:
+                return milliseconds / 1000.0
+        return None
+
+    def measured_tau_floor_seconds(self) -> float:
+        """Shortest remaining life this engine can still act on, measured.
+
+        One order round trip is the minimum time in which a resting quote can be
+        replaced or pulled, so it is the natural lower bound for a horizon used
+        to price variance: a market five minutes from close must price at five
+        minutes, but a horizon smaller than the ability to react has no
+        decision content. The bound is the measured CLOB round trip against the
+        engine's own reprice cadence.
+        """
+        if self._tau_floor_s is not None:
+            return self._tau_floor_s
+        latency_s = self._measured_vendor_rtt_s()
+        cadence_s = float(getattr(self, "min_reprice_interval_s", 0.0) or 0.0)
+        floor_s = max(latency_s or 0.0, cadence_s)
+        self._tau_floor_s = floor_s
+        return floor_s
+
+    def measured_tau_floor_days(self) -> float:
+        """``measured_tau_floor_seconds`` in days."""
+        return self.measured_tau_floor_seconds() / 86_400.0
+
+    def resolution_days(self, now: float | None = None) -> float:
+        """Remaining life in days, recomputed from the market deadline now.
+
+        ``days_to_resolution`` is the startup remainder and is only a fallback
+        for an engine constructed without a deadline. Every repriced quote and
+        de-skew evaluation calls this instead, so tau counts down with the
+        session and is floored at the measured reaction time rather than at a
+        fabricated hour.
+        """
+        now_s = time.time() if now is None else float(now)
+        if self.resolution_ts is not None:
+            days = (float(self.resolution_ts) - now_s) / 86_400.0
+        else:
+            days = float(self.days_to_resolution)
+        return max(self.measured_tau_floor_days(), days)
+
+    def _measured_deskew_flights(self) -> tuple[float | None, float | None]:
+        """Measured landing time of the direct cross and the synthetic merge.
+
+        Both routes pay the CLOB round trip; the synthetic merge also waits for
+        one Polygon block. ``None`` means the corresponding interval was never
+        measured (or the market applies an unpriced taker hold), and the
+        optimizer must not manufacture a zero wait for it.
+        """
+        rtt = self._measured_vendor_rtt_s()
+        if rtt is None:
+            return None, None
+        hold_s = 0.0
+        clob = getattr(self, "clob_client", None)
+        read_hold = getattr(clob, "get_taker_delay_s", None)
+        if callable(read_hold):
+            try:
+                applies, delay_s = read_hold(self.condition_id)
+            except Exception:  # noqa: BLE001 - a failed read is unmeasured
+                return None, None
+            if applies and delay_s is None:
+                return None, None
+            hold_s = float(delay_s or 0.0)
+        direct_s = float(rtt) + hold_s
+        try:
+            from polymarketbot.strategy.onchain.ctf import load_measured_block_interval_s
+
+            block_s = load_measured_block_interval_s()
+        except Exception:  # noqa: BLE001 - no block measurement, no synthetic price
+            block_s = None
+        if block_s is None:
+            return direct_s, None
+        return direct_s, direct_s + float(block_s)
 
     def _build_deskew_optimizer(self) -> DynamicDeSkewOptimizer | None:
         """Construct the optimizer from the fit and measured market inputs.
@@ -1027,7 +1171,8 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
                 self._deskew_disabled_logged = True
             return None
 
-        days = max(1.0 / 24.0, float(self.days_to_resolution))
+        days = self.resolution_days()
+        direct_flight_s, synthetic_flight_s = self._measured_deskew_flights()
         return DynamicDeSkewOptimizer(
             quote_size=self.quote_size,
             bankroll=self.bankroll_usd,
@@ -1040,6 +1185,8 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             trades_per_min=trades_per_min,
             rewards_min_size=float(self.rewards_min_size),
             time_to_expiry_seconds=days * 86_400.0,
+            direct_cross_flight_s=direct_flight_s,
+            synthetic_merge_flight_s=synthetic_flight_s,
         )
 
     def _track_inventory_age(self, ts: float) -> None:

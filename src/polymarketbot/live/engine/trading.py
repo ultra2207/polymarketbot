@@ -129,6 +129,26 @@ class RealMoneyTradingEngine(
         else:
             quote_share_cap = None
         share_cap = max(float(quote_share_cap or 0.0), round(init_cash / 0.01, 1))
+        # Portfolio/event inventory ceilings are wallet-level limits: the risk
+        # gate sums them across every slot on the wallet. Seeding them with this
+        # slot's slice made the shared event ceiling one slice's worth of
+        # capital, so they are the account policy derived from the wallet (the
+        # coordinator re-points them again on attach when it knows the live
+        # wallet).
+        account_wallet = (
+            float(total_wallet_balance)
+            if total_wallet_balance is not None and float(total_wallet_balance) > 0.0
+            else init_cash
+        )
+        account_policy = RiskConfig(total_bankroll_usd=account_wallet)
+        # The account's deployable book: a standalone engine quotes its whole
+        # budget, so its portfolio ceiling is that budget, not a smaller
+        # concentration fraction of the wallet it was given.
+        account_budget = (
+            float(max_budget)
+            if max_budget is not None and float(max_budget) > 0.0
+            else account_wallet * float(budget_pct or 1.0)
+        )
         rm = risk_manager or RiskManager(
             RiskConfig(
                 total_bankroll_usd=init_cash,
@@ -143,9 +163,9 @@ class RealMoneyTradingEngine(
                 min_merge_notional_usd=1.0,
                 max_quote_size_shares=quote_share_cap,
                 max_position_cost_per_market=init_cash,
-                max_portfolio_inventory_usd=init_cash,
-                max_event_inventory_usd=init_cash,
-                max_event_position_cost_usd=init_cash,
+                max_portfolio_inventory_usd=max(init_cash, account_budget),
+                max_event_inventory_usd=account_policy.max_event_inventory_usd,
+                max_event_position_cost_usd=account_policy.max_event_position_cost_usd,
                 max_position_shares_per_token=share_cap,
             )
         )

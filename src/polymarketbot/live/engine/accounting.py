@@ -242,6 +242,104 @@ class AccountingMixin:
         mark_yes, mark_no = self._mark_prices()
         return self.shares_yes * mark_yes + self.shares_no * mark_no
 
+    def _wallet_inventory_peers(self) -> list[Any]:
+        """Every engine whose inventory is collateralised by this engine's wallet.
+
+        With a ``PortfolioCoordinator`` the wallet is shared across slots, so
+        correlated outcomes in one event are spread over several engines and a
+        per-engine inventory number understates the real exposure. Standalone
+        engines are their own wallet and answer with themselves.
+        """
+        coordinator = getattr(self, "_portfolio_coordinator", None)
+        if coordinator is None:
+            return [self]
+        peers: list[Any] = []
+        for slot in getattr(coordinator, "slots", ()) or ():
+            engine = getattr(slot, "engine", None)
+            if engine is not None and all(engine is not p for p in peers):
+                peers.append(engine)
+        if all(self is not p for p in peers):
+            peers.append(self)
+        return peers
+
+    @staticmethod
+    def _peer_inventory_value(engine: Any) -> float:
+        """Inventory value of one peer engine at its own binary marks."""
+        fn = getattr(engine, "_inventory_value", None)
+        if not callable(fn):
+            raise TypeError(
+                f"inventory peer {type(engine).__name__} has no _inventory_value(); "
+                "cannot aggregate exposure"
+            )
+        return float(fn())
+
+    @staticmethod
+    def _peer_position_cost(engine: Any) -> float:
+        """Cost basis of one peer engine's inventory (shares x average cost)."""
+        return (
+            max(0.0, float(getattr(engine, "shares_yes", 0.0) or 0.0))
+            * float(getattr(engine, "avg_cost_yes", 0.0) or 0.0)
+            + max(0.0, float(getattr(engine, "shares_no", 0.0) or 0.0))
+            * float(getattr(engine, "avg_cost_no", 0.0) or 0.0)
+        )
+
+    def portfolio_inventory_value(self) -> float:
+        """Market value of every slot's inventory on this wallet.
+
+        The risk gate's portfolio cap is a wallet-level limit. Summing the
+        slots is the only honest exposure number: each slot's own
+        ``_inventory_value()`` is a slice of it.
+        """
+        return sum(
+            self._peer_inventory_value(engine)
+            for engine in self._wallet_inventory_peers()
+        )
+
+    def portfolio_inventory_cap_usd(self) -> float | None:
+        """Wallet-level portfolio inventory ceiling: the account policy.
+
+        Caps are ceilings, not additive: the coordinator seeds every slot's
+        ``RiskConfig.max_portfolio_inventory_usd`` from the same account
+        policy, so the account ceiling is the maximum across the slots, never
+        their sum (which would grant N wallets' worth of inventory).
+        ``None`` when no peer publishes a cap (the caller then keeps its own).
+        """
+        caps: list[float] = []
+        for engine in self._wallet_inventory_peers():
+            risk_manager = getattr(engine, "risk_manager", None)
+            config = getattr(risk_manager, "config", None)
+            cap = getattr(config, "max_portfolio_inventory_usd", None)
+            if cap is not None:
+                caps.append(float(cap))
+        return max(caps) if caps else None
+
+    def event_inventory_value(self, event_id: str | None = None) -> float:
+        """Market value of every slot quoting the same Gamma ``event_id``.
+
+        Correlated outcomes (all legs of a neg-risk event) share one economic
+        exposure. A per-engine number lets each outcome spend the event cap on
+        its own, so the event gate must read this sum.
+        """
+        if not event_id:
+            return self._inventory_value()
+        target = str(event_id)
+        return sum(
+            self._peer_inventory_value(engine)
+            for engine in self._wallet_inventory_peers()
+            if str(getattr(engine, "event_id", None) or "") == target
+        )
+
+    def event_position_cost(self, event_id: str | None = None) -> float:
+        """Cost basis of every slot quoting the same Gamma ``event_id``."""
+        if not event_id:
+            return self._peer_position_cost(self)
+        target = str(event_id)
+        return sum(
+            self._peer_position_cost(engine)
+            for engine in self._wallet_inventory_peers()
+            if str(getattr(engine, "event_id", None) or "") == target
+        )
+
     def _unrealized_pnl(self) -> float:
         """Inventory marked at the live mid, minus what it cost.
 

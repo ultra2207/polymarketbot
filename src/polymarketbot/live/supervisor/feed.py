@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import signal
 import time
+from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from polymarketbot.live.supervisor.helpers import (
@@ -18,6 +20,23 @@ if TYPE_CHECKING:  # the run record only appears in annotations
     from polymarketbot.live.supervisor.context import RunContext
 
 log = get_logger("real_money_trader")
+
+
+async def venue_call(ctx: RunContext, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """Await a blocking venue call on the dedicated venue pool.
+
+    Order/fill sync and quote evaluation must never queue behind background work
+    (a scan was measured at 9-46 s) on the shared default pool, which is
+    ``min(32, cpu+4)`` = 5 workers on this 1-CPU box.  ``loop.py`` installs the
+    pool and documents its size; when none is installed (tests, one-shot
+    callers) this degrades to ``asyncio.to_thread``.
+    """
+    pool = getattr(ctx, "venue_pool", None)
+    if pool is None:
+        return await asyncio.to_thread(fn, *args, **kwargs)
+    return await asyncio.get_running_loop().run_in_executor(
+        pool, partial(fn, *args, **kwargs)
+    )
 
 
 def create_feed(ctx: RunContext) -> None:
@@ -175,7 +194,7 @@ async def start_and_enable(ctx: RunContext) -> None:
         for eng in engines:
             eng.trading_enabled = True
             try:
-                await asyncio.to_thread(eng.evaluate_quotes, now)
+                await venue_call(ctx, eng.evaluate_quotes, now)
             except Exception as exc:  # noqa: BLE001 - first quote eval failure retries on tick
                 log.error(f"Initial quote evaluation failed: {exc}")
         ctx.last_quote_eval = now
@@ -211,7 +230,7 @@ async def check_liveness(ctx: RunContext, now: float) -> bool:
                 if len(to_eval) == 1:
                     eng = to_eval[0]
                     try:
-                        await asyncio.to_thread(eng.evaluate_quotes, now)
+                        await venue_call(ctx, eng.evaluate_quotes, now)
                     except Exception as exc:  # noqa: BLE001 - one failed tick must not stop the loop
                         log.error(f"Periodic quote evaluation failed: {exc}")
                 else:
@@ -220,7 +239,7 @@ async def check_liveness(ctx: RunContext, now: float) -> bool:
                     async def _eval_one(eng: Any) -> None:
                         async with sem:
                             try:
-                                await asyncio.to_thread(eng.evaluate_quotes, now)
+                                await venue_call(ctx, eng.evaluate_quotes, now)
                             except Exception as exc:  # noqa: BLE001 - one failed tick must not stop the loop
                                 log.error(f"Periodic quote evaluation failed: {exc}")
 
@@ -289,7 +308,7 @@ async def await_ws_ready(ctx: RunContext) -> None:
                     if callable(refresh_liveness):
                         refresh_liveness(now)
                     try:
-                        await asyncio.to_thread(eng.evaluate_quotes, now)
+                        await venue_call(ctx, eng.evaluate_quotes, now)
                     except Exception as exc:  # noqa: BLE001 - first quote eval failure retries on tick
                         log.error(f"Initial quote evaluation failed: {exc}")
                 ctx.last_quote_eval = now

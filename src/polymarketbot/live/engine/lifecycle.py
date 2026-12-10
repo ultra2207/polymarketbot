@@ -7,13 +7,43 @@ import sqlite3
 import time
 from typing import Any
 
+from polymarketbot.live.engine.orders import UNKNOWN_PLACEMENT_STATUSES
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.deskew import DeSkewDecision, DeSkewPathway
 from polymarketbot.strategy.reward.fill_measurement import markout_tail_cents
+from polymarketbot.strategy.sizing import (
+    CLOB_MIN_ORDER_NOTIONAL_USD,
+    CLOB_MIN_ORDER_SHARES,
+)
 from polymarketbot.strategy.venue.clob import ClobAPIError
-from polymarketbot.strategy.venue.clob.ticks import CLOB_MIN_ORDER_NOTIONAL_USD
 
 logger = get_logger("real_money_engine")
+
+
+def measured_hold_horizon_s() -> float | None:
+    """Measured holding horizon of the quote inventory, in seconds.
+
+    The de-skew fit's ``diagnostics.holding_horizon_seconds`` is the measured
+    median round-trip holding time of a filled quote - the horizon the quoting
+    decision held the inventory for. The flatten's markout bound is read at that
+    horizon (``markout_tail_cents`` selects the nearest measured cell there and
+    returns its CVaR95), because that is the loss the exit avoids by not holding.
+
+    ``None`` means the fit published no holding model; the caller then records
+    the bound as unmeasured instead of inventing one.
+    """
+    try:
+        from polymarketbot.strategy.reward.deskew import load_deskew_calibration
+
+        calibration = load_deskew_calibration()
+    except (ValueError, TypeError, OSError) as exc:
+        logger.warning(f"Measured holding horizon unavailable: {exc}")
+        return None
+    model = getattr(calibration, "holding_model", None)
+    horizon = getattr(model, "horizon_seconds", None)
+    if horizon is None:
+        return None
+    return float(horizon)
 
 # The supervisor sizes each engine's measured flatten budget in "attempt
 # equivalents" of the per-attempt venue-call chain (see
@@ -60,6 +90,24 @@ class LifecycleMixin:
         reconciled_fills: list[Any] = []
         with self._lock:
             now = time.time()
+            # A cancel changes venue state only after the measured round trip, so
+            # the whole batch is gated on one measured flight: an unmeasured
+            # flight refuses (every order stays tracked and fillable), and the
+            # open-order read below runs only once the flight has been paid.
+            cancel_rtt_s = self._venue_rtt_s()
+            if cancel_rtt_s is None:
+                logger.error(
+                    "Cancel-all refused: the CLOB round trip is unmeasured, so a "
+                    "cancel's landing cannot be timed; keeping every order tracked "
+                    "and fillable"
+                )
+                self._emit_event("venue_rtt_unmeasured", {"action": "cancel_all"})
+                for qdata in self.active_quotes.values():
+                    if qdata.get("order_id"):
+                        qdata["status"] = "CANCELLING"
+                self.locked_cash = self._compute_locked_cash()
+                return False
+            cancel_started = time.perf_counter()
             for qid, qdata in list(self.active_quotes.items()):
                 order_id = str(qdata.get("order_id", "") or "")
                 if not order_id:
@@ -67,6 +115,12 @@ class LifecycleMixin:
                     continue
                 if not self.clob_client.cancel_order(order_id):
                     qdata["status"] = "CANCELLING"
+            cancel_elapsed_s = time.perf_counter() - cancel_started
+            if cancel_elapsed_s > 0.0:
+                self._last_clob_rtt_ms = cancel_elapsed_s * 1000.0
+            # The cancels are still in flight for the rest of the measured round
+            # trip; read the venue only after it has been paid.
+            self._wait_venue_flight(max(0.0, cancel_rtt_s - cancel_elapsed_s))
 
             try:
                 remaining = self.clob_client.get_open_orders(market=self.condition_id)
@@ -311,6 +365,24 @@ class LifecycleMixin:
         """True when the supervisor's monotonic flatten deadline has passed."""
         return deadline_ts is not None and time.monotonic() >= float(deadline_ts)
 
+    @staticmethod
+    def _flatten_patience_s(deadline_ts: float | None) -> float:
+        """Seconds left to wait for the displayed book to come inside the tail.
+
+        ``deadline_ts`` bounds *patience*, not the exit. The measured markout
+        tail is the cost of holding the inventory for one horizon, so it is
+        worth waiting that long for the displayed bid to improve; once the
+        budget is spent the residual is sold at the displayed book. Refusing
+        instead converts a bounded crossing cost (2-10 c/share measured) into an
+        unbounded hold to resolution (up to 100 c/share).
+
+        ``None`` means the caller supplied no wait budget, so the exit is taken
+        on the first priced plan.
+        """
+        if deadline_ts is None:
+            return 0.0
+        return max(0.0, float(deadline_ts) - time.monotonic())
+
     def _flatten_one_sided(
         self,
         token_side: str,
@@ -322,26 +394,28 @@ class LifecycleMixin:
         There is no attempt-count cap. Every pass pays its own measured flight
         and book refresh, so the supervisor's measured ``deadline_ts`` bounds
         the chain. The loop ends when the residual reaches zero, its notional no
-        longer clears the venue minimum at the displayed bid, the displayed book
-        has no depth, or the deadline is reached; the last three leave a
-        refusal reason naming the measured/venue bound and the shares left.
+        longer clears the venue minimum at the displayed bid, or the displayed
+        book has no depth; the last two leave a refusal reason naming the
+        venue/book bound and the shares left.
+
+        ``deadline_ts`` also bounds the wait for a cross inside the measured
+        markout tail. It never bounds the exit itself: once the wait is spent
+        the residual is sold at the displayed book. Run 2026-12-10 17:09 is the
+        counter-example that motivated this - a 9.8c cross against a 6.5c tail
+        was refused, which left 232.88 NO shares to resolution (up to 100c).
         """
         tok = str(token_side).upper()
+        waited_for_tail = False
+        # The measured bound is the holding loss this exit avoids, read at the
+        # inventory's measured holding horizon. It is resolved once per side,
+        # not per re-plan.
+        hold_horizon_s = measured_hold_horizon_s()
         while True:
             with self._lock:
                 owned = float(self.shares_yes if tok == "YES" else self.shares_no)
                 opposite = float(self.shares_no if tok == "YES" else self.shares_yes)
             remaining = max(0.0, owned - opposite)
             if remaining <= 1e-9:
-                return
-            if self._flatten_deadline_reached(deadline_ts):
-                self._record_flatten_refusal(
-                    tok,
-                    remaining,
-                    report,
-                    f"{tok} exit refused: flatten deadline reached; "
-                    f"{remaining:.2f} shares left",
-                )
                 return
             # A WS-fed snapshot older than the reprice bound is not evidence
             # that the market is gone: refresh both tokens over REST before
@@ -356,25 +430,39 @@ class LifecycleMixin:
                     f"{remaining:.2f} shares left",
                 )
                 return
-            # A residual whose whole notional at the displayed best bid is
-            # below the venue minimum cannot produce a placeable order, so do
-            # not pay a flight to discover it. The best bid is the highest
-            # price any displayed plan can use, making this a conservative
-            # bound: if it fails here, no in-band level could clear the min.
-            min_order_usd = getattr(self, "min_order_usd", None)
-            if min_order_usd is not None and float(min_order_usd) > 0.0:
-                bid, _ask = self.get_best_bid_ask(tok)
-                if bid is not None and 0.0 < float(bid) < 1.0:
-                    notional = remaining * float(bid)
-                    if notional + 1e-9 < float(min_order_usd):
-                        self._carry_sub_minimum_residual(
-                            tok,
-                            remaining,
-                            float(bid),
-                            float(min_order_usd),
-                            report,
-                        )
-                        return
+            # A residual too small for either venue floor cannot produce a
+            # placeable order, so do not pay a flight to discover it. The floors
+            # are the published minimum SHARE count (``orderMinSize``: 5 shares,
+            # never dollars) and the $1.00 per-leg notional. ``min_order_usd``
+            # carries that published share count, so it is compared in shares -
+            # comparing a $3.60 residual against "5" as dollars refused a
+            # sellable exit.
+            min_shares = max(
+                CLOB_MIN_ORDER_SHARES, float(getattr(self, "min_order_usd", 0.0) or 0.0)
+            )
+            bid, _ask = self.get_best_bid_ask(tok)
+            if bid is not None and 0.0 < float(bid) < 1.0:
+                notional = remaining * float(bid)
+            else:
+                notional = 0.0
+            if remaining + 1e-9 < min_shares or (
+                bid is not None
+                and 0.0 < float(bid) < 1.0
+                and notional + 1e-9 < CLOB_MIN_ORDER_NOTIONAL_USD
+            ):
+                bound = (
+                    f"min_order_usd {min_shares:.2f} shares"
+                    if remaining + 1e-9 < min_shares
+                    else f"${CLOB_MIN_ORDER_NOTIONAL_USD:.2f} per-leg notional"
+                )
+                self._carry_sub_minimum_residual(
+                    tok,
+                    remaining,
+                    float(bid) if bid is not None else 0.0,
+                    bound,
+                    report,
+                )
+                return
             # The marketable exit cannot land at decision time: pay the measured
             # CLOB flight, then price against the book that exists on arrival.
             flight = self._await_tier2_landing(DeSkewPathway.DIRECT_CROSS)
@@ -409,29 +497,62 @@ class LifecycleMixin:
                 )
                 return
             limit_price, size, mid = plan
-            # Do not pay more to leave than the worst measured adverse drift.
-            # 2026-12-10 17:09: the shutdown flatten sold 232.88 NO at 0.5917
-            # against a 0.69 mid (9.8c) when the measured worst markout was
-            # 6.5c; carrying the inventory marked at the mid cost $23 less.
-            tail_cents = markout_tail_cents(
-                float(getattr(self, "tick_size", 0.01) or 0.01)
+            # The measured tail is the cost of *holding* the inventory for its
+            # holding horizon (the de-skew fit's measured median round trip), so
+            # the exit compares its cross against the CVaR95 markout of the cell
+            # nearest that horizon. It is never compared against a pool of
+            # shorter cells: a 5 s bound does not describe a 225 s hold.
+            #
+            # 2026-12-10 17:09: the flatten sold 232.88 NO at 0.5917 against a
+            # 0.69 mid (9.8c) when the measured worst markout was 6.5c, and the
+            # check then refused every cross above the tail. Refusing is not a
+            # cheaper exit: it carries the position to resolution, where the
+            # loss is bounded by 100c, against a 2-10c measured crossing cost.
+            patience_s = self._flatten_patience_s(deadline_ts)
+            tick = float(getattr(self, "tick_size", 0.01) or 0.01)
+            tail_cents = (
+                markout_tail_cents(tick, horizon_s=hold_horizon_s)
+                if hold_horizon_s is not None
+                else None
             )
             cross_cents = max(0.0, (float(mid) - float(limit_price)) * 100.0)
             if tail_cents is not None and cross_cents > tail_cents + 1e-9:
-                self._record_flatten_refusal(
-                    tok,
-                    remaining,
-                    report,
-                    f"{tok} exit refused: cross {cross_cents:.2f}c exceeds the "
-                    f"measured worst markout {tail_cents:.2f}c; carrying "
-                    f"{remaining:.2f} shares",
+                if patience_s > 0.0:
+                    # Waiting is not refusing: pay one more measured flight to
+                    # re-read the book inside the remaining budget, then re-plan.
+                    # The measured flight paces the loop, so the wait cannot
+                    # busy-spin the venue.
+                    if not waited_for_tail:
+                        waited_for_tail = True
+                        self._record_flatten_refusal(
+                            tok,
+                            remaining,
+                            report,
+                            f"{tok} exit waiting: cross {cross_cents:.2f}c exceeds "
+                            f"the measured CVaR95 markout {tail_cents:.2f}c at the "
+                            f"{hold_horizon_s:.0f}s holding horizon; "
+                            f"{patience_s:.3f}s of flatten budget left to cross "
+                            "inside it",
+                        )
+                    continue
+                report["reasons"].append(
+                    f"{tok} exit crosses {cross_cents:.2f}c against the measured "
+                    f"CVaR95 markout {tail_cents:.2f}c at the {hold_horizon_s:.0f}s "
+                    "holding horizon and the flatten budget is spent: the residual "
+                    f"is sold rather than carrying {remaining:.2f} shares to "
+                    "resolution"
                 )
-                return
-            # The deadline bounds *starting* work. This plan was already paid
-            # for (two book refreshes and a measured flight), the order is
-            # submitted immediately, and the supervisor deliberately lets a
-            # started chain land and reconcile — so refusing here could only
-            # leave a sellable position unsubmitted. Run 2026-12-09 11:16:02
+            elif tail_cents is None:
+                report["reasons"].append(
+                    f"{tok} exit bound unmeasured: no CVaR95 markout cell at the "
+                    f"inventory's measured holding horizon; the residual is sold "
+                    f"rather than carrying {remaining:.2f} shares to resolution"
+                )
+            # The deadline bounds *patience*, not submission. This plan was
+            # already paid for (two book refreshes and a measured flight), the
+            # order is submitted immediately, and the supervisor deliberately
+            # lets a started chain land and reconcile — so refusing here could
+            # only leave a sellable position unsubmitted. Run 2026-12-09 11:16:02
             # held 13.59 YES at $0.51 for exactly this reason:
             # "YES exit not submitted: flatten deadline reached during read/plan".
             report["exit_attempts"] = int(report["exit_attempts"]) + 1
@@ -486,17 +607,18 @@ class LifecycleMixin:
         token_side: str,
         shares: float,
         bid: float,
-        min_order_usd: float,
+        bound: str,
         report: dict[str, Any],
     ) -> None:
         """Attribute a below-venue-minimum residual to the protocol path.
 
-        The venue refuses any order whose whole notional is under
-        ``min_order_usd``, so a leg like run 5's NO 0.01 ($0.0052 at the
-        displayed bid) can never leave on the CLOB. It is written to
-        ``deskew_events`` with the venue bound that refuses it and carried as a
-        known sub-minimum balance with its resolution path, never as an
-        unhandled open-inventory error and never silently.
+        The venue refuses any order below either floor: the published minimum
+        share count (``orderMinSize``) and the $1.00 per-leg notional. ``bound``
+        names the floor that refused this residual. A leg like run 5's NO 0.01
+        can never leave on the CLOB; it is written to ``deskew_events`` with the
+        venue bound that refuses it and carried as a known sub-minimum balance
+        with its resolution path, never as an unhandled open-inventory error and
+        never silently.
         """
         tok = str(token_side).upper()
         notional = float(shares) * float(bid)
@@ -513,9 +635,9 @@ class LifecycleMixin:
                 "no CLOB order clears a sub-minimum leg"
             )
         refusal = (
-            f"{tok} exit refused: residual notional ${notional:.4f} at displayed "
-            f"bid ${float(bid):.3f} is below min_order_usd "
-            f"${float(min_order_usd):.2f}; {float(shares):.2f} shares left"
+            f"{tok} exit refused: residual {float(shares):.2f} shares "
+            f"(${notional:.4f} at displayed bid ${float(bid):.3f}) is below the "
+            f"venue minimum ({bound}); {float(shares):.2f} shares left"
         )
         report["reasons"].append(refusal)
         report["reasons"].append(
@@ -657,12 +779,17 @@ class LifecycleMixin:
             spread = best_ask - best_bid
             mid = (best_bid + best_ask) / 2.0
             if spread > max_cross_spread + 1e-9 and report is not None:
-                report["reasons"].append(
+                note = (
                     f"{tok} exit crosses a displayed spread ${spread:.3f} "
                     f"(bid ${best_bid:.3f} / ask ${best_ask:.3f}) wider than the "
                     f"${max_cross_spread:.3f} depth band; selling into the "
                     "displayed bid instead"
                 )
+                # The flatten re-plans inside its patience window, so the same
+                # book is priced more than once; the reason belongs in the
+                # report once, not once per re-plan.
+                if note not in report["reasons"]:
+                    report["reasons"].append(note)
 
         floor_price = max(0.0, best_bid - max_cross_spread)
         cumulative = 0.0
@@ -708,15 +835,21 @@ class LifecycleMixin:
         tick = float(getattr(self, "tick_size", 0.01) or 0.01)
         limit_price = round(math.floor(limit_price / tick + 1e-9) * tick, 6)
         limit_price = min(max(limit_price, tick), 1.0 - tick)
-        min_order_usd = getattr(self, "min_order_usd", None)
-        if min_order_usd is not None and float(min_order_usd) > 0.0:
-            notional = float(size) * float(limit_price)
-            if notional + 1e-9 < float(min_order_usd):
-                return None, (
-                    f"{tok} exit refused: displayed depth {size:.2f} @ "
-                    f"${limit_price:.3f} = ${notional:.4f} notional is below "
-                    f"min_order_usd ${float(min_order_usd):.2f}"
-                )
+        min_shares = max(
+            CLOB_MIN_ORDER_SHARES, float(getattr(self, "min_order_usd", 0.0) or 0.0)
+        )
+        if float(size) + 1e-9 < min_shares:
+            return None, (
+                f"{tok} exit refused: displayed depth {size:.2f} shares is below "
+                f"the venue minimum min_order_usd {min_shares:.2f} shares"
+            )
+        notional = float(size) * float(limit_price)
+        if notional + 1e-9 < CLOB_MIN_ORDER_NOTIONAL_USD:
+            return None, (
+                f"{tok} exit refused: displayed depth {size:.2f} @ "
+                f"${limit_price:.3f} = ${notional:.4f} notional is below the "
+                f"venue minimum ${CLOB_MIN_ORDER_NOTIONAL_USD:.2f} per leg"
+            )
         return (float(limit_price), float(size), float(mid)), None
 
     def _record_flatten_cross(
@@ -780,6 +913,7 @@ class LifecycleMixin:
             f"[SHUTDOWN] Flatten {self.condition_id[:12]}: submitting SELL "
             f"{size:.2f} {tok} @ ${limit_price:.3f} (book bid at plan)"
         )
+        place_started = time.perf_counter()
         res = self.clob_client.place_order(
             token_id=token_id,
             side="SELL",
@@ -791,7 +925,40 @@ class LifecycleMixin:
             min_order_usd=CLOB_MIN_ORDER_NOTIONAL_USD,
             post_only=False,
         )
+        place_elapsed_s = time.perf_counter() - place_started
         if not res.success:
+            # A POST that never answered is not a clean failure: the venue may
+            # be resting this order. Track it under a client order id so a later
+            # sync adopts it (or books its fill), and keep its collateral
+            # reserved. Treating it as "nothing happened" produced an untracked
+            # live order and a duplicate re-place on the next tick.
+            unknown = str(getattr(res, "status", "") or "") in UNKNOWN_PLACEMENT_STATUSES
+            if unknown:
+                coid = self._track_unknown_placement(
+                    qid=f"SHUTDOWN_FLAT_{tok}_{time.time_ns()}",
+                    token_id=token_id,
+                    token_side=tok,
+                    side="SELL",
+                    price=limit_price,
+                    size=size,
+                    ts=ts,
+                    status=str(getattr(res, "status", "") or "UNKNOWN"),
+                    detail=str(res.error_message or ""),
+                )
+                self._record_flatten_cross(
+                    tok,
+                    size,
+                    limit_price,
+                    ts,
+                    f"shutdown flatten outcome unknown at the venue "
+                    f"({getattr(res, 'status', '')}); tracked as {coid}",
+                )
+                report["reasons"].append(
+                    f"{tok} exit outcome unknown ({getattr(res, 'status', '')}): "
+                    f"{size:.2f} shares at ${limit_price:.3f} are tracked as {coid}; "
+                    "the venue must be read before the residual is computed"
+                )
+                return 0.0, 0.0, 0.0
             self._record_flatten_cross(
                 tok,
                 size,
@@ -805,6 +972,13 @@ class LifecycleMixin:
                 f"{res.error_message}"
             )
             return 0.0, 0.0, 0.0
+        # A confirmed POST measured one real venue round trip; the cancel and
+        # reconcile reads below then see the state that exists at landing.
+        if place_elapsed_s > 0.0:
+            self._last_clob_rtt_ms = place_elapsed_s * 1000.0
+        flight_s = self._venue_rtt_s()
+        if flight_s is not None:
+            self._wait_venue_flight(max(0.0, flight_s - place_elapsed_s))
         self._record_flatten_cross(tok, size, limit_price, ts, "shutdown flatten approved")
 
         qid = f"SHUTDOWN_FLAT_{tok}_{time.time_ns()}"

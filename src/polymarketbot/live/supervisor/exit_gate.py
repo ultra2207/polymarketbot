@@ -19,17 +19,23 @@ loop already has:
   candidate/allocator measured reward yield (``daily_reward_payout``,
   ``net_yield_per_dollar``, or the modelled pool share from the measured pool,
   competing score and quote distance) divided by 24.
-* ``position_notional_usd`` - gross held inventory marked at each leg's own
-  mid, or (never less than) the planned quote notional while flat.
+* ``position_notional_usd`` - *net directional* held notional (``abs(yes -
+  no)`` marked at its own leg's mid): an equal YES/NO pair redeems for $1 at
+  resolution and carries no directional jump risk.  While flat, the planned
+  quote notional is used instead.  Gross pair notional is never charged as an
+  adverse directional loss.
 * ``time_to_flatten_s`` - the measured fill-rate telemetry: expected wait for
   one fill is ``-fill_horizon_s / ln(1 - p_fill)`` under the exponential
   arrival implied by ``data/derived/ctf_quote_fill_horizon.json``
   (``p_fill`` is P(fill within ``fill_horizon_s``)); multiply by the number of
-  fills needed to clear the inventory, then add the persisted measured CLOB
-  round trip (``data/derived/clob_rtt.json``) when it exists.  The
-  print-conditional ``fill_model.json`` has no arrival rate and is therefore
-  not used as a clock: a missing ``p_fill``/horizon stays ``None`` and the
-  kernel exits conservatively.
+  fills needed to clear the inventory, then add this engine's measured CLOB
+  round trip (``_venue_rtt_s`` / the client's ``last_clob_rtt_ms`` or
+  ``measure_clob_rtt_ms()``).  The persisted ``data/derived/clob_rtt.json``
+  p50 is not a substitute for this venue's flight; a real venue that cannot be
+  timed stays ``None`` and the kernel refuses.  The print-conditional
+  ``fill_model.json`` has no arrival rate and is therefore not used as a
+  clock: a missing ``p_fill``/horizon stays ``None`` and the kernel exits
+  conservatively.
 * ``class_cutoff_hours`` - the per-category empirical scheduled-catalyst
   cutoff from ``artifact["categories"][category]["cutoff_hours"]`` (null when
   no bucket with a measured cohort crossed the reward yield).  A null or
@@ -75,7 +81,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from polymarketbot.live.engine.deskew import persisted_clob_rtt_s
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.exit_model import (
     ExitDecision,
@@ -90,6 +95,7 @@ from polymarketbot.strategy.reward.exit_model.inventory import (
     risk_appetite_gamma_per_usd,
 )
 from polymarketbot.strategy.reward.exit_model.microstructure import (
+    BREAKER_RATIO_QUANTILE,
     MicrostructureThresholds,
     override_reason,
 )
@@ -318,24 +324,21 @@ def _resolution_ts(
 ) -> float:
     """Deterministic resolution timestamp; ``nan`` when no usable date exists.
 
-    Precedence:
-    1. the candidate's deterministic ``explicit_event_ts`` / ``explicit_event_utc``
-       (the scanner's question parser, already min(question date, venue end));
-    2. :func:`market_end.resolve_market_end` on the question + Gamma row, which
-       prefers a usable question date and treats the API end date only as an
-       outer bound;
-    3. no raw ``end_date`` parsing - a missing date stays missing and the kernel
-       fails safe.
+    :func:`market_end.resolve_market_end` is the single authority.  The
+    candidate's scanner date is only an *input* to it: an intraday clock
+    window the day+month parser cannot express, or the scanner's own parse.
+    It is capped by Gamma's ``endDate`` (the venue close) and by the question
+    date there, so a candidate date can never extend the boundary past the
+    venue's own close.  A missing date stays missing and the kernel fails safe.
     """
     explicit_source = str(market.get("explicit_event_source") or "")
-    ts = _first_num(market, ("explicit_event_ts",))
-    if ts is not None and ts > 0.0 and explicit_source != "market_end_date":
-        _log_resolution(condition_id, question, ts, explicit_source or "candidate_explicit_event", 1.0)
-        return ts
-    from_utc = _parse_ts(market.get("explicit_event_utc"))
-    if from_utc is not None and explicit_source != "market_end_date":
-        _log_resolution(condition_id, question, from_utc, explicit_source or "candidate_explicit_event", 1.0)
-        return from_utc
+    explicit_ts: float | None = None
+    if explicit_source != "market_end_date":
+        explicit_ts = _first_num(market, ("explicit_event_ts",))
+        if explicit_ts is None or explicit_ts <= 0.0:
+            explicit_ts = _parse_ts(market.get("explicit_event_utc"))
+        if explicit_ts is not None and explicit_ts <= 0.0:
+            explicit_ts = None
 
     from polymarketbot.strategy.reward.market_end import resolve_market_end
 
@@ -345,7 +348,9 @@ def _resolution_ts(
             key in market for key in ("endDate", "end_date", "endDateIso", "end_date_iso")
         ) else None
     try:
-        estimate = resolve_market_end(question, gamma_row, now)
+        estimate = resolve_market_end(
+            question, gamma_row, now, question_hint_ts=explicit_ts
+        )
     except (TypeError, ValueError):
         estimate = None
     if estimate is not None and estimate.ts is not None and float(estimate.ts) > 0.0:
@@ -360,13 +365,16 @@ def _mid_of(market: dict[str, Any]) -> float:
     return mid if mid is not None and 0.0 < mid < 1.0 else _NAN
 
 
-def _held_notional(engine: Any, mid: float) -> tuple[float, float, float] | None:
-    """``(gross held notional, total shares, net directional shares)``.
+def _held_notional(engine: Any, mid: float) -> tuple[float, float, float, float, float] | None:
+    """``(net notional, gross notional, total shares, net shares, leg mid)``.
 
-    Variance risk is the *net* inventory: an equal YES/NO pair is worth $1 at
-    resolution regardless of the midpoint, so only ``abs(yes - no)`` carries
-    price variance.  Total shares remain available for gross exposure, but the
-    exit gate's variance and flatten sizing use the net directional residual.
+    Adverse selection and resolution jumps price the *directional* residual: an
+    equal YES/NO pair is worth $1 at resolution regardless of the midpoint, so
+    only ``abs(yes - no)`` is at risk.  The net notional is that residual
+    marked at its own leg (YES mid when YES-heavy, NO mid when NO-heavy); the
+    gross pair notional is not a directional exposure and must not be charged
+    as one, but it remains the capital on which the reward accrues.  Total
+    shares stay available for flatten sizing.
     """
     if engine is None or not math.isfinite(mid):
         return None
@@ -386,7 +394,10 @@ def _held_notional(engine: Any, mid: float) -> tuple[float, float, float] | None
         return None
     yes = max(0.0, yes)
     no = max(0.0, no)
-    return yes * mid + no * (1.0 - mid), yes + no, abs(yes - no)
+    net_shares = abs(yes - no)
+    leg_mid = mid if yes >= no else 1.0 - mid
+    gross_notional = yes * mid + no * (1.0 - mid)
+    return net_shares * leg_mid, gross_notional, yes + no, net_shares, leg_mid
 
 
 def _planned_notional(source: Any, market: dict[str, Any], mid: float) -> float | None:
@@ -420,9 +431,53 @@ def _share_count(held_shares: float, notional: float, mid: float) -> float:
     return shares
 
 
-@lru_cache(maxsize=1)
-def _measured_clob_rtt_s() -> float | None:
-    return persisted_clob_rtt_s()
+def _measured_clob_rtt_s(engine: Any) -> float | None:
+    """This engine's measured CLOB round trip in seconds, or ``None``.
+
+    The persisted ``data/derived/clob_rtt.json`` p50 is deliberately not a
+    substitute: it is a different process's sample on a different network, not
+    this venue's round trip now.  Sources, in order: the engine's realized
+    place/cancel flight (``_venue_rtt_s``, which itself falls back to the
+    client's own ``GET /time`` sample and probe), the client's
+    ``last_clob_rtt_ms``, then a live ``measure_clob_rtt_ms()``.
+
+    ``0.0`` when there is no wire to pay (no engine, or a dry-run/offline
+    double).  A real venue that cannot be timed returns ``None`` so the caller
+    refuses to price the flatten at zero latency.
+    """
+    if engine is None:
+        return 0.0
+    venue = getattr(engine, "_venue_rtt_s", None)
+    if callable(venue):
+        try:
+            return _num(venue())
+        except Exception:  # noqa: BLE001 - a failed measurement is unmeasured
+            return None
+    client = getattr(engine, "clob_client", None)
+    if client is None:
+        return 0.0
+    if getattr(engine, "dry_run", True) or getattr(client, "dry_run", False):
+        # A simulated venue has no wire to pay a round trip on.
+        return 0.0
+    has_sample = hasattr(client, "last_clob_rtt_ms")
+    probe = getattr(client, "measure_clob_rtt_ms", None)
+    if not has_sample and not callable(probe):
+        return 0.0
+    for value in (
+        getattr(engine, "_last_clob_rtt_ms", None),
+        getattr(client, "last_clob_rtt_ms", None),
+    ):
+        milliseconds = _num(value)
+        if milliseconds is not None and milliseconds > 0.0:
+            return milliseconds / 1000.0
+    if callable(probe):
+        try:
+            milliseconds = _num(probe())
+        except Exception:  # noqa: BLE001 - a failed probe is unmeasured
+            milliseconds = None
+        if milliseconds is not None and milliseconds > 0.0:
+            return milliseconds / 1000.0
+    return None
 
 
 def _expected_fill_wait_s(horizon_s: float, p_fill: float) -> float | None:
@@ -473,6 +528,7 @@ def _time_to_flatten_s(
     mid: float,
     *,
     held_shares: float = 0.0,
+    rtt_s: float | None = 0.0,
 ) -> float | None:
     """Measured time to clear ``shares``, or ``None`` when the telemetry is absent."""
     if shares <= 0.0:
@@ -494,10 +550,13 @@ def _time_to_flatten_s(
     wait_s = _expected_fill_wait_s(horizon_s, p_fill)
     if wait_s is None:
         return None
+    if rtt_s is None:
+        # A real venue that cannot be timed is a missing measurement; the
+        # kernel must refuse rather than price the unwind at zero latency.
+        return None
     fills_needed = max(1, math.ceil(shares / quote_size - 1e-9))
     total_s = fills_needed * wait_s
-    rtt_s = _measured_clob_rtt_s()
-    if rtt_s is not None and math.isfinite(rtt_s) and rtt_s > 0.0:
+    if math.isfinite(rtt_s) and rtt_s > 0.0:
         total_s += rtt_s
     return total_s
 
@@ -917,30 +976,55 @@ def build_inputs(
     tau_hours = (resolution_ts - float(now)) / _SECONDS_PER_HOUR
 
     held = _held_notional(engine, mid) if engine is not None else None
-    held_notional, _held_total_shares, held_net_shares = (
-        held if held is not None else (None, 0.0, 0.0)
-    )
+    (
+        held_notional,
+        held_gross_notional,
+        held_total_shares,
+        held_net_shares,
+        inventory_leg_mid,
+    ) = held if held is not None else (None, None, 0.0, 0.0, mid)
     planned = _planned_notional(candidate_or_slot, market, mid)
-    if held_notional is not None and planned is not None:
-        position_notional = max(held_notional, planned)
+    if held_total_shares > 0.0:
+        # A held book is priced at its *net directional* exposure: a balanced
+        # YES/NO pair carries no resolution jump risk, only the residual does.
+        position_notional = held_notional
+    elif planned is not None:
+        # While flat, the planned quote is the size that will be at risk.
+        position_notional = planned
     else:
-        position_notional = held_notional if held_notional is not None else planned
+        position_notional = held_notional
     if position_notional is None:
         position_notional = _NAN
+    # Rewards accrue on the capital that is actually quoting: the gross pair
+    # notional while holding, else the planned quote.  This is deliberately
+    # *not* the directional residual used for adverse loss.
+    reward_notional = (
+        held_gross_notional if held_total_shares > 0.0 and held_gross_notional is not None
+        else position_notional
+    )
 
     shares = _share_count(held_net_shares, position_notional, mid)
     time_to_flatten = _time_to_flatten_s(
-        candidate_or_slot, market, shares, mid, held_shares=held_net_shares
+        candidate_or_slot,
+        market,
+        shares,
+        mid,
+        held_shares=held_net_shares,
+        rtt_s=_measured_clob_rtt_s(engine),
     )
 
     # The variance term prices *held* inventory, not the planned quote: a flat
     # book contributes zero, so gamma/sigma are only required once shares are
     # actually held.
     inventory_shares = max(0.0, float(held_net_shares))
+    # The sigma is the held leg's own price process: YES inventory is priced
+    # off the YES mid, NO inventory off the NO mid (1 - YES mid).  The payout
+    # is symmetric, so using the wrong leg would invert P away from the
+    # inventory that actually carries the jump.
     sigma_p_hour = _sigma_p_hour(
         classification,
         market=market,
-        mid=mid,
+        mid=inventory_leg_mid if inventory_shares > 0.0 else mid,
         tau_hours=tau_hours,
         category=category,
         question=question,
@@ -980,8 +1064,8 @@ def build_inputs(
 
     pool_share = _live_pool_share(engine)
     pool_baseline = _num(_stored(candidate_or_slot, "_exit_pool_share_baseline"))
-    if pool_baseline is None and math.isfinite(mid) and position_notional > 0.0:
-        modelled, _payout = _modelled_share(market, position_notional, mid)
+    if pool_baseline is None and math.isfinite(mid) and reward_notional > 0.0:
+        modelled, _payout = _modelled_share(market, reward_notional, mid)
         if modelled is not None:
             _store(candidate_or_slot, "_exit_pool_share_baseline", modelled)
             pool_baseline = modelled
@@ -995,7 +1079,7 @@ def build_inputs(
         now_ts=float(now),
         mid=mid,
         hourly_lr_yield_usd=_hourly_lr_yield_usd(
-            candidate_or_slot, market, engine, mid, position_notional
+            candidate_or_slot, market, engine, mid, reward_notional
         ),
         position_notional_usd=position_notional,
         time_to_flatten_s=time_to_flatten,
@@ -1067,6 +1151,27 @@ def _read_micro_artifact(path: Path) -> dict[str, Any] | None:
     return payload
 
 
+def _breaker_ratio(
+    raw: dict[str, Any], provenance: dict[str, Any], field: str
+) -> tuple[float | None, bool]:
+    """``(ratio, is_p99)`` for one breaker, preferring the p99 spike cut.
+
+    The breaker is a p99 spike cut (``BREAKER_RATIO_QUANTILE``).  Sources, in
+    order: an explicit ``<field>_p99`` entry; the same ``<field>`` when its
+    provenance says it was fitted at p99; the legacy p95 ``<field>`` (returned
+    with ``is_p99=False`` so the caller can warn once and name the artifact).
+    """
+    ratio = _num(raw.get(f"{field}_p99"))
+    if ratio is not None and ratio > 0.0:
+        return ratio, True
+    ratio = _num(raw.get(field))
+    record = provenance.get(field)
+    quantile = _num(record.get("quantile")) if isinstance(record, dict) else None
+    if ratio is None or ratio <= 0.0:
+        return ratio, False
+    return ratio, quantile is not None and quantile >= BREAKER_RATIO_QUANTILE - 1e-9
+
+
 def _micro_thresholds() -> MicrostructureThresholds | None:
     """Measured, live-available breaker ratios; reloaded when the file changes.
 
@@ -1091,15 +1196,20 @@ def _micro_thresholds() -> MicrostructureThresholds | None:
     payload = _read_micro_artifact(path) if key[1] is not None else None
     active: list[str] = []
     disabled: list[str] = []
+    legacy: list[str] = []
     if payload is None:
         thresholds = None
         disabled = [f"{field}: artifact absent" for field, _ in _MICRO_BREAKERS]
     else:
         raw = payload["thresholds"]
         live = payload["live_inputs"]
+        provenance = payload.get("provenance")
+        provenance = provenance if isinstance(provenance, dict) else {}
         values: dict[str, float | None] = {}
         for field, live_key in _MICRO_BREAKERS:
-            ratio = _num(raw.get(field))
+            ratio, is_p99 = _breaker_ratio(raw, provenance, field)
+            if ratio is not None and not is_p99:
+                legacy.append(field)
             available = live.get(live_key) is True
             if ratio is None or ratio <= 0.0:
                 values[field] = None
@@ -1114,9 +1224,15 @@ def _micro_thresholds() -> MicrostructureThresholds | None:
 
     _MICRO_CACHE_KEY = key
     _MICRO_CACHE_VALUE = thresholds
-    signature = (str(path), tuple(active), tuple(disabled))
+    signature = (str(path), tuple(active), tuple(disabled), tuple(legacy))
     if signature != _MICRO_LOGGED:
         _MICRO_LOGGED = signature
+        if legacy:
+            log.warning(
+                f"exit gate breaker artifact {path} carries {legacy} at p95 "
+                f"(quantile {BREAKER_RATIO_QUANTILE:.2f} required): using the "
+                "legacy p95 cut until the artifact is refit"
+            )
         if active:
             log.info(
                 f"exit gate microstructure breakers active={active} "

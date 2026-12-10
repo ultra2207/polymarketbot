@@ -512,19 +512,33 @@ async def resolve_market(ctx: RunContext) -> int | None:
         **resolve_kwargs,
     )
 
-    if (
-        ctx.market["neg_risk"]
-        and not ctx.dry_run
-        and not neg_risk_settlement_available(
+    if ctx.market["neg_risk"] and not ctx.dry_run:
+        # Settlement implements exactly two account types: the direct EOA
+        # (signature_type 0) and the Deposit Wallet batch (signature_type 3).
+        # A neg-risk pair that cannot be merged would strand complete sets, so
+        # the account type is checked here rather than discovered at merge time.
+        # The paper venue simulates settlement and carries no CLOB credentials.
+        if not bool(getattr(ctx.args, "paper", False)):
+            signature_type = int(
+                getattr(getattr(ctx, "creds", None), "signature_type", 0) or 0
+            )
+            if signature_type not in (0, 3):
+                log.critical(
+                    f"Refusing live trading on a neg-risk market: signature_type="
+                    f"{signature_type} has no NegRiskAdapter settlement path. Only a "
+                    "direct EOA (0) or a Deposit Wallet relayer (3) can merge a neg-risk "
+                    "pair; pick a non-neg-risk market or change account type."
+                )
+                return 2
+        if not neg_risk_settlement_available(
             ctx.clob_client, getattr(ctx, "ctf_client", None)
-        )
-    ):
-        log.critical(
-            "Refusing live trading on a neg-risk market: neither the CTF EOA path "
-            "nor the gasless relayer can settle a NegRiskAdapter merge. Configure "
-            "on-chain settlement or pick a non-neg-risk market."
-        )
-        return 2
+        ):
+            log.critical(
+                "Refusing live trading on a neg-risk market: neither the CTF EOA path "
+                "nor the gasless relayer can settle a NegRiskAdapter merge. Configure "
+                "on-chain settlement or pick a non-neg-risk market."
+            )
+            return 2
     return None
 
 
@@ -533,16 +547,36 @@ def _market_fee_schedule(ctx: RunContext) -> FeeSchedule:
 
     The Gamma payload carried by the resolved market is the authority: a
     schedule that is present but unreadable stops startup instead of quoting
-    with an assumed fee.
+    with an assumed fee, and so does a payload that says nothing about fees at
+    all. ``FeeSchedule.zero()`` is accepted only when the venue itself declares
+    the market fee-free (``feesEnabled: false``): a missing fee is unmeasured,
+    not $0.00, and the taker side (hedge, exit) would be priced free.
     """
     payload = ctx.market.get("raw_market") or ctx.market
     try:
-        return schedule_for_market(payload)
+        schedule = schedule_for_market(payload)
     except FeeScheduleUnreadable as exc:
         log.critical(
             f"Refusing to trade {ctx.market.get('condition_id')}: {exc}"
         )
         raise SystemExit(1) from exc
+    if schedule.source == "zero":
+        # A zero schedule is only a *measured* zero when the venue declares the
+        # market fee-free: ``feesEnabled: false`` or a non-positive published
+        # ``fee_rate_bps``. Anything else - no fee field at all, or a positive
+        # bps with no curve - leaves the taker fee unmeasured, and pricing it
+        # at $0.00 would make every hedge and exit look free.
+        declared_bps = _coerce_float(payload.get("fee_rate_bps"))
+        declared_zero = declared_bps is not None and declared_bps <= 0.0
+        if payload.get("feesEnabled") is not False and not declared_zero:
+            log.critical(
+                f"Refusing to trade {ctx.market.get('condition_id')}: the market payload "
+                "does not state a measurable fee (no feeSchedule/feesEnabled=false and "
+                f"fee_rate_bps={payload.get('fee_rate_bps')!r}), so the taker fee is "
+                "unmeasured. A missing fee must not default to $0.00."
+            )
+            raise SystemExit(1)
+    return schedule
 
 
 def build_engine(ctx: RunContext) -> None:
@@ -594,6 +628,34 @@ async def run_startup_check(ctx: RunContext) -> int | None:
         for eng in engines:
             await _close_engine_quietly(eng)
 
+    paper_mode = bool(getattr(ctx.args, "paper", False))
+    # The risk calibration is a measured fit with a measured window. A fit
+    # older than its own window cannot be traded on unproven coefficients: the
+    # engine constructor refuses to install one, and startup must fail closed
+    # for the same reason rather than only warning about a disabled gate.
+    from polymarketbot.live.base import (
+        RiskCalibrationStaleError,
+        load_risk_calibration,
+    )
+
+    try:
+        load_risk_calibration(_risk_calibration_path(), strict=True)
+    except RiskCalibrationStaleError as exc:
+        if ctx.dry_run or paper_mode:
+            log.warning(
+                f"{'PAPER' if paper_mode else 'DRY-RUN'}: risk calibration is "
+                f"stale; the microstructure gate is disabled. {exc}"
+            )
+        else:
+            log.critical(
+                f"Refusing to trade live: the risk calibration is stale. {exc} "
+                "Refit data/derived/risk_calibration.json from fresh tape "
+                "(python -m polymarketbot.tools.refit --artifact risk_calibration "
+                "--max-partitions 0 --retry-failed) before going live."
+            )
+            await _abort_all()
+            return 1
+
     degraded = [eng for eng in engines if not bool(getattr(eng, "micro_gate_active", True))]
     provisional = [
         eng
@@ -602,16 +664,29 @@ async def run_startup_check(ctx: RunContext) -> int | None:
         and bool(getattr(eng, "micro_gate_provisional", False))
     ]
     if provisional:
-        # A stale artifact is loaded provisionally: the coefficients were a
-        # measured fit, only their age is unproven. The monitor validates them
-        # against the live rolling window and pulls every quote if they drift.
-        log.warning(
-            f"Microstructure gate is PROVISIONAL on {len(provisional)} slot(s): "
-            "the risk calibration is older than its measured window. Trading "
-            "continues with the gate on; the calibration monitor must validate it "
-            "against the live rolling tape and refit data/derived/risk_calibration.json "
-            "if the regime has drifted."
-        )
+        if ctx.dry_run or paper_mode:
+            # Simulated trading validates the exit system, not the venue price
+            # of the gate's coefficients; the drift is logged, not hidden.
+            log.warning(
+                f"{'PAPER' if paper_mode else 'DRY-RUN'}: microstructure gate is PROVISIONAL "
+                f"on {len(provisional)} slot(s): the risk calibration is older than its "
+                "measured window. Refit data/derived/risk_calibration.json before live."
+            )
+        else:
+            # A provisional fit is one whose age is unproven: the coefficients
+            # were measured, but on a window that may already be a different
+            # regime. Real money cannot start on it - the gate's coefficients
+            # are the only measured defence against adverse selection, and the
+            # in-loop refit cannot be assumed to land before the first quote.
+            log.critical(
+                f"Microstructure risk calibration is PROVISIONAL on {len(provisional)} "
+                f"slot(s): {_risk_calibration_path()} is older than its measured window. "
+                "Refusing to trade live until it is refit from fresh tape: "
+                "python -m polymarketbot.tools.refit --artifact risk_calibration "
+                "--max-partitions 0 --retry-failed."
+            )
+            await _abort_all()
+            return 1
     if degraded and not ctx.dry_run:
         if bool(getattr(ctx.args, "paper", False)):
             # Paper mode simulates the venue; a stale fit must not block the

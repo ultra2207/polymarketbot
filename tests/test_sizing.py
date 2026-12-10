@@ -696,6 +696,7 @@ class TestSupervisorWiring:
         ctx = RunContext(args=args, deps=deps, dry_run=True)
         ctx.market = market
         ctx.trading_bankroll = 3_000.0
+        ctx.total_wallet = 3_000.0
         ctx.l2_session = None
         return ctx, calls, measured
 
@@ -756,3 +757,34 @@ class TestSupervisorWiring:
         )
 
         assert measured_maker_fee_usd_per_share() == 0.0
+
+
+def test_supplied_competing_score_is_not_re_measured(monkeypatch):
+    """The caller's fresh score is the denominator both the cap and the
+    allocation price with; the book must not be re-read behind it."""
+    from polymarketbot.live.supervisor import sizing as supervisor_sizing
+
+    def explode(*_args, **_kwargs):
+        raise AssertionError("a positive supplied competing score must not be re-measured")
+
+    monkeypatch.setattr(supervisor_sizing, "_compute_competing_score", explode)
+    monkeypatch.setattr(supervisor_sizing, "load_fill_policy_table", lambda **_: _base_table())
+    monkeypatch.setattr(supervisor_sizing, "measured_maker_fee_usd_per_share", lambda: 0.0)
+    monkeypatch.setattr(
+        supervisor_sizing, "measure_live_trades_per_min_cached", lambda *_: 2.0
+    )
+
+    measured = supervisor_sizing.measure_spread_inputs(
+        condition_id="0xabc",
+        token_yes="t1",
+        token_no="t2",
+        mid_price=0.50,
+        max_spread_cents=3.5,
+        tick_size_cents=1.0,
+        competing_score=900.0,
+        capital_usd=38.0,
+        http_session=None,
+    )
+
+    assert measured is not None
+    assert measured["competing_score"] == 900.0

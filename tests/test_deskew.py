@@ -639,3 +639,19 @@ def test_tier2_taker_refuses_while_risk_is_halted():
     assert "halted" in mixin._taker_risk_refusal(engine, "YES", "SELL", 1.0, 0.50)
     mixin, engine = _taker_engine(cash=10.0, kill=True)
     assert "kill-switched" in mixin._taker_risk_refusal(engine, "YES", "SELL", 1.0, 0.50)
+
+
+def test_synthetic_merge_charges_cvar95_block_wait():
+    """The merge's extra block wait is priced as a 95% expected shortfall."""
+    import math
+
+    optimizer = _optimizer()
+    assert optimizer._landing_risk_cents(0.30, 7.0, None) == 0.0
+    far = optimizer._landing_risk_cents(0.30, 7.0, 2.5)
+    near = optimizer._landing_risk_cents(0.30, 10.0 / 1440.0, 2.5)
+
+    assert 0.0 < far < near
+    # CVaR95 is strictly larger than the one-sigma move it is taken over.
+    variance_per_day = 0.30 * 0.70 / (10.0 / 1440.0)
+    sigma_move_cents = math.sqrt(variance_per_day * 2.5 / 86_400.0) * 100.0
+    assert near > sigma_move_cents

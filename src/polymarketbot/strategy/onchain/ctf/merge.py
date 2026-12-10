@@ -21,12 +21,40 @@ class CtfMergeMixin:
         amount_shares: float,
         index_sets: list[int] | None = None,
         token_ids: tuple[str, ...] | None = None,
+        neg_risk: bool = False,
     ) -> MergeExecutionResult:
         """Execute or simulate on-chain CTF complete-set merge.
 
         Converts complete sets (YES + NO) into USDC cash collateral. Live
         success is only reported once the transaction receipt has status 1.
+
+        ``neg_risk`` must be True for a neg-risk question. A neg-risk pair merges
+        through ``NegRiskAdapter.mergePositions(questionId, amount)`` - the
+        adapter owns that question's CTF ledger, so a plain CTF merge on the
+        same condition id pays nothing and reverts. The adapter route is
+        ``execute_settlement``/``build_negrisk_merge``; this entry point refuses
+        rather than broadcasting the wrong contract.
         """
+        if neg_risk:
+            message = (
+                "neg-risk complete sets merge through "
+                "NegRiskAdapter.mergePositions(questionId, amount); the CTF "
+                "mergePositions call this entry point signs cannot pay a neg-risk "
+                "condition"
+            )
+            logger.error(
+                f"CTF mergePositions refused for neg-risk condition "
+                f"{condition_id[:14]}: {message}"
+            )
+            return MergeExecutionResult(
+                success=False,
+                tx_hash="",
+                condition_id=condition_id,
+                complete_sets_merged=0.0,
+                usdc_unlocked=0.0,
+                error=message,
+                is_dry_run=bool(self.dry_run),
+            )
         if amount_shares <= 0.0:
             return MergeExecutionResult(
                 success=False,

@@ -441,6 +441,12 @@ def _install_live_fakes(
     monkeypatch.setattr(runner, "resolve_market_details", lambda *a, **k: market_factory())
     monkeypatch.setattr(runner, "derive_quote_size", lambda **kwargs: 10.0)
     monkeypatch.setattr(runner, "optimize_spread_offset", lambda **kwargs: (1.0, {}))
+    # These tests exercise the runner's own gates, not the age of the artifact
+    # on this machine: simulate a fit whose strict load succeeds (``None`` is a
+    # fresh-load miss, which is not stale and never raises).
+    monkeypatch.setattr(
+        "polymarketbot.live.base.load_risk_calibration", lambda *a, **k: None
+    )
 
 
 def _live_args(tmp_path, *extra: str) -> argparse.Namespace:

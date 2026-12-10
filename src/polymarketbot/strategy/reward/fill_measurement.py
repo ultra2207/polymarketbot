@@ -51,11 +51,15 @@ class MarketFillYield:
 def markout_tail_cents(tick: float, horizon_s: float | None = None) -> float | None:
     """Worst measured adverse markout (cents/share) for this tick.
 
-    Reads the same artifact as ``_markout_table`` and returns the largest
-    measured ``max_markout_usd_per_share`` over cells with this tick and
-    ``horizon_s <= horizon_s`` (all cells when the horizon is omitted). A cell
-    that predates the tail fields falls back to ``p99`` and then to
-    ``mean + 1.96*stderr``; no value is invented when the artifact is absent.
+    Reads the same artifact as ``_markout_table``. When ``horizon_s`` is
+    supplied, the **nearest measured cell at that horizon** is used (never a
+    pool of shorter cells, which let a 400 s call return the 30 s bound); when
+    it is omitted every cell for the tick is pooled. The tail is the cell's
+    **CVaR95** expected shortfall, not the sample max (which grows with more
+    data and is not a tail estimate); a cell that predates it falls back to
+    ``max`` and then ``p99``, and finally to ``mean + 1.96*stderr``. The
+    estimator and horizon actually used are logged once per call key. No value
+    is invented when the artifact is absent.
     """
     key = (float(tick), None if horizon_s is None else float(horizon_s))
     cached = _MARKOUT_TAIL_CACHE.get(key)
@@ -67,32 +71,59 @@ def markout_tail_cents(tick: float, horizon_s: float | None = None) -> float | N
         payload = json.loads(DEFAULT_MAKER_MARKOUT_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    values: list[float] = []
+    cells: list[tuple[float, float, str]] = []
     for cell in payload.get("cells") or []:
         try:
             if abs(float(cell["tick"]) - float(tick)) > 1e-12:
                 continue
-            if horizon_s is not None and float(cell["horizon_s"]) > float(horizon_s) + 1e-9:
-                continue
-            for field in ("max_markout_usd_per_share", "p99_markout_usd_per_share"):
-                value = cell.get(field)
-                if value is not None:
-                    values.append(float(value))
+            horizon = float(cell["horizon_s"])
+            estimator = ""
+            value: float | None = None
+            for field in (
+                "cvar95_markout_usd_per_share",
+                "max_markout_usd_per_share",
+                "p99_markout_usd_per_share",
+            ):
+                candidate = cell.get(field)
+                if candidate is not None:
+                    value = float(candidate)
+                    estimator = field
                     break
-            else:
+            if value is None:
                 mean = cell.get("mean_markout_usd_per_share")
                 if mean is not None:
-                    values.append(float(mean) + 1.96 * float(cell.get("stderr") or 0.0))
+                    value = float(mean) + 1.96 * float(cell.get("stderr") or 0.0)
+                    estimator = "mean+1.96*stderr"
+            if value is not None:
+                cells.append((horizon, value, estimator))
         except (TypeError, ValueError, KeyError):
             continue
-    tail = max(values) * 100.0 if values else None
-    if tail is not None:
-        _MARKOUT_TAIL_CACHE[key] = tail
+    if not cells:
+        return None
+    if horizon_s is None:
+        candidates = cells
+    else:
+        requested = float(horizon_s)
+        nearest = min((cell[0] for cell in cells), key=lambda h: abs(h - requested))
+        candidates = [cell for cell in cells if abs(cell[0] - nearest) <= 1e-9]
+    chosen_horizon, value, estimator = max(candidates, key=lambda cell: cell[1])
+    tail = value * 100.0
+    _MARKOUT_TAIL_CACHE[key] = tail
+    log_key = (float(tick), key[1], chosen_horizon, estimator)
+    if log_key not in _MARKOUT_TAIL_LOGGED:
+        _MARKOUT_TAIL_LOGGED.add(log_key)
+        log.info(
+            f"markout tail: tick={float(tick):g} requested_horizon="
+            f"{'pooled' if horizon_s is None else f'{float(horizon_s):g}s'} "
+            f"cell_horizon={chosen_horizon:g}s estimator={estimator} "
+            f"tail={tail:.3f}c/share"
+        )
     return tail
 
 
 _QUOTE_FILL_HORIZON: Any = None
 _MARKOUT_TAIL_CACHE: dict[tuple[float, float | None], float] = {}
+_MARKOUT_TAIL_LOGGED: set[tuple[float, float | None, float, str]] = set()
 _QUOTE_FILL_HORIZON_TRIED = False
 _MAKER_MARKOUT: Any = None
 _MAKER_MARKOUT_TRIED = False

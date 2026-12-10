@@ -6,9 +6,58 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from polymarketbot.logs import get_logger
+from polymarketbot.strategy.sizing import (
+    CLOB_MIN_ORDER_NOTIONAL_USD,
+    CLOB_MIN_ORDER_SHARES,
+)
 from polymarketbot.strategy.venue.clob import ClobAPIError
+from polymarketbot.strategy.venue.clob.common import (
+    NEG_RISK_CTF_EXCHANGE,
+    NEG_RISK_CTF_EXCHANGE_V2,
+)
+from polymarketbot.strategy.venue.clob.ticks import rounding_config
 
 logger = get_logger("real_money_engine")
+
+#: What one matched binary pair redeems for, per share: the two legs pay $1.00
+#: together at resolution, so a pair's cost is at most $1.00 per share. Used as
+#: the affordability bound for the venue order floor and the reward lot.
+PAIR_REDEMPTION_USD = 1.0
+
+#: Spenders a neg-risk position can move through. A ``neg_risk`` market needs
+#: an approved allowance on one of them, not just on the main exchange.
+_NEG_RISK_SPENDERS = frozenset(
+    str(address).lower() for address in (NEG_RISK_CTF_EXCHANGE, NEG_RISK_CTF_EXCHANGE_V2)
+)
+
+
+def _positive_amount(value: Any) -> bool:
+    """True when a raw allowance amount is readable and strictly positive."""
+    try:
+        return float(value) > 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _neg_risk_allowance_approved(allowances: dict[str, Any]) -> bool | None:
+    """Whether an approved spender can settle a neg-risk position.
+
+    Returns ``None`` when the payload cannot answer - no per-spender map and no
+    explicit ``neg_risk_approved`` flag. An unverifiable allowance is not an
+    approval: the caller must treat ``None`` as not ready.
+    """
+    declared = allowances.get("neg_risk_approved")
+    if declared is not None:
+        return bool(declared)
+    raw = allowances.get("raw")
+    raw = raw if isinstance(raw, dict) else {}
+    spenders = raw.get("allowances")
+    if not isinstance(spenders, dict):
+        return None
+    return any(
+        str(spender).lower() in _NEG_RISK_SPENDERS and _positive_amount(amount)
+        for spender, amount in spenders.items()
+    )
 
 
 @dataclass
@@ -85,6 +134,7 @@ class PreflightMixin:
         locked_cash = float(self._compute_locked_cash())
         allowance_error: str | None = None
         approved = False
+        allowances_payload: dict[str, Any] = {}
         balance_error: str | None = None
         try:
             balance = self.clob_client.get_balance()
@@ -95,7 +145,8 @@ class PreflightMixin:
         except ClobAPIError as e:
             balance_error = str(e)
         try:
-            approved = bool(self.clob_client.get_allowances().get("approved", False))
+            allowances_payload = dict(self.clob_client.get_allowances() or {})
+            approved = bool(allowances_payload.get("approved", False))
         except ClobAPIError as e:
             allowance_error = str(e)
 
@@ -138,11 +189,85 @@ class PreflightMixin:
             recs.append(
                 "CTF Exchange allowances have not been approved. Submit approvals before trading real funds."
             )
+        if bool(getattr(self, "neg_risk", False)) and allowance_error is None:
+            neg_risk_ok = _neg_risk_allowance_approved(allowances_payload)
+            if neg_risk_ok is False:
+                ready = False
+                recs.append(
+                    "Neg-risk market: no NegRiskAdapter spender has an approved USDC "
+                    f"allowance (checked {', '.join(sorted(_NEG_RISK_SPENDERS))}). "
+                    "Approve the neg-risk exchange or quote a non-neg-risk market."
+                )
+            elif neg_risk_ok is None:
+                ready = False
+                recs.append(
+                    "Neg-risk market: the allowance response carries no per-spender "
+                    "map, so the NegRiskAdapter allowance cannot be verified. An "
+                    "unverified allowance is not an approval."
+                )
+        raw_tick = getattr(self, "tick_size", None)
+        if raw_tick is None:
+            # A mixin host that carries no tick size has nothing to verify here;
+            # a real engine always sets one, so this is not a silent default.
+            logger.debug("Preflight: engine carries no tick size; tick support not checked")
+        else:
+            try:
+                rounding_config(float(raw_tick))
+            except (TypeError, ValueError) as exc:
+                ready = False
+                recs.append(
+                    f"Engine tick size {raw_tick!r} has no CLOB rounding table ({exc}); "
+                    "every price would be submitted at the wrong precision."
+                )
+        # Both floors are checked in the units the venue uses: shares for the
+        # 5-share lot (the published orderMinSize is a share count), dollars for
+        # the $1.00 per-leg notional. A matched pair redeems for exactly $1.00,
+        # so its cost is at most $1.00 per share.
+        published_order_min = float(getattr(self, "min_order_usd", 0.0) or 0.0)
+        order_floor_shares = max(CLOB_MIN_ORDER_SHARES, published_order_min)
+        order_floor_cost = order_floor_shares * PAIR_REDEMPTION_USD
+        if 0.0 < free_cash < order_floor_cost:
+            ready = False
+            recs.append(
+                f"Free collateral ${free_cash:.2f} cannot fund the venue order floor: "
+                f"{order_floor_shares:.0f} shares (>= {CLOB_MIN_ORDER_SHARES:.0f}sh and "
+                f"${CLOB_MIN_ORDER_NOTIONAL_USD:.2f} notional per leg) x "
+                f"${PAIR_REDEMPTION_USD:.2f} complete-set redemption = "
+                f"${order_floor_cost:.2f} per matched pair."
+            )
+        reward_lot = float(getattr(self, "rewards_min_size", 0.0) or 0.0)
+        reward_lot_cost = reward_lot * PAIR_REDEMPTION_USD
+        if reward_lot > 0.0 and 0.0 < free_cash < reward_lot_cost:
+            ready = False
+            recs.append(
+                f"Free collateral ${free_cash:.2f} cannot fund the reward-scoring lot: "
+                f"{reward_lot:.0f} shares x ${PAIR_REDEMPTION_USD:.2f} = "
+                f"${reward_lot_cost:.2f}. A sub-lot order earns no reward, so quoting "
+                "it would take fill risk for an unpaid pair."
+            )
         if order_version not in (1, 2):
             ready = False
             recs.append(
                 f"CLOB order version {order_version or 'unknown'} is not supported; expected 1 or 2."
             )
+        if not self.dry_run:
+            credentials = getattr(self.clob_client, "credentials", None)
+            signature_type = int(getattr(credentials, "signature_type", 0) or 0)
+            if signature_type not in (0, 3):
+                ready = False
+                recs.append(
+                    f"signature_type={signature_type} has no settlement implementation: "
+                    "only a direct EOA (0) or a Deposit Wallet relayer (3) can merge or "
+                    "redeem, so complete sets could not be exited on chain."
+                )
+            elif signature_type == 3 and not relayer_configured:
+                ready = False
+                recs.append(
+                    "signature_type=3 (Deposit Wallet) has no Polymarket Relayer: set "
+                    "POLYMARKET_RELAYER_API_KEY, POLYMARKET_RELAYER_API_KEY_ADDRESS and "
+                    "POLYMARKET_WALLET_ADDRESS. The relayer sponsors gas (no POL "
+                    "balance is required); without it settlement cannot broadcast."
+                )
         if self.dry_run and relayer_configured:
             recs.append(
                 "Dry-run preview mode: Polymarket Relayer is configured for --live CTF merges; "
