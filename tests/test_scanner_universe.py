@@ -16,20 +16,28 @@ Invariants pinned here:
 
 from __future__ import annotations
 
+import inspect
+import json
 import time
 from unittest.mock import MagicMock, patch
 
 import pytest
+import requests
 
 from polymarketbot.strategy.reward.scanner import (
     find_optimal_lp_markets,
     reset_scanner_telemetry,
 )
+from polymarketbot.strategy.reward.scanner import lp_screen as lp_screen_module
 from polymarketbot.strategy.reward.scanner import state as scanner_state
 
 
 @pytest.fixture(autouse=True)
-def _isolated_scanner_caches():
+def _isolated_scanner_caches(tmp_path, monkeypatch):
+    # Never touch the repo's real census file from a test.
+    monkeypatch.setattr(
+        scanner_state, "UNIVERSE_CACHE_PATH", tmp_path / "reward_universe_cache.json"
+    )
     reset_scanner_telemetry()
     with scanner_state._CACHE_LOCK:
         scanner_state._SPREAD_CACHE.clear()
@@ -89,26 +97,34 @@ def _zero_rate_market(idx: int) -> dict:
     }
 
 
+def _response(payload: dict) -> requests.Response:
+    """A real ``requests.Response`` so the scan treats it as a venue measurement.
+
+    The universe is only persisted when the session returned real HTTP objects,
+    so a fake that returns a ``MagicMock`` would exercise the offline path
+    instead of the one a live scan takes.
+    """
+    resp = requests.Response()
+    resp.status_code = 200
+    resp._content = json.dumps(payload).encode()
+    return resp
+
+
 def _paged_get(pages: list[list[dict]]):
     """A ``Session.get`` fake serving ``pages`` by cursor index."""
     requested_cursors: list[str | None] = []
 
     def fake_get(url, params=None, timeout=10):
         params = params or {}
-        resp = MagicMock()
-        resp.status_code = 200
         if "rewards/markets/current" in str(url):
-            resp.json.return_value = {"data": [], "next_cursor": "LTE="}
-            return resp
+            return _response({"data": [], "next_cursor": "LTE="})
         if "tick-size" in str(url):
-            resp.json.return_value = {"minimum_tick_size": "0.01"}
-            return resp
+            return _response({"minimum_tick_size": "0.01"})
         cursor = params.get("next_cursor")
         requested_cursors.append(cursor)
         index = 0 if cursor is None else int(cursor)
         nxt = "LTE=" if index + 1 >= len(pages) else str(index + 1)
-        resp.json.return_value = {"data": pages[index], "next_cursor": nxt}
-        return resp
+        return _response({"data": pages[index], "next_cursor": nxt})
 
     return fake_get, requested_cursors
 
@@ -282,27 +298,168 @@ def test_second_scan_within_the_ttl_does_not_refetch_and_keeps_candidates() -> N
     assert telemetry.last_stage_durations_s["fetch"] < 0.05
 
 
-def test_ttl_expiry_refreshes_the_universe_inline() -> None:
-    """Past the universe TTL the scan re-fetches the pool list inline."""
+def _write_disk_universe(pools: list[dict], *, fetched_at: float | None = None) -> None:
+    lp_screen_module._write_universe_disk(
+        fetched_at=time.time() if fetched_at is None else fetched_at,
+        pages=1,
+        fetch_s=0.42,
+        truncation=None,
+        markets=pools,
+    )
 
-    def _expire() -> None:
-        with scanner_state._CACHE_LOCK:
-            key = next(iter(scanner_state._UNIVERSE_CACHE))
+
+def _expire_universe_caches() -> None:
+    """Age both the in-process and the disk census past their TTLs."""
+    with scanner_state._CACHE_LOCK:
+        for key in list(scanner_state._UNIVERSE_CACHE):
             _timestamp, payload = scanner_state._UNIVERSE_CACHE[key]
             scanner_state._UNIVERSE_CACHE[key] = (
                 time.time() - (scanner_state.UNIVERSE_CACHE_TTL_SECONDS + 1.0),
                 payload,
             )
+    path = scanner_state.UNIVERSE_CACHE_PATH
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["fetched_at"] = time.time() - (scanner_state.UNIVERSE_DISK_TTL_SECONDS + 1.0)
+    path.write_text(json.dumps(payload), encoding="utf-8")
 
+
+def test_universe_disk_round_trip() -> None:
+    """The persisted rows carry the fetch bookkeeping and the screen's fields."""
+    market = _paying_market(0)
+    market["event_id"] = "0xevent"
+    market["rewards_config"] = [{"rate_per_day": 12.5}, {"rate_per_day": 2.5}]
+    _write_disk_universe([market])
+
+    raw = json.loads(scanner_state.UNIVERSE_CACHE_PATH.read_text(encoding="utf-8"))
+    assert raw["pools"] == 1
+    assert raw["cursor"] is None
+    assert raw["truncation"] is None
+    row = raw["rows"][0]
+    assert row["condition_id"] == "0xpool0"
+    assert row["rate_per_day"] == 15.0
+    assert row["min_size"] == 20.0
+    assert row["max_spread"] == 4.5
+    assert row["event_id"] == "0xevent"
+
+    loaded = lp_screen_module._read_universe_disk()
+    assert loaded is not None
+    assert loaded["pages"] == 1
+    assert loaded["fetch_s"] == 0.42
+    assert loaded["truncation"] is None
+    rebuilt = loaded["markets"][0]
+    assert rebuilt["condition_id"] == "0xpool0"
+    assert rebuilt["rewards_config"] == [{"rate_per_day": 15.0}]
+    assert rebuilt["rewards_min_size"] == 20.0
+    assert rebuilt["rewards_max_spread"] == 4.5
+    assert rebuilt["event_id"] == "0xevent"
+    assert [t["token_id"] for t in rebuilt["tokens"]] == [
+        t["token_id"] for t in market["tokens"]
+    ]
+
+
+def test_fresh_disk_cache_avoids_the_universe_fetch() -> None:
+    """A census written within the disk TTL serves the scan with no fetch."""
+    pools = [_paying_market(i) for i in range(5)]
+    _write_disk_universe(pools)
+
+    results, requested_cursors, _trade_calls = _run_paying_scans(pools, scans=1)
+
+    assert len(results[0]) == len(pools)
+    assert requested_cursors == []
+
+
+def test_stale_disk_cache_fetches_and_rewrites() -> None:
+    """A census older than the disk TTL is refreshed and persisted again."""
+    pools = [_paying_market(i) for i in range(5)]
+    _write_disk_universe(
+        pools, fetched_at=time.time() - (scanner_state.UNIVERSE_DISK_TTL_SECONDS + 1.0)
+    )
+
+    results, requested_cursors, _trade_calls = _run_paying_scans(pools, scans=1)
+
+    assert len(results[0]) == len(pools)
+    assert requested_cursors == [None]
+    raw = json.loads(scanner_state.UNIVERSE_CACHE_PATH.read_text(encoding="utf-8"))
+    assert raw["pools"] == len(pools)
+    assert time.time() - float(raw["fetched_at"]) < 60.0
+
+
+def test_scan_serves_the_disk_census_when_the_in_process_copy_expires() -> None:
+    """In-process expiry falls through to the fresh disk census, not a fetch."""
+    pools = [_paying_market(i) for i in range(5)]
+
+    def _expire_in_process() -> None:
+        with scanner_state._CACHE_LOCK:
+            scanner_state._UNIVERSE_CACHE.clear()
+
+    results, requested_cursors, _trade_calls = _run_paying_scans(
+        pools, scans=2, between=_expire_in_process
+    )
+
+    assert requested_cursors == [None]
+    assert [c["condition_id"] for c in results[0]] == [
+        c["condition_id"] for c in results[1]
+    ]
+
+
+def test_ttl_expiry_of_both_caches_refreshes_inline() -> None:
+    """When both the in-process and disk censuses expire the scan re-fetches."""
     pools = [_paying_market(i) for i in range(5)]
     results, requested_cursors, _trade_calls = _run_paying_scans(
-        pools, scans=2, between=_expire
+        pools, scans=2, between=_expire_universe_caches
     )
 
     assert requested_cursors == [None, None]
     assert [c["condition_id"] for c in results[0]] == [
         c["condition_id"] for c in results[1]
     ]
+
+
+def test_deep_fetch_budget_is_six_hundred_seconds_by_default() -> None:
+    """The exhaustion run is budgeted at a measured 600 s, not opt-in."""
+    default = inspect.signature(find_optimal_lp_markets).parameters[
+        "fetch_budget_s"
+    ].default
+    assert default == 600.0
+    assert lp_screen_module._FETCH_TIME_BUDGET_S == 600.0
+
+
+def test_fetches_a_62500_pool_feed_and_persists_the_census() -> None:
+    """A 62,500-pool feed is fetched whole and written to the disk census."""
+    page_size = 500
+    total_pages = 125
+    requested_cursors: list[str | None] = []
+
+    def fake_get(url, params=None, timeout=10):
+        params = params or {}
+        if "rewards/markets/current" in str(url):
+            return _response({"data": [], "next_cursor": "LTE="})
+        cursor = params.get("next_cursor")
+        requested_cursors.append(cursor)
+        index = 0 if cursor is None else int(cursor)
+        first = index * page_size
+        page = [_expired_market(first + i) for i in range(page_size)]
+        nxt = "LTE=" if index + 1 >= total_pages else str(index + 1)
+        return _response({"data": page, "next_cursor": nxt})
+
+    written: list[dict] = []
+
+    def _capture(**kwargs):
+        written.append(kwargs)
+
+    with (
+        patch("requests.Session.get", side_effect=fake_get),
+        patch.object(lp_screen_module, "_write_universe_disk", side_effect=_capture),
+    ):
+        find_optimal_lp_markets(bankroll_usd=44.71, limit_output=None)
+
+    telemetry = scanner_state.GLOBAL_SCANNER_TELEMETRY
+    assert requested_cursors == [None] + [str(i) for i in range(1, total_pages)]
+    assert telemetry.reward_pools_fetched == 62_500
+    assert telemetry.universe_truncated is False
+    assert len(written) == 1
+    assert len(written[0]["markets"]) == 62_500
+    assert written[0]["truncation"] is None
 
 
 def test_large_universe_stage_budget_keeps_every_pool_and_logs_stages() -> None:
@@ -349,17 +506,11 @@ def test_universe_incomplete_is_published_when_the_fetch_budget_expires() -> Non
     def fake_get(url, params=None, timeout=10):
         params = params or {}
         if "rewards/markets/current" in str(url):
-            resp = MagicMock()
-            resp.status_code = 200
-            resp.json.return_value = {"data": [], "next_cursor": "LTE="}
-            return resp
+            return _response({"data": [], "next_cursor": "LTE="})
         cursor = params.get("next_cursor")
         requested_cursors.append(cursor)
         index = 0 if cursor is None else int(cursor)
-        resp = MagicMock()
-        resp.status_code = 200
-        resp.json.return_value = {"data": pages[index], "next_cursor": str(index + 1)}
-        return resp
+        return _response({"data": pages[index], "next_cursor": str(index + 1)})
 
     with patch("requests.Session.get", side_effect=fake_get):
         find_optimal_lp_markets(bankroll_usd=44.71, limit_output=None, fetch_budget_s=0.0)
@@ -375,6 +526,13 @@ def test_universe_incomplete_is_published_when_the_fetch_budget_expires() -> Non
     assert requested_cursors == first_requests
     assert telemetry.reward_pools_fetched == 500
     assert telemetry.universe_truncated is True
+
+    # The persisted census states what stopped it and where: the error bound is
+    # carried with the prefix instead of being lost with the process.
+    raw = json.loads(scanner_state.UNIVERSE_CACHE_PATH.read_text(encoding="utf-8"))
+    assert raw["pools"] == 500
+    assert raw["truncation"][0] == "fetch_budget"
+    assert raw["cursor"] == raw["truncation"][1]
 
 
 def test_negative_net_candidate_reaches_the_allocator() -> None:

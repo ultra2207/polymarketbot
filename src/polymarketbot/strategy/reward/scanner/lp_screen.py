@@ -7,7 +7,9 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from functools import lru_cache
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -21,6 +23,7 @@ from polymarketbot.strategy.reward.scoring import (
 
 from . import state
 from .candidates import _screen_lp_candidate
+from .payload import _first_present
 from .venue import (
     compute_dust_mid_shift_cents,
     compute_pair_competing_bounds,
@@ -39,21 +42,27 @@ logger = get_logger("rewards_scanner")
 _PROTOCOL_PAGE_SIZE = 500
 
 # The reward-universe fetch: ``/rewards/markets/multi`` paginates at the venue's
-# published maximum of 500 rows per page, and the feed is not ordered by reward
-# rate (measured 2026-12-10: a 5000-pool feed scattered its 1099 paying pools
-# across every page; a later run was still paying at 12000 pools, cursor
-# ``MTIwMDA=``). So the fetch runs to cursor exhaustion - there is no rate-based
-# stop and no pool cap - under a measured *time* budget instead. The budget is
-# the only thing that can end the fetch before exhaustion, and when it does the
-# scan logs ``[SCANNER UNIVERSE INCOMPLETE]`` with the cursor and the error bound
-# (an unknown number of paying pools below it); nothing is truncated silently.
-# No server-side rate filter is documented for this endpoint and 500 is the
-# published page size, so pagination is the exhaustive path.
-_FETCH_TIME_BUDGET_S = 90.0
+# published maximum of 500 rows per page, and the feed's order is arbitrary
+# (measured 2026-12-10: a 5000-pool feed scattered its 1099 paying pools across
+# every page; a 62,500-pool feed was still not exhausted after 240 s and paid
+# $60,253.90/day across 6,606 pools, with half of the daily rate below rank
+# 50,000). So the fetch runs to cursor exhaustion - no rate-based stop, no pool
+# cap - under a measured *time* budget that is long enough to reach the deep
+# pools. The budget is the only thing that can end the fetch before exhaustion,
+# and when it does the scan logs ``[SCANNER UNIVERSE INCOMPLETE]`` with the
+# pages/pools/cursor and the error bound (an unknown number of paying pools
+# below it); nothing is truncated silently. No server-side rate filter is
+# documented for this endpoint and 500 is the published page size, so pagination
+# is the exhaustive path; the census is cached (state.UNIVERSE_CACHE_PATH) so the
+# cost is amortised over an hour rather than paid every scan.
+_FETCH_TIME_BUDGET_S = 600.0
 
 # The universe cache is keyed by nothing but the fetch shape: the raw pool list
 # is parameter-independent, and books/trades are re-measured every scan.
 _UNIVERSE_CACHE_KEY = "reward_universe"
+
+# The persisted census lives in ``state`` (path + disk TTL) because that module
+# owns the cache lifecycle: ``reset_scanner_telemetry`` clears both copies.
 
 # The ``/v2/trades`` window is the one stage whose request count grows with the
 # measured universe while its rate ceiling is fixed by the venue (documented
@@ -72,6 +81,145 @@ _TRADES_STAGE_BUDGET_S = 20.0
 # A ratio of exactly 1.0 is that statement with no free parameter; the scan logs
 # the measured shift, the band and the lot for every market it refuses.
 _DUST_SHIFT_BAND_RATIO_POLICY = 1.0
+
+
+def _universe_row(raw_market: dict[str, Any]) -> dict[str, Any]:
+    """The persisted row for one reward pool: the fields the screen consumes."""
+    tokens: list[dict[str, Any]] = []
+    raw_tokens = raw_market.get("tokens")
+    if isinstance(raw_tokens, (list, tuple)):
+        for token in raw_tokens:
+            if isinstance(token, dict):
+                tokens.append(
+                    {
+                        "token_id": token.get("token_id"),
+                        "outcome": token.get("outcome"),
+                        "price": token.get("price"),
+                    }
+                )
+    rate: float | None = None
+    campaigns = raw_market.get("rewards_config")
+    if isinstance(campaigns, (list, tuple)):
+        for campaign in campaigns:
+            if not isinstance(campaign, dict):
+                continue
+            value = campaign.get("rate_per_day")
+            if isinstance(value, bool):
+                continue
+            try:
+                if value is not None:
+                    rate = (rate or 0.0) + float(value)
+            except (TypeError, ValueError):
+                continue
+    if rate is None:
+        fallback = raw_market.get("rewards_daily_rate")
+        try:
+            rate = float(fallback) if fallback is not None else None
+        except (TypeError, ValueError):
+            rate = None
+    return {
+        "condition_id": raw_market.get("condition_id"),
+        "tokens": tokens,
+        "rate_per_day": rate,
+        "min_size": raw_market.get("rewards_min_size"),
+        "max_spread": raw_market.get("rewards_max_spread"),
+        "event_id": raw_market.get("event_id"),
+        "question": raw_market.get("question"),
+        "closed": raw_market.get("closed"),
+        "archived": raw_market.get("archived"),
+        "accepting_orders": _first_present(
+            raw_market, "accepting_orders", "acceptingOrders"
+        ),
+        "end_date_iso": raw_market.get("end_date_iso") or raw_market.get("end_date"),
+    }
+
+
+def _market_from_universe_row(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Rebuild the venue-shaped payload the screen consumes from a disk row."""
+    if not isinstance(row, dict):
+        return None
+    condition_id = row.get("condition_id")
+    if not isinstance(condition_id, str) or not condition_id:
+        return None
+    rate = row.get("rate_per_day")
+    market: dict[str, Any] = {
+        "condition_id": condition_id,
+        "question": row.get("question"),
+        "rewards_config": [] if rate is None else [{"rate_per_day": rate}],
+        "rewards_min_size": row.get("min_size"),
+        "rewards_max_spread": row.get("max_spread"),
+        "tokens": row.get("tokens") or [],
+    }
+    for key in ("event_id", "end_date_iso", "closed", "archived", "accepting_orders"):
+        value = row.get(key)
+        if value is not None:
+            market[key] = value
+    return market
+
+
+def _write_universe_disk(
+    *,
+    fetched_at: float,
+    pages: int,
+    fetch_s: float,
+    truncation: tuple[str, str | None] | None,
+    markets: list[dict[str, Any]],
+) -> None:
+    """Persist the fetched universe under ``state.UNIVERSE_CACHE_PATH``."""
+    payload = {
+        "fetched_at": fetched_at,
+        "pools": len(markets),
+        "pages": pages,
+        "fetch_s": round(fetch_s, 3),
+        "cursor": truncation[1] if truncation is not None else None,
+        "truncation": list(truncation) if truncation is not None else None,
+        "rows": [_universe_row(m) for m in markets if isinstance(m, dict)],
+    }
+    try:
+        path = Path(state.UNIVERSE_CACHE_PATH)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temp = path.with_suffix(path.suffix + ".tmp")
+        temp.write_text(json.dumps(payload), encoding="utf-8")
+        temp.replace(path)
+    except (OSError, TypeError, ValueError) as exc:  # noqa: BLE001 - cache is best effort
+        logger.warning(f"could not persist the reward-universe cache ({exc}); continuing")
+
+
+def _read_universe_disk() -> dict[str, Any] | None:
+    """Load a fresh (< ``state.UNIVERSE_DISK_TTL_SECONDS``) census, or ``None``."""
+    try:
+        path = Path(state.UNIVERSE_CACHE_PATH)
+        if not path.exists():
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:  # noqa: BLE001 - a bad cache is a cache miss
+        logger.warning(f"unreadable reward-universe cache ({exc}); refetching")
+        return None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        fetched_at = float(payload.get("fetched_at") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    age_s = time.time() - fetched_at
+    if age_s < 0.0 or age_s >= state.UNIVERSE_DISK_TTL_SECONDS:
+        return None
+    rows = payload.get("rows")
+    if not isinstance(rows, list):
+        return None
+    markets = [
+        market for market in (_market_from_universe_row(row) for row in rows) if market
+    ]
+    stored_truncation = payload.get("truncation")
+    truncation = tuple(stored_truncation[:2]) if stored_truncation else None
+    return {
+        "markets": markets,
+        "pages": int(payload.get("pages") or 0),
+        "fetch_s": float(payload.get("fetch_s") or 0.0),
+        "fetched_at": fetched_at,
+        "age_s": age_s,
+        "truncation": truncation,
+    }
 
 
 @lru_cache(maxsize=32)
@@ -229,21 +377,23 @@ def find_optimal_lp_markets(
     bankroll refuses the scan instead of returning a ranked universe priced on
     nothing.
 
-    Universe policy. The reward endpoint's paging order is not by reward rate
-    (measured 2026-12-10: a 5000-pool feed scattered its 1099 paying pools
-    across every page, and a later run was still paying at 12000 pools), so
-    pagination runs to cursor exhaustion under a measured time budget
-    (``fetch_budget_s``, default ``_FETCH_TIME_BUDGET_S``). Expiry of that
-    budget is the only way the fetch ends early, and it logs
-    ``[SCANNER UNIVERSE INCOMPLETE]`` with the cursor and the error bound (an
-    unknown number of paying pools below it); nothing is cut silently.
-    Exhaustion is complete, not truncated.
+    Universe policy. The reward endpoint's paging order is arbitrary (measured
+    2026-12-10: a 5000-pool feed scattered its 1099 paying pools across every
+    page; a 62,500-pool feed was still not exhausted and paid $60,254/day, half
+    of it below rank 50,000), so pagination runs to cursor exhaustion under a
+    measured time budget (``fetch_budget_s``, default ``_FETCH_TIME_BUDGET_S`` =
+    600 s). Expiry of that budget is the only way the fetch ends early, and it
+    logs ``[SCANNER UNIVERSE INCOMPLETE]`` with the pages/pools/cursor and the
+    error bound (an unknown number of paying pools below it); nothing is cut
+    silently. Exhaustion is complete, not truncated.
 
-    The raw pool list is cached for ``state.UNIVERSE_CACHE_TTL_SECONDS`` (300 s
-    to start): the paginated fetch is seconds of network for a census that
-    changes slowly, so the 30 s scans reuse it and only books, ticks and the
-    trade window are re-measured. Every scan logs ``universe=cached
-    age=...s`` or ``universe=refresh fetch_s=...``, and a scan served from the
+    The census is cached twice: in-process for
+    ``state.UNIVERSE_CACHE_TTL_SECONDS`` (300 s, covering the 30 s scans) and on
+    disk at ``state.UNIVERSE_CACHE_PATH`` for
+    ``state.UNIVERSE_DISK_TTL_SECONDS`` (3600 s), so a restart reuses it instead
+    of paying a multi-minute fetch. Only books, ticks and the trade window are
+    re-measured per scan. Every scan logs ``universe=cached|disk age=...s
+    pools=... fetch_s=...`` (or ``universe=refresh``), and a scan served from a
     cache issues no reward-universe request at all. ``max_candidates`` is
     deprecated and advisory only: it no longer stops the fetch, and a value
     that would have truncated the universe is logged with the number of pools
@@ -322,23 +472,36 @@ def find_optimal_lp_markets(
     truncation: tuple[str, str | None] | None = None
 
     def _fetch_universe() -> (
-        tuple[list[dict[str, Any]], int, float, tuple[str, str | None] | None] | None
+        tuple[
+            list[dict[str, Any]],
+            int,
+            float,
+            tuple[str, str | None] | None,
+            bool,
+        ]
+        | None
     ):
         """Page the reward endpoint to exhaustion under the measured fetch budget.
 
-        Returns ``(markets, pages, elapsed_s, truncation)``, or ``None`` when
-        the endpoint could not be read at all (the caller falls back to the
-        stale candidate cache). Cursor exhaustion is the only "complete"
-        ending; the caller's time budget is the only early one, and it is
-        returned as a truncation with the cursor it stopped at. There is no
-        rate-based stop and no pool cap: the measured feed scatters paying
+        Returns ``(markets, pages, elapsed_s, truncation, measured)``, or
+        ``None`` when the endpoint could not be read at all (the caller falls
+        back to the stale candidate cache). Cursor exhaustion is the only
+        "complete" ending; the caller's time budget is the only early one, and
+        it is returned as a truncation with the cursor it stopped at. There is
+        no rate-based stop and no pool cap: the measured feed scatters paying
         pools across every page.
+
+        ``measured`` is False when the session handed back something that is not
+        a real HTTP response (an offline/stubbed session): those rows still drive
+        this scan, but they are never persisted to the shared census file, so a
+        fixture or a dry run cannot poison the universe a live process loads.
         """
         markets: list[dict[str, Any]] = []
         cursor: str | None = None
         seen: set[str] = set()
         page_count = 0
         truncated: tuple[str, str | None] | None = None
+        measured = True
         started = time.monotonic()
         logger.info(
             "Querying the reward universe from Polymarket CLOB "
@@ -366,6 +529,8 @@ def find_optimal_lp_markets(
                     # Retry once briefly on transient DNS / socket hiccups.
                     time.sleep(0.3)
                     resp = session.get(url, params=params, timeout=15.0)
+                if not isinstance(resp, requests.Response):
+                    measured = False
                 if resp.status_code == 429:
                     with state._TELEMETRY_LOCK:
                         state.GLOBAL_SCANNER_TELEMETRY.http_429_errors += 1
@@ -410,7 +575,7 @@ def find_optimal_lp_markets(
             if not markets:
                 return None
             truncated = (f"payload_error: {e}", cursor)
-        return markets, page_count, time.monotonic() - started, truncated
+        return markets, page_count, time.monotonic() - started, truncated, measured
 
     # The paginated fetch is seconds of network for a pool census that changes
     # slowly, so the raw list is cached for a measured TTL and the 30 s scans
@@ -423,7 +588,9 @@ def find_optimal_lp_markets(
         state._UNIVERSE_CACHE, _UNIVERSE_CACHE_KEY, state.UNIVERSE_CACHE_TTL_SECONDS
     )
     universe_age_s: float | None = None
+    universe_source = "refresh"
     if cached_universe is not None:
+        universe_source = "cached"
         raw_markets = cached_universe["markets"]
         pages = int(cached_universe.get("pages") or 0)
         universe_fetch_s = float(cached_universe.get("fetch_s") or 0.0)
@@ -433,40 +600,82 @@ def find_optimal_lp_markets(
             0.0, time.time() - float(cached_universe.get("fetched_at") or 0.0)
         )
     else:
-        fetched = _fetch_universe()
-        if fetched is None:
-            stale = state._cache_get_stale(state._SCANNER_CACHE, cache_key)
-            if stale is not None:
-                logger.warning(
-                    "[SCANNER STALE CACHE FALLBACK] Returning stale cached candidates: "
-                    "the reward universe could not be read."
+        # The in-process copy outlives only the 30 s cadence; the disk copy
+        # outlives a restart. A fresh disk census is promoted into the
+        # in-process cache with the fetch time it actually came from, so the
+        # age a scan reports is the age of the measurement, not of the load.
+        disk_universe = _read_universe_disk()
+        if disk_universe is not None:
+            universe_source = "disk"
+            raw_markets = disk_universe["markets"]
+            pages = int(disk_universe["pages"])
+            universe_fetch_s = float(disk_universe["fetch_s"])
+            truncation = disk_universe["truncation"]
+            universe_age_s = float(disk_universe["age_s"])
+            state._cache_put(
+                state._UNIVERSE_CACHE,
+                _UNIVERSE_CACHE_KEY,
+                {
+                    "markets": raw_markets,
+                    "pages": pages,
+                    "fetch_s": universe_fetch_s,
+                    "fetched_at": disk_universe["fetched_at"],
+                    "truncation": list(truncation) if truncation is not None else None,
+                },
+                state._UNIVERSE_CACHE_MAX_ENTRIES,
+            )
+        else:
+            fetched = _fetch_universe()
+            if fetched is None:
+                stale = state._cache_get_stale(state._SCANNER_CACHE, cache_key)
+                if stale is not None:
+                    logger.warning(
+                        "[SCANNER STALE CACHE FALLBACK] Returning stale cached candidates: "
+                        "the reward universe could not be read."
+                    )
+                    return [dict(m) for m in stale]
+                return []
+            raw_markets, pages, universe_fetch_s, truncation, measured = fetched
+            fetched_at = time.time()
+            if measured:
+                _write_universe_disk(
+                    fetched_at=fetched_at,
+                    pages=pages,
+                    fetch_s=universe_fetch_s,
+                    truncation=truncation,
+                    markets=raw_markets,
                 )
-                return [dict(m) for m in stale]
-            return []
-        raw_markets, pages, universe_fetch_s, truncation = fetched
-        state._cache_put(
-            state._UNIVERSE_CACHE,
-            _UNIVERSE_CACHE_KEY,
-            {
-                "markets": raw_markets,
-                "pages": pages,
-                "fetch_s": universe_fetch_s,
-                "fetched_at": time.time(),
-                "truncation": list(truncation) if truncation is not None else None,
-            },
-            state._UNIVERSE_CACHE_MAX_ENTRIES,
-        )
+            else:
+                logger.warning(
+                    "[SCANNER UNIVERSE NOT PERSISTED] the session returned no real HTTP "
+                    "response, so this census is used for this scan only and the shared "
+                    "census file is left untouched."
+                )
+            state._cache_put(
+                state._UNIVERSE_CACHE,
+                _UNIVERSE_CACHE_KEY,
+                {
+                    "markets": raw_markets,
+                    "pages": pages,
+                    "fetch_s": universe_fetch_s,
+                    "fetched_at": fetched_at,
+                    "truncation": list(truncation) if truncation is not None else None,
+                },
+                state._UNIVERSE_CACHE_MAX_ENTRIES,
+            )
 
     stage_timings.append(("fetch", time.monotonic() - fetch_started))
     with state._TELEMETRY_LOCK:
         state.GLOBAL_SCANNER_TELEMETRY.reward_pools_fetched = len(raw_markets)
         state.GLOBAL_SCANNER_TELEMETRY.universe_truncated = truncation is not None
-    if universe_age_s is not None:
+    if universe_source != "refresh":
         logger.info(
-            f"[SCANNER UNIVERSE CACHE] universe=cached age={universe_age_s:.1f}s "
-            f"pools={len(raw_markets)} fetch_s={universe_fetch_s:.2f} "
-            f"(TTL {state.UNIVERSE_CACHE_TTL_SECONDS:.0f}s; books, ticks and trades stay "
-            "fresh per scan, so this scan issued no reward-universe request)"
+            f"[SCANNER UNIVERSE CACHE] universe={universe_source} "
+            f"age={universe_age_s:.1f}s pools={len(raw_markets)} "
+            f"fetch_s={universe_fetch_s:.2f} (TTL "
+            f"{state.UNIVERSE_CACHE_TTL_SECONDS:.0f}s in-process / "
+            f"{state.UNIVERSE_DISK_TTL_SECONDS:.0f}s disk; books, ticks and trades stay fresh per "
+            "scan, so this scan issued no reward-universe request)"
         )
     else:
         logger.info(
@@ -935,7 +1144,6 @@ def find_optimal_lp_markets(
         cutoff_24h = now - 86_400.0
         maker_fee = _maker_fee_usd()
         calm_rejects: Counter[str] = Counter()
-        from pathlib import Path
         from polymarketbot.live.store import query_sponsorship_cohort_markouts
 
         cohort_markouts = query_sponsorship_cohort_markouts(Path("data/live_trading.db"))
@@ -1197,11 +1405,11 @@ def find_optimal_lp_markets(
     total_elapsed = time.monotonic() - fetch_started
     stage_summary = " ".join(f"{name}={secs:.2f}s" for name, secs in stage_timings)
     slowest = max(stage_timings, key=lambda item: item[1]) if stage_timings else ("none", 0.0)
-    age_field = f"{universe_age_s:.1f}" if universe_age_s is not None else "refresh"
+    age_field = f"{universe_age_s:.1f}s" if universe_age_s is not None else "n/a"
     logger.info(
         f"[SCANNER STAGE TIMING] {stage_summary} | total={total_elapsed:.2f}s "
-        f"(slowest={slowest[0]} {slowest[1]:.2f}s) universe_age_s={age_field} "
-        f"pools={len(raw_markets)} fetch_s={universe_fetch_s:.2f} "
+        f"(slowest={slowest[0]} {slowest[1]:.2f}s) universe={universe_source} "
+        f"age={age_field} pools={len(raw_markets)} fetch_s={universe_fetch_s:.2f} "
         f"published={len(final_candidates)}"
     )
     with state._TELEMETRY_LOCK:

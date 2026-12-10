@@ -14,6 +14,7 @@ import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -110,6 +111,14 @@ _TRADES_CACHE_MAX_ENTRIES: int = 4096
 _UNIVERSE_CACHE: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 UNIVERSE_CACHE_TTL_SECONDS: float = 300.0
 _UNIVERSE_CACHE_MAX_ENTRIES: int = 1
+# The in-process copy only lives for ``UNIVERSE_CACHE_TTL_SECONDS``, which is
+# shorter than the fetch it amortises (a 62,500-pool feed was still not
+# exhausted after 240 s). The census is therefore persisted here and reused
+# across restarts for an hour. ``reset_scanner_telemetry`` deletes it along with
+# the in-memory caches, so a test or a tool starts from a clean slate instead of
+# inheriting another process's venue snapshot.
+UNIVERSE_CACHE_PATH = Path("data/derived/reward_universe_cache.json")
+UNIVERSE_DISK_TTL_SECONDS: float = 3600.0
 _CACHE_LOCK = threading.Lock()
 _TELEMETRY_LOCK = threading.Lock()
 _SCANNER_SESSION_LOCAL = threading.local()
@@ -175,7 +184,11 @@ def get_scanner_telemetry() -> ScannerTelemetry:
 
 
 def reset_scanner_telemetry() -> None:
-    """Reset scanner telemetry and caches (useful for test isolation)."""
+    """Reset scanner telemetry and caches (useful for test isolation).
+
+    Also deletes the persisted reward-universe census: a cache that outlives the
+    process would otherwise hand one run's venue snapshot to the next.
+    """
     global GLOBAL_SCANNER_TELEMETRY
     with _TELEMETRY_LOCK:
         GLOBAL_SCANNER_TELEMETRY = ScannerTelemetry()
@@ -189,3 +202,7 @@ def reset_scanner_telemetry() -> None:
         _SIDE_SCORE_CACHE.clear()
         _TRADES_CACHE.clear()
         _UNIVERSE_CACHE.clear()
+    try:
+        UNIVERSE_CACHE_PATH.unlink(missing_ok=True)
+    except OSError:
+        logger.debug("could not remove the persisted reward-universe census")
