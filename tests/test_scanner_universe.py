@@ -1,10 +1,14 @@
 """The scanner must hand the solver the whole reward universe, not a prefix.
 
-Two invariants are pinned here:
+Invariants pinned here:
 
-* the fetch paginates to cursor exhaustion, so a universe larger than one page
-  (or larger than the old 3000-pool convenience cap) reaches the screen whole,
-  and telemetry states the size that reached the solver;
+* the fetch paginates to cursor exhaustion (no rate-based stop, no pool cap), so
+  a universe larger than one page - or larger than the old 3000-pool convenience
+  cap - reaches the screen whole, and only the measured fetch-time budget may
+  end it early, logging the cursor and the error bound;
+* the raw pool list is cached for a measured TTL: scans inside it issue no
+  reward-universe request, an expired TTL refreshes inline, and the cached list
+  drives the same candidates;
 * a candidate whose measured net is negative at the bankroll quote is still
   published to the allocator, which prices it at its own marginal size instead
   of the scan erasing it.
@@ -58,10 +62,15 @@ def _expired_market(idx: int) -> dict:
 
 
 def _paying_market(idx: int) -> dict:
-    """A pool that survives the screen, so the whole scan pipeline runs."""
+    """A pool that survives the screen, so the whole scan pipeline runs.
+
+    Each pool publishes a distinct rate so the ranking is deterministic: equal
+    scores would leave the tie order to the audit's completion order.
+    """
     market = _expired_market(idx)
     market["question"] = f"Paying pool {idx}"
     market["end_date_iso"] = "2027-06-01T00:00:00Z"
+    market["rewards_config"] = [{"rate_per_day": 10.0 + idx}]
     return market
 
 
@@ -157,15 +166,15 @@ def test_fetches_all_pages_of_a_9500_pool_feed_that_ends_at_lte() -> None:
         find_optimal_lp_markets(bankroll_usd=44.71, limit_output=None)
 
     telemetry = scanner_state.GLOBAL_SCANNER_TELEMETRY
-    # 19 pages, no truncation: the 12000-pool safety wall was never reached.
+    # 19 pages, no truncation: the feed ended by exhaustion, not a time budget.
     assert requested_cursors == [None] + [str(i) for i in range(1, 19)]
     assert telemetry.reward_pools_fetched == 9500
     assert telemetry.universe_truncated is False
 
 
-def test_safety_wall_bounds_a_feed_that_never_ends() -> None:
-    """A feed that never runs out stops at the documented 12000-pool wall."""
-    pools = [_expired_market(i) for i in range(13_000)]
+def test_fetches_a_20000_pool_feed_to_exhaustion() -> None:
+    """A 20000-pool feed is fetched whole: no pool cap, no rate-based stop."""
+    pools = [_expired_market(i) for i in range(20_000)]
     pages = [pools[i : i + 500] for i in range(0, len(pools), 500)]
     fake_get, requested_cursors = _paged_get(pages)
 
@@ -173,19 +182,14 @@ def test_safety_wall_bounds_a_feed_that_never_ends() -> None:
         find_optimal_lp_markets(bankroll_usd=44.71, limit_output=None)
 
     telemetry = scanner_state.GLOBAL_SCANNER_TELEMETRY
-    # 24 pages = 12000 pools; the wall fires with a live cursor, so the scan
-    # publishes itself as a truncated prefix.
-    assert requested_cursors == [None] + [str(i) for i in range(1, 24)]
-    assert telemetry.reward_pools_fetched == 12_000
-    assert telemetry.universe_truncated is True
+    # 40 pages, every cursor walked, exhausted at LTE=.
+    assert requested_cursors == [None] + [str(i) for i in range(1, 40)]
+    assert telemetry.reward_pools_fetched == 20_000
+    assert telemetry.universe_truncated is False
 
 
-def test_large_universe_stage_budget_keeps_every_pool_and_logs_stages() -> None:
-    """600 paying pools: the trade window is budgeted, no candidate is dropped."""
-    pools = [_paying_market(i) for i in range(600)]
-    pages = [pools]
-    fake_get, _cursors = _paged_get(pages)
-
+def _seed_book_levels(pools: list[dict]) -> None:
+    """Warm the book-level cache so the flow pass can price every candidate."""
     with scanner_state._CACHE_LOCK:
         now = time.time()
         for market in pools:
@@ -195,6 +199,115 @@ def test_large_universe_stage_budget_keeps_every_pool_and_logs_stages() -> None:
                     ([(0.49, 500.0), (0.48, 500.0)], [(0.51, 500.0), (0.52, 500.0)]),
                 )
 
+
+def _run_paying_scans(
+    pools: list[dict],
+    *,
+    scans: int = 1,
+    between=None,
+    dataapi_cls=None,
+    **scan_kwargs,
+) -> tuple[list[list[dict]], list[str | None], list[str]]:
+    """Run ``scans`` full scans over ``pools`` with the venue and DataAPI stubbed.
+
+    The candidate-level 5 s cache is cleared between scans so each one really
+    re-audits its books/trades; only the universe cache is left in place.
+    ``between`` runs after each scan but the last (used to age the TTL).
+    """
+    fake_get, requested_cursors = _paged_get([pools])
+    _seed_book_levels(pools)
+    trade_calls: list[str] = []
+
+    class _RecordingDataAPI:
+        def __init__(self, **_kwargs):
+            self.session = MagicMock()
+
+        def trades(self, **kwargs):
+            trade_calls.append(str(kwargs.get("condition")))
+            return []
+
+    summary = {
+        "conservative_net_daily": 1.25,
+        "fill_risk_daily": 0.5,
+        "fees_daily": 0.0,
+        "reward_daily": 1.75,
+        "k_ticks": 1,
+        "fills_per_day": 3.0,
+    }
+    results: list[list[dict]] = []
+    with (
+        patch("requests.Session.get", side_effect=fake_get),
+        patch("polymarketbot.strategy.reward.scanner.lp_screen.get_real_l2_score") as mock_l2,
+        patch("polymarketbot.strategy.reward.scanner.lp_screen._maker_fee_usd", return_value=0.0),
+        patch(
+            "polymarketbot.live.store.query_sponsorship_cohort_markouts",
+            return_value={},
+        ),
+        patch("polymarketbot.dataapi.DataAPIClient", dataapi_cls or _RecordingDataAPI),
+        patch(
+            "polymarketbot.strategy.sizing.live_microstructure_summary",
+            return_value=summary,
+        ),
+    ):
+        mock_l2.return_value = (500.0, 1000.0, 0.50)
+        for scan_index in range(scans):
+            if scan_index:
+                with scanner_state._CACHE_LOCK:
+                    scanner_state._SCANNER_CACHE.clear()
+                if between is not None:
+                    between()
+            scan_kwargs.setdefault("trades_budget_s", None)
+            results.append(
+                find_optimal_lp_markets(
+                    bankroll_usd=100_000.0,
+                    limit_output=None,
+                    use_live_microstructure=True,
+                    **scan_kwargs,
+                )
+            )
+    return results, requested_cursors, trade_calls
+
+
+def test_second_scan_within_the_ttl_does_not_refetch_and_keeps_candidates() -> None:
+    """The cached pool list drives the same candidates without a new fetch."""
+    pools = [_paying_market(i) for i in range(5)]
+    results, requested_cursors, _trade_calls = _run_paying_scans(pools, scans=2)
+
+    first, second = results
+    assert [c["condition_id"] for c in first] == [c["condition_id"] for c in second]
+    assert len(first) == len(pools)
+    # One page fetched once; the second scan reused the cached universe.
+    assert requested_cursors == [None]
+    telemetry = scanner_state.GLOBAL_SCANNER_TELEMETRY
+    assert telemetry.last_stage_durations_s["fetch"] < 0.05
+
+
+def test_ttl_expiry_refreshes_the_universe_inline() -> None:
+    """Past the universe TTL the scan re-fetches the pool list inline."""
+
+    def _expire() -> None:
+        with scanner_state._CACHE_LOCK:
+            key = next(iter(scanner_state._UNIVERSE_CACHE))
+            _timestamp, payload = scanner_state._UNIVERSE_CACHE[key]
+            scanner_state._UNIVERSE_CACHE[key] = (
+                time.time() - (scanner_state.UNIVERSE_CACHE_TTL_SECONDS + 1.0),
+                payload,
+            )
+
+    pools = [_paying_market(i) for i in range(5)]
+    results, requested_cursors, _trade_calls = _run_paying_scans(
+        pools, scans=2, between=_expire
+    )
+
+    assert requested_cursors == [None, None]
+    assert [c["condition_id"] for c in results[0]] == [
+        c["condition_id"] for c in results[1]
+    ]
+
+
+def test_large_universe_stage_budget_keeps_every_pool_and_logs_stages() -> None:
+    """600 paying pools: the trade window is budgeted, no candidate is dropped."""
+    pools = [_paying_market(i) for i in range(600)]
     trade_calls: list[str] = []
 
     class _SlowDataAPI:
@@ -206,36 +319,10 @@ def test_large_universe_stage_budget_keeps_every_pool_and_logs_stages() -> None:
             time.sleep(0.02)
             return []
 
-    summary = {
-        "conservative_net_daily": 1.25,
-        "fill_risk_daily": 0.5,
-        "fees_daily": 0.0,
-        "reward_daily": 1.75,
-        "k_ticks": 1,
-        "fills_per_day": 3.0,
-    }
-
-    with (
-        patch("requests.Session.get", side_effect=fake_get),
-        patch("polymarketbot.strategy.reward.scanner.lp_screen.get_real_l2_score") as mock_l2,
-        patch("polymarketbot.strategy.reward.scanner.lp_screen._maker_fee_usd", return_value=0.0),
-        patch(
-            "polymarketbot.live.store.query_sponsorship_cohort_markouts",
-            return_value={},
-        ),
-        patch("polymarketbot.dataapi.DataAPIClient", _SlowDataAPI),
-        patch(
-            "polymarketbot.strategy.sizing.live_microstructure_summary",
-            return_value=summary,
-        ),
-    ):
-        mock_l2.return_value = (500.0, 1000.0, 0.50)
-        ranked = find_optimal_lp_markets(
-            bankroll_usd=100_000.0,
-            limit_output=None,
-            use_live_microstructure=True,
-            trades_budget_s=0.2,
-        )
+    results, _cursors, _calls = _run_paying_scans(
+        pools, dataapi_cls=_SlowDataAPI, trades_budget_s=0.2
+    )
+    ranked = results[0]
 
     # The bound is on the trade window, not on the universe: all 600 pools that
     # survived the screen reach the solver, and the ones the budget did not
@@ -257,6 +344,7 @@ def test_universe_incomplete_is_published_when_the_fetch_budget_expires() -> Non
     """A caller-chosen time budget may stop early, but never silently."""
     pools = [_expired_market(i) for i in range(1500)]
     pages = [pools[i : i + 500] for i in range(0, len(pools), 500)]
+    requested_cursors: list[str | None] = []
 
     def fake_get(url, params=None, timeout=10):
         params = params or {}
@@ -266,6 +354,7 @@ def test_universe_incomplete_is_published_when_the_fetch_budget_expires() -> Non
             resp.json.return_value = {"data": [], "next_cursor": "LTE="}
             return resp
         cursor = params.get("next_cursor")
+        requested_cursors.append(cursor)
         index = 0 if cursor is None else int(cursor)
         resp = MagicMock()
         resp.status_code = 200
@@ -274,8 +363,16 @@ def test_universe_incomplete_is_published_when_the_fetch_budget_expires() -> Non
 
     with patch("requests.Session.get", side_effect=fake_get):
         find_optimal_lp_markets(bankroll_usd=44.71, limit_output=None, fetch_budget_s=0.0)
+        first_requests = list(requested_cursors)
+        # The measured prefix is cached: the next scan inside the TTL does not
+        # pay for another partial fetch, it reuses and re-states it.
+        with scanner_state._CACHE_LOCK:
+            scanner_state._SCANNER_CACHE.clear()
+        find_optimal_lp_markets(bankroll_usd=44.71, limit_output=None, fetch_budget_s=0.0)
 
     telemetry = scanner_state.GLOBAL_SCANNER_TELEMETRY
+    assert first_requests == [None]
+    assert requested_cursors == first_requests
     assert telemetry.reward_pools_fetched == 500
     assert telemetry.universe_truncated is True
 

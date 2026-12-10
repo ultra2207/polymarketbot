@@ -102,6 +102,14 @@ _SIDE_SCORE_CACHE: OrderedDict[
 _TRADES_CACHE: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
 TRADES_CACHE_TTL_SECONDS: float = 120.0
 _TRADES_CACHE_MAX_ENTRIES: int = 4096
+# One entry per process: the raw reward-pool universe exactly as fetched. The
+# paginated fetch is 5-19 s of network for a pool census the venue changes
+# slowly, while books and trades must stay fresh per scan - so the universe is
+# cached for a measured TTL and re-fetched inline when it expires. ``300 s`` is
+# the starting TTL, stated in the log with the age of every cached scan.
+_UNIVERSE_CACHE: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+UNIVERSE_CACHE_TTL_SECONDS: float = 300.0
+_UNIVERSE_CACHE_MAX_ENTRIES: int = 1
 _CACHE_LOCK = threading.Lock()
 _TELEMETRY_LOCK = threading.Lock()
 _SCANNER_SESSION_LOCAL = threading.local()
@@ -180,3 +188,4 @@ def reset_scanner_telemetry() -> None:
         _BOOK_LEVELS_CACHE.clear()
         _SIDE_SCORE_CACHE.clear()
         _TRADES_CACHE.clear()
+        _UNIVERSE_CACHE.clear()
