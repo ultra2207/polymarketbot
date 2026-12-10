@@ -10,7 +10,6 @@ from datetime import UTC, datetime
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.accrual import RewardDayAccrual
-from polymarketbot.strategy.reward.marginal import PROTOCOL_MIN_DAILY_PAYOUT_USD
 from polymarketbot.strategy.reward.queue import (
     HurdleDecision,
     LiquidationRoute,
@@ -127,15 +126,10 @@ class YieldMixin:
             )
             return 0.0
 
-        # The venue pays nothing on a market whose measured resting share is
-        # below its published $1.00/day floor, so that rate is not payable and
-        # the telemetry reports 0.0 rather than a sub-floor number the paper
-        # path's unfloored accrual already carries for analysis.
         _share, _gross_payout, net_payout = calculate_epoch_payout(
             maker_epoch_score=user_score,
             total_epoch_score=user_score + float(measured_competing),
             rate_per_day=self.daily_reward_rate,
-            payout_floor_usd=PROTOCOL_MIN_DAILY_PAYOUT_USD,
         )
         # Settlement happens in ``process_reward_epoch``/startup, never as a
         # side effect of this telemetry read. Report the best of the spot

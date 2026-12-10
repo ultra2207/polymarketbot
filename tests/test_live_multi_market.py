@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import sqlite3
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -248,7 +249,9 @@ def test_kkt_water_filling_splits_sub_floor_portfolio():
     assert total_alloc <= 37.0 + 1e-9
     assert total_alloc >= 30.0
     assert all(
-        p["allocation"].quote_size == float(int(p["allocation"].quote_size))
+        p["allocation"].quote_size
+        == pytest.approx(math.floor(p["allocation"].quote_size * 100.0 + 1e-6) / 100.0)
+        and p["allocation"].quote_size >= 5.0
         for p in plans
     )
     # Each market individually yields well under $1/day (~$0.35-$0.36/day)

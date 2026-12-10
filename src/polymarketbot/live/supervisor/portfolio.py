@@ -1449,9 +1449,7 @@ def solve_portfolio_kkt(
     result = allocator.optimize_allocation_milp(
         enriched,
         bankroll_usd=float(budget_usd),
-        floor_target=0.0,
         use_endogenous_reserve=False,
-        enforce_aggregate_floor=False,
     )
     by_cid = {str(item.get("condition_id") or ""): item for item in enriched}
     plans: list[dict[str, Any]] = []

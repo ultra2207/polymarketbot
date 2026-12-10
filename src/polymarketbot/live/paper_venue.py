@@ -39,7 +39,6 @@ from polymarketbot.strategy.onchain.ctf import (
 )
 from polymarketbot.strategy.onchain.ctf.measure import load_measured_block_interval_s
 from polymarketbot.strategy.reward.accrual import (
-    PROTOCOL_MIN_DAILY_PAYOUT_USD,
     REWARD_ELIGIBILITY_SECONDS,
     PairLeg,
     RewardDayAccrual,
@@ -423,12 +422,11 @@ class PaperVenueState:
                 for acc in self.day_accruals.values()
             }
             day_total = sum(per_market.values())
-            if day_total >= PROTOCOL_MIN_DAILY_PAYOUT_USD:
+            if day_total > 0.0:
                 self.free_usdc += day_total
                 self.total_rewards_settled_usd += day_total
-                # The venue paid this day: keep the per-market split so the
-                # payout can be recorded as money received (reward_payouts)
-                # rather than as an accrual that may never be paid.
+                # Keep the per-market split so the payout can be recorded as
+                # money received (reward_payouts) rather than as an accrual.
                 self.settled_days[day_key.isoformat()] = per_market
 
     def on_book(self, asset_id: str, bids: list[Any], asks: list[Any], ts: float | None = None) -> None:

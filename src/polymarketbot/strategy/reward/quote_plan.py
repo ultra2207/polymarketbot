@@ -65,7 +65,7 @@ def quotes_from_allocation(
     """Convert allocated pair capital into tick-valid resting bids.
 
     One candidate is one matched pair, so ``shares = allocated_capital /
-    pair_cost`` floored to whole shares is the size of **each** leg, and every
+    pair_cost`` floored to 0.01 shares is the size of **each** leg, and every
     candidate emits one quote per leg at that one share count. A candidate
     without ``legs`` is a legacy single-leg plan and emits one quote at
     ``quote_price``. A pair is dropped as a whole when it carries no capital,
@@ -98,9 +98,9 @@ def quotes_from_allocation(
         if tick <= 0.0:
             continue
         raw_shares = allocation.allocated_capital / pair_cost
-        # The price tick quantises *prices*, not sizes; shares are whole units
-        # because the venue's minimum order is published as a share count.
-        shares = float(math.floor(raw_shares + 1e-9))
+        # The price tick quantises *prices*, not sizes; shares are fractional
+        # at 2 decimal places (12.34 valid, 12.345 not).
+        shares = math.floor(raw_shares * 100.0 + 1e-6) / 100.0
         min_size = float(candidate["min_size"])
         if min_size <= 0.0 or shares < min_size:
             continue

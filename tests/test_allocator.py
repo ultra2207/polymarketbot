@@ -58,20 +58,6 @@ def sample_candidates():
     ]
 
 
-def test_calculate_min_floor_capital(allocator):
-    # P = 565, D = 3400, max_spread = 4.5, s = 1.5 => alpha = ((4.5 - 1.5)/4.5)^2 = (3.0/4.5)^2 = 4/9 = 0.4444
-    alpha = allocator.calculate_alpha(max_spread_cents=4.5, spread_offset_cents=1.5)
-    assert abs(alpha - 0.4444) < 1e-3
-
-    c_floor_100 = allocator.calculate_min_floor_capital(daily_pool=565.0, competing_score=3400.0, alpha=alpha, floor_target=1.00)
-    # c_floor = 3400 / (0.4444 * 564) = 3400 / 250.666 = 13.56
-    assert 13.0 < c_floor_100 < 14.0
-
-    # With safety buffer floor_target=1.35
-    c_floor_135 = allocator.calculate_min_floor_capital(daily_pool=565.0, competing_score=3400.0, alpha=alpha, floor_target=1.35)
-    assert 18.0 < c_floor_135 < 19.0
-
-
 def test_micro_capital_allocation_concentrates(allocator, sample_candidates):
     # Fixed reserve mode: Bankroll $150 -> usable $112.50 (25% reserve = $37.50)
     result_fixed = allocator.optimize_allocation_milp(candidates=sample_candidates, bankroll_usd=150.0, use_endogenous_reserve=False)
@@ -226,8 +212,10 @@ def test_governor_maintain_does_not_invent_a_target(allocator, sample_candidates
         current_time=1010.0,
     )
     assert [action.action_type for action in actions] == ["MAINTAIN"]
-    assert actions[0].target_capital is None
-    assert actions[0].target_quote_size is None
+    # The target is the measured allocation the optimizer produced in cycle 1
+    # ($150 bankroll, 95% deployable), never an invented bankroll fraction.
+    assert actions[0].target_capital == pytest.approx(142.5)
+    assert actions[0].target_quote_size == pytest.approx(142.5)
 
 
 def test_allocator_refuses_without_a_bankroll(allocator, sample_candidates):
@@ -338,7 +326,7 @@ def test_water_filling_never_spends_more_than_the_budget():
             "spread_offset_cents": 1.0,
         },
     ]
-    parsed, _unmeasured = parse_candidates(candidates, usable_capital=100.0, floor_target=1.0)
+    parsed, _unmeasured = parse_candidates(candidates, usable_capital=100.0)
     assert len(parsed) == 2
     for market in parsed:
         assert market["c_min"] <= 100.0
@@ -380,3 +368,67 @@ def test_allocation_quote_size_uses_pair_cost_not_the_leg_mid():
     allocation, _ = allocation_for_capital(m, 38.0)
     # No stated pair cost: the definitional $1.00 upper bound, never the mid.
     assert allocation.quote_size == pytest.approx(38.0)
+
+
+def test_water_filling_matches_a_brute_force_cent_by_cent_optimum():
+    """The KKT allocation is the global optimum of the separable problem.
+
+    Two concave pool-share markets, $100 to deploy with a $10 reward lot each.
+    The brute force tries every 0.01-dollar split and must never beat the
+    water-filling solution; the continuous solution may exceed the grid by at
+    most the rounding of one cent.
+    """
+    from polymarketbot.strategy.reward.marginal import evaluate_market_total_yield
+    from polymarketbot.strategy.reward.waterfill import solve_water_filling
+
+    def market(cid: str, pool: float, competing: float) -> dict:
+        return {
+            "cand": {"condition_id": cid},
+            "P": pool,
+            "D": competing,
+            "alpha": 0.4,
+            "c_min": 10.0,
+            "c_reward": 10.0,
+            "c_max": 1000.0,
+            "pair_sum": 1.0,
+            "mid": 0.5,
+            "lot_shares": 0.0,
+            "existing_capital_usd": 0.0,
+            "capital_per_share": 1.0,
+        }
+
+    markets = [market("0xa", 100.0, 500.0), market("0xb", 80.0, 900.0)]
+    budget = 100.0
+    result = solve_water_filling(markets, 110.0, budget, 10.0)
+
+    def total(c1: float, c2: float) -> float:
+        return evaluate_market_total_yield(
+            c1, 100.0, 500.0, 0.4, 1.0, 0.0, reward_floor_capital=10.0
+        ) + evaluate_market_total_yield(
+            c2, 80.0, 900.0, 0.4, 1.0, 0.0, reward_floor_capital=10.0
+        )
+
+    by_cid = {m["cand"]["condition_id"]: m for m in markets}
+    analytic = sum(
+        evaluate_market_total_yield(
+            allocation.allocated_capital,
+            by_cid[allocation.condition_id]["P"],
+            by_cid[allocation.condition_id]["D"],
+            by_cid[allocation.condition_id]["alpha"],
+            1.0,
+            0.0,
+            reward_floor_capital=10.0,
+        )
+        for allocation in result.allocations
+    )
+    # Feasible set: both funded on the 0.01 grid, or exactly one funded.
+    best = max(
+        [total(budget, 0.0), total(0.0, budget)]
+        + [
+            total(cents / 100.0, budget - cents / 100.0)
+            for cents in range(1000, 9001)  # c1 = $10.00 .. $90.00
+        ]
+    )
+    assert analytic >= best - 1e-9
+    assert analytic - best <= 1e-3
+    assert result.total_allocated <= budget + 1e-9

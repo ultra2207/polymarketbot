@@ -33,11 +33,9 @@ from polymarketbot.strategy.reward.governor import (
     GovernorAction,
 )
 from polymarketbot.strategy.reward.marginal import (
-    PROTOCOL_MIN_DAILY_PAYOUT_USD,
     _fill_side_of,
     allocation_for_capital,
     calculate_alpha,
-    calculate_min_floor_capital,
     evaluate_market_payout,
     evaluate_market_total_yield,
     fill_side,
@@ -63,7 +61,6 @@ log = get_logger("rewards_allocator")
 MIN_RESERVE_PCT = 0.05
 
 __all__ = [
-    "PROTOCOL_MIN_DAILY_PAYOUT_USD",
     "ContinuousOptimizationGovernor",
     "GovernorAction",
     "LiquidityRewardsAllocator",
@@ -93,18 +90,6 @@ class LiquidityRewardsAllocator:
     def calculate_alpha(self, max_spread_cents: float, spread_offset_cents: float) -> float:
         """Delegate to the module-level marginal maths."""
         return calculate_alpha(max_spread_cents, spread_offset_cents)
-
-    def calculate_min_floor_capital(
-        self,
-        daily_pool: float,
-        competing_score: float,
-        alpha: float,
-        floor_target: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
-    ) -> float:
-        """Delegate to the module-level marginal maths."""
-        return calculate_min_floor_capital(
-            daily_pool, competing_score, alpha, floor_target=floor_target
-        )
 
     def evaluate_market_payout(
         self,
@@ -169,11 +154,9 @@ class LiquidityRewardsAllocator:
         candidates: list[dict[str, Any]],
         bankroll_usd: float | None = None,
         max_active_markets: int | None = None,
-        floor_target: float = 0.0,
         use_endogenous_reserve: bool = True,
         exact_reserve_override: float | None = None,
         _is_pass2: bool = False,
-        enforce_aggregate_floor: bool = True,
     ) -> PortfolioAllocationResult:
         """Solve capital allocation using Google OR-Tools SCIP MILP solver with concave piecewise linear secants.
 
@@ -227,22 +210,13 @@ class LiquidityRewardsAllocator:
                 solver_name="OR_TOOLS_SCIP",
             )
 
-        parsed_candidates, unmeasured = parse_candidates(
-            candidates, usable_capital, floor_target
-        )
+        parsed_candidates, unmeasured = parse_candidates(candidates, usable_capital)
 
         if not parsed_candidates:
-            if floor_target > 0.0:
-                log.info(
-                    f"allocator: no candidate clears the ${floor_target:.2f}/day payout floor "
-                    f"inside ${usable_capital:.2f} usable capital ({len(candidates)} candidates, "
-                    f"{unmeasured} refused with an unmeasured pool or competing score)"
-                )
-            else:
-                log.info(
-                    f"allocator: no viable candidate inside ${usable_capital:.2f} usable capital "
-                    f"({len(candidates)} candidates, {unmeasured} refused with an unmeasured pool or competing score)"
-                )
+            log.info(
+                f"allocator: no viable candidate inside ${usable_capital:.2f} usable capital "
+                f"({len(candidates)} candidates, {unmeasured} refused with an unmeasured pool or competing score)"
+            )
             return PortfolioAllocationResult(
                 bankroll_usd=bankroll_usd,
                 usable_capital=usable_capital,
@@ -272,27 +246,7 @@ class LiquidityRewardsAllocator:
                 bankroll_usd,
                 usable_capital,
                 cash_reserve,
-                floor_target=float(floor_target),
             )
-            if (
-                enforce_aggregate_floor
-                and fallback.allocations
-                and fallback.total_daily_payout < PROTOCOL_MIN_DAILY_PAYOUT_USD
-            ):
-                return PortfolioAllocationResult(
-                    bankroll_usd=fallback.bankroll_usd,
-                    usable_capital=fallback.usable_capital,
-                    cash_reserve=fallback.cash_reserve,
-                    total_allocated=0.0,
-                    total_daily_payout=0.0,
-                    total_monthly_payout=0.0,
-                    portfolio_daily_roi_pct=0.0,
-                    portfolio_monthly_roi_pct=0.0,
-                    active_markets_count=0,
-                    allocations=[],
-                    solver_name="BELOW_DAILY_PAYOUT_FLOOR",
-                    shadow_yield_floor_usd_per_usd_per_day=fallback.shadow_yield_floor_usd_per_usd_per_day,
-                )
             return fallback
 
         # Extract solution
@@ -359,16 +313,13 @@ class LiquidityRewardsAllocator:
                     continue
             emit.append((m, float(cap)))
 
-        # The solve allocates dollars; the venue locks whole shares. Sum the
-        # integer notional the slices will really rest and drop the
-        # lowest-value tail if the per-slice lot rounding pushed the total over
-        # the sizing cap.
+        # The solve allocates dollars; the venue locks 0.01-share lots. Sum
+        # the notional the slices will really rest and drop the lowest-value
+        # tail if per-slice lot rounding pushed the total over the sizing cap.
         emit = reconcile_integer_capital(emit, usable_capital, label="MILP")
 
         for m, cap in emit:
-            priced = allocation_for_capital(
-                m, cap, min_daily_payout=float(floor_target)
-            )
+            priced = allocation_for_capital(m, cap)
             if priced is None:
                 continue
             allocation, payout = priced
@@ -389,26 +340,6 @@ class LiquidityRewardsAllocator:
                 "yield a quotable integer leg (slices below the venue reward "
                 "minimum or the per-leg exchange notional, incl. one tick of "
                 f"rounding); capital returned to the pool; ids={ids}"
-            )
-
-        if (
-            enforce_aggregate_floor
-            and allocations
-            and total_payout < PROTOCOL_MIN_DAILY_PAYOUT_USD
-        ):
-            return PortfolioAllocationResult(
-                bankroll_usd=round(bankroll_usd, 2),
-                usable_capital=round(usable_capital, 2),
-                cash_reserve=round(cash_reserve, 2),
-                total_allocated=0.0,
-                total_daily_payout=0.0,
-                total_monthly_payout=0.0,
-                portfolio_daily_roi_pct=0.0,
-                portfolio_monthly_roi_pct=0.0,
-                active_markets_count=0,
-                allocations=[],
-                solver_name="BELOW_DAILY_PAYOUT_FLOOR",
-                shadow_yield_floor_usd_per_usd_per_day=shadow_floor,
             )
 
         # Sort allocations by expected total yield descending: the accrual alone
@@ -440,8 +371,6 @@ class LiquidityRewardsAllocator:
         bankroll_usd: float,
         usable_capital: float,
         cash_reserve: float,
-        *,
-        floor_target: float = 0.0,
     ) -> PortfolioAllocationResult:
         """Delegate to the exact KKT water-filling solver."""
         return solve_water_filling(
@@ -449,7 +378,6 @@ class LiquidityRewardsAllocator:
             bankroll_usd,
             usable_capital,
             cash_reserve,
-            floor_target=float(floor_target),
         )
 
     def calculate_endogenous_reserve(

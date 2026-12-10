@@ -17,7 +17,6 @@ from polymarketbot.strategy.reward.allocator_candidates import (
     reconcile_integer_capital,
 )
 from polymarketbot.strategy.reward.marginal import (
-    PROTOCOL_MIN_DAILY_PAYOUT_USD,
     _fill_side_of,
     allocation_for_capital,
     evaluate_market_total_yield,
@@ -36,8 +35,6 @@ def solve_water_filling(
     bankroll_usd: float,
     usable_capital: float,
     cash_reserve: float,
-    *,
-    floor_target: float = 0.0,
 ) -> PortfolioAllocationResult:
     """Exact KKT water-filling for the separable concave allocation.
 
@@ -78,7 +75,7 @@ def solve_water_filling(
             m["D"],
             m["alpha"],
             *_fill_side_of(m),
-            min_daily_payout=floor_target,
+            reward_floor_capital=float(m.get("c_reward") or 0.0),
         )
         entry_cost = float(m.get("amortized_entry_cost_usd") or 0.0)
         if total_at_lot is None or (total_at_lot - entry_cost) <= 0.0:
@@ -101,7 +98,7 @@ def solve_water_filling(
             market["D"],
             market["alpha"],
             *_fill_side_of(market),
-            min_daily_payout=floor_target,
+            reward_floor_capital=float(market.get("c_reward") or 0.0),
         )
         if lot_yield is None:
             return 0.0
@@ -156,7 +153,7 @@ def solve_water_filling(
             solver_name="KKT_WATER_FILLING",
         )
 
-    # The water level is a dollar level; the venue locks whole shares. Sum the
+    # The water level is a dollar level; the venue locks 0.01-share lots. Sum the
     # integer notional each slice will really rest and trim the lowest-value
     # tail if per-slice lot rounding pushed the total over the sizing cap.
     funded = reconcile_integer_capital(funded, usable_capital, label="KKT")
@@ -175,7 +172,7 @@ def solve_water_filling(
             # path will refuse below the venue minimum.
             unquotable += 1
             continue
-        priced = allocation_for_capital(m, cap, min_daily_payout=floor_target)
+        priced = allocation_for_capital(m, cap)
         if priced is None:
             continue
         allocation, payout = priced

@@ -55,7 +55,6 @@ from polymarketbot.strategy.reward.deskew import (
     DynamicDeSkewOptimizer,
     load_deskew_calibration,
 )
-from polymarketbot.strategy.reward.marginal import PROTOCOL_MIN_DAILY_PAYOUT_USD
 from polymarketbot.strategy.reward.microstructure import (
     MicrostructureEngine,
     compute_dynamic_cooldown_duration,
@@ -741,6 +740,16 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         self.rewards_min_size = float(
             economics.rewards_min_size if rewards_min_size is None else rewards_min_size
         )
+        # CLOB order-floor state. A slot below 5 shares / $1 per leg is
+        # suppressed; on a flat slot it asks the supervisor to rotate. These
+        # exist from construction so no reader depends on a refusal having
+        # happened first. rewards_min_size is a reward-scoring threshold, not
+        # an order floor.
+        self._min_size_suppressed = False
+        self._min_size_rotation_pending = False
+        self._quote_floor_unfunded = False
+        self._quote_floor_unfunded_key: tuple[float, float] | None = None
+        self._min_size_refusal_logged = False
         self.price_jump_threshold_cents = (
             float(price_jump_threshold_cents) if price_jump_threshold_cents is not None else None
         )
@@ -1419,11 +1428,9 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             if elapsed_today > 0.0
             else 0.0
         )
-        # The venue pays the day's accrued rewards only once the aggregate
-        # reaches the protocol minimum; a positive sub-$1 accrual is not a met
-        # floor. Payment behaviour above is unchanged: only this flag's meaning
-        # is corrected.
-        floor_met = accrued_daily_usd >= PROTOCOL_MIN_DAILY_PAYOUT_USD
+        # No wallet-wide payout hurdle: a positive accrual is a met epoch.
+        # The column is retained for schema compatibility.
+        floor_met = accrued_daily_usd > 0.0
 
         # Record to SQLite under the database's one-writer lock. The cursor is
         # closed before COMMIT (see StoreMixin._write_transaction).

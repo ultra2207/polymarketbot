@@ -501,8 +501,8 @@ def test_live_with_unready_preflight_aborts_without_downgrade(monkeypatch, tmp_p
     assert engine.kwargs["book_stale_seconds"] == pytest.approx(30.0)
     assert engine.kwargs["days_to_resolution"] >= 1.0 / 24.0
     # Default 85% cap ($85.00 of $100 wallet) steps up by 1 share at $0.98/pair
-    # to 87 shares ($85.26, +$0.26 <= $0.49 slack) since extra wallet cash covers it.
-    assert engine.kwargs["initial_cash"] == pytest.approx(85.26)
+    # 0.01-share sizing fits exactly inside the $85 cap.
+    assert engine.kwargs["initial_cash"] == pytest.approx(85.0)
     assert engine.kwargs["total_wallet_balance"] == pytest.approx(100.0)
 
 
@@ -1102,10 +1102,9 @@ def test_budget_default_85_pct_logged_and_max_budget_deploys_full_cap():
         assert ctx_max.trading_bankroll == pytest.approx(40.0)
         assert apply_quote_sizing(ctx_max) is None
         # At mid 0.40 and 3c offset: yes_bid=0.37, no_bid=0.57 -> $0.94/pair.
-        # 42 shares = $39.48, +1 share = 43 shares ($40.42, +$0.42 <= $0.49 over $40 cap)
-        # uses extra wallet cash ($43.51).
-        assert ctx_max.quote_sz == pytest.approx(43.0)
-        assert ctx_max.trading_bankroll == pytest.approx(40.42)
+        # 0.01-share sizing fits $40 exactly: floor(40 / 0.94, 0.01) = 42.55.
+        assert ctx_max.quote_sz == pytest.approx(42.55)
+        assert ctx_max.trading_bankroll == pytest.approx(40.0)
 
         # 3. $37.00 matched pair (0c offset on 85% = $36.98 cap of $43.51 wallet):
         #    overage $0.02 < $0.50 uses extra wallet cash cleanly instead of aborting.
@@ -1140,8 +1139,8 @@ def test_budget_default_85_pct_logged_and_max_budget_deploys_full_cap():
         assert apply_sizing_cap(ctx_slack) is None
         assert ctx_slack.trading_bankroll == pytest.approx(36.98)
         assert apply_quote_sizing(ctx_slack) is None
-        assert ctx_slack.quote_sz == pytest.approx(37.0)
-        assert ctx_slack.trading_bankroll == pytest.approx(37.0)
+        assert ctx_slack.quote_sz == pytest.approx(36.98)
+        assert ctx_slack.trading_bankroll == pytest.approx(36.98)
 
         # 4. Overage >= $0.50 (e.g., pair=38 @ $1.00 on $36.98 cap with min_size=20):
         #    trims shares down symmetrically to 36 shares ($36.00 <= $36.98).
@@ -1155,8 +1154,8 @@ def test_budget_default_85_pct_logged_and_max_budget_deploys_full_cap():
             min_floor_size=20.0,
             allow_resize=True,
         )
-        assert trimmed_sz == pytest.approx(36.0)
-        assert trimmed_cost == pytest.approx(36.0)
+        assert trimmed_sz == pytest.approx(36.98)
+        assert trimmed_cost == pytest.approx(36.98)
         assert eff_cap == pytest.approx(36.98)
     finally:
         logger.remove(sink)

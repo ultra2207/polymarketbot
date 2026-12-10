@@ -987,7 +987,7 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
             min_sz = float(getattr(slot.engine, "rewards_min_size", 0.0) or 0.0)
             tick_u = max(0.01, float(getattr(slot.engine, "tick_size", 0.01) or 0.01))
             # Rescue to the measured lot, not a guessed increment. The quoting
-            # layer publishes the pair prices and integer floor it last priced
+            # layer publishes the pair prices and 0.01-share floor it last priced
             # from the live book; that notional plus one tick of repricing is
             # the capital the slot must hold to be quotable. Without a
             # published lot, fall back to the rewards minimum at the cheaper

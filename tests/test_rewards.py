@@ -130,10 +130,7 @@ def test_epoch_payout_and_floor() -> None:
 # Allocator: measured inputs, USD activation lots, KKT water-filling
 # ---------------------------------------------------------------------------
 
-from polymarketbot.strategy.reward.allocator import (
-    PROTOCOL_MIN_DAILY_PAYOUT_USD,
-    LiquidityRewardsAllocator,
-)
+from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
 
 
 def _candidate(**over) -> dict:
@@ -179,15 +176,14 @@ def test_activation_lot_is_the_matched_pair_not_one_leg() -> None:
     assert result.allocations[0].quote_size >= 20.0
 
 
-def test_protocol_floor_is_the_only_payout_hurdle() -> None:
-    allocator = LiquidityRewardsAllocator()
-    alpha = allocator.calculate_alpha(3.0, 1.0)
-    # A pool that cannot pay the documented $1.00/day floor is not fundable.
-    assert allocator.calculate_min_floor_capital(1.0, 1000.0, alpha) == float("inf")
-    # A pool that can: c = D / (alpha * (P - 1)).
-    assert allocator.calculate_min_floor_capital(3.0, 1000.0, alpha) == pytest.approx(
-        1000.0 / (alpha * (3.0 - PROTOCOL_MIN_DAILY_PAYOUT_USD))
+def test_no_wallet_wide_payout_hurdle_exists() -> None:
+    """A sub-dollar day is a smaller payout, not a zero: the optimizer decides."""
+    cand = _candidate(condition_id="0xsub", daily_pool=0.5)
+    result = LiquidityRewardsAllocator().optimize_allocation_milp(
+        [cand], bankroll_usd=200.0
     )
+    assert result.active_markets_count == 1
+    assert result.total_daily_payout > 0.0
 
 
 def test_water_filling_equalises_marginal_yield_across_markets() -> None:
@@ -459,8 +455,8 @@ def _utc(year: int, month: int, day: int, hour: int = 0, second: float = 0.0) ->
 
 
 
-def test_day_accrual_below_floor_settles_to_zero() -> None:
-    """A day that never reached $1.00 is not paid, whatever the rate was."""
+def test_day_accrual_settles_every_accrued_dollar() -> None:
+    """No wallet-wide hurdle: the day pays what it accrued."""
     account = RewardDayAccrual("0xcond")
     day = date(2026, 11, 10)
     start = _utc(2026, 11, 10)
@@ -468,7 +464,7 @@ def test_day_accrual_below_floor_settles_to_zero() -> None:
     account.record(start + 3_600.0, 12.0)  # $12/day for one hour = $0.50
 
     assert account.pending_utc_day(day) == pytest.approx(0.5)
-    assert account.settle_utc_day(day) == 0.0
+    assert account.settle_utc_day(day) == pytest.approx(0.5)
     # Settling clears the day and can never pay it twice.
     assert account.pending_utc_day(day) == 0.0
     assert account.settle_utc_day(day) == 0.0
@@ -499,8 +495,8 @@ def test_day_accrual_splits_an_interval_at_utc_midnight() -> None:
 
 
 
-def test_allocate_combines_sub_dollar_markets_to_clear_account_floor() -> None:
-    """Multiple sub-$1/day markets fund together when their combined payout >= $1/day."""
+def test_allocate_funds_sub_dollar_markets() -> None:
+    """Sub-$1/day markets are funded when their yield wins; no account hurdle."""
     base = {
         "question": "Sub-dollar pair",
         "max_spread": 3.0,
@@ -521,10 +517,12 @@ def test_allocate_combines_sub_dollar_markets_to_clear_account_floor() -> None:
     assert combined.active_markets_count == 2
     assert combined.total_daily_payout >= 1.0
 
-    # When the entire combined portfolio cannot reach $1/day, refuse allocation.
-    tiny = reward.allocate([{**base, "condition_id": "0xsub_only", "daily_pool": 5.0}], bankroll_usd=20.0)
-    assert tiny.allocations == []
-    assert tiny.solver_name == "BELOW_DAILY_PAYOUT_FLOOR"
+    # A single small-pool market is still funded when its yield wins.
+    tiny = reward.allocate(
+        [{**base, "condition_id": "0xsub_only", "daily_pool": 5.0}], bankroll_usd=20.0
+    )
+    assert tiny.active_markets_count == 1
+    assert tiny.total_daily_payout > 0.0
 
 
 def test_paper_cli_shares_live_default_sizing_cap() -> None:

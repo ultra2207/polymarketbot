@@ -19,7 +19,6 @@ from polymarketbot.strategy.reward.regime import (
 from polymarketbot.strategy.sizing import (
     DEFAULT_MAX_BUDGET_PCT,
     MINUTES_PER_DAY,
-    PROTOCOL_MIN_DAILY_PAYOUT_USD,
     SECONDS_PER_DAY,
     load_fill_policy_table,
     resolve_sizing_cap,
@@ -308,13 +307,12 @@ def fit_pair_to_budget(
     min_floor_size: float,
     allow_resize: bool,
 ) -> tuple[float, float, float]:
-    """Fit a whole-share matched pair inside ``budget_usd`` at or above the lot.
+    """Fit a 0.01-share matched pair inside ``budget_usd`` at or above the lot.
 
     Returns ``(pair_size, pair_cost, effective_budget_usd)``. The returned
-    count is always an integer at or above ``min_floor_size``: a count below
-    the venue's reward minimum / per-leg exchange notional cannot be quoted, so
-    the sizing layer refuses it here rather than emitting it and letting the
-    quote path refuse it on every tick.
+    count is on the 0.01-share grid at or above ``min_floor_size`` (the
+    reward-eligible lot): a count below it earns no reward, so the sizing
+    layer funds the reward lot or refuses the slice.
 
     Extra wallet cash may fund up to ``$0.49`` (strictly ``< $0.50``) above
     ``budget_usd`` so a lot that lands a few cents over the slice still fits.
@@ -327,7 +325,7 @@ def fit_pair_to_budget(
     constraint, not a preference. The count is clamped down only when resizing
     is allowed.
     """
-    floor_n = float(max(1, math.ceil(float(min_floor_size) - 1e-9)))
+    floor_n = max(0.01, math.ceil(float(min_floor_size) * 100.0 - 1e-9) / 100.0)
     if pair_size <= 0.0 or pair_cost <= 0.0 or budget_usd <= 0.0:
         return pair_size, pair_cost, budget_usd
     unit_cost = pair_cost / pair_size
@@ -335,11 +333,11 @@ def fit_pair_to_budget(
         return pair_size, pair_cost, budget_usd
 
     effective_budget = float(budget_usd)
-    max_with_slack = min(
-        float(total_wallet_usd),
-        effective_budget + SMALL_OVERAGE_TOLERANCE_USD - 0.01,
-    )
-    affordable = float(math.floor(max_with_slack / unit_cost + 1e-9))
+    # 0.01-share lots fit inside the dollar budget exactly, so there is no
+    # whole-share overage to absorb: deploying the old $0.49 slack would rest
+    # systematically above the operator's cap.
+    max_with_slack = min(float(total_wallet_usd), effective_budget)
+    affordable = math.floor(max_with_slack / unit_cost * 100.0 + 1e-6) / 100.0
     if affordable < floor_n:
         # Not even one quotable integer lot fits the slice and its slack.
         return 0.0, 0.0, effective_budget
@@ -349,9 +347,14 @@ def fit_pair_to_budget(
             return 0.0, 0.0, effective_budget
         if pair_size + 1e-9 < floor_n:
             return 0.0, 0.0, effective_budget
-        fitted = float(math.floor(pair_size + 1e-9))
+        fitted = math.floor(pair_size * 100.0 + 1e-6) / 100.0
         fitted_cost = fitted * unit_cost
-        return fitted, fitted_cost, max(effective_budget, round(fitted_cost, 2))
+        # The cap must never round below the cost it funds: with 0.01-share
+        # lots the cost has sub-cent precision, and a cent-rounded-down cap
+        # reads as an over-budget pair at the caller's comparison.
+        return fitted, fitted_cost, max(
+            effective_budget, math.ceil(fitted_cost * 100.0 - 1e-9) / 100.0
+        )
 
     # Never below the venue lot and never above what the slice plus its slack
     # can fund. A count already inside the slack ceiling grows to it (the
@@ -360,12 +363,12 @@ def fit_pair_to_budget(
     if pair_size <= affordable + 1e-9:
         fitted = float(affordable)
     else:
-        budget_affordable = float(math.floor(effective_budget / unit_cost + 1e-9))
+        budget_affordable = math.floor(effective_budget / unit_cost * 100.0 + 1e-6) / 100.0
         fitted = max(floor_n, min(pair_size, budget_affordable))
     fitted = min(fitted, affordable)
     fitted_cost = fitted * unit_cost
     if fitted_cost > effective_budget + 1e-9:
-        effective_budget = round(fitted_cost, 2)
+        effective_budget = math.ceil(fitted_cost * 100.0 - 1e-9) / 100.0
     return fitted, fitted_cost, effective_budget
 
 
@@ -379,10 +382,10 @@ def matched_pair_quote_size(
 ) -> tuple[float, float]:
     """Shares per leg for one notional-clearing matched pair, and its cost.
 
-    The venue's ``orderMinSize`` is a USDC notional, not a share count, so the
-    size that clears it on the expensive leg is sub-minimum on the cheap one.
-    Both legs are quoted at a single share count: the one that clears the
-    minimum on the cheap leg. Sizing the legs by equal dollars instead leaves
+    The CLOB order floor is 5 shares AND $1.00 notional per order, so the size
+    that clears the notional on the expensive leg is sub-floor on the cheap
+    one. Both legs are quoted at a single 0.01-share count: the one that clears
+    the floor on the cheap leg. Sizing the legs by equal dollars instead leaves
     an unhedged residual in the cheap leg — a directional bet, not a pair.
 
     Prices mirror the engine's quoting (``mid - offset`` on YES,
@@ -405,11 +408,13 @@ def matched_pair_quote_size(
     # tick), so a modeled bid can land one tick lower. Size against that floor:
     # under-sizing by a tick fails the venue's notional check on the cheap leg.
     cheap = max(min_price, min(yes_bid, no_bid) - tick)
-    if min_order_usd > 0.0 and cheap > 0.0:
-        required = math.ceil(float(min_order_usd) / cheap - 1e-9)
-    else:
-        required = 0
-    size = max(float(configured_size), float(required))
+    # The published orderMinSize carries the 5 (shares, not $5); the $1.00
+    # notional is the protocol constant.
+    required = max(5.0, float(min_order_usd or 0.0))
+    if cheap > 0.0:
+        required = max(required, 1.0 / cheap)
+    required = math.ceil(required * 100.0 - 1e-9) / 100.0
+    size = max(float(configured_size), required)
     return size, size * (yes_bid + no_bid)
 
 
@@ -425,13 +430,12 @@ def reward_bounded_pair_size(
     trades_per_min: float,
     fill_rows: Any,
     min_floor_size: float,
-    min_daily_payout_usd: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
 ) -> tuple[float, str]:
     """Largest symmetric pair the measured reward/queue economics can carry.
 
-    Returns ``(shares, reason)`` where ``shares`` is the net-maximising integer
-    count at the chosen quote distance, or ``0.0`` when no quotable pair is
-    justified. The caller must treat ``0.0`` as "do not quote this market" and
+    Returns ``(shares, reason)`` where ``shares`` is the net-maximising
+    0.01-share count at the chosen quote distance, or ``0.0`` when no quotable
+    pair is justified. The caller must treat ``0.0`` as "do not quote this market" and
     must still fit the returned count inside ``allocation_usd``.
 
     The venue pays a *diminishing* share of the pool,
@@ -545,21 +549,16 @@ def reward_bounded_pair_size(
             f"(P(fill)<={p_fill_risk:.4g} at 95%, markout<={markout_ucb_cents:.2f}c) "
             f"exceeds the ${pool:g}/day pool against score {competing:g}; no size pays"
         )
-    shares = float(math.floor(break_even + 1e-9))
+    shares = math.floor(break_even * 100.0 + 1e-6) / 100.0
     if shares + 1e-9 < float(min_floor_size):
         return 0.0, (
             f"reward/queue break-even {break_even:.1f}sh is below the venue lot "
             f"{float(min_floor_size):.0f}sh"
         )
     gross = pool * (a * shares) / (a * shares + competing)
-    if gross < float(min_daily_payout_usd) - 1e-9:
-        return 0.0, (
-            f"reward/queue break-even {shares:.0f}sh accrues ${gross:.4f}/day, below the "
-            f"${float(min_daily_payout_usd):.2f}/day payout floor"
-        )
     return shares, (
-        f"net-max {shares:.0f}sh at {s_cents:g}c: pool ${pool:g}/day x score "
-        f"{a * shares:.0f}/{a * shares + competing:.0f} -> ${gross:.2f}/day against "
+        f"net-max {shares:.2f}sh at {s_cents:g}c: pool ${pool:g}/day x score "
+        f"{a * shares:.2f}/{a * shares + competing:.2f} -> ${gross:.2f}/day against "
         f"${per_share_daily_cost * shares:.2f}/day fill risk "
         f"(P(fill)={p_fill_point:.4g} point / {p_fill_risk:.4g} 95% UCB, "
         f"markout={markout_cents:.2f}c point / {markout_ucb_cents:.2f}c 95% UCB, "

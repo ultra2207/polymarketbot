@@ -13,7 +13,6 @@ from typing import Any
 import requests
 
 from polymarketbot.logs import get_logger
-from polymarketbot.strategy.reward.allocator import PROTOCOL_MIN_DAILY_PAYOUT_USD
 from polymarketbot.strategy.reward.fill_measurement import expected_fill_yield
 from polymarketbot.strategy.reward.scoring import (
     quadratic_order_score,

@@ -9,7 +9,6 @@ from typing import Any
 
 from polymarketbot.strategy.books import mid, qualifying_score
 from polymarketbot.strategy.reward.competition import CompetingEstimate
-from polymarketbot.strategy.reward.marginal import PROTOCOL_MIN_DAILY_PAYOUT_USD
 from polymarketbot.strategy.reward.scoring import (
     OrderQuote,
     compute_book_side_scores,
@@ -110,19 +109,16 @@ class RewardDayAccrual:
         return float(self._pending.pop(day, 0.0))
 
     def settle_utc_day(self, day: date) -> float:
-        """Settle ``day`` against the venue's minimum payout.
+        """Settle ``day`` and return everything accrued on it.
 
-        Returns the day's total when it clears $1.00 and ``0.0`` when it does
-        not; either way the day is marked settled and its pending accrual is
-        cleared, so a day can never pay twice. Call it only after the tick that
-        closes the day has been recorded, or the pre-midnight tail lands after
-        the settle.
+        The day is marked settled and its pending accrual is cleared, so a day
+        can never pay twice. No wallet-wide hurdle is applied: the optimizer
+        decides capital, and a small accrual is a small payout, not zero.
         """
         if day in self._settled:
             return 0.0
         self._settled.add(day)
-        total = self._pending.pop(day, 0.0)
-        return total if total >= PROTOCOL_MIN_DAILY_PAYOUT_USD else 0.0
+        return self._pending.pop(day, 0.0)
 
 
 def _utc_day_start(day: date) -> float:

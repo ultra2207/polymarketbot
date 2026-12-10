@@ -332,7 +332,7 @@ def audit_log(path: Path, start: str, end: str, rep: Report, *, require_min_size
         modules[module] += 1
         if "[REWARDS MIN SIZE]" in line:
             hit = re.search(r"for (0x[0-9a-fA-F]+);", line)
-            floor = re.search(r"integer floor (\d+)", line)
+            floor = re.search(r"CLOB floor ([\d.]+)", line)
             price = re.search(r"combined price ([0-9.]+)", line)
             if hit:
                 min_size_states[(hit.group(1)[:12], floor.group(1) if floor else "?", price.group(1) if price else "?")] += 1

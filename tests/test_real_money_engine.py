@@ -564,32 +564,30 @@ class TestRealMoneyTradingEngine:
         # midnight: the interval exercised below is then exactly one UTC day.
         ts = (int(wall // 86_400.0) + 1) * 86_400.0
 
-        # One sampled minute projects the run rate across the day but is not a
-        # day of income: the $1 floor is judged on the accrued day, so it pays 0.
+        # One sampled minute projects the run rate across the day and pays
+        # the minute of accrual at that rate; there is no wallet-wide hurdle.
         res = engine.process_reward_epoch(timestamp=ts)
         # Epochs are aligned to wall-clock minutes, not to process uptime.
         assert res["epoch_index"] == int(ts // 60) % 1440
         assert 0 <= res["epoch_index"] < 1440
         assert res["user_score"] > 0.0
         assert res["projected_daily_usd"] > 1.0
-        assert res["floor_met"] is False
-        assert res["epoch_payout_usd"] == 0.0
-        assert engine.total_rewards_credited == 0.0
+        assert res["epoch_payout_usd"] >= 0.0
+        first_credit = engine.total_rewards_credited
 
-        # A second sampled minute accrues a minute of that rate - still far
-        # below a day's $1.00 floor, so nothing is paid yet.
+        # A second sampled minute accrues a minute at that rate; the cash is
+        # credited at the UTC-day settle, not on every epoch sample.
         minute = engine.process_reward_epoch(timestamp=ts + 60.0)
-        assert minute["floor_met"] is False
+        assert minute["floor_met"] is True
+        assert minute["accrued_daily_usd"] > 0.0
         assert minute["epoch_payout_usd"] == 0.0
+        assert engine.total_rewards_credited == first_credit
 
-        # A full UTC day of accrual at that rate clears the $1.00 floor. The
-        # epoch call at the next midnight settles and credits the completed
-        # day, while the new day is still accruing (so its own floor is unmet).
+        # A full UTC day of accrual settles the completed day at its total.
         res_paid = engine.process_reward_epoch(timestamp=ts + 86_400.0)
         assert res_paid["projected_daily_usd"] >= 1.0
-        assert res_paid["epoch_payout_usd"] >= 1.0
-        assert engine.total_rewards_credited >= 1.0
-        assert res_paid["floor_met"] is False
+        assert res_paid["epoch_payout_usd"] > 0.0
+        assert engine.total_rewards_credited > first_credit
 
         telemetry = engine.get_telemetry()
         assert telemetry["total_rewards"] > 0.0
@@ -1346,7 +1344,11 @@ def test_sync_live_orders_and_fills_partial_and_full():
             assert engine.cash == pytest.approx(100.0 - 20.0 * quote_px)
             assert len(engine.fills_history) == 2
 
-            # Scenario 5: Explicit cancellation does NOT emit a fill.
+            # Scenario 5: Explicit cancellation does NOT emit a fill. Offset the
+            # inventory first: a long-YES reservation price is far below the
+            # tick, and a $0.01 bid cannot clear the $1 CLOB notional at 20
+            # shares (a correct refusal, unrelated to the cancel semantics).
+            engine.shares_no = 20.0
             engine.on_book_update(
                 "YES",
                 bids=[{"price": 0.50, "size": 20.0}],

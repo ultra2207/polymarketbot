@@ -40,7 +40,6 @@ from pathlib import Path
 from typing import Any
 
 from polymarketbot.logs import get_logger
-from polymarketbot.strategy.reward.marginal import PROTOCOL_MIN_DAILY_PAYOUT_USD
 
 logger = get_logger("strategy.sizing")
 
@@ -136,17 +135,14 @@ def derive_quote_size(
             If None, calibrated dynamically via calculate_dynamic_cycles_budget.
         quote_size: Optional target quote size in shares used for dynamic cycles budget calibration.
         default_min_size: Minimum quote size floor in shares when min_size is not specified (default 5.0).
-        order_min_usd: The venue's published ``orderMinSize``, a USDC notional
-            per order. The optimizer treats it as a hard constraint: a sub-minimum
-            order is rejected, so the returned size is at least
-            ``ceil(order_min_usd / cheap_leg_price)`` and zero when the bankroll
-            cannot fund that matched pair.
+        order_min_usd: The venue's published ``orderMinSize`` in shares (5).
+            The CLOB floor is 5 shares AND $1.00 notional per order, so the
+            returned size is zero when the bankroll cannot fund that pair.
 
     Returns:
-        Safe quote size in **whole shares** (an integer-valued float), or
-        ``0.0`` when the bankroll cannot fund the binding minimum lot. A
-        sub-minimum size is never returned: it would be suppressed at the
-        venue, so the caller refuses the market deliberately instead.
+        Safe quote size on the 0.01-share grid, or ``0.0`` when the bankroll
+        cannot fund the CLOB floor. A sub-floor size is never returned: it
+        would be rejected at the venue.
     """
     if initial_cash <= 0.0:
         return min_size if min_size > 0.0 else default_min_size
@@ -154,9 +150,8 @@ def derive_quote_size(
     p_yes = max(0.01, min(0.99, mid_price))
     p_no = 1.0 - p_yes
     # A matched binary pair of one share on each leg redeems for exactly $1.00,
-    # so the combined price per pair-share is $1.00 by definition. Capital in
-    # dollars therefore converts to whole shares one-for-one before the
-    # caller's cycle buffer, and no fractional share count is ever returned.
+    # so the combined price per pair-share is $1.00 by definition. Shares are
+    # fractional at 2 decimals (12.34 valid, 12.345 not).
     combined_price = p_yes + p_no
 
     # Deploy the full supplied budget unless caller explicitly passes a reserve/cycles split.
@@ -172,28 +167,25 @@ def derive_quote_size(
 
     budget_size = avail_cash / cycles_budget
 
-    # The binding minimum share count: the rewards qualification and the
-    # venue's per-order USDC notional on the cheap leg, at whole shares. Both
-    # legs quote the same count, so one count must clear both floors.
+    # The binding floor is the CLOB order floor (5 shares AND $1.00 notional
+    # per leg); rewards_min_size is a scoring threshold, not an order floor.
     order_min = float(order_min_usd or 0.0)
     floor_shares = minimum_pair_shares(
         rewards_min_size=max(0.0, float(min_size)),
         min_order_usd=order_min,
-        leg_prices=[min(p_yes, p_no)] if order_min > 0.0 else (),
+        leg_prices=[min(p_yes, p_no)],
     )
     if floor_shares <= 0:
-        floor_shares = math.ceil(float(default_min_size) - 1e-9)
-    floor_size = float(floor_shares)
+        floor_shares = max(5.0, float(default_min_size or 0.0))
 
-    affordable = float(math.floor(avail_cash / combined_price + 1e-9))
-    if affordable + 1e-9 < floor_size:
-        # The bankroll cannot fund the venue's minimum lot. Return zero rather
-        # than a sub-minimum size the venue would silently suppress: the
-        # caller refuses the market deliberately.
+    affordable = math.floor(avail_cash / combined_price * 100.0 + 1e-6) / 100.0
+    if affordable + 1e-9 < floor_shares:
+        # The bankroll cannot fund the CLOB lot. Return zero rather than a
+        # sub-floor size the venue rejects.
         return 0.0
-    target = max(floor_size, budget_size / combined_price)
-    shares = float(math.floor(target + 1e-9))
-    if shares + 1e-9 < floor_size:
+    target = max(floor_shares, budget_size / combined_price)
+    shares = math.floor(target * 100.0 + 1e-6) / 100.0
+    if shares + 1e-9 < floor_shares:
         return 0.0
     return float(min(shares, affordable))
 
@@ -203,38 +195,39 @@ def minimum_pair_shares(
     rewards_min_size: float,
     min_order_usd: float = 0.0,
     leg_prices: Sequence[float] = (),
-) -> int:
-    """Smallest whole-share count that qualifies on **every** leg.
+) -> float:
+    """Smallest 0.01-share count that clears the CLOB order floor.
 
-    A two-sided quote rests at one share count on both legs, so the count must
-    clear the rewards minimum and the venue's per-order USDC notional on each
-    leg at that leg's own price::
+    The CLOB order floor is 5 shares AND $1.00 notional per order::
 
-        n = max(ceil(rewards_min_size),
-                max over legs of ceil(min_order_usd / leg_price))
+        n = max(5, max over legs of 1.00 / leg_price)
 
-    Both terms are integer floors: ``n`` is whole shares, and a fractional
-    ``min_order_usd / price`` is rounded up because the venue rejects the
-    order below its notional. The cheap leg therefore sets the exchange term,
-    but each supplied leg is checked, so an asymmetric pair cannot slip a
-    sub-notional order through on its expensive side.
+    rounded up on the 0.01-share grid (12.34 valid, 12.345 not). The market's
+    published order minimum carries the 5 (shares, not $5). The reward
+    campaign's ``rewards_min_size`` is a scoring threshold in shares, not an
+    order floor, so it does not raise this lot - the allocator prices it as
+    the reward-eligible lot separately.
 
     Returns ``0`` when a leg price is not a usable per-share price; the caller
     must treat that as "this lot cannot be computed" and refuse to quote
-    rather than invent a size. ``min_order_usd <= 0`` means the market
-    publishes no exchange minimum and only the rewards floor applies.
+    rather than invent a size.
     """
-    floor = max(0, math.ceil(float(rewards_min_size) - 1e-9))
-    order_min = float(min_order_usd or 0.0)
-    if order_min > 0.0:
-        if not leg_prices:
-            return 0
+    # The CLOB order floor is 5 shares AND $1.00 notional per order. The
+    # market's published order minimum carries the 5 (shares, not $5), and the
+    # $1.00 value is the protocol constant. ``rewards_min_size`` is the reward
+    # campaign's scoring threshold in shares - the allocator prices it
+    # separately as the reward-eligible lot, so it must not raise the order
+    # floor here.
+    floor = max(5.0, float(min_order_usd or 0.0))
+    if leg_prices:
         for raw_price in leg_prices:
             price = float(raw_price)
             if not 0.0 < price < 1.0:
-                return 0
-            floor = max(floor, math.ceil(order_min / price - 1e-9))
-    return floor
+                return 0.0
+            floor = max(floor, 1.0 / price)
+    # Shares are fractional at 2 decimal places (12.34 is valid, 12.345 is
+    # not), so the lot is rounded up on the 0.01 grid.
+    return math.ceil(floor * 100.0 - 1e-9) / 100.0
 
 
 # ---------------------------------------------------------------------------
@@ -401,15 +394,11 @@ def spread_policy_table(
     maker_fee_usd_per_share: float,
     trades_per_min: float,
     fill_rows: FillPolicyTable,
-    min_daily_payout_usd: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
 ) -> list[dict[str, Any]]:
     """Price every integer tick depth in the reward band; the optimization table.
 
-    ``min_daily_payout_usd`` is the venue's published $1.00/day floor, applied
-    here only to compare a depth's accrual against the floor while choosing
-    which depth to rest at (a sub-floor depth earns nothing for ranking
-    purposes). The per-UTC-day accrual and its wallet-wide rollover floor stay
-    in the reward accounting; this table never settles a payout.
+    No wallet-wide payout hurdle is applied: a depth that accrues less is
+    ranked lower by the objective itself, not zeroed by a constant.
 
     ``net`` is the caller's stated objective in USD per day::
 
@@ -497,7 +486,7 @@ def spread_policy_table(
         score = (ratio**2) * size
         if score > 0.0:
             gross = reward_pool * (score / (score + competing))
-            reward = gross if gross >= min_daily_payout_usd else 0.0
+            reward = gross
         else:
             gross = 0.0
             reward = 0.0

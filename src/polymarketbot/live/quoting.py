@@ -32,7 +32,7 @@ logger = get_logger("trading.base")
 # the candidate's stored mid, so a leg resting at the venue tick keeps its
 # integer lot (and exchange notional floor) even when the mid looks benign.
 _LIVE_PAIR_LOT_LOCK = threading.RLock()
-_LIVE_PAIR_LOTS: dict[str, tuple[float, float, int]] = {}
+_LIVE_PAIR_LOTS: dict[str, tuple[float, float, float]] = {}
 
 
 def publish_live_pair_lot(
@@ -40,20 +40,20 @@ def publish_live_pair_lot(
     *,
     leg_yes: float,
     leg_no: float,
-    floor_shares: int,
+    floor_shares: float,
 ) -> None:
     """Record the pair lot the quoting layer just priced from the live book."""
     cid = str(condition_id or "")
     yes = float(leg_yes)
     no = float(leg_no)
-    floor = int(floor_shares)
+    floor = round(float(floor_shares), 2)
     if not cid or floor <= 0 or not (0.0 < yes < 1.0 and 0.0 < no < 1.0):
         return
     with _LIVE_PAIR_LOT_LOCK:
         _LIVE_PAIR_LOTS[cid] = (yes, no, floor)
 
 
-def get_live_pair_lot(condition_id: str) -> tuple[float, float, int] | None:
+def get_live_pair_lot(condition_id: str) -> tuple[float, float, float] | None:
     """``(leg_yes_price, leg_no_price, floor_shares)`` last seen, or ``None``."""
     cid = str(condition_id or "")
     if not cid:
@@ -73,26 +73,26 @@ def clear_live_pair_lots() -> None:
 # slot (selection, rotation, capital-only rebuild) does not re-log and
 # re-cancel the same stable state; a funded tick clears it.
 _UNFUNDED_LATCH_LOCK = threading.RLock()
-_UNFUNDED_LATCH: dict[str, tuple[int, int]] = {}
+_UNFUNDED_LATCH: dict[str, tuple[float, int]] = {}
 
 
 def latch_unfunded(
     condition_id: str,
     *,
-    floor_shares: int,
+    floor_shares: float,
     pair_price: float,
     tick: float,
 ) -> bool:
     """True when this unfunded state is new; False when already latched.
 
-    The key is the integer floor and the pair price quantized to the venue
+    The key is the 0.01-share floor and the pair price quantized to the venue
     tick, which is the precision the resting order actually uses: float
     drift inside one tick (0.9699999 vs 0.9700001) is one state.
     """
     cid = str(condition_id or "")
     if not cid:
         return True
-    floor = int(floor_shares)
+    floor = round(float(floor_shares), 2)
     price = float(pair_price)
     quantum_tick = float(tick or 0.0)
     quantum = (
@@ -866,12 +866,10 @@ class QuotingMixin:
                 tick=tick,
             )
 
-            # Enforce BOTH the rewards minimum size AND the per-leg exchange
-            # notional at one whole-share count. The floor is the smallest
-            # integer n with n >= rewards_min_size and n * leg_price >=
-            # min_order_usd on each resting leg; a slice below it cannot be
-            # placed at the venue, so the slot is marked unfunded instead of
-            # emitting a smaller order that would be refused on the next tick.
+            # Enforce the CLOB order floor at one 0.01-share count: 5 shares
+            # AND $1.00 notional on each resting leg. A slice below it cannot
+            # be placed, so the slot is marked unfunded instead of emitting a
+            # smaller order that would be refused on the next tick.
             active_leg_prices: list[float] = []
             active_price_sum = 0.0
             if not suppress_bid and target_bid_yes > 0.0:
@@ -901,15 +899,17 @@ class QuotingMixin:
                 min_order_usd=min_order_usd,
                 leg_prices=active_leg_prices,
             )
-            affordable_int = (
-                math.floor(cash_balance / active_price_sum + 1e-9)
+            # Shares are fractional at 2 decimals; this is the cash the slot
+            # can actually fund at the live pair price.
+            affordable_shares = (
+                math.floor(cash_balance / active_price_sum * 100.0 + 1e-6) / 100.0
                 if active_price_sum > 0.0
-                else 0
+                else 0.0
             )
-            configured = max(0, math.floor(float(self.quote_size) + 1e-9))
+            configured = max(0.0, math.floor(float(self.quote_size) * 100.0 + 1e-6) / 100.0)
             unfunded = (
                 active_price_sum <= 0.0
-                or affordable_int < floor_shares
+                or affordable_shares + 1e-9 < floor_shares
                 or (floor_shares <= 0 and min_order_usd > 0.0)
             )
 
@@ -924,7 +924,7 @@ class QuotingMixin:
                 # cash drift and float noise inside a tick do not re-arm, and
                 # the latch is module-level so an engine rebuild cannot reset
                 # it. Only a genuine floor/price move re-arms.
-                floor_key = (int(floor_shares), round(float(active_price_sum), 6))
+                floor_key = (round(float(floor_shares), 2), round(float(active_price_sum), 6))
                 self._quote_floor_unfunded_key = floor_key
                 if not latch_unfunded(
                     str(getattr(self, "condition_id", "") or ""),
@@ -942,10 +942,10 @@ class QuotingMixin:
                 if ts - last_warn >= 30.0:
                     self._last_min_size_warn_ts = float(ts)
                     logger.warning(
-                        f"[REWARDS MIN SIZE] Cash ${cash_balance:.2f} funds {affordable_int} whole "
-                        f"share(s) at combined price {active_price_sum:.3f}, below the integer floor "
-                        f"{floor_shares} (min_size={self.rewards_min_size:.1f}, "
-                        f"min_order_usd=${min_order_usd:.2f}) for {self.condition_id}; "
+                        f"[ORDER FLOOR] Cash ${cash_balance:.2f} funds {affordable_shares:.2f} "
+                        f"share(s) at combined price {active_price_sum:.3f}, below the CLOB floor "
+                        f"{floor_shares:.2f} (5 shares and $1/leg; "
+                        f"min_order_size={min_order_usd:.0f} shares) for {self.condition_id}; "
                         "marking the slot unfunded and cancelling quotes."
                     )
                 self._cancel_quote("BUY_YES")
@@ -959,13 +959,12 @@ class QuotingMixin:
             clear_unfunded_latch(str(getattr(self, "condition_id", "") or ""))
             # Never floor below the lot: an affordable count at or above the
             # floor quotes the configured size clamped to [floor, affordable].
-            eff_size = float(min(max(configured, floor_shares), affordable_int))
+            eff_size = float(min(max(configured, floor_shares), affordable_shares))
 
             # Apply each leg's streak size reduction; a size that no longer
-            # clears its own integer floor is not worth resting, so suppress
-            # the leg rather than emit the smaller order.
-            bid_size = float(math.floor(eff_size * bid_size_mult + 1e-9))
-            no_size = float(math.floor(eff_size * no_size_mult + 1e-9))
+            # clears the CLOB floor is not placeable, so suppress the leg.
+            bid_size = math.floor(eff_size * bid_size_mult * 100.0 + 1e-6) / 100.0
+            no_size = math.floor(eff_size * no_size_mult * 100.0 + 1e-6) / 100.0
             bid_floor = minimum_pair_shares(
                 rewards_min_size=float(self.rewards_min_size),
                 min_order_usd=min_order_usd,
@@ -978,13 +977,13 @@ class QuotingMixin:
             )
             if not suppress_bid and bid_size + 1e-9 < bid_floor:
                 logger.warning(
-                    f"[MICRO RISK] BID YES size {bid_size:.0f} < integer floor {bid_floor} "
+                    f"[MICRO RISK] BID YES size {bid_size:.2f} < CLOB floor {bid_floor:.2f} "
                     "after the streak reduction; suppressing the leg."
                 )
                 suppress_bid = True
             if not suppress_ask and no_size + 1e-9 < no_floor:
                 logger.warning(
-                    f"[MICRO RISK] BID NO size {no_size:.0f} < integer floor {no_floor} "
+                    f"[MICRO RISK] BID NO size {no_size:.2f} < CLOB floor {no_floor:.2f} "
                     "after the streak reduction; suppressing the leg."
                 )
                 suppress_ask = True
@@ -1011,10 +1010,10 @@ class QuotingMixin:
             self._cancel_quote("SELL_NO")
             return
 
-        # Legacy Single-Token Mode (BUY YES + SELL YES). The per-leg exchange
+        # Legacy Single-Token Mode (BUY YES + SELL YES). The per-leg $1
         # notional is enforced by ``_set_quote`` at the resolved price; here
-        # only the whole-share rewards minimum is available.
-        if math.floor(float(self.quote_size) + 1e-9) < math.ceil(float(self.rewards_min_size) - 1e-9):
+        # only the 5-share CLOB floor is checked.
+        if float(self.quote_size) + 1e-9 < 5.0:
             self._min_size_suppressed = True
             self._min_size_rotation_pending = True
             suppress_ts = getattr(self, "_market_suppress_timestamps", None)
@@ -1134,7 +1133,7 @@ class QuotingMixin:
         return False, 0.0, float(decision.size_multiplier)
 
     def update_quote_size(self, new_quote_size: float, timestamp: float | None = None) -> bool:
-        """Safely update symmetric whole-share quote size and re-evaluate active quotes."""
+        """Safely update the symmetric 0.01-share quote size and re-evaluate active quotes."""
         min_floor = float(getattr(self, "rewards_min_size", 0.0) or 0.0)
         new_size = round(max(min_floor, float(new_quote_size)), 1)
         size_diff = abs(new_size - self.quote_size)

@@ -1,9 +1,15 @@
-"""The rewards minimum pair lot is an optimizer constraint, not a venue surprise.
+"""Order floors, reward lots and fractional share sizing.
 
-``rewards_min_size`` is a share count per leg; funding a matched pair needs
-``min_size x (best_ask_yes + best_ask_no)`` dollars. A slice below that cannot
-be quoted, so the allocator refuses it before the quoter and sizes in whole
-shares - never 19.68 shares that the venue suppresses.
+Corrected contract (operator-verified):
+
+* the CLOB order floor is **5 shares AND $1.00 notional per order** - the
+  published ``orderMinSize`` of 5 is a share count, not $5;
+* ``rewards_min_size`` is the reward campaign's scoring threshold in shares
+  (typically 20-200) and is **not** an order floor;
+* shares are fractional at 2 decimal places (12.34 valid, 12.345 not);
+* the optimizer's unit is the reward-eligible lot, priced from the measured
+  pair cost; the CLOB floor is the venue feasibility bound;
+* no wallet-wide $1/day payout hurdle exists.
 """
 
 from __future__ import annotations
@@ -30,6 +36,8 @@ def _candidate(
     capital_per_share: float = 1.0,
     order_min_usd: float = 0.0,
     legs: list[dict] | None = None,
+    min_size: float = MIN_SIZE,
+    tick_size: float = 0.01,
 ) -> dict:
     cand = {
         "condition_id": "0xpair",
@@ -37,9 +45,9 @@ def _candidate(
         "daily_pool": 500.0,
         "competing_score": 100.0,
         "max_spread": 4.0,
-        "min_size": MIN_SIZE,
+        "min_size": min_size,
         "real_mid": 0.50,
-        "tick_size": 0.01,
+        "tick_size": tick_size,
         "spread_offset_cents": 1.0,
         "lot_price": 0.50,
         "capital_per_share": capital_per_share,
@@ -64,83 +72,127 @@ def _solve(candidates: list[dict], bankroll: float):
         candidates,
         bankroll_usd=bankroll,
         use_endogenous_reserve=False,
-        floor_target=0.0,
-        enforce_aggregate_floor=False,
     )
 
 
-def test_min_pair_notional_uses_the_measured_leg_prices() -> None:
+# ---------------------------------------------------------------------------
+# The CLOB order floor: 5 shares AND $1.00 per leg
+# ---------------------------------------------------------------------------
+
+
+def test_pair_lot_is_the_clob_floor_not_the_reward_minimum() -> None:
     cand = _candidate(legs=_legs(0.48, 0.53))
     shares, notional, estimated = candidate_pair_lot(cand)
     assert estimated is False
-    assert shares == 20
-    assert notional == pytest.approx(MIN_SIZE * (0.48 + 0.53))
+    # 5 shares, not rewards_min_size (20).
+    assert shares == pytest.approx(5.0)
+    assert notional == pytest.approx(5.0 * (0.48 + 0.53))
     assert candidate_min_pair_notional(cand) == pytest.approx((notional, False))
 
 
-def test_min_pair_notional_derives_the_leg_prices_from_mid_and_offset() -> None:
+def test_pair_lot_derives_legs_from_mid_and_offset_on_the_clob_floor() -> None:
     floor, estimated = candidate_min_pair_notional(_candidate())
     assert estimated is True
-    # mid 0.50, one-cent distance: 0.49 + 0.49 per pair share.
-    assert floor == pytest.approx(MIN_SIZE * 0.98)
+    # mid 0.50, one-cent distance: 0.49 + 0.49 per pair share, 5 shares.
+    assert floor == pytest.approx(5.0 * 0.98)
 
 
-def test_order_minimum_raises_the_integer_share_floor() -> None:
-    # $5 per leg at a $0.23 cheap leg needs 22 whole shares, not 20.
-    cand = _candidate(legs=_legs(0.23, 0.71), order_min_usd=5.0)
+def test_one_dollar_notional_sets_the_lot_on_a_cheap_leg() -> None:
+    # A $0.05 leg needs 20 shares for $1.00; 20 > 5 so the notional binds.
+    cand = _candidate(legs=_legs(0.05, 0.93), order_min_usd=5.0)
     shares, notional, _estimated = candidate_pair_lot(cand)
-    assert shares == 22
-    assert notional == pytest.approx(22 * (0.23 + 0.71))
+    assert shares == pytest.approx(20.0)
+    assert notional == pytest.approx(20.0 * (0.05 + 0.93))
 
 
-def test_parse_sets_c_min_to_the_concrete_pair_lot() -> None:
-    parsed, _ = parse_candidates(
-        [_candidate(legs=_legs(0.49, 0.49))], usable_capital=100.0, floor_target=0.0
-    )
+def test_order_minimum_is_shares_and_never_raises_above_five() -> None:
+    # order_min_usd carries the published 5 (shares). It cannot push the lot
+    # above the $1 notional floor.
+    cand = _candidate(legs=_legs(0.23, 0.71), order_min_usd=5.0)
+    shares, _notional, _ = candidate_pair_lot(cand)
+    assert shares == pytest.approx(5.0)
+
+
+def test_rewards_min_size_does_not_raise_the_order_floor() -> None:
+    low = candidate_pair_lot(_candidate(legs=_legs(0.50, 0.50), min_size=20.0))
+    high = candidate_pair_lot(_candidate(legs=_legs(0.50, 0.50), min_size=200.0))
+    assert low is not None and high is not None
+    assert low[0] == pytest.approx(5.0)
+    assert high[0] == pytest.approx(5.0)
+
+
+def test_unusable_leg_price_falls_back_to_the_measured_mid() -> None:
+    # Invalid measured legs are replaced by the mid-derived pair (estimated),
+    # never by a zero-share floor.
+    cand = _candidate(legs=_legs(0.0, 1.0))
+    shares, notional, estimated = candidate_pair_lot(cand)
+    assert estimated is True
+    assert shares == pytest.approx(5.0)
+    assert notional == pytest.approx(5.0 * 0.98)
+
+
+def test_unusable_leg_and_mid_refuses_to_invent_a_lot() -> None:
+    cand = _candidate(legs=_legs(0.0, 1.0))
+    cand["real_mid"] = 0.0
+    assert candidate_pair_lot(cand) is None
+
+
+# ---------------------------------------------------------------------------
+# The optimizer unit: the reward-eligible lot
+# ---------------------------------------------------------------------------
+
+
+def test_parse_prices_the_reward_lot_in_shares() -> None:
+    # rewards_min_size = 20 shares; the measured pair is 0.49 + 0.49 = 0.98.
+    parsed, _ = parse_candidates([_candidate(legs=_legs(0.49, 0.49))], usable_capital=100.0)
     assert len(parsed) == 1
-    # The pair lot ($19.60) and the activation lot at $1.00 pair capital ($20)
-    # both bind; the optimizer takes the larger.
-    assert parsed[0]["c_min"] == pytest.approx(MIN_SIZE)
+    assert parsed[0]["c_min"] == pytest.approx(20.0 * 0.98)
+    assert parsed[0]["c_reward"] == pytest.approx(20.0 * 0.98)
 
 
-def test_allocation_below_the_pair_lot_emits_no_slice() -> None:
-    # $19.60 cannot fund 20 shares per leg at a $1.00 combined ask.
-    result = _solve([_candidate()], bankroll=19.60)
+def test_allocation_below_the_reward_lot_emits_no_slice() -> None:
+    result = _solve([_candidate()], bankroll=19.59)
     assert result.allocations == []
     assert result.total_allocated == 0.0
 
 
-def test_allocation_at_the_pair_lot_emits_twenty_whole_shares() -> None:
-    result = _solve([_candidate()], bankroll=20.00)
+def test_allocation_at_the_reward_lot_emits_fractional_shares() -> None:
+    result = _solve([_candidate()], bankroll=19.60)
     assert len(result.allocations) == 1
     allocation = result.allocations[0]
-    # The slice is now the integer notional it actually rests (20 x 0.98),
-    # not the dollar level the solver granted inside it.
-    assert allocation.allocated_capital == pytest.approx(20 * 0.98)
-    assert allocation.quote_size == 20.0
-    assert allocation.quote_size == math.floor(allocation.quote_size)
+    assert allocation.allocated_capital == pytest.approx(19.60)
+    assert allocation.quote_size == pytest.approx(20.0)
+    assert allocation.quote_size == math.floor(allocation.quote_size * 100.0) / 100.0
 
 
-def test_large_allocation_sizes_in_whole_shares_without_float_drift() -> None:
-    # $1000 at a $0.50 combined pair cost is 2000 shares per leg, exactly -
-    # no 1999.9999999 or 2000.0000001 leaking into the venue's size check.
+def test_large_allocation_sizes_on_the_cent_grid_without_float_drift() -> None:
     result = _solve(
         [_candidate(capital_per_share=0.50, legs=_legs(0.25, 0.25))], bankroll=1000.0
     )
     assert len(result.allocations) == 1
     allocation = result.allocations[0]
-    expected = math.floor(allocation.allocated_capital / 0.50 + 1e-9)
-    assert allocation.quote_size == float(expected)
-    assert float(allocation.quote_size).is_integer()
-    assert allocation.quote_size == 2000.0
+    expected = math.floor(allocation.allocated_capital / 0.50 * 100.0 + 1e-6) / 100.0
+    assert allocation.quote_size == pytest.approx(expected)
+    assert allocation.quote_size == pytest.approx(2000.0)
 
 
-def test_derive_quote_size_refuses_sub_minimum_and_returns_whole_shares() -> None:
-    # $19.60 cannot fund the venue's 20-share minimum pair: refuse, do not
-    # hand the venue a sub-minimum size to suppress.
-    assert derive_quote_size(initial_cash=19.60, mid_price=0.50, min_size=MIN_SIZE) == 0.0
-    assert derive_quote_size(initial_cash=20.00, mid_price=0.50, min_size=MIN_SIZE) == 20.0
-    assert derive_quote_size(initial_cash=1000.0, mid_price=0.50, min_size=MIN_SIZE) == 1000.0
+# ---------------------------------------------------------------------------
+# derive_quote_size: CLOB floor, 0.01 shares
+# ---------------------------------------------------------------------------
+
+
+def test_derive_quote_size_uses_the_clob_floor_and_the_cent_grid() -> None:
+    # $4.90 cannot fund the 5-share CLOB floor at a $1 pair; $5.00 can.
+    assert derive_quote_size(initial_cash=4.90, mid_price=0.50, min_size=MIN_SIZE) == 0.0
+    assert derive_quote_size(initial_cash=5.00, mid_price=0.50, min_size=MIN_SIZE) == pytest.approx(5.0)
+    # $19.60 is a legal (sub-reward) fractional quote, not a refusal.
+    assert derive_quote_size(initial_cash=19.60, mid_price=0.50, min_size=MIN_SIZE) == pytest.approx(19.6)
+    assert derive_quote_size(initial_cash=1000.0, mid_price=0.50, min_size=MIN_SIZE) == pytest.approx(1000.0)
+
+
+# ---------------------------------------------------------------------------
+# Live candidate path
+# ---------------------------------------------------------------------------
 
 
 def _market() -> Market:
@@ -174,24 +226,12 @@ def _books(yes_bid: float, yes_ask: float) -> dict:
     }
 
 
-def test_mid_derived_floor_refuses_below_the_lot_and_funds_at_it() -> None:
-    # The live KKT path feeds candidates without per-leg prices; the measured
-    # mid and quote distance give a $0.98 pair, so a 20-share lot is $19.60.
-    cand = _candidate(capital_per_share=0.97)
-    assert _solve([cand], bankroll=19.50).allocations == []
-    result = _solve([_candidate(capital_per_share=0.97)], bankroll=19.60)
-    assert len(result.allocations) == 1
-    allocation = result.allocations[0]
-    assert allocation.allocated_capital == pytest.approx(19.60)
-    assert allocation.quote_size == 20.0
-
-
-def test_quote_candidate_lot_uses_its_measured_legs() -> None:
+def test_quote_candidate_lot_uses_its_measured_legs_at_the_clob_floor() -> None:
     candidates = reward_candidates([_market()], _books(0.49, 0.51), [])
     assert len(candidates) == 1
     cand = candidates[0]
     shares, notional, estimated = candidate_pair_lot(cand)
     assert estimated is False  # the candidate carries both measured legs
-    assert shares == 20
+    assert shares == pytest.approx(5.0)
     # Both legs rest at min(bid + tick, ask - tick) = 0.50.
-    assert notional == pytest.approx(20.0)
+    assert notional == pytest.approx(5.0)

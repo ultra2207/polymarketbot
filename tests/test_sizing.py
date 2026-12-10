@@ -171,20 +171,14 @@ class TestDynamicQuoteSizing:
         size_override = derive_quote_size(initial_cash=150.0, mid_price=0.74, min_size=50.0, cycles_budget=3.0)
         assert size_override == 50.0
 
-    def test_derive_quote_size_handles_oversized_pool_min(self):
-        # Bankroll $100, min_size 200: the venue would refuse any size below
-        # the pool minimum, so a sub-minimum order is not a fallback. The
-        # function returns zero and the caller refuses the market deliberately
-        # rather than quoting a size that is silently suppressed at the venue.
-        assert derive_quote_size(initial_cash=100.0, mid_price=0.75, min_size=200.0) == 0.0
-
-        size_default = derive_quote_size(initial_cash=100.0, mid_price=0.75, min_size=200.0)
-        assert size_default == 0.0
-
-        # With an explicit 0.25 reserve the bankroll is still $75, below the
-        # 200-share minimum: still a deliberate refusal.
-        size_legacy = derive_quote_size(initial_cash=100.0, mid_price=0.75, min_size=200.0, reserve_pct=0.25)
-        assert size_legacy == 0.0
+    def test_derive_quote_size_ignores_an_oversized_reward_minimum(self):
+        # rewards_min_size=200 is a scoring threshold, not an order floor: $100
+        # at a $1 pair is a legal 100-share quote below it (or 75 with reserve).
+        assert derive_quote_size(initial_cash=100.0, mid_price=0.75, min_size=200.0) == 100.0
+        size_legacy = derive_quote_size(
+            initial_cash=100.0, mid_price=0.75, min_size=200.0, reserve_pct=0.25
+        )
+        assert size_legacy == 75.0
 
     def test_derive_quote_size_deploys_full_budget_by_default(self):
         # Without explicit reserve/cycles limits, derive_quote_size deploys
@@ -324,11 +318,11 @@ class TestSpreadPolicyTable:
             rows[0]["fills_per_day"] * BASE["quote_size"] * rows[0]["adverse_markout_cents"] / 100.0
         )
 
-    def test_daily_payout_floor_zeroes_a_sub_dollar_reward(self):
-        # A deep quote earns a share of the pool below the venue's $1/day floor.
+    def test_sub_dollar_reward_is_not_zeroed(self):
+        # No wallet-wide $1/day hurdle: a deep quote's sub-dollar share pays.
         rows = self._table_rows()
         assert rows[2]["reward_unfloored_daily"] < 1.0
-        assert rows[2]["reward_daily"] == 0.0
+        assert rows[2]["reward_daily"] == pytest.approx(rows[2]["reward_unfloored_daily"])
 
     def test_print_rate_caps_the_fill_rate(self):
         rows = self._table_rows(trades_per_min=0.0001)
@@ -390,10 +384,11 @@ class TestSpreadPolicyChoice:
                 _row(3, 0.0, 0.0, markout_fills=0),
             ]
         )
-        # A pool too thin to clear the venue's $1/day floor at any depth makes
-        # 1..3 earn exactly nothing: a three-wide plateau with no fills.
+        # A zero pool makes 1..3 earn exactly nothing at every depth: a
+        # three-wide plateau with no fills. With no payout floor the plateau
+        # comes from the measurement, not from zeroing a sub-dollar rate.
         _, meta = optimize_spread_offset(
-            **_measured(fill_rows=table, daily_reward_pool=10.0)
+            **_measured(fill_rows=table, daily_reward_pool=0.0)
         )
         assert meta["plateau_ticks"] == [1, 2, 3]
         assert meta["k_ticks"] == 2

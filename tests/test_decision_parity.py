@@ -460,10 +460,10 @@ def test_capital_below_minimum_lot_is_refused_by_both_paths(tmp_path, measured_c
     books = _books(0.42, 0.46)
     market = _market()
 
-    # One capital that cannot fund the published minimum share lot.
-    capital = 5.0
-    assert capital < MIN_SIZE * 0.43  # below the lot at the paper quote
-    assert capital < MIN_SIZE * (0.43 + 0.55)  # below the pair at the live quotes
+    # One capital that cannot fund the 5-share CLOB floor at either quote.
+    capital = 2.0
+    assert capital < 5.0 * 0.43  # below the 5-share lot at the paper quote
+    assert capital < 5.0 * (0.43 + 0.55)  # below the pair at the live quotes
 
     assert plan_quotes(reward_candidates([market], books, [], fill_horizon_s=30.0), capital, {}) == []
 
@@ -486,13 +486,12 @@ def test_sub_floor_pool_is_not_zeroed_at_the_instant(tmp_path, measured_cell):
     market = dataclasses.replace(_market(), daily_reward=pool)
 
     # Paper: measured_accrual reports this quote's real, unfloored share of the
-    # pool. The venue's $1.00 minimum is a property of a market's UTC-day total,
-    # applied at rollover - never of an instantaneous rate - so zeroing it here
-    # would discard a real accrual. The allocator still refuses to spend capital
-    # on a plan whose expected day cannot clear the floor, so it quotes nothing.
-    assert plan_quotes(
+    # pool, and with no wallet-wide hurdle the allocator funds it: a sub-$1/day
+    # market is a smaller payout, not a zero.
+    planned = plan_quotes(
         reward_candidates([market], books, [], fill_horizon_s=30.0), CAPITAL, {}
-    ) == []
+    )
+    assert planned
     accrual = measured_pair_accrual(
         pool_usd_per_day=pool,
         max_spread_cents=market.reward_max_spread_cents,
@@ -515,14 +514,12 @@ def test_sub_floor_pool_is_not_zeroed_at_the_instant(tmp_path, measured_cell):
         engine._execute_neutral_maker_quoting(0.44, 0.42, 0.46, 1000.0)
         # The quote still scores (live places it for spread capture)...
         assert engine.compute_quote_scores()[0] > 0.0
-        # ...and the unfloored gross is the same sub-$1/day rate the paper path
-        # banks. It is not payable cash: the live yield stays 0.0 until a
-        # completed UTC day's total clears the $1.00 floor at settlement.
+        # ...and the live yield reports the same sub-$1/day gross.
         score = engine.compute_quote_scores()[0]
         assert score > 0.0
         gross = pool * score / (score + accrual.competing_score)
         assert gross < 1.0
-        assert engine.get_current_daily_yield() == 0.0
+        assert engine.get_current_daily_yield() == pytest.approx(gross, rel=0.05)
     finally:
         engine.close()
 

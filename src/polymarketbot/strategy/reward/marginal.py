@@ -17,12 +17,6 @@ from polymarketbot.strategy.reward.models import MarketAllocation
 
 log = get_logger("rewards_allocator")
 
-# Documented venue rule: a market that would pay less than $1.00 in a daily
-# epoch pays nothing at all. It is the only payout hurdle this module applies;
-# every other threshold below is measured from the candidate set.
-PROTOCOL_MIN_DAILY_PAYOUT_USD = 1.00
-
-
 def _fill_side_of(candidate: dict[str, Any]) -> tuple[float, float]:
     """``(stay_fraction, fill_yield_per_usd_per_day)`` for a parsed candidate.
 
@@ -54,41 +48,13 @@ def calculate_alpha(max_spread_cents: float, spread_offset_cents: float) -> floa
     return float(((v - s) / v) ** 2)
 
 
-def calculate_min_floor_capital(
-    daily_pool: float,
-    competing_score: float,
-    alpha: float,
-    floor_target: float = PROTOCOL_MIN_DAILY_PAYOUT_USD,
-) -> float:
-    """Capital required to clear the venue's daily payout floor:
-
-    P * (alpha * c) / (D + alpha * c) >= floor_target
-    <=> alpha * c * (P - floor_target) >= floor_target * D
-    <=> c >= (floor_target * D) / (alpha * (P - floor_target))
-
-    ``floor_target`` defaults to the documented $1.00 protocol floor. It is
-    not a hand-set safety multiplier: anything the venue would not pay is
-    capital thrown away, and a larger buffer belongs to the optimizer's
-    marginal condition, not to a constant.
-    """
-    target = float(floor_target)
-    if target <= 0.0:
-        return 0.0 if (daily_pool > 0.0 and alpha > 0.0) else float("inf")
-    if daily_pool <= target or alpha <= 0.0:
-        return float("inf")
-    excess_pool_ratio = (daily_pool / target) - 1.0
-    if excess_pool_ratio <= 1e-6:
-        return float("inf")
-    return float(competing_score / (alpha * excess_pool_ratio))
-
-
 def evaluate_market_payout(
     capital: float,
     daily_pool: float | None,
     competing_score: float | None,
     alpha: float,
     *,
-    min_daily_payout: float = 0.0,
+    reward_floor_capital: float = 0.0,
 ) -> float | None:
     """Evaluate non-linear daily cash payout function R_i(c_i).
 
@@ -114,15 +80,17 @@ def evaluate_market_payout(
         return None
     if capital <= 0.0:
         return 0.0
+    # The reward campaign scores shares, not dollars: below the market's
+    # ``rewards_min_size`` the order rests but earns nothing. That threshold is
+    # a feature of the payout function (a step), not a wallet payout floor:
+    # there is no aggregate daily gate here.
+    if reward_floor_capital > 0.0 and capital + 1e-9 < reward_floor_capital:
+        return 0.0
     user_score = alpha * capital
     denom = competing + user_score
     if denom <= 0.0:
         return None
-    raw_payout = pool * (user_score / denom)
-    # Aggregate payout floor is wallet-wide ($1.00/day across all markets);
-    # an isolated caller can still pass ``min_daily_payout > 0`` explicitly.
-    floor = float(min_daily_payout)
-    return raw_payout if raw_payout >= floor else 0.0
+    return pool * (user_score / denom)
 
 
 def marginal_payout(
@@ -150,7 +118,7 @@ def evaluate_market_total_yield(
     stay_fraction: float,
     fill_yield_usd_per_usd_per_day: float,
     *,
-    min_daily_payout: float = 0.0,
+    reward_floor_capital: float = 0.0,
 ) -> float | None:
     """Expected **total** yield of ``capital`` in one market, USD per day.
 
@@ -172,7 +140,7 @@ def evaluate_market_total_yield(
         daily_pool,
         competing_score,
         alpha,
-        min_daily_payout=min_daily_payout,
+        reward_floor_capital=reward_floor_capital,
     )
     if accrual is None:
         return None
@@ -225,7 +193,7 @@ def allocation_for_capital(
     m: dict[str, Any],
     cap: float,
     *,
-    min_daily_payout: float = 0.0,
+    reward_floor_capital: float | None = None,
 ) -> tuple[MarketAllocation, float] | None:
     """The per-market statement for ``cap``, and the unrounded payout behind it.
 
@@ -234,8 +202,14 @@ def allocation_for_capital(
     guess. The caller sums the unrounded payout, so it is returned rather than
     read back off the rounded statement.
     """
+    if reward_floor_capital is None:
+        reward_floor_capital = float(m.get("c_reward") or 0.0)
     payout = evaluate_market_payout(
-        cap, m["P"], m["D"], m["alpha"], min_daily_payout=min_daily_payout
+        cap,
+        m["P"],
+        m["D"],
+        m["alpha"],
+        reward_floor_capital=reward_floor_capital,
     )
     if payout is None:
         log.warning(
@@ -258,8 +232,8 @@ def allocation_for_capital(
         quote_size=round(cap / float(m.get("capital_per_share") or 1.0), 1),
         daily_reward_payout=round(payout, 2),
         daily_roi_pct=round(roi_pct, 2),
-        min_floor_capital=round(m["c_floor"], 2),
-        clears_floor=payout >= float(min_daily_payout) if float(min_daily_payout) > 0.0 else payout > 0.0,
+        min_floor_capital=round(float(m.get("c_reward") or m.get("c_min") or 0.0), 2),
+        clears_floor=cap + 1e-9 >= float(m.get("c_reward") or 0.0),
         daily_pool=round(m["P"], 2),
         competing_depth=round(m["D"], 1),
         mid_price=round(m["mid"], 4),

@@ -1,11 +1,14 @@
-"""Integer, per-leg-aware venue minimums: the floor, not a floor artefact.
+"""Fractional 0.01-share sizing and the CLOB order floor.
 
-The G10k run showed three ways a size can land under the venue's real minimum:
-a fractional affordable size floored to 19, a $7 KKT slice reaching a market
-whose minimum pair is $18.80, and a $0.001 leg whose $5 per-leg exchange
-minimum needs 5,000 shares. Every layer now uses the same integer floor::
+Operator-verified contract:
 
-    n = max(ceil(rewards_min_size), max_legs ceil(min_order_usd / leg_price))
+* the CLOB order floor is 5 shares AND $1.00 notional per leg - the published
+  ``orderMinSize`` of 5 is a share count, not $5;
+* ``rewards_min_size`` is the reward campaign's scoring threshold and is not
+  an order floor;
+* shares are fractional at 2 decimals; the optimizer's unit is the
+  reward-eligible lot, priced from the measured pair cost;
+* no wallet-wide $1/day payout hurdle exists.
 """
 
 from __future__ import annotations
@@ -37,26 +40,29 @@ def _fee_schedule():
 # ---------------------------------------------------------------------------
 
 
-def test_floor_is_the_rewards_minimum_without_an_exchange_minimum() -> None:
-    assert minimum_pair_shares(rewards_min_size=20.0) == 20
-    assert minimum_pair_shares(rewards_min_size=20.4) == 21  # whole shares
+def test_floor_is_the_clob_five_share_minimum() -> None:
+    # rewards_min_size is a scoring threshold, not an order floor.
+    assert minimum_pair_shares(rewards_min_size=20.0) == 5.0
+    assert minimum_pair_shares(rewards_min_size=200.0) == 5.0
 
 
-def test_floor_clears_the_exchange_minimum_on_every_leg() -> None:
-    # $5 per leg at $0.47 needs 11 shares, so the 20-share rewards minimum wins.
-    assert minimum_pair_shares(rewards_min_size=20.0, min_order_usd=5.0, leg_prices=[0.47, 0.47]) == 20
-    # Asymmetric pair: the cheap leg sets the exchange term.
-    assert minimum_pair_shares(rewards_min_size=20.0, min_order_usd=5.0, leg_prices=[0.10, 0.90]) == 50
+def test_floor_clears_the_one_dollar_notional_on_every_leg() -> None:
+    # $1 at $0.47 needs 2.13 shares, so the 5-share floor wins.
+    assert minimum_pair_shares(rewards_min_size=20.0, min_order_usd=5.0, leg_prices=[0.47, 0.47]) == 5.0
+    # Asymmetric pair: the cheap leg sets the $1 term (10 shares).
+    assert minimum_pair_shares(rewards_min_size=20.0, min_order_usd=5.0, leg_prices=[0.10, 0.90]) == 10.0
 
 
 def test_tiny_leg_price_computes_its_true_thousand_share_floor() -> None:
-    # The G10k $59.64 slice: a 0.001 leg needs 5,000 shares for $5.
-    assert minimum_pair_shares(rewards_min_size=200.0, min_order_usd=5.0, leg_prices=[0.001, 0.999]) == 5000
+    # A 0.001 leg needs 1,000 shares for $1.00.
+    assert minimum_pair_shares(rewards_min_size=200.0, min_order_usd=5.0, leg_prices=[0.001, 0.999]) == 1000.0
 
 
 def test_unusable_leg_price_refuses_to_invent_a_floor() -> None:
-    assert minimum_pair_shares(rewards_min_size=20.0, min_order_usd=5.0, leg_prices=[0.0]) == 0
-    assert minimum_pair_shares(rewards_min_size=20.0, min_order_usd=5.0, leg_prices=[]) == 0
+    assert minimum_pair_shares(rewards_min_size=20.0, min_order_usd=5.0, leg_prices=[0.0]) == 0.0
+    # No leg prices: the 5-share floor still applies (the $1 leg term is
+    # unknown, not inventable).
+    assert minimum_pair_shares(rewards_min_size=20.0, min_order_usd=5.0, leg_prices=[]) == 5.0
 
 
 # ---------------------------------------------------------------------------
@@ -106,8 +112,6 @@ def _solve(candidates: list[dict], bankroll: float):
         candidates,
         bankroll_usd=bankroll,
         use_endogenous_reserve=False,
-        floor_target=0.0,
-        enforce_aggregate_floor=False,
     )
 
 
@@ -129,7 +133,10 @@ def test_a_fundable_lot_is_not_truncated_by_the_allocator() -> None:
     # the quoter clamps it to the configured 20 (never below the 20-share floor).
     result = _solve([_candidate(leg_yes=0.47, leg_no=0.47, min_size=20.0)], bankroll=19.80)
     assert len(result.allocations) == 1
-    assert result.allocations[0].quote_size == math.floor(19.80 / 0.94 + 1e-9)
+    # 0.01-share grid: floor(19.80 / 0.94, 0.01) = 21.06.
+    assert result.allocations[0].quote_size == pytest.approx(
+        math.floor(19.80 / 0.94 * 100.0 + 1e-6) / 100.0
+    )
 
 
 def test_a_cent_leg_pair_is_not_selected_with_a_thirteen_dollar_slice() -> None:
@@ -137,15 +144,16 @@ def test_a_cent_leg_pair_is_not_selected_with_a_thirteen_dollar_slice() -> None:
     # ceil(5 / 0.01) = 500 shares ($335), far above the $13.41 slice.
     cand = _candidate(leg_yes=0.01, leg_no=0.66, min_size=20.0)
     shares, notional, _estimated = candidate_pair_lot(cand)
-    assert shares == 500
-    assert notional == pytest.approx(500 * 0.67)
+    # $1 at a $0.01 leg = 100 shares (the $5 notional reading was wrong).
+    assert shares == pytest.approx(100.0)
+    assert notional == pytest.approx(100.0 * 0.67)
     assert _solve([cand], bankroll=13.41).allocations == []
 
 
 def test_a_cent_leg_pair_is_not_selected_with_a_twenty_five_dollar_slice() -> None:
     # 0x02390985: same 0.01 leg at a 0.430 pair, $25.54 slice.
     cand = _candidate(leg_yes=0.01, leg_no=0.42, min_size=20.0)
-    assert candidate_pair_lot(cand)[0] == 500
+    assert candidate_pair_lot(cand)[0] == pytest.approx(100.0)
     assert _solve([cand], bankroll=25.54).allocations == []
 
 
@@ -201,8 +209,8 @@ def test_live_cent_leg_slots_are_dropped_with_the_engine_observed_floor() -> Non
         shares, notional, _estimated = candidate_pair_lot(cand)
         # max(candidate lot, engine-observed floor x live pair price): the
         # benign candidate legs never shrink an observed live floor.
-        benign_shares = math.ceil(min_size - 1e-9)
-        assert shares == max(benign_shares, floor)
+        benign_shares = 5.0  # the CLOB floor, not rewards_min_size
+        assert shares == pytest.approx(max(benign_shares, float(floor)))
         assert notional == pytest.approx(
             max(benign_shares * 0.98, floor * (leg_yes + leg_no))
         )
@@ -357,7 +365,7 @@ def test_unfunded_state_logs_and_cancels_once_across_float_drift(monkeypatch, tm
     monkeypatch.setattr(
         _HarnessEngine, "_micro_leg_decision", lambda *a, **k: (False, 0.0, 1.0)
     )
-    engine = _HarnessEngine(tmp_path, cash=7.0)
+    engine = _HarnessEngine(tmp_path, cash=4.0)
     _book(engine)
     for qid in ("BUY_YES", "BUY_NO", "SELL_YES", "SELL_NO"):
         side, token = qid.split("_")
@@ -379,7 +387,7 @@ def test_unfunded_state_logs_and_cancels_once_across_float_drift(monkeypatch, tm
             engine._execute_neutral_maker_quoting(mid, 0.49, 0.51, ts)
         assert engine.active_quotes == {}
         assert engine.canceled == ["BUY_YES", "BUY_NO", "SELL_YES", "SELL_NO"]
-        assert sum("below the integer floor" in m for m in messages) == 1
+        assert sum("below the CLOB floor" in m for m in messages) == 1
     finally:
         loguru_logger.remove(sink)
         engine.close()
@@ -393,7 +401,7 @@ def test_unfunded_latch_survives_an_engine_rebuild(monkeypatch, tmp_path) -> Non
     )
     messages: list[str] = []
     sink = loguru_logger.add(lambda m: messages.append(str(m)), level="WARNING")
-    first = _HarnessEngine(tmp_path, cash=7.0)
+    first = _HarnessEngine(tmp_path, cash=4.0)
     second = None
     try:
         _book(first)
@@ -401,11 +409,11 @@ def test_unfunded_latch_survives_an_engine_rebuild(monkeypatch, tmp_path) -> Non
         first.close()
         # Same condition id, rebuilt engine (selection/rotation rebuild): the
         # stable unfunded state must not log a second time.
-        second = _HarnessEngine(tmp_path, cash=7.0)
+        second = _HarnessEngine(tmp_path, cash=4.0)
         _book(second)
         second._execute_neutral_maker_quoting(0.50, 0.49, 0.51, 1001.0)
         assert second._min_size_suppressed is True
-        assert sum("below the integer floor" in m for m in messages) == 1
+        assert sum("below the CLOB floor" in m for m in messages) == 1
     finally:
         loguru_logger.remove(sink)
         if second is not None:
@@ -415,23 +423,23 @@ def test_unfunded_latch_survives_an_engine_rebuild(monkeypatch, tmp_path) -> Non
 def test_unfunded_log_fires_once_across_cash_drift(monkeypatch, tmp_path) -> None:
     from loguru import logger as loguru_logger
 
-    engine = _engine(tmp_path, cash=7.00)
+    engine = _engine(tmp_path, cash=4.00)
     monkeypatch.setattr(engine, "_micro_leg_decision", lambda *a, **k: (False, 0.0, 1.0))
     messages: list[str] = []
     sink = loguru_logger.add(lambda m: messages.append(str(m)), level="WARNING")
     try:
-        for ts, cash in ((1000.0, 7.00), (1001.0, 7.01), (1002.0, 12.87)):
+        for ts, cash in ((1000.0, 4.00), (1001.0, 4.01), (1002.0, 4.02)):
             engine.cash = cash
             engine._execute_neutral_maker_quoting(0.50, 0.49, 0.51, ts)
         assert engine.placed == []
-        assert sum("below the integer floor" in m for m in messages) == 1
+        assert sum("below the CLOB floor" in m for m in messages) == 1
     finally:
         loguru_logger.remove(sink)
         engine.close()
 
 
-def test_seven_dollar_slot_is_unfunded_and_never_retried(monkeypatch, tmp_path) -> None:
-    engine = _engine(tmp_path, cash=7.0)
+def test_sub_five_share_slot_is_unfunded_and_never_retried(monkeypatch, tmp_path) -> None:
+    engine = _engine(tmp_path, cash=4.0)
     monkeypatch.setattr(engine, "_micro_leg_decision", lambda *a, **k: (False, 0.0, 1.0))
     try:
         engine._execute_neutral_maker_quoting(0.50, 0.49, 0.51, 1000.0)
@@ -452,11 +460,11 @@ def test_seven_dollar_slot_is_unfunded_and_never_retried(monkeypatch, tmp_path) 
 
 def test_streak_reduction_below_the_floor_suppresses_the_leg(monkeypatch, tmp_path) -> None:
     engine = _engine(tmp_path, cash=100.0)
-    # YES leg's micro-risk streak asks for a 0.95x size: floor(20 * 0.95) = 19,
-    # below the 20-share integer floor, so the leg is suppressed rather than
-    # placed at 19. NO keeps the full size.
+    # YES leg's micro-risk streak asks for a 0.24x size: 20 * 0.24 = 4.80,
+    # below the 5-share CLOB floor, so the leg is suppressed rather than placed
+    # at 4.80. NO keeps the full size.
     def _decision(asset_id, side, price, mid, ts, label):
-        return (False, 0.0, 0.95 if "YES" in str(label) else 1.0)
+        return (False, 0.0, 0.24 if "YES" in str(label) else 1.0)
 
     monkeypatch.setattr(engine, "_micro_leg_decision", _decision)
     try:
@@ -483,13 +491,14 @@ def _quotable_candidate() -> dict:
 
 def _assert_every_slice_is_quotable(result) -> None:
     for allocation in result.allocations:
-        assert allocation.quote_size == float(int(allocation.quote_size))
-        assert allocation.quote_size >= math.ceil(20.0 - 1e-9)
-        # The resting pair at the modelled leg prices fits the granted slice.
+        # 0.01-share grid, CLOB floor, and $1.00 notional on each leg.
+        assert allocation.quote_size == pytest.approx(
+            math.floor(allocation.quote_size * 100.0 + 1e-6) / 100.0
+        )
+        assert allocation.quote_size >= 5.0 - 1e-9
         assert allocation.quote_size * 0.97 <= allocation.allocated_capital + 1e-9
-        # Both legs clear the venue's per-order USDC minimum.
-        assert allocation.quote_size * 0.47 >= 5.0 - 1e-9
-        assert allocation.quote_size * 0.50 >= 5.0 - 1e-9
+        assert allocation.quote_size * 0.47 >= 1.0 - 1e-9
+        assert allocation.quote_size * 0.50 >= 1.0 - 1e-9
 
 
 def test_every_emitted_slice_is_quotable_at_the_venue_prices() -> None:
@@ -522,24 +531,19 @@ def test_kkt_fallback_emits_the_same_quotable_count(monkeypatch) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_cap_aware_quoting_sizes_against_the_slice_not_the_wallet(monkeypatch, tmp_path) -> None:
-    # The engine's wallet holds $1,000 but the slot's slice is $7: sizing on the
-    # wallet emitted a 20-share pair the placement cap could not fund, and the
-    # second leg was then refused. With the cap as the authority the slot is
-    # detected unfunded once and requests rotation.
+def test_cap_aware_quoting_places_a_seven_dollar_fractional_pair(monkeypatch, tmp_path) -> None:
+    # The engine's wallet holds $1,000 but the slot's slice is $7: at a $0.94
+    # pair that is 7.44 shares, above the 5-share CLOB floor, so the pair is
+    # placed at 7.44 - fractional, not refused.
     engine = _engine(tmp_path, cash=1000.0)
     monkeypatch.setattr(engine, "_micro_leg_decision", lambda *a, **k: (False, 0.0, 1.0))
     engine._dynamic_budget_cap = 7.0
     engine._dynamic_pnl_baseline = 0.0
     try:
         engine._execute_neutral_maker_quoting(0.50, 0.49, 0.51, 1000.0)
-        assert engine.placed == []
-        assert engine._min_size_suppressed is True
-        assert engine._min_size_rotation_pending is True
-        # A second tick must not retry: the supervisor is rescuing or rotating
-        # the slot, and a retry would refuse again every interval.
-        engine._execute_neutral_maker_quoting(0.50, 0.49, 0.51, 1001.0)
-        assert engine.placed == []
+        sizes = {qid: size for qid, _price, size, _ts in engine.placed}
+        assert sizes == {"BUY_YES": 7.44, "BUY_NO": 7.44}
+        assert getattr(engine, "_min_size_rotation_pending", False) is False
     finally:
         engine.close()
 
@@ -606,7 +610,7 @@ def test_quote_refusal_fires_once_then_rotates(tmp_path) -> None:
         engine.trading_enabled = True
 
         # The KKT cap is one share short of the 20-share lot at this leg price.
-        engine._set_quote("YES", "BUY", 0.48, 19.0, now)
+        engine._set_quote("YES", "BUY", 0.48, 4.0, now)
         assert engine._min_size_rotation_pending is True
         assert engine._min_size_suppressed is True
         assert engine.active_quotes == {}
@@ -614,7 +618,7 @@ def test_quote_refusal_fires_once_then_rotates(tmp_path) -> None:
 
         # The partner leg (and any retry) is not quoted again: one refusal per
         # market, then the slot is left flat for rescue/rotation.
-        engine._set_quote("NO", "BUY", 0.50, 19.0, now + 1.0)
+        engine._set_quote("NO", "BUY", 0.50, 4.0, now + 1.0)
         assert engine.active_quotes == {}
         assert sum("cannot be quoted" in m for m in messages) == 1
     finally:
@@ -995,9 +999,10 @@ def test_size_market_for_allocation_fits_a_thirty_four_dollar_slice(monkeypatch)
     )
     assert sized is not None
     quote_size, _spread_off, effective_cap, _policy, _comp = sized
-    assert quote_size <= 34.0
-    assert effective_cap <= 34.0
-    assert quote_size * 0.97 <= 34.0 + 0.49
+    # Shares are 0.01-lots, so the invariant is notional <= cap, not
+    # shares <= cap: at a 0.97 pair, 34.89 shares cost $33.84.
+    assert quote_size * 0.97 <= 34.0 + 1e-6
+    assert effective_cap <= 34.0 + 1e-9
 
 
 def test_apply_quote_sizing_caps_the_engine_quote_too(monkeypatch) -> None:

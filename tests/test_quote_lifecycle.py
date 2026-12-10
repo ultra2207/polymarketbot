@@ -284,7 +284,7 @@ def test_run5_no_leg_rests_inside_its_own_mid_not_at_the_yes_arb_ceiling(monkeyp
 
 
 def test_sub_min_size_cash_suppresses_quotes_instead_of_quoting(engine):
-    engine.cash = 5.0  # Cannot fund rewards_min_size=20 at a ~1.00 combined price.
+    engine.cash = 4.0  # Cannot fund the 5-share CLOB floor at a ~1.00 pair price.
     _set_book(engine, "YES", 0.49, 0.51)
     _set_book(engine, "NO", 0.49, 0.51)
     engine._set_quote("YES", "BUY", 0.499, 20.0, 990.0)

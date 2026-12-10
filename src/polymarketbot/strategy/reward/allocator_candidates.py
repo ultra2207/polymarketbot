@@ -17,7 +17,6 @@ from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.marginal import (
     _fill_side_of,
     calculate_alpha,
-    calculate_min_floor_capital,
     fill_side,
     marginal_total_yield,
 )
@@ -25,21 +24,22 @@ from polymarketbot.strategy.reward.marginal import (
 log = get_logger("rewards_allocator")
 
 
-def quotable_shares(m: dict[str, Any], cap: float) -> int:
-    """Whole-share leg count a funded slice can rest at the venue.
+def quotable_shares(m: dict[str, Any], cap: float) -> float:
+    """0.01-share leg count a funded slice can rest at the venue.
 
     ``cap`` is the slice the solve granted (an increment for an active slot);
-    the slot's total is ``cap + existing_capital_usd``. Shares are whole, so
-    the slice's integer notional is ``shares x pair_sum``.
+    the slot's total is ``cap + existing_capital_usd``. Shares are fractional
+    at 2 decimal places (12.34 valid, 12.345 not), so the count is floored on
+    the 0.01 grid and the slice's notional is ``shares x pair_sum``.
     """
     pair_sum = float(m.get("pair_sum") or 0.0)
     if not math.isfinite(pair_sum) or pair_sum <= 0.0:
         pair_sum = float(m.get("capital_per_share") or 1.0)
     if pair_sum <= 0.0:
-        return 0
+        return 0.0
     existing = max(0.0, float(m.get("existing_capital_usd") or 0.0))
     total = max(0.0, float(cap)) + existing
-    return int(math.floor(total / pair_sum + 1e-9))
+    return math.floor(total / pair_sum * 100.0 + 1e-6) / 100.0
 
 
 def _slice_marginal_value(m: dict[str, Any], cap: float) -> float:
@@ -62,32 +62,31 @@ def reconcile_integer_capital(
     *,
     label: str,
 ) -> list[tuple[dict[str, Any], float]]:
-    """Make the summed **integer** notional fit ``usable_capital``.
+    """Make the summed 0.01-share notional fit ``usable_capital``.
 
-    Whole-share lot rounding is per slice: a slice funded at its integer lot
-    can rest up to one share's pair cost above the dollar slice it was granted
-    (the solver's ``cap`` is a dollar level; the venue locks ``shares x
-    pair_sum``). Summed over ~300-400 markets that rounding slack can push
-    total locked capital above the global sizing cap. This reconciles the
-    actual posts, not the cap and not the audit:
+    Lot rounding is per slice: a slice funded at its 0.01-share lot can rest up
+    to one lot's pair cost above the dollar slice it was granted (the solver's
+    ``cap`` is a dollar level; the venue locks ``shares x pair_sum``). Summed
+    over ~300-400 markets that rounding slack can push total locked capital
+    above the global sizing cap. This reconciles the actual posts:
 
-    1. price every funded slice at its whole-share count (never below the
-       market's integer lot, so no slice is shrunk below quotability),
-    2. sum the integer notional each slice will really lock,
+    1. price every funded slice at its 0.01-share count (never below the
+       market's lot, so no slice is shrunk below quotability),
+    2. sum the notional each slice will really lock,
     3. if that total exceeds ``usable_capital``, drop the funded slices with
        the lowest solver value (marginal yield) until it fits.
 
-    Returns the surviving ``(market, integer slice capital)`` pairs. The trim
+    Returns the surviving ``(market, slice capital)`` pairs. The trim
     and the measured slack are logged once per solve.
     """
-    entries: list[tuple[dict[str, Any], float, int, float, float]] = []
+    entries: list[tuple[dict[str, Any], float, float, float, float]] = []
     for m, cap in funded:
         pair_sum = float(m.get("pair_sum") or 0.0)
         if not math.isfinite(pair_sum) or pair_sum <= 0.0:
             pair_sum = float(m.get("capital_per_share") or 1.0)
         if pair_sum <= 0.0:
             continue
-        lot_shares = int(m.get("lot_shares") or 0)
+        lot_shares = float(m.get("lot_shares") or 0.0)
         shares = max(quotable_shares(m, cap), lot_shares)
         existing = max(0.0, float(m.get("existing_capital_usd") or 0.0))
         integer_notional = float(shares) * pair_sum
@@ -114,7 +113,7 @@ def reconcile_integer_capital(
         return [(m, round(slice_capital, 2)) for m, slice_capital, *_ in entries]
 
     # Lowest solver value first: dropping those loses the least reward yield.
-    trimmed: list[tuple[str, float, int, float]] = []
+    trimmed: list[tuple[str, float, float, float]] = []
     entries.sort(key=lambda entry: entry[4])
     while entries and total_integer > float(usable_capital) + eps:
         m, slice_capital, shares, _notional, value = entries.pop(0)
@@ -146,15 +145,15 @@ def reconcile_integer_capital(
     return kept
 
 
-def candidate_pair_lot(cand: dict[str, Any]) -> tuple[int, float, bool] | None:
-    """Smallest whole-share pair lot and the USD it commits, from actual legs.
+def candidate_pair_lot(cand: dict[str, Any]) -> tuple[float, float, bool] | None:
+    """Smallest 0.01-share pair lot and the USD it commits, from actual legs.
 
     The venue qualifies a two-sided quote per share count, so a funded slice
-    must cover the *integer* count that clears both the rewards minimum and
-    the per-leg ``orderMinSize`` notional at each leg's own resting price
+    must cover the count that clears the CLOB floor (5 shares AND $1.00
+    notional per leg) at each leg's own resting price
     (:func:`polymarketbot.strategy.sizing.minimum_pair_shares`)::
 
-        n = max(ceil(min_size), max_legs ceil(order_min_usd / leg_price))
+        n = max(5, max_legs (1.00 / leg_price))
         notional = n * (leg_yes_price + leg_no_price)
 
     Leg prices are the candidate's own measured legs when it carries them
@@ -241,11 +240,11 @@ def candidate_pair_lot(cand: dict[str, Any]) -> tuple[int, float, bool] | None:
             live_yes, live_no, live_floor = live
             live_notional = live_floor * (live_yes + live_no)
             if live_notional > notional:
-                return int(live_floor), live_notional, False
+                return float(live_floor), live_notional, False
     return shares, notional, estimated
 
 
-def _live_pair_lot(condition_id: str) -> tuple[float, float, int] | None:
+def _live_pair_lot(condition_id: str) -> tuple[float, float, float] | None:
     """Engine-observed pair lot for an attached slot (lazy to avoid a cycle)."""
     if not condition_id:
         return None
@@ -302,19 +301,21 @@ def activation_lot_capital(cand: dict[str, Any]) -> float | None:
         or not 0.0 < capital_per_share <= 1.0
     ):
         return None
-    shares = min_sz
-    if order_min > 0.0:
-        cheap = min(lot_price, 1.0 - lot_price)
-        if cheap <= 0.0:
-            return None
-        shares = max(shares, float(math.ceil(order_min / cheap)))
+    # CLOB floor: 5 shares AND $1.00 notional per order. ``order_min`` carries
+    # the published 5 (shares, not $5) and the $1.00 value is the protocol
+    # constant. The reward campaign's ``min_size`` is a scoring threshold and
+    # is priced separately as ``c_reward``; it is not an order floor.
+    cheap = min(lot_price, 1.0 - lot_price)
+    if cheap <= 0.0:
+        return None
+    shares = max(5.0, float(order_min or 0.0), 1.0 / cheap)
+    shares = math.ceil(shares * 100.0 - 1e-9) / 100.0
     return round(shares * capital_per_share, 2)
 
 
 def parse_candidates(
     candidates: list[dict[str, Any]],
     usable_capital: float,
-    floor_target: float,
     *,
     log_summary: bool = True,
 ) -> tuple[list[dict[str, Any]], int]:
@@ -370,12 +371,6 @@ def parse_candidates(
         if score_per_usd <= 0.0:
             continue
         eff_alpha = alpha * score_per_usd
-        # A pool that cannot clear the floor even with the whole bankroll is
-        # not fundable; a market with no competing score is the opposite
-        # case (we would take the pool) and stays in.
-        if p <= floor_target:
-            continue
-
         lot_price = float(cand.get("lot_price", mid))
         if not 0.0 < lot_price < 1.0:
             continue
@@ -412,7 +407,15 @@ def parse_candidates(
             if lot_shares > 0:
                 pair_sum = reward_floor / lot_shares
         lot_capital = float(lot_shares) * float(pair_sum)
-        required_capital = lot_capital if lot_shares > 0 else reward_floor
+        # The reward campaign pays on a per-market share count
+        # (rewards_min_size): a resting pair below it scores zero. The CLOB
+        # floor (5 shares / $1) remains the venue feasibility bound, but the
+        # economic unit of investment is the reward-eligible lot, so the
+        # activation is the larger of the two. The measured fill side is
+        # adverse, so a sub-reward fill-only slice is never optimal.
+        reward_lot_shares = math.ceil(float(min_sz) * 100.0 - 1e-9) / 100.0
+        reward_lot_capital = reward_lot_shares * float(pair_sum)
+        required_capital = max(lot_capital, reward_lot_capital) if lot_shares > 0 else reward_floor
         if already_active and existing_cap > 0.0:
             # Exact shifted marginal pool curve for incremental capital delta >= 0
             # above existing_cap: R(c0 + delta) - R(c0) == P_eff * alpha * delta / (D_eff + alpha * delta).
@@ -425,11 +428,10 @@ def parse_candidates(
             # cannot make it quotable: require the whole gap, so the solve
             # either funds it or drops the market and its capital returns to
             # the pool for the remaining candidates.
-            c_min = max(0.0, lot_capital - existing_cap)
+            c_min = max(0.0, max(lot_capital, reward_lot_capital) - existing_cap)
         else:
             p_eff = p
             d_eff = d
-            c_floor = calculate_min_floor_capital(p, d, eff_alpha, floor_target=floor_target)
             activation_capital = activation_lot_capital(
                 {
                     **cand,
@@ -441,7 +443,7 @@ def parse_candidates(
             )
             if activation_capital is None:
                 continue
-            c_min = max(activation_capital, c_floor, lot_capital)
+            c_min = max(activation_capital, lot_capital, reward_lot_capital)
         if not math.isfinite(c_min) or c_min > usable_capital:
             if required_capital > usable_capital + existing_cap:
                 cid = str(cand.get("condition_id") or "")
@@ -473,12 +475,12 @@ def parse_candidates(
             "alpha": eff_alpha,
             "c_min": c_min,
             "c_max": c_max,
-            "c_floor": c_floor,
+            "c_reward": c_min,
             "amortized_entry_cost_usd": entry_cost_usd,
             "min_size": min_sz,
             "mid": mid,
             "capital_per_share": capital_per_share,
-            "lot_shares": int(lot_shares),
+            "lot_shares": float(lot_shares),
             "lot_notional": float(reward_floor),
             "pair_sum": float(pair_sum),
             "existing_capital_usd": float(existing_cap),
@@ -519,11 +521,7 @@ def parse_candidates(
         )
     dropped = len(candidates) - len(parsed_candidates) - unmeasured
     if dropped:
-        drop_detail = (
-            "(quote distance, alpha, or activation lot)"
-            if floor_target <= 0.0
-            else f"(quote distance, alpha, activation lot, or ${floor_target:.2f}/day floor)"
-        )
+        drop_detail = "(quote distance, alpha, or activation lot)"
         log.info(
             f"allocator: dropped {dropped}/{len(candidates)} candidates that could "
             f"not be scored or funded at this capital {drop_detail}"

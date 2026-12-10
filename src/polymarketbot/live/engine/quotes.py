@@ -135,28 +135,21 @@ class QuoteMixin:
             self._cancel_quote(qid)
             return
         price = self.round_quote_price(approved_price, tok)
-        # Shares are whole units. The risk manager may return a fractional
-        # approval (e.g. 19.68 from a cash ratio); flooring here is the last
-        # integer conversion before the venue, so a float artefact becomes 19
-        # and is then refused deliberately below the rewards minimum rather
-        # than silently suppressed at the venue layer.
-        requested_size = float(math.floor(float(approved_size) + 1e-9))
-        min_order_usd = float(getattr(self, "min_order_usd", 0.0) or 0.0)
-        # The integer, per-leg floor: n >= rewards_min_size and n * price >=
-        # the venue's per-order notional on this leg. The requested count is
-        # floored once, so a fractional approval (19.68) becomes 19 and is
-        # refused here only if the whole-share floor genuinely cannot be met.
+        # Shares are fractional at 2 decimal places (12.34 valid, 12.345 not).
+        # This is the last quantization before the venue.
+        requested_size = math.floor(float(approved_size) * 100.0 + 1e-6) / 100.0
+        min_order_shares = float(getattr(self, "min_order_usd", 0.0) or 0.0)
+        # The CLOB order floor: 5 shares AND $1.00 notional on this leg. The
+        # reward campaign's rewards_min_size is a scoring threshold, not an
+        # order floor; a smaller resting quote is still a valid order.
         floor_shares = minimum_pair_shares(
             rewards_min_size=float(self.rewards_min_size),
-            min_order_usd=min_order_usd,
+            min_order_usd=min_order_shares,
             leg_prices=[price],
-        )
-        below_min_shares = requested_size + 1e-9 < math.ceil(
-            float(self.rewards_min_size) - 1e-9
         )
         below_min_usd = floor_shares > 0 and requested_size + 1e-9 < floor_shares
         if below_min_usd:
-            reason_code = "REWARD_MIN_SIZE" if below_min_shares else "ORDER_MIN_NOTIONAL"
+            reason_code = "ORDER_MIN_NOTIONAL"
             self._min_size_refusal_reason = reason_code
             # A slice below the venue lot is a slot-capital failure, not a
             # pricing wobble. On a flat slot: at most one detection per market,
@@ -188,10 +181,10 @@ class QuoteMixin:
                 self._min_size_refusal_logged = True
                 logger.warning(
                     f"Quote {qid} for {self.condition_id[:12]} cannot be quoted: "
-                    f"integer size {requested_size:.0f} shares is below the "
-                    f"whole-share floor {floor_shares} "
-                    f"(rewards_min_size={self.rewards_min_size:.2f}, "
-                    f"min_order_usd=${min_order_usd:.2f}, leg price {price:.4f}; "
+                    f"size {requested_size:.2f} shares is below the "
+                    f"CLOB floor {floor_shares:.2f} shares "
+                    f"(min_order_size={min_order_shares:.0f} shares, "
+                    f"leg price {price:.4f}; "
                     f"reason={reason_code}); cancelling the pair and rotating the slot"
                 )
             # No quote from this slot can clear the floor, and a half pair is a

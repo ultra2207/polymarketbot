@@ -12,7 +12,6 @@ from zoneinfo import ZoneInfo
 
 from polymarketbot.logs import get_logger
 from polymarketbot.market import MarketConfig, TokenConfig
-from polymarketbot.strategy.reward.allocator import PROTOCOL_MIN_DAILY_PAYOUT_USD
 from polymarketbot.strategy.reward.exit_model.underlying import (
     DEFAULT_VOL_WINDOW_HOURS,
     YAHOO_CHART_INTERVAL,

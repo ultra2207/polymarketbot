@@ -417,7 +417,6 @@ class ContinuousKktCache:
                 parsed, _ = parse_candidates(
                     [cand],
                     max(1.0, float(budget_usd)),
-                    floor_target=0.0,
                     log_summary=False,
                 )
                 if parsed:
@@ -439,7 +438,7 @@ class ContinuousKktCache:
             if isinstance(c, Mapping)
         }
         parsed_all, _ = parse_candidates(
-            list(enriched_candidates), max(1.0, float(budget_usd)), floor_target=0.0
+            list(enriched_candidates), max(1.0, float(budget_usd))
         )
         for m in parsed_all:
             cand = dict(m["cand"])

@@ -240,3 +240,41 @@ depth/ETA/cache hit, per-module W/E/C counts, diff summary, tests run.
 - Subagents: narrow tests for touched files only, no full suite, no paper run.
 - No hardcoded values: measure, or read a documented protocol constant.
 - Every fixed issue links file:line in the commit body; commit per integrated slice.
+
+## Allocator units + marginal optimality rework (DONE 2026-12-10)
+
+Facts verified by the operator (2026-12-10):
+- CLOB order floor: 5 shares AND $1.00 notional per order (the `/5` is shares; $1 is value).
+- `rewards_min_size` is the reward campaign's scoring threshold in shares, per market,
+  typically 20-200; it is not an order floor.
+- Shares are fractional at 2 decimals (12.34 valid, 12.345 invalid).
+- The $1/day wallet-wide payout floor (`PROTOCOL_MIN_DAILY_PAYOUT_USD`) is not an
+  allocation input and must not enter any calculation. The live portfolio caller already
+  passes `floor_target=0.0`; the rest of the tree still carries the machinery.
+- The optimizer is a cent-by-cent marginal allocation: capital -> shares
+  (`shares = floor(cap / pair_sum, 0.01)`), never shares -> capital.
+
+Work items (WIP patch preserved at `tmp_python/allocator_rework_wip.patch`):
+1. `strategy/sizing.py:minimum_pair_shares` -> CLOB floor, 0.01 grid, float.
+2. `allocator_candidates.py`: `quotable_shares`/`reconcile_integer_capital`/`lot_shares`
+   to float 0.01; `candidate_pair_lot`/`activation_lot_capital` to the CLOB floor;
+   `parse_candidates` drops the floor gate, stores `c_reward = rewards_min_size x pair_sum`
+   and `c_min = max(clob_lot, c_reward)`.
+3. `marginal.py`: reward step at `c_reward` in `evaluate_market_payout` /
+   `evaluate_market_total_yield`; remove the wallet floor from the maths.
+4. Waterfill/MILP: activation is the reward-eligible lot (sub-reward slices earn only the
+   measured fill side, which is adverse, so they are never funded); verify the KKT
+   water-fill against a brute-force cent-by-cent solver on a small instance.
+5. Delete the floor machinery everywhere it is still used for gating
+   (`live/supervisor/sizing.py`, `decision.py`, `accrual.py`, `yield_accounting.py`).
+6. Update the 34 tests that encode the old semantics (rewards_min_size as the pair lot,
+   whole shares, $5 notional, $1 floor).
+
+Verification: full suite 1649 passed, 4 pre-existing unrelated failures
+(`test_clob_truth` FakeSession.mount x3, `test_config` env-file artifact). Paper run
+2026-12-10 14:54-15:05 IST, $44.71, 600 s: two fractional quotes at 38.87 shares/leg
+($38.48 locked of the $38.00 cap), 0 fills, equity flat $44.71, LR accrued $0.2373
+(~$36/day pace), clean shutdown with no open inventory and no floor refusals.
+Integration bugs fixed along the way: live rotation state init; the cent-rounded
+funding cap could round below the pair cost and refuse a fundable switch; the pair
+fit deployed the $0.49 whole-share slack that fractional lots no longer need.
