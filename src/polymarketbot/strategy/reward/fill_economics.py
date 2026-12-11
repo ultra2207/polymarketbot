@@ -267,7 +267,12 @@ def resolve_fill_economics(
     mix_basis = "unmeasured"
     if artifact is not None:
         own = artifact.markets.get(cid)
-        if own is not None and own.sample > 0 and own.complete():
+        # A market's own mix is used only once its matched round trips clear the
+        # fit's minimum; below it the artifact stores the pooled cohort weights
+        # with a small sample stamp, and labelling those as the market's own
+        # would claim a per-market measurement that does not exist.
+        min_sample = max(1, int(artifact.min_matched_round_trips or 0))
+        if own is not None and own.sample >= min_sample and own.complete():
             weights = own.weights
             mix_basis = f"market(sample {own.sample})"
         else:
