@@ -32,10 +32,26 @@ to ``pooled:all`` only when the cohort has no classified fill at all). No
 fraction is ever hand-set.
 
 Work is persisted per market bucket under
-``data/derived/fit_partials/deskew_pathways``; a bucket already written is
-skipped, so a bounded run resumes instead of repeating. The final artifact is
-``data/derived/deskew_pathways.json`` with one row per condition_id in the
-census.
+``data/derived/fit_partials/deskew_pathways``. Default runs are INCREMENTAL:
+each market carries a ``watermark_ns`` (max trade ts already examined,
+stored per row in its bucket partial; the bucket watermark is the max over
+its rows and is also stored under ``__bucket_watermark_ns__``) and only fills
+with ``watermark_ns < ts <= tape_max - horizon`` are classified -- the
+horizon lag means every classified fill had its full walk available, and the
+immature tail is picked up by later runs while its entry book is still in
+the 4-day events retention. Classified fraction sums and sample counts merge
+additively into the prior row, so evidence accumulates beyond the events
+retention; totals are monotone by construction. A market with no prior row
+starts at watermark 0, bounded by the books actually retained. If a
+watermark precedes the earliest retained book, the skipped window is logged
+as a GAP (those fills are never fabricated). ``--force`` keeps the full
+recount over the available tape and resets watermarks to the tape snapshot.
+Legacy partials (no watermark, written by the pre-incremental fitter) are
+migrated once: their counts are kept and the watermark is set to the market's
+max trade ts at or before the bucket file's mtime (the last full run loaded
+its snapshot before writing that bucket), so nothing is double-counted.
+The final artifact is ``data/derived/deskew_pathways.json`` with one row per
+condition_id in the census.
 
 Usage
 -----
@@ -46,6 +62,7 @@ Usage
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import math
 from collections import defaultdict
@@ -78,6 +95,10 @@ MIN_MATCHED_ROUND_TRIPS = 20
 
 #: Markets per persisted unit. Small enough that a kill loses one bucket.
 BUCKET_SIZE = 256
+
+#: Reserved key in a bucket partial carrying the bucket watermark (max
+#: per-market watermark in the bucket). Market rows are every other key.
+BUCKET_WATERMARK_KEY = "__bucket_watermark_ns__"
 
 _TOL = 1e-9
 
@@ -178,6 +199,9 @@ def _classify_market(
     trades: list[tuple[int, str, float, float, str]],
     books: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
     horizon_ns: int,
+    *,
+    after_ts_ns: int = 0,
+    upto_ts_ns: int | None = None,
 ) -> tuple[dict[str, float], int]:
     """Replay every one-sided fill; return effective fraction sums and fill count.
 
@@ -194,6 +218,10 @@ def _classify_market(
     ``taker_pair`` if a crossable book exists at the horizon, else
     ``hold_to_resolution``; resolution inside the horizon also sends the
     remainder to ``hold_to_resolution``. Fractions sum to exactly 1 per fill.
+
+    Only fills with ``after_ts_ns < ts <= upto_ts_ns`` (when given) are
+    classified; subsequent prints are still walked over the full trade list.
+    Defaults reproduce the original full recount.
     """
     counts: dict[str, float] = {pathway: 0.0 for pathway in PATHWAYS}
     yes = str(row.get("yes_token") or "")
@@ -213,6 +241,8 @@ def _classify_market(
         quote_size = 0.0
     classified = 0
     for index, (ts, asset_id, price, size, side) in enumerate(trades):
+        if ts <= after_ts_ns or (upto_ts_ns is not None and ts > upto_ts_ns):
+            continue
         if side != "SELL":
             continue
         if asset_id == yes:
@@ -282,11 +312,24 @@ def _bucket_path(index: int) -> Path:
     return PARTIAL_DIR / f"bucket_{index:04d}.json"
 
 
+def _bucket_rows(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Market rows of a bucket payload (everything but the watermark key)."""
+    return {
+        str(cid): row
+        for cid, row in payload.items()
+        if cid != BUCKET_WATERMARK_KEY and isinstance(row, dict)
+    }
+
+
 def _write_bucket(index: int, rows: dict[str, dict[str, Any]]) -> None:
     target = _bucket_path(index)
     target.parent.mkdir(parents=True, exist_ok=True)
+    bucket_watermark = max(
+        (int(row.get("watermark_ns") or 0) for row in rows.values()), default=0
+    )
+    payload: dict[str, Any] = {BUCKET_WATERMARK_KEY: bucket_watermark, **rows}
     temp = target.with_suffix(".tmp")
-    temp.write_text(json.dumps(rows, sort_keys=True), encoding="utf-8")
+    temp.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
     temp.replace(target)
 
 
@@ -301,6 +344,48 @@ def _read_bucket(index: int) -> dict[str, dict[str, Any]] | None:
     if not isinstance(payload, dict):
         raise SystemExit(f"partial {target} is not a JSON object")
     return payload
+
+
+def _scan_partials() -> tuple[dict[str, dict[str, Any]], list[Path]]:
+    """All persisted rows keyed by condition_id, whatever bucket held them.
+
+    Bucket membership is a slice of the sorted census, so a census change
+    moves markets between bucket files; tracking rows by market (not bucket
+    index) survives the reshuffle. A market present in several files (a
+    stale orphan beside its rewritten bucket) resolves to the row with the
+    greatest (watermark, sample). Legacy rows carry ``watermark_ns=None``
+    plus their file's mtime for the one-time migration in ``main``.
+    """
+    prior: dict[str, dict[str, Any]] = {}
+    files: list[Path] = []
+    if PARTIAL_DIR.exists():
+        files = sorted(PARTIAL_DIR.glob("bucket_*.json"))
+    for target in files:
+        try:
+            payload = json.loads(target.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise SystemExit(f"partial {target} is not valid JSON: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise SystemExit(f"partial {target} is not a JSON object")
+        mtime_ns = target.stat().st_mtime_ns
+        for cid, row in _bucket_rows(payload).items():
+            watermark = row.get("watermark_ns")
+            candidate = {
+                "counts": {
+                    pathway: float((row.get("counts") or {}).get(pathway, 0.0))
+                    for pathway in PATHWAYS
+                },
+                "sample": int(row.get("sample") or 0),
+                "watermark_ns": None if watermark is None else int(watermark),
+                "source_mtime_ns": int(mtime_ns),
+            }
+            current = prior.get(cid)
+            if current is None or (
+                (candidate["watermark_ns"] or -1, candidate["sample"])
+                >= (current["watermark_ns"] or -1, current["sample"])
+            ):
+                prior[cid] = candidate
+    return prior, files
 
 
 def _dirichlet_multinomial_loglik(counts: list[float], alpha: float, prior: list[float]) -> float:
@@ -348,7 +433,7 @@ def _fractions(counts: dict[str, float]) -> dict[str, float]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--force", action="store_true", help="rewrite existing buckets")
+    parser.add_argument("--force", action="store_true", help="full recount from the available tape; resets watermarks (default: incremental from bucket watermarks)")
     parser.add_argument("--census", type=Path, default=CENSUS_ARTIFACT)
     parser.add_argument("--out", type=Path, default=PATHWAYS_ARTIFACT)
     args = parser.parse_args(argv)
@@ -387,55 +472,150 @@ def main(argv: list[str] | None = None) -> int:
         condition_ids[start : start + BUCKET_SIZE]
         for start in range(0, len(condition_ids), BUCKET_SIZE)
     ]
-    written = skipped = classified_total = unclassifiable_total = 0
-    for index, cids in enumerate(buckets):
-        target = _bucket_path(index)
-        if target.exists() and not args.force:
-            payload = _read_bucket(index)
-            if payload is None:
-                raise SystemExit(f"partial {target} disappeared during the run")
-            skipped += 1
+    trade_ts_by_cid = {
+        cid: [trade[0] for trade in items] for cid, items in trades.items()
+    }
+    tape_max_ns = max((ts[-1] for ts in trade_ts_by_cid.values() if ts), default=0)
+    events_min_ns = min(
+        (int(book[0][0]) for book in books.values() if len(book[0])), default=None
+    )
+
+    def _fmt_ts(ns: int) -> str:
+        return datetime.fromtimestamp(ns / 1_000_000_000.0, UTC).isoformat()
+
+    if args.force:
+        prior_by_cid: dict[str, dict[str, Any]] = {}
+        partial_files = (
+            sorted(PARTIAL_DIR.glob("bucket_*.json")) if PARTIAL_DIR.exists() else []
+        )
+        cutoff_ns: int | None = None
+    else:
+        prior_by_cid, partial_files = _scan_partials()
+        cutoff_ns = tape_max_ns - horizon_ns
+        migrated = 0
+        for cid, prow in prior_by_cid.items():
+            if prow["watermark_ns"] is None:
+                ts_list = trade_ts_by_cid.get(cid, [])
+                pos = bisect.bisect_right(ts_list, int(prow["source_mtime_ns"]))
+                prow["watermark_ns"] = ts_list[pos - 1] if pos else 0
+                migrated += 1
+        if migrated:
             log.info(
-                f"bucket {index + 1}/{len(buckets)}: {len(payload)} markets already "
-                f"present; skipped"
+                f"incremental migration: {migrated} legacy market rows had no "
+                f"watermark; counts kept, watermark set to the market's max "
+                f"trade ts at or before its bucket file mtime"
             )
-            continue
-        rows: dict[str, dict[str, Any]] = {}
-        for cid in cids:
-            counts: dict[str, float] = {pathway: 0.0 for pathway in PATHWAYS}
-            seen = 0
-            if cid in trades:
-                counts, seen = _classify_market(
-                    cid, markets[cid], trades[cid], books, horizon_ns
+        new_markets = [cid for cid in condition_ids if cid not in prior_by_cid]
+        if new_markets:
+            log.info(
+                f"incremental: {len(new_markets)} census markets have no prior "
+                f"partial; starting at watermark 0, bounded by retained books"
+                + (f" from {_fmt_ts(events_min_ns)}" if events_min_ns else "")
+            )
+    gap_prints = 0
+    gap_start_ns: int | None = None
+    if not args.force and events_min_ns is not None and cutoff_ns is not None:
+        for cid in condition_ids:
+            prow = prior_by_cid.get(cid)
+            old_wm = int(prow["watermark_ns"]) if prow is not None else 0
+            if old_wm >= events_min_ns:
+                continue
+            ts_list = trade_ts_by_cid.get(cid, [])
+            lo = bisect.bisect_right(ts_list, old_wm)
+            hi = min(
+                bisect.bisect_left(ts_list, events_min_ns),
+                bisect.bisect_right(ts_list, cutoff_ns),
+            )
+            if hi > lo:
+                gap_prints += hi - lo
+                gap_start_ns = (
+                    old_wm if gap_start_ns is None else min(gap_start_ns, old_wm)
                 )
+        if gap_prints:
+            log.warning(
+                f"GAP: watermark precedes earliest retained book; skipped "
+                f"window ({_fmt_ts(gap_start_ns or 0)}, {_fmt_ts(events_min_ns)}): "
+                f"{gap_prints} prints in the window have no retained entry book "
+                f"and were not classified (never fabricated)"
+            )
+    combined: dict[str, dict[str, Any]] = {}
+    written = new_total = carried_total = unclassifiable_total = 0
+    for index, cids in enumerate(buckets):
+        rows: dict[str, dict[str, Any]] = {}
+        bucket_new = 0
+        for cid in cids:
+            prow = None if args.force else prior_by_cid.get(cid)
+            base_counts: dict[str, float] = (
+                dict(prow["counts"])
+                if prow is not None
+                else {pathway: 0.0 for pathway in PATHWAYS}
+            )
+            base_sample = int(prow["sample"]) if prow is not None else 0
+            old_wm = int(prow["watermark_ns"]) if prow is not None else 0
+            carried_total += base_sample
+            counts = dict(base_counts)
+            seen = 0
+            new_wm = old_wm
+            market_trades = trades.get(cid, ())
+            if market_trades:
+                ts_list = trade_ts_by_cid[cid]
+                if args.force:
+                    delta, seen = _classify_market(
+                        cid, markets[cid], list(market_trades), books, horizon_ns
+                    )
+                    new_wm = ts_list[-1]
+                    unclassifiable_total += len(market_trades) - seen
+                else:
+                    assert cutoff_ns is not None
+                    delta, seen = _classify_market(
+                        cid,
+                        markets[cid],
+                        list(market_trades),
+                        books,
+                        horizon_ns,
+                        after_ts_ns=old_wm,
+                        upto_ts_ns=cutoff_ns,
+                    )
+                    pos = bisect.bisect_right(ts_list, cutoff_ns)
+                    if pos:
+                        new_wm = max(old_wm, ts_list[pos - 1])
+                    examined = pos - bisect.bisect_right(ts_list, old_wm)
+                    unclassifiable_total += max(0, examined - seen)
+                for pathway in PATHWAYS:
+                    counts[pathway] += float(delta.get(pathway, 0.0))
             rows[cid] = {
                 "counts": {
                     pathway: float(counts.get(pathway, 0.0)) for pathway in PATHWAYS
                 },
-                "sample": int(seen),
+                "sample": base_sample + int(seen),
+                "watermark_ns": int(new_wm),
             }
-            classified_total += seen
+            bucket_new += int(seen)
         _write_bucket(index, rows)
+        combined.update(rows)
         written += 1
-        unclassifiable_total += sum(
-            len(trades.get(cid, ())) - int(rows[cid]["sample"]) for cid in cids
-        )
+        new_total += bucket_new
         log.info(
             f"bucket {index + 1}/{len(buckets)}: wrote {len(rows)} markets "
-            f"({classified_total} classified fills so far)"
+            f"({bucket_new} new fills this bucket, {new_total} new so far)"
         )
-
-    # Aggregate the persisted buckets (which may predate this run).
-    combined: dict[str, dict[str, Any]] = {}
-    for index in range(len(buckets)):
-        payload = _read_bucket(index)
-        if payload is None:
-            raise SystemExit(f"partial bucket {index} is missing after the fit")
-        combined.update(payload)
+    current_partial_paths = {_bucket_path(i) for i in range(len(buckets))}
+    orphans = [path for path in partial_files if path not in current_partial_paths]
+    for path in orphans:
+        path.unlink()
+    if orphans:
+        log.info(f"removed {len(orphans)} stale bucket partial(s) beyond the census")
     if len(combined) != len(condition_ids):
         raise SystemExit(
             f"partials cover {len(combined)} markets, census has {len(condition_ids)}"
         )
+    if not args.force:
+        for cid, prow in prior_by_cid.items():
+            if cid in combined and int(combined[cid]["sample"]) < int(prow["sample"]):
+                raise SystemExit(
+                    f"incremental merge regressed market {cid}: "
+                    f"{prow['sample']} -> {combined[cid]['sample']}"
+                )
 
     cohort_counts: dict[str, dict[str, float]] = defaultdict(
         lambda: {pathway: 0.0 for pathway in PATHWAYS}
@@ -511,6 +691,10 @@ def main(argv: list[str] | None = None) -> int:
             "markets_with_prints": len(traded),
             "book_assets": len(books),
             "classified_fills": sum(int(row["sample"]) for row in combined.values()),
+            "mode": "force" if args.force else "incremental",
+            "new_fills_this_run": int(new_total),
+            "carried_fills": int(carried_total),
+            "gap_prints_skipped": int(gap_prints),
         },
         "definition": {
             "fill": "a SELL print at or below the prevailing held-leg best bid; each fill splits into fractions summing to 1 over the pathways below",
@@ -539,10 +723,10 @@ def main(argv: list[str] | None = None) -> int:
         f"({measured_rows} above the reference minimum, {pooled_rows} shrunk), "
         f"prior strength alpha={alpha:.3g} pseudo-counts, "
         f"minimum {MIN_MATCHED_ROUND_TRIPS} matched round trips, "
-        f"{written} buckets written / {skipped} skipped, "
-        f"{classified_total} classified fills this run, "
-        f"{unclassifiable_total} prints not classified as one-sided fills, "
-        f"{elapsed:.1f}s"
+        f"{written} buckets written, "
+        f"{new_total} new fills classified this run vs {carried_total} carried, "
+        f"{unclassifiable_total} prints examined but not classified, "
+        f"{gap_prints} gap prints skipped, {elapsed:.1f}s"
     )
     return 0
 

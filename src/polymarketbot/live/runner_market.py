@@ -467,6 +467,12 @@ def rebind_engine_to_market(
     engine.spread_offset_cents = float(spread_offset_cents)
     engine.tick_size = float(details["tick_size"])
     engine.quote_tick_size = engine.tick_size
+    engine.market_question = (
+        str(details.get("question") or raw_market.get("question") or "").strip() or None
+    )
+    engine.market_category = (
+        str(details.get("category") or raw_market.get("category") or "").strip() or None
+    )
     engine.neg_risk = bool(details["neg_risk"])
     engine.event_id = details.get("event_id")
     engine.fee_rate_bps = int(details["fee_rate_bps"])

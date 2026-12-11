@@ -23,6 +23,7 @@ from polymarketbot.strategy.reward.deskew import (
 from polymarketbot.strategy.reward.fill_measurement import (
     markout_worst_case_cents,
 )
+from polymarketbot.strategy.reward.scanner.candidates import infer_market_category
 from polymarketbot.strategy.reward.scoring import (
     OrderQuote,
     compute_book_side_scores,
@@ -384,14 +385,30 @@ class QuotingMixin:
             )
 
         # Measured-patience inputs. Hour: UTC hour of this tick's timestamp.
-        # Cohort: the engine carries no market question or category (the
-        # governor candidate synthesizes one from the condition id), so no
-        # category derivation is possible here -- pass None and let the
-        # fitted pooled|bucket cell answer. Marginal capital rate: the
+        # Cohort: the engine's real market question/category (threaded at
+        # construction / market-switch rebind from the resolved market
+        # payload), derived with the same infer_market_category the patience
+        # fitter uses. A synthesized placeholder question ("Condition {cid}"
+        # / "Market {cid[:12]}", used when the venue payload carried no
+        # question) counts as absent: the carried category then answers, and
+        # with neither, None lets the fitted pooled|bucket cell answer.
+        # Marginal capital rate: the
         # governor's last KKT shadow yield, stored per re-solve cycle as
         # shadow($/$/day) * cycle_s/86400; per hour = per_cycle * 24/cycle_s
         # ($ per $ per hour). Absent a solved cycle it stays None and the
         # patience test charges no opportunity cost (named in its reason).
+        _market_question = str(getattr(self, "market_question", None) or "").strip()
+        if _market_question in (
+            f"Condition {self.condition_id}",
+            f"Market {self.condition_id[:12]}",
+        ):
+            _market_question = ""
+        _market_category = str(getattr(self, "market_category", None) or "").strip()
+        patience_cohort = (
+            infer_market_category(_market_question)
+            if _market_question
+            else (_market_category or None)
+        )
         _governor = getattr(self, "governor", None)
         _hysteresis = getattr(_governor, "last_hysteresis", None)
         _cycle_s = float(getattr(_governor, "re_solve_interval", 0.0) or 0.0)
@@ -425,7 +442,7 @@ class QuotingMixin:
             # hold branches (which price the passive leg completing) no longer
             # apply, so the residual must cross instead of aging out.
             force_flatten=bool(getattr(self, "_switch_flatten_required", False)),
-            patience_cohort=None,
+            patience_cohort=patience_cohort,
             patience_utc_hour=datetime.fromtimestamp(ts, UTC).hour,
             capital_marginal_rate_per_hour=capital_marginal_rate_per_hour,
         )

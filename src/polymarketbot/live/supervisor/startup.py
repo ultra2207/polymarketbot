@@ -651,6 +651,8 @@ def build_engine(ctx: RunContext) -> None:
             tick_size=ctx.market["tick_size"],
             neg_risk=ctx.market["neg_risk"],
             event_id=ctx.market.get("event_id"),
+            market_question=ctx.market.get("question"),
+            market_category=ctx.market.get("category"),
             fee_rate_bps=ctx.market["fee_rate_bps"],
             min_order_usd=ctx.market["order_min_usd"],
             fee_schedule=fee_schedule,

@@ -908,6 +908,8 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         fee_schedule: FeeSchedule,
         bankroll_usd: float,
         cash_reserve_usd: float,
+        market_question: str | None = None,
+        market_category: str | None = None,
     ) -> None:
         # Every economic knob comes from measured economics; explicit kwargs are
         # caller overrides and take precedence over the loaded file.
@@ -923,8 +925,14 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             raise ValueError(f"cash_reserve_usd must be a measured reserve, got {cash_reserve_usd!r}")
         self.fee_schedule: FeeSchedule = fee_schedule
         self.bankroll_usd: float = float(bankroll_usd)
-        self.cash_reserve_usd: float = float(cash_reserve_usd)
         self.condition_id = condition_id
+        self.cash_reserve_usd: float = float(cash_reserve_usd)
+        self.market_question: str | None = (
+            str(market_question).strip() or None if market_question is not None else None
+        )
+        self.market_category: str | None = (
+            str(market_category).strip() or None if market_category is not None else None
+        )
         self.asset_id_yes = asset_id_yes
         self.asset_id_no = asset_id_no
         self.quote_size = float(
@@ -1834,7 +1842,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             mid_yes = (b_yes + a_yes) / 2.0
             cand = {
                 "condition_id": self.condition_id,
-                "question": f"Market {self.condition_id[:12]}",
+                "question": self.market_question or f"Market {self.condition_id[:12]}",
                 "daily_pool": self.daily_reward_rate,
                 "competing_score": max(1.0, competing_score),
                 "max_spread": self.rewards_max_spread,

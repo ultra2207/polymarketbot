@@ -12,11 +12,30 @@ One process to leave running in the background. It:
      * ``data/tape/clob_events`` - L2 book events for both outcome tokens:
        price-level updates with sizes, so a fill at the touch, the completing
        print, the merge and the crossable book at the hold can all be seen
-2. refreshes the measured artifacts on an hourly cadence by running the fitters
-   that consume that tape:
+2. refreshes the measured artifacts on the refit cadence (the single
+   gatherer: every artifact the trader reads is scheduled here) by running
+   the fitters that consume that tape, in this order:
+     * ``tape_to_backfill``        -> live tape prints as backfill parquet
+       (runs first, so intensity/markout see live prints the same cycle)
      * ``fit_deskew_pathways``     -> per-market maker/merge/taker mix (posterior)
+       (incremental recount; no ``--force``)
+     * ``fit_patience``            -> patience/CDF cohort curves
      * ``fit_intensity_model``     -> per-market fills/day posterior + 95% bound
      * ``markout_from_prints``     -> per-market fills/day and loss/fill at 1-24 h
+     * ``ctf_quote_fill_horizon`` fill table + maker markout (``--merge``,
+       the daemon horizons)                                  [per-job 6 h]
+     * ``refresh_risk_calibration`` (``--budget-s 240``)     [per-job 6 h]
+     * ``exit_calibration`` (``census --seconds 240``)       [per-job 24 h]
+     * ``fit_queue_model`` (``--budget-seconds 240
+       --kyle-budget-seconds 240``)                          [per-job 6 h]
+   Per-job cadence: an optional 4th ``REFITS`` element is that job's
+   interval in seconds; jobs without one use ``--refit-interval``. The
+   due-check is an in-memory last-run table (``_LAST_REFIT_RUN``, mirrored
+   into the heartbeat as ``refit_last_run_s``): a job runs when its interval
+   has elapsed, and every job runs on the first cycle after (re)start, so
+   heavy 6 h/24 h jobs refresh promptly after a restart instead of waiting
+   a full interval. Retention defaults are unchanged (trades 60 d, book
+   events 4 d); the fits are incremental, so the 4 d event window suffices.
 3. writes one heartbeat JSON so a supervisor or a human can see it is alive, and
    prunes tape partitions older than the retention window so "forever" fits on
    the disk.
@@ -76,13 +95,47 @@ CHILD_HEARTBEAT = ROOT / "data" / "derived" / "reward_tape_heartbeat.json"
 
 _STOP = False
 
-#: Fitters run hourly; each is (module, extra args, timeout s).
+#: Every artifact refit, in run order. Each entry is
+#: (module, extra args, timeout s[, interval s]). The optional 4th element
+#: is the job's own cadence (daemon's 6 h / daily jobs keep theirs here);
+#: without it the job runs on ``--refit-interval``. See ``_run_refits``.
+#: Horizons/args for the daemon-only jobs copy measurement_daemon.py JOBS
+#: verbatim; only the cadence plumbing differs (due-check, not a 2nd daemon).
 REFITS = (
-    ("polymarketbot.tools.fit_deskew_pathways", ["--force"], 300),
+    ("polymarketbot.tools.tape_to_backfill", [], 300),
+    ("polymarketbot.tools.fit_deskew_pathways", [], 300),
     ("polymarketbot.tools.fit_patience", [], 300),
     ("polymarketbot.tools.fit_intensity_model", [], 900),
     ("polymarketbot.tools.markout_from_prints", [], 1800),
+    (
+        "polymarketbot.tools.ctf_quote_fill_horizon",
+        ["--merge", "--horizons", "5", "10", "30", "60", "225",
+         "600", "1200", "1800", "3600", "7200", "14400", "28800", "43200", "86400"],
+        280,
+        21600,
+    ),
+    (
+        "polymarketbot.tools.ctf_quote_fill_horizon",
+        ["--markout", "--merge", "--horizons", "5", "10", "30", "60", "225",
+         "600", "1200", "1800", "3600", "7200", "14400", "28800", "43200", "86400"],
+        280,
+        21600,
+    ),
+    ("polymarketbot.tools.refresh_risk_calibration", ["--budget-s", "240"], 280, 21600),
+    ("polymarketbot.tools.exit_calibration", ["census", "--seconds", "240"], 280, 86400),
+    (
+        "polymarketbot.tools.fit_queue_model",
+        ["--budget-seconds", "240", "--kyle-budget-seconds", "240"],
+        300,
+        21600,
+    ),
 )
+
+#: Last start time (epoch s, ``time.time()`` clock) per refit job key.
+#: In-memory only by design: after a (re)start the table is empty, so every
+#: job is due on the first cycle (see module docstring). Mirrored into the
+#: heartbeat for observability; never read back.
+_LAST_REFIT_RUN: dict[str, float] = {}
 
 
 def _now() -> str:
@@ -195,13 +248,73 @@ def _stop_child(child: subprocess.Popen[bytes], grace_s: float = 30.0) -> None:
         child.wait(timeout=10.0)
 
 
-def _run_refits() -> dict:
-    """Run the three fitters in order; a failure is recorded, never fatal."""
+def _job_key(module: str, extra: list[str]) -> str:
+    """Result/due-table key for a refit job (old basenames kept stable)."""
+    base = module.rsplit(".", 1)[-1]
+    if base == "ctf_quote_fill_horizon":
+        # Two jobs share this module; their daemon names differ.
+        return (
+            "ctf_quote_fill_horizon_markout"
+            if "--markout" in extra
+            else "ctf_quote_fill_horizon_fill_table"
+        )
+    return base
+
+
+def _iter_refits(default_interval_s: float):
+    """Yield (key, module, args, timeout_s, interval_s) for each REFITS entry."""
+    for module, extra, timeout_s, *rest in REFITS:
+        interval_s = float(rest[0]) if rest else float(default_interval_s)
+        yield _job_key(module, list(extra)), module, list(extra), timeout_s, interval_s
+
+
+def _resolved_schedule(
+    default_interval_s: float = 3600.0, now: float | None = None
+) -> list[dict]:
+    """Resolved per-job schedule at ``now``; reads but never mutates state.
+
+    A job with no recorded last run is due (first cycle after start).
+    Otherwise it is due once ``now - last_run >= interval_s``.
+    """
+    tick = time.time() if now is None else now
+    schedule: list[dict] = []
+    for key, module, extra, timeout_s, interval_s in _iter_refits(default_interval_s):
+        last = _LAST_REFIT_RUN.get(key)
+        due = last is None or (tick - last) >= interval_s
+        schedule.append(
+            {
+                "key": key,
+                "module": module,
+                "args": extra,
+                "timeout_s": timeout_s,
+                "interval_s": interval_s,
+                "last_run_s": last,
+                "due": due,
+                "due_in_s": 0.0 if due else interval_s - (tick - last),
+            }
+        )
+    return schedule
+
+
+def _run_refits(
+    default_interval_s: float = 3600.0, now: float | None = None
+) -> dict:
+    """Run due refits in REFITS order; a failure is recorded, never fatal.
+
+    Jobs not due at ``now`` are skipped and omitted from the returned dict
+    (the caller merges, so their last result stays in the heartbeat).
+    The main loop only calls this every ``--refit-interval``, which is
+    therefore also the floor cadence for shorter-interval jobs.
+    """
     results: dict[str, dict] = {}
-    for module, extra, timeout_s in REFITS:
-        if _STOP:
-            break
+    for job in _resolved_schedule(default_interval_s, now):
+        if _STOP or not job["due"]:
+            continue
+        module, extra, timeout_s, key = (
+            job["module"], job["args"], job["timeout_s"], job["key"],
+        )
         started = time.time()
+        _LAST_REFIT_RUN[key] = started
         try:
             proc = subprocess.run(
                 [sys.executable, "-m", module, *extra],
@@ -213,18 +326,18 @@ def _run_refits() -> dict:
             )
             ok = proc.returncode == 0
             tail = (proc.stdout or "").strip().splitlines()[-3:]
-            results[module.rsplit(".", 1)[-1]] = {
+            results[key] = {
                 "ok": ok,
                 "duration_s": round(time.time() - started, 1),
                 "tail": tail,
                 "error": None if ok else (proc.stderr or "").strip()[-500:],
             }
             (log.info if ok else log.warning)(
-                f"[REFIT] {module} {'ok' if ok else 'FAILED'} in "
-                f"{time.time() - started:.1f}s"
+                f"[REFIT] {module} {' '.join(extra)} {'ok' if ok else 'FAILED'} in "
+                f"{time.time() - started:.1f}s".rstrip()
             )
         except subprocess.TimeoutExpired:
-            results[module.rsplit(".", 1)[-1]] = {
+            results[key] = {
                 "ok": False,
                 "duration_s": round(time.time() - started, 1),
                 "tail": [],
@@ -232,7 +345,7 @@ def _run_refits() -> dict:
             }
             log.warning(f"[REFIT] {module} timed out after {timeout_s}s")
         except Exception as exc:  # noqa: BLE001 - a refit must not stop collection
-            results[module.rsplit(".", 1)[-1]] = {
+            results[key] = {
                 "ok": False,
                 "duration_s": round(time.time() - started, 1),
                 "tail": [],
@@ -300,7 +413,8 @@ def main() -> int:
     ap.add_argument("--shard-stagger", type=float, default=1.0,
                     help="seconds between shard connections")
     ap.add_argument("--refit-interval", type=float, default=3600.0,
-                    help="seconds between artifact refits")
+                    help="seconds between artifact refit cycles (default cadence; "
+                         "per-job REFITS intervals of 6h/24h override it when longer)")
     ap.add_argument("--retain-event-days", type=int, default=4,
                     help="days of book-event tape to keep (0 disables)")
     ap.add_argument("--retain-days", type=int, default=60,
@@ -323,6 +437,13 @@ def main() -> int:
         f"{args.shards}x{args.tokens_per_shard}={covered_tokens} book tokens "
         f"(covers {covered_tokens // 2} markets; {needed_tokens // 2} at the cap), "
         f"refit every {args.refit_interval:.0f}s, retention {args.retain_days}d"
+    )
+    log.info(
+        f"[COLLECT] refit schedule ({len(REFITS)} jobs): "
+        + ", ".join(
+            f"{j['key']} every {j['interval_s']:.0f}s (timeout {j['timeout_s']}s)"
+            for j in _resolved_schedule(args.refit_interval)
+        )
     )
     if covered_tokens < needed_tokens:
         log.warning(
@@ -364,7 +485,9 @@ def main() -> int:
 
             if not args.no_refit and now - last_refit >= args.refit_interval:
                 last_refit = now
-                refit_results = _run_refits()
+                refit_results.update(
+                    _run_refits(default_interval_s=args.refit_interval, now=now)
+                )
                 if not args.no_retention:
                     _prune_tape(args.retain_days, args.retain_event_days)
 
@@ -374,6 +497,7 @@ def main() -> int:
                 "child_heartbeat_age_s": _child_heartbeat_age(),
                 "restarts": restarts,
                 "refits": refit_results,
+                "refit_last_run_s": dict(_LAST_REFIT_RUN),
                 "tape_dirs": {
                     s: len(list((TAPE / s).glob("date=*"))) for s in ("clob_trades", "clob_events")
                 },

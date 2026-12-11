@@ -1939,6 +1939,8 @@ def build_engine_for_market(
         "tick_size": float(market["tick_size"]),
         "neg_risk": bool(market["neg_risk"]),
         "event_id": market.get("event_id"),
+        "market_question": market.get("question") or payload.get("question"),
+        "market_category": market.get("category") or payload.get("category"),
         "fee_rate_bps": int(market["fee_rate_bps"]),
         "min_order_usd": float(market["order_min_usd"]),
         "fee_schedule": fee_schedule,

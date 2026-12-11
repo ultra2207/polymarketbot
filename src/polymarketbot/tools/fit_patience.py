@@ -31,14 +31,32 @@ their ``pooled|<bucket>`` curve, pooled-bucket cells toward the overall
 pooled curve. Cells with fewer than ``MIN_CELL_N`` fills carry their parent
 curve exactly (basis-labelled, never hidden).
 
+Records are persisted in ``data/derived/patience_fills.parquet`` (one row per
+classified fill: condition_id, cohort, utc_hour_bucket, fill_ts_ns,
+completion_offset_s, fraction-event offset/value lists, censored flag) so
+evidence accumulates beyond the 4-day events retention. Default runs append
+only fills with ``fill_ts > stored max`` and compute the curve from ALL
+stored records. A fill appended before its full 24h replay window is on tape
+has a truncated walk; such provisional records (``fill_ts > tape_max - 24h``)
+are re-replayed and refreshed in place on later runs until they mature --
+mature records are never touched, so the store is append-only for mature
+evidence while the provisional tail converges to its full-window replay
+(entry books are still retained: 24h < 4d, absent a >4d collector gap, which
+is logged as a GAP and never fabricated; an unrefreshable provisional record
+keeps its last replay and is counted in the log). ``--force`` rebuilds the
+store from the available tape.
+
+
 Writes ``data/derived/patience_curve.json`` with per-cell ``{n_fills, cdf,
-median_s, p90_s, basis}``, the ``pooled`` cell, and the horizon. A quantile
+expected_fraction_completed, median_s, p90_s, basis}``, the ``pooled`` cell,
+and the horizon. A quantile
 the censored tail never reaches within the horizon is written as ``null``
 (measured: not observed), never extrapolated.
 
 Usage
 -----
     uv run python -m polymarketbot.tools.fit_patience
+    uv run python -m polymarketbot.tools.fit_patience --force
 """
 
 from __future__ import annotations
@@ -52,6 +70,8 @@ from typing import Any
 
 import duckdb
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.scanner.candidates import infer_market_category
@@ -65,6 +85,22 @@ from polymarketbot.tools.fit_deskew_pathways import (
 log = get_logger("fit_patience")
 
 PATIENCE_ARTIFACT = Path("data/derived/patience_curve.json")
+
+#: Append-only store of classified fill records (one row per fill).
+STORE_PATH = Path("data/derived/patience_fills.parquet")
+
+_STORE_SCHEMA = pa.schema(
+    [
+        ("condition_id", pa.string()),
+        ("cohort", pa.string()),
+        ("utc_hour_bucket", pa.string()),
+        ("fill_ts_ns", pa.int64()),
+        ("completion_offset_s", pa.float64()),
+        ("fraction_event_offsets_s", pa.list_(pa.float64())),
+        ("fraction_event_values", pa.list_(pa.float64())),
+        ("censored", pa.bool_()),
+    ]
+)
 
 #: Log-spaced grid: 36 points from 10 s to the 24h replay horizon.
 GRID_MIN_S = 10.0
@@ -264,6 +300,59 @@ def _cell(
     }
 
 
+def _load_store(path: Path) -> list[dict[str, Any]]:
+    """Persisted fill records, in file order. Empty when no store exists."""
+    if not path.exists():
+        return []
+    rows = pq.read_table(path).to_pylist()
+    records: list[dict[str, Any]] = []
+    for row in rows:
+        records.append(
+            {
+                "condition_id": str(row["condition_id"]),
+                "cohort": str(row["cohort"]),
+                "utc_hour_bucket": str(row["utc_hour_bucket"]),
+                "fill_ts_ns": int(row["fill_ts_ns"]),
+                "completion_offset_s": (
+                    None
+                    if row["completion_offset_s"] is None
+                    else float(row["completion_offset_s"])
+                ),
+                "fraction_event_offsets_s": [
+                    float(v) for v in (row["fraction_event_offsets_s"] or [])
+                ],
+                "fraction_event_values": [
+                    float(v) for v in (row["fraction_event_values"] or [])
+                ],
+                "censored": bool(row["censored"]),
+            }
+        )
+    return records
+
+
+def _write_store(path: Path, records: list[dict[str, Any]]) -> None:
+    """Atomically rewrite the store (logically append-only; see module doc)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table = pa.Table.from_pylist(records, schema=_STORE_SCHEMA)
+    temp = path.with_suffix(".tmp.parquet")
+    pq.write_table(table, temp)
+    temp.replace(path)
+
+
+def _curve_record(
+    row: dict[str, Any],
+) -> tuple[str, str, float | None, tuple[tuple[float, float], ...]]:
+    events = tuple(
+        zip(row["fraction_event_offsets_s"], row["fraction_event_values"], strict=True)
+    )
+    return (
+        str(row["cohort"]),
+        str(row["utc_hour_bucket"]),
+        row["completion_offset_s"],
+        events,
+    )
+
+
 def _fit_cells(
     records: list[
         tuple[str, str, float | None, tuple[tuple[float, float], ...]]
@@ -357,6 +446,8 @@ def _fit_cells(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--force", action="store_true", help="rebuild the fill store from the available tape (default: append only fills newer than the stored max)")
+    parser.add_argument("--store", type=Path, default=STORE_PATH)
     parser.add_argument("--census", type=Path, default=Path("data/derived/reward_market_measurements.json"))
     parser.add_argument("--out", type=Path, default=PATIENCE_ARTIFACT)
     args = parser.parse_args(argv)
@@ -388,24 +479,127 @@ def main(argv: list[str] | None = None) -> int:
     books = _load_books(con, asset_ids)
     con.close()
 
-    records: list[
-        tuple[str, str, float | None, tuple[tuple[float, float], ...]]
-    ] = []
+    tape_max_ns = max(
+        (items[-1][0] for items in trades.values() if items), default=0
+    )
+    tape_min_ns = min(
+        (items[0][0] for items in trades.values() if items), default=0
+    )
+    events_min_ns = min(
+        (int(book[0][0]) for book in books.values() if len(book[0])), default=None
+    )
+
+    def _fmt_ts(ns: int) -> str:
+        return datetime.fromtimestamp(ns / 1_000_000_000.0, UTC).isoformat()
+
+    stored_records: list[dict[str, Any]] = [] if args.force else _load_store(args.store)
+    carried = len(stored_records)
+    stored_max_ns = max((int(r["fill_ts_ns"]) for r in stored_records), default=0)
+    cutoff_ns = tape_max_ns - horizon_ns
+    store_records: list[dict[str, Any]] = list(stored_records)
+    gap_prints = new_fills = refreshed = stale_provisional = 0
+    if not args.force:
+        provisional = [
+            row for row in store_records if int(row["fill_ts_ns"]) > cutoff_ns
+        ]
+        if provisional:
+            trade_index = {
+                (cid, int(trade[0])): idx
+                for cid, items in trades.items()
+                for idx, trade in enumerate(items)
+            }
+            for row in provisional:
+                cid = str(row["condition_id"])
+                idx = trade_index.get((cid, int(row["fill_ts_ns"])))
+                replayed = (
+                    None
+                    if idx is None or cid not in markets
+                    else _replay_fill(
+                        markets[cid], trades[cid], idx, books, horizon_ns
+                    )
+                )
+                if replayed is None:
+                    stale_provisional += 1
+                    continue
+                _, completion_s, events = replayed
+                hour = datetime.fromtimestamp(
+                    int(row["fill_ts_ns"]) / 1_000_000_000.0, UTC
+                ).hour
+                row.update(
+                    cohort=_cohort_of(markets[cid]),
+                    utc_hour_bucket=_time_bucket(hour),
+                    completion_offset_s=completion_s,
+                    fraction_event_offsets_s=[off for off, _ in events],
+                    fraction_event_values=[frac for _, frac in events],
+                    censored=completion_s is None,
+                )
+                refreshed += 1
+            if stale_provisional:
+                log.warning(
+                    f"incremental: {stale_provisional} provisional record(s) could "
+                    f"not be re-replayed (entry book aged out or fill aged off "
+                    f"tape); last replay kept"
+                )
     cohort_counts: dict[str, int] = defaultdict(int)
     for cid in traded:
         row = markets[cid]
         cohort = _cohort_of(row)
         market_trades = trades[cid]
         for index in range(len(market_trades)):
+            fill_ts_candidate = int(market_trades[index][0])
+            if not args.force and fill_ts_candidate <= stored_max_ns:
+                continue
+            if events_min_ns is not None and fill_ts_candidate < events_min_ns:
+                gap_prints += 1
+                continue
             replayed = _replay_fill(row, market_trades, index, books, horizon_ns)
             if replayed is None:
                 continue
             fill_ts_ns, completion_s, events = replayed
             hour = datetime.fromtimestamp(fill_ts_ns / 1_000_000_000.0, UTC).hour
-            records.append((cohort, _time_bucket(hour), completion_s, events))
-            cohort_counts[cohort] += 1
+            store_records.append(
+                {
+                    "condition_id": str(cid),
+                    "cohort": cohort,
+                    "utc_hour_bucket": _time_bucket(hour),
+                    "fill_ts_ns": int(fill_ts_ns),
+                    "completion_offset_s": completion_s,
+                    "fraction_event_offsets_s": [off for off, _ in events],
+                    "fraction_event_values": [frac for _, frac in events],
+                    "censored": completion_s is None,
+                }
+            )
+            new_fills += 1
+    if gap_prints:
+        log.warning(
+            f"GAP: fills at or after stored max {_fmt_ts(stored_max_ns or tape_min_ns)} "
+            f"precede earliest retained book {_fmt_ts(events_min_ns or 0)}; "
+            f"skipped window ({_fmt_ts(stored_max_ns or tape_min_ns)}, "
+            f"{_fmt_ts(events_min_ns or 0)}): {gap_prints} prints have no retained "
+            f"entry book and were not stored (never fabricated)"
+        )
+    if refreshed or stale_provisional:
+        log.info(
+            f"incremental: refreshed {refreshed} provisional record(s) in "
+            f"({_fmt_ts(cutoff_ns)}, {_fmt_ts(tape_max_ns)}]; "
+            f"{stale_provisional} stale provisional kept"
+        )
+    if len(store_records) < carried:
+        raise SystemExit("incremental store regressed; refusing to write a curve")
+    records = [_curve_record(row) for row in store_records]
+    for row in store_records:
+        cohort_counts[str(row["cohort"])] += 1
     if not records:
         raise SystemExit("no classified fill in the tape; refusing to write a curve")
+    new_max_ns = max(int(r["fill_ts_ns"]) for r in store_records)
+    if args.force or new_fills or refreshed or not args.store.exists():
+        _write_store(args.store, store_records)
+    log.info(
+        f"incremental: {new_fills} new fills appended this run vs {carried} "
+        f"carried ({refreshed} provisional refreshed); store rows="
+        f"{len(store_records)}, stored max fill ts={_fmt_ts(new_max_ns)}"
+        + (" (force rebuild)" if args.force else "")
+    )
 
     pooled, pooled_buckets, cells = _fit_cells(records, grid)
     completed_total = sum(1 for _, _, offset, _ in records if offset is not None)
@@ -487,6 +681,15 @@ def main(argv: list[str] | None = None) -> int:
             "census": str(args.census),
             "markets_with_prints": len(traded),
             "book_assets": len(books),
+            "store": str(args.store),
+            "store_rows": len(store_records),
+            "mode": "force" if args.force else "incremental",
+            "new_fills_this_run": int(new_fills),
+            "carried_fills": int(carried),
+            "stored_max_fill_ts_ns": int(new_max_ns),
+            "gap_prints_skipped": int(gap_prints),
+            "provisional_refreshed_fills": int(refreshed),
+            "stale_provisional_kept": int(stale_provisional),
         },
         "definition": {
             "fill": "eligible one-sided SELL fill, same eligibility as fit_deskew_pathways",
@@ -501,6 +704,8 @@ def main(argv: list[str] | None = None) -> int:
             "classified_fills": len(records),
             "completed_fills": completed_total,
             "censored_fills": len(records) - completed_total,
+            "new_fills_this_run": int(new_fills),
+            "carried_fills": int(carried),
         },
         "pooled_cdf_at": pooled_cdf_at,
         "pooled_fraction_at": pooled_fraction_at,

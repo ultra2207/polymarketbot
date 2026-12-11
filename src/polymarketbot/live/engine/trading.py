@@ -93,6 +93,8 @@ class RealMoneyTradingEngine(
         event_id: str | None = None,
         router: Any | None = None,
         settlement_meta: dict[str, Any] | None = None,
+        market_question: str | None = None,
+        market_category: str | None = None,
         *,
         fee_schedule: FeeSchedule,
     ) -> None:
@@ -217,6 +219,8 @@ class RealMoneyTradingEngine(
             fee_schedule=fee_schedule,
             bankroll_usd=init_cash,
             cash_reserve_usd=float(cash_reserve_usd),
+            market_question=market_question,
+            market_category=market_category,
         )
         self.quote_tick_size = self.tick_size
 

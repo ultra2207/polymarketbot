@@ -66,11 +66,12 @@ class Job:
 
 JOBS: tuple[Job, ...] = (
     Job("fill_intensity", "polymarketbot.tools.fit_intensity_model", 1800, 280),
-    # --force: without it every run reports "markets already present; skipped"
+    # incremental by default (watermarked partials); --force resets accumulation
     # and the artifact freezes at the first fit, so new tape never enters
     # the route counts.
     Job("deskew_pathways", "polymarketbot.tools.fit_deskew_pathways", 3600, 280,
-        ("--force",)),
+        ()),  # incremental by default; --force would reset accumulation watermarks
+
     Job("fit_patience", "polymarketbot.tools.fit_patience", 3600, 280),
     Job(
         "fill_table",
