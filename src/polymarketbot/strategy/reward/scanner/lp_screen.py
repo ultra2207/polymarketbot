@@ -1283,6 +1283,7 @@ def find_optimal_lp_markets(
     ):
         from polymarketbot.dataapi import DataAPIClient
         from polymarketbot.strategy.sizing import (
+            SizingInputsUnmeasured,
             conservative_spread_summary,
             live_microstructure_summary,
             summarize_live_trades,
@@ -1401,42 +1402,51 @@ def find_optimal_lp_markets(
             )
             cand["realized_cohort_markout_5m"] = realized_m5
             summary: dict[str, float | int | None] | None = None
-            if maker_fee is not None and tick_c > 0.0 and lvl_yes is not None and lvl_no is not None:
-                summary = live_microstructure_summary(
-                    yes_bids=lvl_yes[0],
-                    yes_asks=lvl_yes[1],
-                    no_bids=lvl_no[0],
-                    no_asks=lvl_no[1],
-                    trade_stats=trade_stats,
-                    max_spread_cents=float(cand["max_spread"]),
-                    tick_size_cents=tick_c,
-                    daily_reward_pool=float(cand["daily_pool"]),
-                    quote_size=float(cand["quote_size"]),
-                    competing_score=cons_comp_score,
-                    maker_fee_usd_per_share=float(maker_fee),
-                    taker_fee_rate=taker_rate,
-                    range_1h_cents=rng_1h,
-                    range_24h_cents=rng_24h,
-                    sponsored_share=spon_share,
-                    native_daily_rate=None if nat_rate is None else float(nat_rate),
-                    realized_markout_usd_per_share=realized_m5,
+            try:
+                if maker_fee is not None and tick_c > 0.0 and lvl_yes is not None and lvl_no is not None:
+                    summary = live_microstructure_summary(
+                        yes_bids=lvl_yes[0],
+                        yes_asks=lvl_yes[1],
+                        no_bids=lvl_no[0],
+                        no_asks=lvl_no[1],
+                        trade_stats=trade_stats,
+                        max_spread_cents=float(cand["max_spread"]),
+                        tick_size_cents=tick_c,
+                        daily_reward_pool=float(cand["daily_pool"]),
+                        quote_size=float(cand["quote_size"]),
+                        competing_score=cons_comp_score,
+                        maker_fee_usd_per_share=float(maker_fee),
+                        taker_fee_rate=taker_rate,
+                        range_1h_cents=rng_1h,
+                        range_24h_cents=rng_24h,
+                        sponsored_share=spon_share,
+                        native_daily_rate=None if nat_rate is None else float(nat_rate),
+                        realized_markout_usd_per_share=realized_m5,
+                    )
+                elif maker_fee is not None and tick_c > 0.0:
+                    fill_rows = _fill_policy(tick_c, float(cand["max_spread"]))
+                    summary = conservative_spread_summary(
+                        max_spread_cents=float(cand["max_spread"]),
+                        tick_size_cents=tick_c,
+                        daily_reward_pool=float(cand["daily_pool"]),
+                        quote_size=float(cand["quote_size"]),
+                        competing_score=cons_comp_score,
+                        mid_price=float(cand["real_mid"]),
+                        capital_usd=float(cand["capital_required"]),
+                        maker_fee_usd_per_share=float(maker_fee),
+                        trades_per_min=tpm_24h,
+                        fill_rows=fill_rows,
+                        range_1h_cents=rng_1h,
+                        range_24h_cents=rng_24h,
+                    )
+            except SizingInputsUnmeasured:
+                # A candidate whose fill risk cannot be priced at its holding
+                # horizon is not quotable, but one unpriceable candidate must
+                # not abort the whole universe scan (it did, killing rescans).
+                calm_rejects["fill_risk_unmeasured"] = (
+                    calm_rejects.get("fill_risk_unmeasured", 0) + 1
                 )
-            elif maker_fee is not None and tick_c > 0.0:
-                fill_rows = _fill_policy(tick_c, float(cand["max_spread"]))
-                summary = conservative_spread_summary(
-                    max_spread_cents=float(cand["max_spread"]),
-                    tick_size_cents=tick_c,
-                    daily_reward_pool=float(cand["daily_pool"]),
-                    quote_size=float(cand["quote_size"]),
-                    competing_score=cons_comp_score,
-                    mid_price=float(cand["real_mid"]),
-                    capital_usd=float(cand["capital_required"]),
-                    maker_fee_usd_per_share=float(maker_fee),
-                    trades_per_min=tpm_24h,
-                    fill_rows=fill_rows,
-                    range_1h_cents=rng_1h,
-                    range_24h_cents=rng_24h,
-                )
+                return None
 
             if summary is not None:
                 effective_daily = float(summary["conservative_net_daily"])
