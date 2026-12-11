@@ -269,6 +269,42 @@ def _read_bucket(index: int) -> dict[str, dict[str, Any]] | None:
     return payload
 
 
+def _dirichlet_multinomial_loglik(counts: list[int], alpha: float, prior: list[float]) -> float:
+    """log P(counts) under DirMult(alpha*prior) for one market."""
+    n = float(sum(counts))
+    a0 = float(alpha)
+    value = math.lgamma(a0) - math.lgamma(a0 + n)
+    for c, p in zip(counts, prior):
+        # A pathway the pooled prior never takes carries zero mass; lgamma(0)
+        # is undefined, so the concentration gets a numerical floor of 1e-9
+        # pseudo-counts (not a modelling claim: 0.000000001 of a round trip).
+        a = max(alpha * p, 1e-9)
+        value += math.lgamma(a + c) - math.lgamma(a)
+    return value
+
+
+def _fit_prior_strength(
+    counts_by_market: list[list[int]], prior: list[float]
+) -> float:
+    """Empirical-Bayes prior strength (pseudo-counts) maximising the marginal likelihood.
+
+    The market's own mix is a noisy estimate when n is small; the cohort is a
+    noisy estimate when n is large. ``alpha`` is the number of pseudo-counts the
+    cohort is worth, fitted over every market with at least one matched round
+    trip, so the shrinkage is a measured quantity rather than a chosen cutoff.
+    """
+    usable = [c for c in counts_by_market if sum(c) > 0]
+    if not usable:
+        return 0.0
+    grid = [0.25 * (1.35**i) for i in range(40)]
+    best_alpha, best_ll = 0.0, float("-inf")
+    for alpha in grid:
+        ll = sum(_dirichlet_multinomial_loglik(c, alpha, prior) for c in usable)
+        if ll > best_ll:
+            best_alpha, best_ll = alpha, ll
+    return best_alpha
+
+
 def _fractions(counts: dict[str, int]) -> dict[str, float]:
     total = sum(int(counts.get(pathway, 0)) for pathway in PATHWAYS)
     if total <= 0:
@@ -386,24 +422,38 @@ def main(argv: list[str] | None = None) -> int:
     }
     all_fractions = _fractions(dict(all_counts))
 
+    # Empirical-Bayes shrinkage: every market gets its own posterior mix, a
+    # cohort prior updated by its own matched round trips. A market with no
+    # round trips keeps the cohort exactly; one with many converges to its own
+    # counts. The prior strength is fitted, not a hard 20-sample cutoff.
+    counts_matrix = [
+        [int((combined[cid].get("counts") or {}).get(pathway, 0)) for pathway in PATHWAYS]
+        for cid in condition_ids
+    ]
+    prior_all = [all_fractions[pathway] for pathway in PATHWAYS]
+    alpha = _fit_prior_strength(counts_matrix, prior_all)
+
     out_markets: dict[str, dict[str, Any]] = {}
     measured_rows = pooled_rows = 0
-    for cid in condition_ids:
-        row = combined[cid]
-        counts = {pathway: int(row["counts"].get(pathway, 0)) for pathway in PATHWAYS}
-        sample = sum(counts.values())
+    for cid, counts_row in zip(condition_ids, counts_matrix):
+        counts = dict(zip(PATHWAYS, counts_row))
+        sample = sum(counts_row)
         cohort = cohort_of[cid]
+        prior = cohort_fractions.get(cohort) or all_fractions
+        prior_vec = [prior[pathway] for pathway in PATHWAYS]
+        total = float(sample) + float(alpha)
+        weights = {
+            pathway: (
+                (float(prior_vec[i]) * float(alpha) + float(counts_row[i])) / total
+                if total > 0.0
+                else prior_vec[i]
+            )
+            for i, pathway in enumerate(PATHWAYS)
+        }
+        basis = f"posterior:{cohort}:n={sample}"
         if sample >= MIN_MATCHED_ROUND_TRIPS:
-            weights = _fractions(counts)
-            basis = "measured"
             measured_rows += 1
         else:
-            if cohort in cohort_fractions:
-                weights = cohort_fractions[cohort]
-                basis = f"pooled:{cohort}"
-            else:
-                weights = all_fractions
-                basis = "pooled:all"
             pooled_rows += 1
         out_markets[cid] = {
             "sample": sample,
@@ -433,6 +483,7 @@ def main(argv: list[str] | None = None) -> int:
             "horizon": "measured median round-trip holding time from the de-skew calibration diagnostics",
         },
         "min_matched_round_trips": MIN_MATCHED_ROUND_TRIPS,
+        "prior_strength_alpha": round(float(alpha), 6),
         "cohorts": {
             name: {pathway: round(weights[pathway], 12) for pathway in PATHWAYS}
             for name, weights in cohort_fractions.items()
@@ -446,7 +497,8 @@ def main(argv: list[str] | None = None) -> int:
     elapsed = (datetime.now(UTC) - started).total_seconds()
     log.info(
         f"wrote {args.out}: {len(out_markets)} markets "
-        f"({measured_rows} measured, {pooled_rows} pooled), "
+        f"({measured_rows} above the reference minimum, {pooled_rows} shrunk), "
+        f"prior strength alpha={alpha:.3g} pseudo-counts, "
         f"minimum {MIN_MATCHED_ROUND_TRIPS} matched round trips, "
         f"{written} buckets written / {skipped} skipped, "
         f"{classified_total} classified fills this run, "

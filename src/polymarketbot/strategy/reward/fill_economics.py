@@ -267,14 +267,13 @@ def resolve_fill_economics(
     mix_basis = "unmeasured"
     if artifact is not None:
         own = artifact.markets.get(cid)
-        # A market's own mix is used only once its matched round trips clear the
-        # fit's minimum; below it the artifact stores the pooled cohort weights
-        # with a small sample stamp, and labelling those as the market's own
-        # would claim a per-market measurement that does not exist.
-        min_sample = max(1, int(artifact.min_matched_round_trips or 0))
-        if own is not None and own.sample >= min_sample and own.complete():
+        # The artifact carries a per-market posterior mix for every market:
+        # its cohort prior updated by its own matched round trips (empirical
+        # Bayes). A market with no round trips therefore keeps the cohort
+        # exactly; a market with many is almost entirely its own counts.
+        if own is not None and own.complete():
             weights = own.weights
-            mix_basis = f"market(sample {own.sample})"
+            mix_basis = own.basis or f"posterior:n={own.sample}"
         else:
             cohort = _category_cohort(category)
             pooled = artifact.cohorts.get(cohort) or artifact.cohorts.get("default")
