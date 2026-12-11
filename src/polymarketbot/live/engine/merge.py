@@ -8,9 +8,11 @@ from dataclasses import dataclass
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.onchain.ctf import MergeExecutionResult
 from polymarketbot.strategy.onchain.settlement import (
+    CTF,
     NEGRISK_ADAPTER,
     ROUTER,
     SettlementRoute,
+    _is_approved_for_all,
     amount_to_6dp,
     build_ctf_merge,
     build_negrisk_merge,
@@ -312,6 +314,32 @@ class MergeMixin:
                     target = ROUTER
                 elif route is SettlementRoute.NEGRISK_MERGE:
                     if uses_relayer:
+                        # The relayer executes against the CTF collateral
+                        # adapter, so the direct-route verify_route() check
+                        # (NEGRISK_ADAPTER) does not cover it. Verify the
+                        # holder's CTF operator approval for the adapter that
+                        # will actually pull the tokens before broadcasting.
+                        try:
+                            approved = _is_approved_for_all(
+                                self.ctf_client.chain_client,
+                                CTF,
+                                addr,
+                                NEGRISK_CTF_COLLATERAL_ADAPTER,
+                            )
+                        except Exception as exc:  # noqa: BLE001 - an unverified approval is not an approval
+                            logger.error(
+                                "Settlement aborted: CTF isApprovedForAll for the "
+                                f"relayer adapter is unreadable: {exc}"
+                            )
+                            return None
+                        if not approved:
+                            logger.error(
+                                "Settlement aborted: the holder has not approved "
+                                f"{NEGRISK_CTF_COLLATERAL_ADAPTER} on CTF "
+                                f"(CTF.setApprovalForAll({NEGRISK_CTF_COLLATERAL_ADAPTER}, true) "
+                                "is required for the gasless merge)"
+                            )
+                            return None
                         # The gasless adapter exposes the CTF merge signature
                         # with pUSD; the legacy NegRiskAdapter call is different.
                         calldata = build_ctf_merge(
