@@ -8,7 +8,9 @@ the hours already replayed.
 from __future__ import annotations
 
 import math
+import os
 import time
+import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -136,12 +138,22 @@ def _fill_hour(
                     }
                 )
     cache.parent.mkdir(parents=True, exist_ok=True)
-    temporary = cache.with_suffix(".tmp.parquet")
+    # A unique temporary per worker: concurrent workers may replay the same
+    # hour (duplicate job or a retried partition) and a shared tmp name let one
+    # replace the other's file, failing with FileNotFoundError on Windows.
+    temporary = cache.with_name(f"{cache.stem}.tmp.{os.getpid()}.{uuid.uuid4().hex}.parquet")
     pd.DataFrame(
         records,
         columns=["asset", "ts_ns", "tick", "capture", "markout"],
     ).to_parquet(temporary, index=False)
-    temporary.replace(cache)
+    try:
+        temporary.replace(cache)
+    except OSError:
+        # Another worker finished this hour first; its cache is the result.
+        if not cache.exists():
+            temporary.unlink(missing_ok=True)
+            raise
+        temporary.unlink(missing_ok=True)
     return records, True
 
 
@@ -171,6 +183,7 @@ def fill_sequences(
     ``ctf_maker_markout.json``.  Each finished hour is cached, so a bounded
     invocation resumes from the hours already replayed.
     """
+    hours = list(dict.fromkeys(hours))  # one job per cache key
     jobs = [
         (
             date,

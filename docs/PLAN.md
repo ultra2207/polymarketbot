@@ -242,6 +242,7 @@ absent and the market is refused.
 | `ctf_quote_fill_horizon.json` | `p_fill` | 6 h (merge) | 7 d |
 | `ctf_maker_markout.json` | inventory variance | 6 h (book + print replay) | 7 d |
 | `exit_calibration.json` | volatility cutoff | daily census | 7 d |
+| `risk_calibration.json` | quote gate | 6 h (refresh tool) | 12 h |
 
 The fill-table/markout merge job backs up both JSON artifacts before rewriting
 them; if a run measures no cells (sparse tape) the daemon restores the backup

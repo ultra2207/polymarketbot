@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -463,41 +464,8 @@ def _tape_stamp(root: Path) -> int:
     return newest
 
 
-def measure_risk_calibration(
-    events_root: str | Path | None = None,
-    trades_root: str | Path | None = None,
-) -> RiskCalibration:
-    """Measure the quote gate's coefficients from the live rolling tape.
-
-    This is the only way the engine obtains gate coefficients. Every number is
-    the fitter's own estimator over the trailing
-    ``fit_risk_calibration.MEASUREMENT_WINDOW_HOURS`` of the live tape:
-    ``c_depth``/``beta_vol``/``v_ref`` from the logistic trigger fit,
-    ``z_score`` the measured ``1 - TRIGGER_BUDGET`` quantile, the pull/widen
-    multipliers from the measured replay (or the measured trigger when the
-    replay has no fill), and the streak threshold from the measured
-    losing-fill run lengths (``None`` when those runs never predict a loss).
-
-    Raises :class:`RiskCalibrationUnavailable` when the fit is not identified:
-    the caller must refuse to start, never run with the gate off.
-    """
-    from polymarketbot.tools.fit_risk_calibration import (
-        CalibrationRefusal,
-        measure_calibration,
-    )
-
-    events = Path(events_root or LIVE_TAPE_DIR / "clob_events")
-    trades = Path(trades_root or LIVE_TAPE_DIR / "clob_trades")
-    key = (str(events), str(trades), _tape_stamp(events))
-    cached = _MEASURED_CALIBRATIONS.get(key)
-    if cached is not None:
-        return cached
-
-    try:
-        payload = measure_calibration(events, trades)
-    except CalibrationRefusal as exc:
-        raise RiskCalibrationUnavailable(str(exc)) from exc
-
+def _risk_calibration_from_payload(payload: dict[str, Any]) -> RiskCalibration:
+    """Build the gate calibration from a measured payload (fresh or artifact)."""
     values = {
         name: payload[name]
         for name in (
@@ -545,9 +513,71 @@ def measure_risk_calibration(
         f"v_ref={calibration.v_ref:g}; {basis['action_basis']}; "
         f"adverse-fill streak threshold={calibration.consecutive_fills_threshold}"
     )
+    return calibration
+
+
+def _write_risk_calibration_artifact(payload: dict[str, Any]) -> None:
+    """Persist the measured payload so startup never replays the tape itself."""
+    try:
+        RISK_CALIBRATION_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = RISK_CALIBRATION_PATH.with_name(f".{RISK_CALIBRATION_PATH.name}.tmp")
+        tmp.write_text(json.dumps(payload, default=str, indent=1), encoding="utf-8")
+        tmp.replace(RISK_CALIBRATION_PATH)
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning(f"risk calibration artifact write failed: {exc}")
+
+
+def measure_risk_calibration(
+    events_root: str | Path | None = None,
+    trades_root: str | Path | None = None,
+    *,
+    budget_s: float = 45.0,
+) -> RiskCalibration:
+    """Measure the quote gate's coefficients from the live rolling tape.
+
+    This is the only way the engine obtains gate coefficients. Every number is
+    the fitter's own estimator over the trailing
+    ``fit_risk_calibration.MEASUREMENT_WINDOW_HOURS`` of the live tape:
+    ``c_depth``/``beta_vol``/``v_ref`` from the logistic trigger fit,
+    ``z_score`` the measured ``1 - TRIGGER_BUDGET`` quantile, the pull/widen
+    multipliers from the measured replay (or the measured trigger when the
+    replay has no fill), and the streak threshold from the measured
+    losing-fill run lengths (``None`` when those runs never predict a loss).
+
+    Raises :class:`RiskCalibrationUnavailable` when the fit is not identified:
+    the caller must refuse to start, never run with the gate off.
+    """
+    from polymarketbot.tools.fit_risk_calibration import (
+        CalibrationRefusal,
+        measure_calibration,
+    )
+
+    events = Path(events_root or LIVE_TAPE_DIR / "clob_events")
+    trades = Path(trades_root or LIVE_TAPE_DIR / "clob_trades")
+    key = (str(events), str(trades), _tape_stamp(events))
+    cached = _MEASURED_CALIBRATIONS.get(key)
+    if cached is not None:
+        return cached
+
+    # Hard startup budget: the fit replays the rolling tape and must not hold
+    # the run hostless. Past the budget the fitter stops and the engine refuses
+    # to start (no gate-off fallback); the daemon refreshes the measurement.
+    try:
+        payload = measure_calibration(
+            events, trades, deadline=time.time() + float(budget_s)
+        )
+    except CalibrationRefusal as exc:
+        raise RiskCalibrationUnavailable(str(exc)) from exc
+
+    _write_risk_calibration_artifact(payload)
+    calibration = _risk_calibration_from_payload(payload)
     _MEASURED_CALIBRATIONS.clear()
     _MEASURED_CALIBRATIONS[key] = calibration
     return calibration
+
+
+_RISK_CAL_CACHE: dict[tuple[str, str], RiskCalibration] = {}
+_RISK_CAL_LOCK = threading.Lock()
 
 
 def load_measured_risk_calibration(
@@ -556,11 +586,43 @@ def load_measured_risk_calibration(
 ) -> RiskCalibration:
     """Measured gate coefficients or :class:`RiskCalibrationUnavailable`.
 
-    The wrapper exists so startup and the engine constructor name the refusal
-    the same way; there is deliberately no ``None`` return, because ``None``
-    would reinstate a gate-off trading path.
+    The measurement replays the tape and is expensive; every engine in a
+    multi-market portfolio instantiates with the same roots, so the fit is
+    memoised per process. A startup that builds N engines pays it once, not N
+    times. The wrapper exists so startup and the engine constructor name the
+    refusal the same way; there is deliberately no ``None`` return, because
+    ``None`` would reinstate a gate-off trading path.
     """
-    return measure_risk_calibration(events_root, trades_root)
+    key = (str(events_root or ""), str(trades_root or ""))
+    with _RISK_CAL_LOCK:
+        cached = _RISK_CAL_CACHE.get(key)
+        if cached is not None:
+            return cached
+        # Startup reads the daemon-refreshed measurement; replaying the tape in
+        # the trading process held the run in startup for minutes. A stale or
+        # unreadable artifact is not used.
+        try:
+            age = time.time() - RISK_CALIBRATION_PATH.stat().st_mtime
+        except OSError:
+            age = None
+        if age is not None and age <= 43_200.0:
+            try:
+                payload = json.loads(RISK_CALIBRATION_PATH.read_text(encoding="utf-8"))
+                calibration = _risk_calibration_from_payload(payload)
+                _RISK_CAL_CACHE[key] = calibration
+                return calibration
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                logger.warning(
+                    f"risk calibration artifact unreadable ({exc}); "
+                    "refusing instead of measuring inside the trading process"
+                )
+                raise RiskCalibrationUnavailable(
+                    f"risk calibration artifact {RISK_CALIBRATION_PATH} is unreadable: {exc}"
+                ) from exc
+        raise RiskCalibrationUnavailable(
+            f"risk calibration artifact {RISK_CALIBRATION_PATH} is missing or older than 12h; "
+            "run polymarketbot.tools.refresh_risk_calibration (measurement daemon)"
+        )
 
 
 def install_risk_calibration(

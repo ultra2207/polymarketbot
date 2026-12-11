@@ -88,6 +88,14 @@ JOBS: tuple[Job, ...] = (
         validates_cells=True,
     ),
     Job(
+        "risk_calibration",
+        "polymarketbot.tools.refresh_risk_calibration",
+        21600,
+        280,
+        ("--budget-s", "240"),
+        failure_retry_s=21600.0,
+    ),
+    Job(
         "markout_prints",
         "polymarketbot.tools.markout_from_prints",
         21600,
@@ -124,6 +132,7 @@ OUTPUTS = {
     "fill_table": ROOT / "data" / "derived" / "ctf_quote_fill_horizon.json",
     "maker_markout": ROOT / "data" / "derived" / "ctf_maker_markout.json",
     "markout_prints": ROOT / "data" / "derived" / "ctf_maker_markout.json",
+    "risk_calibration": ROOT / "data" / "derived" / "risk_calibration.json",
     "exit_calibration": ROOT / "data" / "derived" / "exit_calibration.json",
 }
 

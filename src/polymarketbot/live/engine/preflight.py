@@ -93,7 +93,9 @@ class PreflightReport:
 class PreflightMixin:
     """Pre-flight and balance-sync methods for the live engine."""
 
-    def preflight_check(self) -> PreflightReport:
+    def preflight_check(
+        self, *, cash_basis_override: float | None = None
+    ) -> PreflightReport:
         """Inspect credentials, RPC connection, wallet balances, and contract allowances.
 
         Never mutates ``dry_run``: a preflight failure must surface as a report,
@@ -132,6 +134,15 @@ class PreflightMixin:
 
         free_cash = float(self.cash)
         locked_cash = float(self._compute_locked_cash())
+        # In a multi-market portfolio the engine's free cash is its slice
+        # remainder after every slice was reserved; readiness must be judged on
+        # the wallet the slices came from, not on one slice's leftover. The
+        # per-market lot was already enforced at sizing.
+        basis_cash = (
+            float(cash_basis_override)
+            if cash_basis_override is not None and float(cash_basis_override) > free_cash
+            else free_cash
+        )
         allowance_error: str | None = None
         approved = False
         allowances_payload: dict[str, Any] = {}
@@ -179,7 +190,7 @@ class PreflightMixin:
                 "Polygon RPC is unavailable; relayer settlement is unaffected, but "
                 "direct chain balance/receipt reads may be degraded."
             )
-        if free_cash <= 0.0:
+        if basis_cash <= 0.0:
             ready = False
             recs.append(
                 f"CLOB free collateral is $0.00. Fund the maker wallet ({addr}) on Polymarket to begin quoting."
@@ -226,7 +237,7 @@ class PreflightMixin:
         published_order_min = float(getattr(self, "min_order_usd", 0.0) or 0.0)
         order_floor_shares = max(CLOB_MIN_ORDER_SHARES, published_order_min)
         order_floor_cost = order_floor_shares * PAIR_REDEMPTION_USD
-        if 0.0 < free_cash < order_floor_cost:
+        if 0.0 < basis_cash < order_floor_cost:
             ready = False
             recs.append(
                 f"Free collateral ${free_cash:.2f} cannot fund the venue order floor: "
@@ -237,7 +248,7 @@ class PreflightMixin:
             )
         reward_lot = float(getattr(self, "rewards_min_size", 0.0) or 0.0)
         reward_lot_cost = reward_lot * PAIR_REDEMPTION_USD
-        if reward_lot > 0.0 and 0.0 < free_cash < reward_lot_cost:
+        if reward_lot > 0.0 and 0.0 < basis_cash < reward_lot_cost:
             ready = False
             recs.append(
                 f"Free collateral ${free_cash:.2f} cannot fund the reward-scoring lot: "

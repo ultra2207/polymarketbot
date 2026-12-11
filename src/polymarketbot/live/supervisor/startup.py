@@ -705,7 +705,11 @@ async def run_startup_check(ctx: RunContext) -> int | None:
         for eng in engines:
             eng.cash = ctx.portfolio.venue_free_cash
 
-    preflight = await asyncio.to_thread(ctx.engine.preflight_check)
+    wallet_basis = float(getattr(ctx, "total_wallet", 0.0) or 0.0)
+    preflight = await asyncio.to_thread(
+        ctx.engine.preflight_check,
+        cash_basis_override=(wallet_basis if wallet_basis > 0.0 else None),
+    )
     if getattr(preflight, "order_version", None) in (1, 2):
         ctx.order_version = int(preflight.order_version)
     sys.stdout.write(f"\n{preflight.summary()}\n")
