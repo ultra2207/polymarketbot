@@ -11,14 +11,15 @@ rules of :mod:`polymarketbot.tools.fit_deskew_pathways` -- its book/trade
 loaders and ``_book_at`` are reused by import, and the replay loop mirrors
 ``_classify_market`` minimally to record *when* the passive legs complete):
 
-* walk subsequent prints within the measured holding horizon, consuming the
-  held size against opposite-leg SELLs at/below the resting opposite bid and
-  same-leg BUYs at/above the resting held ask;
+* walk subsequent prints within the 24h replay window (entry-time book from
+  the events tape; subsequent prints from the trades tape, retained far
+  longer), consuming the held size against opposite-leg SELLs at/below the
+  resting opposite bid and same-leg BUYs at/above the resting held ask;
 * the fill's passive-completion time is the timestamp at which the
   cumulative passive fraction first reaches 1.0;
-* a fill still incomplete at the horizon is censored at the horizon.
+* a fill still incomplete at 24h is censored at 24h.
 
-The completion CDF is fitted on a log-spaced grid (10 s .. horizon) per cell
+The completion CDF is fitted on a log-spaced grid (10 s .. 24h) per cell
 ``cohort x UTC 6h bucket`` (00-06, 06-12, 12-18, 18-24), where the cohort is
 the census row's category when it carries one, else the measured question
 category (:func:`infer_market_category`, the same derivation the pathway fit
@@ -44,7 +45,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -54,10 +54,6 @@ import duckdb
 import numpy as np
 
 from polymarketbot.logs import get_logger
-from polymarketbot.strategy.reward.deskew_cost import (
-    DESKEW_CALIBRATION_ARTIFACT,
-    load_deskew_diagnostics,
-)
 from polymarketbot.strategy.reward.scanner.candidates import infer_market_category
 from polymarketbot.tools.fit_deskew_pathways import (
     _book_at,
@@ -70,9 +66,22 @@ log = get_logger("fit_patience")
 
 PATIENCE_ARTIFACT = Path("data/derived/patience_curve.json")
 
-#: Log-spaced grid: 24 points from 10 s to the measured horizon.
+#: Log-spaced grid: 36 points from 10 s to the 24h replay horizon.
 GRID_MIN_S = 10.0
-GRID_POINTS = 24
+GRID_POINTS = 36
+
+#: Replay window: subsequent prints are walked up to 24h after the fill;
+#: still incomplete then is censored at 24h.
+REPLAY_HORIZON_S = 86_400.0
+
+#: Pooled CDF checkpoints reported from the measured curve (operator's
+#: 7-hour question answered with the fitted CDF, not a window assumption).
+CHECKPOINTS: tuple[tuple[str, float], ...] = (
+    ("376s", 376.061),
+    ("1h", 3_600.0),
+    ("7h", 25_200.0),
+    ("24h", REPLAY_HORIZON_S),
+)
 
 #: Shrinkage pseudo-counts: a cell's CDF gets weight n/(n+k) against its
 #: parent curve. k=30 fills of parent prior against the cell's own sample.
@@ -308,17 +317,12 @@ def main(argv: list[str] | None = None) -> int:
 
     started = datetime.now(UTC)
     markets = _load_census(args.census)
-    diagnostics = load_deskew_diagnostics(DESKEW_CALIBRATION_ARTIFACT)
-    if diagnostics is None:
-        raise SystemExit(
-            "deskew calibration diagnostics absent: the measured holding "
-            "horizon is required to replay passive completion"
-        )
-    horizon_s = float(diagnostics.holding_horizon_s)
-    if not math.isfinite(horizon_s) or horizon_s <= 0.0:
-        raise SystemExit(f"measured holding horizon unusable: {horizon_s!r}")
+    # 24h replay window on tape prints (entry-time book from the events
+    # tape; subsequent prints from the longer-retained trades tape). The
+    # old 376s fitted-horizon window is now one reported checkpoint.
+    horizon_s = REPLAY_HORIZON_S
     horizon_ns = round(horizon_s * 1_000_000_000)
-    log.info(f"measured holding horizon {horizon_s:.3f}s ({horizon_ns} ns)")
+    log.info(f"replay horizon {horizon_s:.1f}s ({horizon_ns} ns)")
     grid = _grid_seconds(horizon_s)
     log.info(f"completion grid: {len(grid)} log-spaced points {grid[0]}s..{grid[-1]}s")
 
@@ -360,6 +364,19 @@ def main(argv: list[str] | None = None) -> int:
     pooled, pooled_buckets, cells = _fit_cells(records, grid)
     completed_total = sum(1 for _, _, offset in records if offset is not None)
 
+    def _cdf_at(t: float) -> float:
+        value = 0.0
+        for gt, share in zip(grid, pooled["cdf"], strict=True):
+            if gt > t:
+                break
+            value = float(share)
+        return value
+
+    pooled_cdf_at = {
+        label: round(_cdf_at(t), 10) for label, t in CHECKPOINTS
+    }
+    log.info(f"patience pooled CDF at checkpoints: {pooled_cdf_at}")
+
     for bucket in sorted(pooled_buckets):
         cell = pooled_buckets[bucket]
         log.info(
@@ -397,8 +414,8 @@ def main(argv: list[str] | None = None) -> int:
         },
         "definition": {
             "fill": "eligible one-sided SELL fill, same eligibility as fit_deskew_pathways",
-            "completion": "first timestamp cumulative passive fraction (opposite-bid + held-ask legs) reaches 1.0 within the measured horizon; otherwise censored at the horizon",
-            "cdf": "share of the cell's fills completed by each grid time (Kaplan-Meier; no fill is censored before the horizon)",
+            "completion": "first timestamp cumulative passive fraction (opposite-bid + held-ask legs) reaches 1.0 within the 24h replay window; otherwise censored at 24h",
+            "cdf": "share of the cell's fills completed by each grid time (Kaplan-Meier; no fill is censored before 24h)",
             "cohort": "census category when carried, else infer_market_category(question), else pooled",
             "time_bucket": "UTC hour of the fill in 6h buckets 00-06/06-12/12-18/18-24",
             "median_s_p90_s": "first grid time the CDF reaches 0.5/0.9; null when the censored tail never reaches it within the horizon",
@@ -408,6 +425,7 @@ def main(argv: list[str] | None = None) -> int:
             "completed_fills": completed_total,
             "censored_fills": len(records) - completed_total,
         },
+        "pooled_cdf_at": pooled_cdf_at,
         "pooled": pooled,
         "buckets": pooled_buckets,
         "cells": cells,

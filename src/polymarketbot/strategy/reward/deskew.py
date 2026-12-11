@@ -184,6 +184,12 @@ class PatienceDecision:
     p90_s: float | None
     cdf_now: float
     reason: str
+    opportunity_cost_cents: float = 0.0
+    """Capital opportunity cost of the step, cents/share (see patience_decision)."""
+    capital_marginal_rate_per_hour: float | None = None
+    """Net EV of redeployed capital, USD per USD per hour; None = not charged."""
+    freed_proceeds_cents_per_share: float | None = None
+    """Cross proceeds/share that waiting keeps locked, cents/share."""
 _PATIENCE_LOCK = threading.Lock()
 _PATIENCE_CACHE: PatienceCurve | None = None
 _PATIENCE_CACHE_MTIME: float | None = None
@@ -322,6 +328,8 @@ def patience_decision(
     cohort: str | None = None,
     utc_hour: int | None = None,
     curve: PatienceCurve | None = None,
+    capital_marginal_rate_per_hour: float | None = None,
+    freed_proceeds_cents_per_share: float | None = None,
 ) -> PatienceDecision | None:
     """Hold while waiting one more step pays, cross when it does not.
 
@@ -335,6 +343,13 @@ def patience_decision(
       a completion in this step avoids, weighted by its measured probability;
     * ``expected_adverse = adverse_rate_cents_per_s * dt`` -- the adverse
       drift the step carries.
+    * ``opportunity_cost = freed_proceeds_cents_per_share *
+      capital_marginal_rate_per_hour * dt_hours`` -- capital locked by waiting
+      could cross now and redeploy at the marginal net EV rate (USD per USD
+      per hour, the caller's KKT shadow price). Units: (cents/share) x
+      ($/$/hour) x hours; the dollar conversion cancels, leaving cents/share.
+      When either input is absent the term is zero and the reason names the
+      omission (``capital_marginal_rate_per_hour``) so logs show it uncharged.
 
     HOLD while ``expected_saving > expected_adverse`` and ``elapsed`` is
     below the cell's fitted p90 completion time (the last grid time when the
@@ -351,6 +366,22 @@ def patience_decision(
         raise ValueError(f"elapsed_s must be finite and non-negative, got {elapsed_s!r}")
     if not math.isfinite(saving) or not math.isfinite(rate):
         raise ValueError("passive saving and adverse rate must be finite")
+    marginal_rate = (
+        None
+        if capital_marginal_rate_per_hour is None
+        else float(capital_marginal_rate_per_hour)
+    )
+    freed = (
+        None
+        if freed_proceeds_cents_per_share is None
+        else float(freed_proceeds_cents_per_share)
+    )
+    if marginal_rate is not None and (
+        not math.isfinite(marginal_rate) or marginal_rate < 0.0
+    ):
+        raise ValueError("capital_marginal_rate_per_hour must be finite and non-negative")
+    if freed is not None and (not math.isfinite(freed) or freed < 0.0):
+        raise ValueError("freed_proceeds_cents_per_share must be finite and non-negative")
     active = curve if curve is not None else load_patience_curve()
     if active is None:
         return None
@@ -376,9 +407,25 @@ def patience_decision(
         hazard = min(1.0, max(0.0, (cdf_next - cdf_now) / survival))
     expected_saving = hazard * saving
     expected_adverse = rate * dt_s
+    # Opportunity cost of the step, cents/share: freed proceeds (c/share)
+    # redeployed at marginal_rate USD-per-USD-per-hour for dt_s/3600 hours.
+    # (c/share)*(1/h)*h = c/share -- the $100 conversion cancels. Absent
+    # inputs charge zero and are named in the reason, never invented.
+    opportunity_cost = 0.0
+    if marginal_rate is not None and freed is not None and dt_s > 0.0:
+        opportunity_cost = freed * marginal_rate * (dt_s / 3600.0)
+    opp_basis = (
+        f"opportunity cost {opportunity_cost:.4f}c/sh "
+        f"(freed {freed:.3f}c/sh x capital_marginal_rate_per_hour "
+        f"{marginal_rate:.6g} x {dt_s / 3600.0:.4f}h)"
+        if marginal_rate is not None and freed is not None
+        else "opportunity cost not charged (capital_marginal_rate_per_hour "
+        "absent, 0.0000c/sh)"
+    )
+    expected_wait_cost = expected_adverse + opportunity_cost
     p90_limit = float(cell.p90_s) if cell.p90_s is not None else float(grid[-1])
     past_p90 = elapsed >= p90_limit
-    hold = bool(dt_s > 0.0 and not past_p90 and expected_saving > expected_adverse)
+    hold = bool(dt_s > 0.0 and not past_p90 and expected_saving > expected_wait_cost)
     if past_p90:
         verdict = (
             f"elapsed {elapsed:.1f}s at/past the fitted p90 completion "
@@ -387,14 +434,16 @@ def patience_decision(
     elif hold:
         verdict = (
             f"expected saving {expected_saving:.4f}c/sh "
-            f"(hazard {hazard:.4f} x {saving:.3f}c/sh) exceeds expected adverse "
-            f"{expected_adverse:.4f}c/sh over the next {dt_s:.1f}s"
+            f"(hazard {hazard:.4f} x {saving:.3f}c/sh) exceeds wait cost "
+            f"{expected_wait_cost:.4f}c/sh (adverse {expected_adverse:.4f} + "
+            f"{opp_basis}) over the next {dt_s:.1f}s"
         )
     else:
         verdict = (
             f"expected saving {expected_saving:.4f}c/sh "
-            f"(hazard {hazard:.4f} x {saving:.3f}c/sh) does not exceed expected "
-            f"adverse {expected_adverse:.4f}c/sh over the next {dt_s:.1f}s"
+            f"(hazard {hazard:.4f} x {saving:.3f}c/sh) does not exceed wait "
+            f"cost {expected_wait_cost:.4f}c/sh (adverse {expected_adverse:.4f} + "
+            f"{opp_basis}) over the next {dt_s:.1f}s"
         )
     reason = (
         f"measured patience [{cell_key}]: {verdict}; "
@@ -416,6 +465,9 @@ def patience_decision(
         p90_s=cell.p90_s,
         cdf_now=cdf_now,
         reason=reason,
+        opportunity_cost_cents=opportunity_cost,
+        capital_marginal_rate_per_hour=marginal_rate,
+        freed_proceeds_cents_per_share=freed,
     )
 
 
@@ -1142,6 +1194,7 @@ class DynamicDeSkewOptimizer:
         force_flatten: bool = False,
         patience_cohort: str | None = None,
         patience_utc_hour: int | None = None,
+        capital_marginal_rate_per_hour: float | None = None,
     ) -> DeSkewDecision:
         """Evaluate inventory and return the optimal cost-minimizing de-skewing trajectory.
 
@@ -1327,6 +1380,44 @@ class DynamicDeSkewOptimizer:
         expected_adverse_cents = max(
             abs(micro_price_drift_cents), float(self.drift_thresh_cents)
         )
+        if net_q > 0:
+            # Long YES: direct sells YES at the bid; synthetic buys NO at the
+            # ask and merges the set. The inventory being held is YES.
+            mid_side = mid_yes
+            direct_token, direct_price = "YES", best_bid_yes
+            synthetic_token, synthetic_price = "NO", best_ask_no
+            side_label = "YES"
+        else:
+            # Long NO: direct sells NO at the bid; synthetic buys YES at the
+            # ask and merges the set.
+            mid_no = (best_bid_no + best_ask_no) / 2.0
+            mid_side = mid_no
+            direct_token, direct_price = "NO", best_bid_no
+            synthetic_token, synthetic_price = "YES", best_ask_yes
+            side_label = "NO"
+
+        tau_days = self._resolution_days(time_to_resolution_days)
+        direct_cents = direct_price * (1.0 - self.taker_fee) * 100.0
+        direct_cents -= self._landing_risk_cents(
+            mid_side, tau_days, self.direct_cross_flight_s
+        )
+        synthetic_cents = (
+            1.00 - (synthetic_price * (1.0 + self.taker_fee))
+        ) * 100.0
+        # The synthetic merge waits for a Polygon block on top of the CLOB
+        # round trip; the wait is price risk, priced at its CVaR95 tail. Gas is
+        # not charged (the merge path is gasless), so latency is the whole
+        # fixed cost this route carries beyond the direct cross.
+        synthetic_cents -= self._landing_risk_cents(
+            mid_side, tau_days, self.synthetic_merge_flight_s
+        )
+        # A merge BUY is the only exit that spends cash. An unaffordable one is
+        # not an alternative at all - the capital gate refuses it on every
+        # attempt - so it cannot be the exit holding is measured against.
+        synthetic_affordable = (
+            spendable_cash_usd is None
+            or float(synthetic_price) * abs_q <= float(spendable_cash_usd) + 1e-9
+        )
         patience: PatienceDecision | None = None
         if not is_aged_inventory and not force_flatten:
             patience = patience_decision(
@@ -1337,6 +1428,14 @@ class DynamicDeSkewOptimizer:
                 ),
                 cohort=patience_cohort,
                 utc_hour=patience_utc_hour,
+                capital_marginal_rate_per_hour=capital_marginal_rate_per_hour,
+                # Proceeds/share the cross would free now: the better exit
+                # priced above (synthetic only when affordable), the same
+                # best-exit expression section 5 compares holding against.
+                freed_proceeds_cents_per_share=max(
+                    direct_cents,
+                    synthetic_cents if synthetic_affordable else direct_cents,
+                ),
             )
             if patience is not None and patience.hold:
                 return DeSkewDecision(
@@ -1443,45 +1542,7 @@ class DynamicDeSkewOptimizer:
                 reason=reason,
             )
 
-        if net_q > 0:
-            # Long YES: direct sells YES at the bid; synthetic buys NO at the
-            # ask and merges the set. The inventory being held is YES.
-            mid_side = mid_yes
-            direct_token, direct_price = "YES", best_bid_yes
-            synthetic_token, synthetic_price = "NO", best_ask_no
-            side_label = "YES"
-        else:
-            # Long NO: direct sells NO at the bid; synthetic buys YES at the
-            # ask and merges the set.
-            mid_no = (best_bid_no + best_ask_no) / 2.0
-            mid_side = mid_no
-            direct_token, direct_price = "NO", best_bid_no
-            synthetic_token, synthetic_price = "YES", best_ask_yes
-            side_label = "NO"
-
-        tau_days = self._resolution_days(time_to_resolution_days)
-        direct_cents = direct_price * (1.0 - self.taker_fee) * 100.0
-        direct_cents -= self._landing_risk_cents(
-            mid_side, tau_days, self.direct_cross_flight_s
-        )
-        synthetic_cents = (
-            1.00 - (synthetic_price * (1.0 + self.taker_fee))
-        ) * 100.0
-        # The synthetic merge waits for a Polygon block on top of the CLOB
-        # round trip; the wait is price risk, priced at its CVaR95 tail. Gas is
-        # not charged (the merge path is gasless), so latency is the whole
-        # fixed cost this route carries beyond the direct cross.
-        synthetic_cents -= self._landing_risk_cents(
-            mid_side, tau_days, self.synthetic_merge_flight_s
-        )
         hold_cents = mid_side * 100.0 - hold_cost_cents
-        # A merge BUY is the only exit that spends cash. An unaffordable one is
-        # not an alternative at all - the capital gate refuses it on every
-        # attempt - so it cannot be the exit holding is measured against.
-        synthetic_affordable = (
-            spendable_cash_usd is None
-            or float(synthetic_price) * abs_q <= float(spendable_cash_usd) + 1e-9
-        )
         best_exit_cents = max(
             direct_cents, synthetic_cents if synthetic_affordable else direct_cents
         )

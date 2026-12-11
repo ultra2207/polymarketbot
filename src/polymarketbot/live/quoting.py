@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import threading
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from polymarketbot.logs import get_logger
@@ -382,6 +383,30 @@ class QuotingMixin:
                 0.0, float(read_headroom(buy_token, abs(net_q), buy_price))
             )
 
+        # Measured-patience inputs. Hour: UTC hour of this tick's timestamp.
+        # Cohort: the engine carries no market question or category (the
+        # governor candidate synthesizes one from the condition id), so no
+        # category derivation is possible here -- pass None and let the
+        # fitted pooled|bucket cell answer. Marginal capital rate: the
+        # governor's last KKT shadow yield, stored per re-solve cycle as
+        # shadow($/$/day) * cycle_s/86400; per hour = per_cycle * 24/cycle_s
+        # ($ per $ per hour). Absent a solved cycle it stays None and the
+        # patience test charges no opportunity cost (named in its reason).
+        _governor = getattr(self, "governor", None)
+        _hysteresis = getattr(_governor, "last_hysteresis", None)
+        _cycle_s = float(getattr(_governor, "re_solve_interval", 0.0) or 0.0)
+        _per_cycle = getattr(
+            _hysteresis, "marginal_yield_per_capital_per_cycle", None
+        )
+        capital_marginal_rate_per_hour = (
+            float(_per_cycle) * 24.0 / _cycle_s
+            if _per_cycle is not None
+            and _cycle_s > 0.0
+            and math.isfinite(float(_per_cycle))
+            and float(_per_cycle) > 0.0
+            else None
+        )
+
         decision = optimizer.evaluate_skew(
             shares_yes=pos.shares_yes,
             shares_no=pos.shares_no,
@@ -400,6 +425,9 @@ class QuotingMixin:
             # hold branches (which price the passive leg completing) no longer
             # apply, so the residual must cross instead of aging out.
             force_flatten=bool(getattr(self, "_switch_flatten_required", False)),
+            patience_cohort=None,
+            patience_utc_hour=datetime.fromtimestamp(ts, UTC).hour,
+            capital_marginal_rate_per_hour=capital_marginal_rate_per_hour,
         )
         self.latest_deskew_decision = decision
 
