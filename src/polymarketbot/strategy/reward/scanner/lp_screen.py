@@ -739,7 +739,7 @@ def find_optimal_lp_markets(
         # in-process cache with the fetch time it actually came from, so the
         # age a scan reports is the age of the measurement, not of the load.
         disk_universe = _read_universe_disk()
-        if disk_universe is not None:
+        if disk_universe is not None and disk_universe.get("truncation") is None:
             universe_source = "disk"
             raw_markets = disk_universe["markets"]
             pages = int(disk_universe["pages"])
