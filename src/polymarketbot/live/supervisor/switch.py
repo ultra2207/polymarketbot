@@ -932,6 +932,7 @@ async def _deploy_replacement_plan(
             spread_policy=spread_policy,
             comp_score=comp_score,
             market_session_id=sess_id,
+            expected_daily_usd=float(mkt.get("expected_payout_usd") or 0.0),
         )
         portfolio.attach_slot(slot)
         ctx.slots.append(slot)
@@ -1062,6 +1063,17 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
                     continue
         pre_event_reason = gate_exit_reason(slot, now)
         drain_why = reason or pre_event_reason
+        if drain_why == "missing_hourly_lr_yield":
+            # A missing yield measurement is not an exit: the slot was funded
+            # from a measured positive yield and its inventory is real. Draining
+            # it here dumps a filled position on a transient API/epoch failure.
+            # Keep the slot, keep the inventory; the next epoch retries the read.
+            log.warning(
+                f"[PORTFOLIO] {slot.condition_id[:12]} has no measured hourly LR "
+                "yield this cycle; keeping the slot and its inventory (a missing "
+                "measurement is not an exit)."
+            )
+            drain_why = None
         if drain_why is not None:
             slot.draining = True
             slot.drain_reason = drain_why

@@ -25,22 +25,23 @@ from polymarketbot.live.runner_market import (
     neg_risk_settlement_available,
     resolve_candidate_market_details,
 )
+from polymarketbot.live.store import database_write_lock, write_transaction
 from polymarketbot.live.supervisor import sizing as _sizing_mod
-from polymarketbot.live.supervisor.helpers import _close_engine_quietly
 from polymarketbot.live.supervisor.exit_gate import exit_reason as gate_exit_reason
+from polymarketbot.live.supervisor.helpers import _close_engine_quietly
 from polymarketbot.live.supervisor.kkt_cache import create_pooled_http_session
 from polymarketbot.live.supervisor.sizing import (
     SMALL_OVERAGE_TOLERANCE_USD,
     fit_pair_to_budget,
     matched_pair_quote_size,
 )
-from polymarketbot.live.store import database_write_lock, write_transaction
 from polymarketbot.logs import get_logger
 from polymarketbot.risk.manager import RiskManager
 from polymarketbot.risk.models import RiskConfig, RiskStatus
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
 from polymarketbot.strategy.reward.allocator_candidates import parse_candidates
+from polymarketbot.strategy.reward.capital_curve import dynamic_scan_size
 from polymarketbot.strategy.reward.fill_measurement import (
     markout_tail_cents,
     markout_worst_case_cents,
@@ -49,7 +50,6 @@ from polymarketbot.strategy.reward.marginal import (
     evaluate_market_payout,
     marginal_total_yield,
 )
-from polymarketbot.strategy.reward.capital_curve import dynamic_scan_size
 from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
 from polymarketbot.strategy.reward.switching import (
     calculate_switching_cost,
@@ -141,6 +141,10 @@ class MarketSlot:
     pnl_baseline: float = 0.0
     last_market_check: float = 0.0
     last_redeem_attempt: float = 0.0
+    # Selection-time measured daily payout from the KKT candidate. It is the
+    # number that funded this slot, so it keeps the exit gate from evicting a
+    # slot as "missing yield" before the first live epoch accrual window exists.
+    expected_daily_usd: float = 0.0
 
     @property
     def condition_id(self) -> str:

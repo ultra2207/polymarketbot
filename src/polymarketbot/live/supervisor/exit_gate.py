@@ -646,18 +646,28 @@ def _hourly_lr_yield_usd(
                 except Exception:  # noqa: BLE001 - unmeasured yield stays missing
                     daily = None
         if daily is not None:
-            quotes = getattr(engine, "active_quotes", None)
-            if daily > 0.0 or quotes:
+            # Only a *positive* epoch projection is a measurement of payout. A
+            # zero read is either the pre-accrual path or our own halted quotes,
+            # and returning it would evict every freshly funded slot before its
+            # first accrual window exists; fall through to the selection yield.
+            if daily > 0.0:
                 return daily / 24.0
             # A zero read while nothing rests measures our own cancelled
             # quotes (a breaker trip or a drain), not the market's payout:
             # fall through to the candidate's measured reward instead of
             # evicting the market on the engine's silence.
 
+    # The slot's selection-time payout: the KKT allocated capital against this
+    # measured number, so it is evidence, not a guess.
+    slot_expected = _num(getattr(source, "expected_daily_usd", None))
+    if slot_expected is not None and slot_expected > 0.0:
+        return slot_expected / 24.0
+
     for key in (
         "daily_reward_payout",
         "raw_daily_payout",
         "opt_reward_daily",
+        "expected_payout_usd",
         "conservative_net_daily",
         "net_expected_yield",
     ):

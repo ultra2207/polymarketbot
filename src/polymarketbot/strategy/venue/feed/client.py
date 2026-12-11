@@ -76,6 +76,7 @@ class LivePolymarketFeed(
         # deltas. Guarded by a lock because REST snapshots are refreshed from a
         # worker thread (asyncio.to_thread) while the event loop applies deltas.
         self._books: dict[str, _TokenBook] = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._book_lock = threading.Lock()
 
         # State tracking
@@ -123,6 +124,28 @@ class LivePolymarketFeed(
             return None
         return max(0.0, time.time() - self._last_ws_message_time)
 
+    def cached_book(self, token_id: str, max_age_s: float = 30.0):
+        """A copy of the maintained L2 book for ``token_id``, or ``None``.
+
+        Read under the book lock and copied, so a scanner thread can score it
+        without racing the websocket's delta application. ``max_age_s`` is the
+        same staleness the REST fallback uses; an older book is not a book.
+        """
+        from .book import _TokenBook
+
+        with self._book_lock:
+            book = self._books.get(str(token_id))
+            if book is None:
+                return None
+            if max_age_s > 0.0 and time.time() - float(book.timestamp) > float(max_age_s):
+                return None
+            return _TokenBook(
+                bids=dict(book.bids),
+                asks=dict(book.asks),
+                tick_size=float(book.tick_size),
+                timestamp=float(book.timestamp),
+            )
+
     def is_stale(self, max_age: float = 30.0) -> bool:
         """True when no frame arrived within ``max_age`` seconds (or none ever did)."""
         age = self.last_message_age_seconds
@@ -155,9 +178,21 @@ class LivePolymarketFeed(
         self._subscribed_tokens.update(new_tokens)
         logger.info(f"Subscribed to {len(new_tokens)} token(s). Total: {len(self._subscribed_tokens)}")
 
-        # If WebSocket is actively connected, push dynamic subscription
+        # If WebSocket is actively connected, push dynamic subscription. The
+        # scanner subscribes from a worker thread (no running loop there), so
+        # the push is scheduled on the feed's own loop instead of being lost.
         if self._ws_connected and self._active_ws is not None:
-            asyncio.create_task(self._send_subscription(new_tokens))
+            coro = self._send_subscription(new_tokens)
+            try:
+                running = asyncio.get_running_loop()
+            except RuntimeError:
+                running = None
+            if running is not None:
+                asyncio.create_task(coro)
+            elif self._loop is not None and self._loop.is_running():
+                asyncio.run_coroutine_threadsafe(coro, self._loop)
+            else:
+                coro.close()
 
     def unsubscribe(self, tokens: str | list[str] | set[str]) -> None:
         """Unsubscribe from token IDs."""
@@ -208,6 +243,7 @@ class LivePolymarketFeed(
         if self._running:
             return
         self._running = True
+        self._loop = asyncio.get_running_loop()
         self._ensure_dispatch_worker()
         self._ws_task = asyncio.create_task(self._ws_loop(), name="CLOB-WS-Feed")
         self._fallback_task = asyncio.create_task(self._fallback_poll_loop(), name="CLOB-REST-Fallback")

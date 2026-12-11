@@ -180,6 +180,40 @@ def _score_book_payload(
     return res
 
 
+# Set by the live runner to the feed's maintained-book accessor. The scanner
+# then prices every subscribed token from the websocket book it already holds
+# instead of re-pulling the same L2 snapshots over REST every scan. A token
+# without a fresh cached book falls through to the REST batch below.
+_LIVE_BOOK_SOURCE = None
+
+
+def set_live_book_source(source) -> None:
+    """Install the feed's maintained-book reader (read-only; no subscription).
+
+    The scanner asks for books on the whole screened universe (~17k tokens in
+    one scan). One websocket connection cannot carry that many subscriptions
+    (the venue drops on keepalive timeouts), so the scanner never subscribes:
+    it reads whatever the supervisors already maintain and RESTs the rest.
+    """
+    global _LIVE_BOOK_SOURCE
+    _LIVE_BOOK_SOURCE = source
+
+
+def _feed_book_payload(token_id: str, book) -> dict[str, Any] | None:
+    bids = getattr(book, "bids", None)
+    asks = getattr(book, "asks", None)
+    if not isinstance(bids, dict) or not isinstance(asks, dict):
+        return None
+    if not bids or not asks:
+        return None
+    return {
+        "asset_id": token_id,
+        "tick_size": float(getattr(book, "tick_size", 0.0) or 0.0),
+        "bids": [{"price": p, "size": s} for p, s in bids.items()],
+        "asks": [{"price": p, "size": s} for p, s in asks.items()],
+    }
+
+
 def prefetch_books_into_cache(
     tokens_and_spreads: list[tuple[str, float]],
     *,
@@ -199,6 +233,45 @@ def prefetch_books_into_cache(
     all_tokens = list(spread_by_tok.keys())
     if not all_tokens:
         return 0
+    from_feed = 0
+    if _LIVE_BOOK_SOURCE is not None:
+        for tid in list(all_tokens):
+            try:
+                book = _LIVE_BOOK_SOURCE(tid)
+            except Exception:  # noqa: BLE001 - a bad cache read is a REST fallback, not a failure
+                book = None
+            payload = _feed_book_payload(tid, book) if book is not None else None
+            if payload is None:
+                continue
+            res = _score_book_payload(payload, tid, spread_by_tok[tid])
+            if out_books is not None:
+                out_books[tid] = res
+            if res[0] is not None:
+                from_feed += 1
+                if out_ticks is not None:
+                    tick_val = _coerce_float(payload.get("tick_size"))
+                    if tick_val is not None and tick_val > 0.0:
+                        out_ticks[tid] = tick_val
+                if out_spreads is not None:
+                    spr_c = state._cache_get_stale(state._SPREAD_CACHE, tid)
+                    if spr_c is not None:
+                        out_spreads[tid] = float(spr_c)
+                if out_bid_depths is not None:
+                    bid_info = state._cache_get_stale(state._BID_DEPTH_CACHE, tid)
+                    if bid_info is not None:
+                        out_bid_depths[tid] = bid_info
+                if out_levels is not None:
+                    levels = state._cache_get_stale(state._BOOK_LEVELS_CACHE, tid)
+                    if levels is not None:
+                        out_levels[tid] = levels
+    tokens_for_rest = [t for t in all_tokens if (out_books or {}).get(t) is None]
+    logger.info(
+        f"[SCANNER BOOKS] {from_feed} token book(s) priced from the live WS cache; "
+        f"{len(tokens_for_rest)} need the REST batch "
+        f"(provider={'on' if _LIVE_BOOK_SOURCE is not None else 'off'})"
+    )
+    spread_by_tok = {t: spread_by_tok[t] for t in tokens_for_rest}
+    all_tokens = tokens_for_rest
     chunks = [all_tokens[i : i + chunk_size] for i in range(0, len(all_tokens), chunk_size)]
 
     def _fetch_chunk(chunk: list[str]) -> tuple[list[str], bool, list[dict[str, Any]]]:

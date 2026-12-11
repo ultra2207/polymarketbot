@@ -303,6 +303,16 @@ async def _run_supervision(ctx: RunContext) -> int:
             return abort
         with phase("create_feed"):
             _feed_phases.create_feed(ctx)
+        # The scanner prices its L2 stage from the feed's maintained books; the
+        # REST batch is only for tokens the feed does not hold fresh.
+        try:
+            from polymarketbot.strategy.reward.scanner.venue import set_live_book_source
+
+            cached_book = getattr(ctx.feed, "cached_book", None)
+            if callable(cached_book):
+                set_live_book_source(cached_book)
+        except Exception as exc:  # noqa: BLE001 - REST book pulls remain the fallback
+            log.warning(f"scanner live-book source not installed: {exc}")
         with phase("resolve_and_build_portfolio"):
             multi_built = await _startup.resolve_and_build_portfolio(ctx)
         if not multi_built:

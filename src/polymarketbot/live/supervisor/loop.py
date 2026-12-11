@@ -1801,6 +1801,7 @@ async def run_loop(ctx: RunContext) -> int:
                 with _profiling.phase("run_loop_setup/start_feed_and_enable"):
                     await feed.start_and_enable(ctx)
                 refit_started = False
+                ctx._multi_market_started = bool(getattr(ctx, "slots", None))
                 while ctx.running:
                     now = time.time()
 
@@ -1840,6 +1841,16 @@ async def run_loop(ctx: RunContext) -> int:
                         await _supervise_kkt_cache(ctx, now)
                     with _ph("tick/rewards_rescan", log_each=False):
                         await _supervise_rewards_rescan(ctx, now, feed_stale)
+                    if getattr(ctx, "_multi_market_started", False) and not getattr(
+                        ctx, "slots", None
+                    ):
+                        log.error(
+                            "[PORTFOLIO] every slot was drained; refusing to fall "
+                            "back to the single-market engine (that path carries a "
+                            "different bankroll and would trade the wrong book). "
+                            "Stopping the run."
+                        )
+                        break
                     with _ph("tick/market_lifecycle", log_each=False):
                         await lifecycle.market_lifecycle(ctx, now)
                     with _ph("tick/render", log_each=False):

@@ -441,6 +441,7 @@ async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
             spread_off=float(item["spread_off"]),
             spread_policy=item["spread_policy"],
             comp_score=item["comp_score"],
+            expected_daily_usd=float(item["market"].get("expected_payout_usd") or 0.0),
         )
 
     if len(planned) <= 2:
