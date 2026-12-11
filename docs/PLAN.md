@@ -57,16 +57,18 @@ Two separate measurements, multiplied into one expected 24 h non-volatile loss.
   `clob_trades`), not an API request. The artifact is
   `data/derived/ctf_quote_fill_horizon.json`: 40 cells keyed by
   `(horizon, tick, required flow in shares)`, measured from 683,094 tape
-  placements over 4–7 recorded hour partitions (2026-12-06 20–23,
-  2026-12-07 04–05, 2026-12-09 18).
+  placements over 4 recorded hour partitions (the tape now holds 7: 2026-12-06
+  20–23, 2026-12-07 04–05, 2026-12-09 18). Per-cell fills: 141–11,924; every
+  cell's 95% CI is narrower than its estimate.
 - Per market: `p_fill` at the cell matching its tick, its `rewards_min_size`
   (the flow our bid must be met with), and the quote's resting horizon.
-- Sufficiency: coverage is 5,982/5,985 markets at the 225 s cell. **Statistical
-  sufficiency for hundreds of dollars of risk is not established**: 4–7
-  disjoint hours across three days is one regime sample, the flow buckets are
-  coarse, and the tails (large prints) have few observations. It is adequate
-  for a tens-of-dollars probe; hundreds per market requires continuous
-  multi-week recording and a per-market refit.
+- Sufficiency: coverage is 5,982/5,985 markets at the 225 s cell, and the
+  sampling error is tight (141–11,924 fills per cell; CI narrower than the
+  estimate). The limit is **regime coverage, not sample size**: 4 recorded hours
+  across three days is one market regime, so the probability is not proven
+  stable through news, weekends or volatility shifts. It is adequate for a
+  tens-of-dollars probe; hundreds per market requires continuous multi-week
+  recording and a per-market refit.
 
 ### 3b. Deskew cost — every pathway, per market
 
