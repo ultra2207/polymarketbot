@@ -543,8 +543,8 @@ def _wallet_accrual_until_reset(
     market: dict[str, Any],
     start_time: float,
     now_ts: float | None = None,
-) -> tuple[float, float, float] | None:
-    """Return ``(accrued_total_now, est_day_until_reset, day_pace_per_day)`` from monotonic wallet accrual."""
+) -> tuple[float, float, float, float] | None:
+    """Return ``(accrued_total_now, est_day_until_reset, day_pace_per_day, window_s)`` from monotonic wallet accrual."""
     from datetime import UTC, datetime, timedelta
     from datetime import time as dt_time
 
@@ -567,7 +567,16 @@ def _wallet_accrual_until_reset(
         accrued_total_now,
         float(rew_day) + rate_per_sec * secs_to_reset,
         rate_per_sec * 86_400.0,
+        elapsed,
     )
+
+
+def _duration_label(seconds: float) -> str:
+    """A measurement window as minutes, or hours with one decimal past 1 h."""
+    value = max(0.0, float(seconds))
+    if value < 3600.0:
+        return f"{value / 60.0:.0f}m"
+    return f"{value / 3_600.0:.1f}h"
 
 
 def _compute_net_daily_projection(
@@ -673,7 +682,7 @@ def _compute_net_daily_projection(
             rate_net_per_sec * 86_400.0,
             float(rew_mkt) + rate_rew_per_sec * secs_to_reset,
             float(rew_day) + day_trading_net + rate_net_per_sec * secs_to_reset,
-            f"measured {window_s / 60.0:.0f}m",
+            f"measured {_duration_label(window_s)}",
         )
 
     if float(rew_day) > 0.0 and day_elapsed_today >= 60.0:
@@ -684,7 +693,7 @@ def _compute_net_daily_projection(
             rate_net_per_sec * 86_400.0,
             float(rew_mkt) + rate_rew_per_sec * secs_to_reset,
             float(rew_day) + day_trading_net + rate_net_per_sec * secs_to_reset,
-            f"measured {day_elapsed_today / 60.0:.0f}m",
+            f"measured {_duration_label(day_elapsed_today)}",
         )
     return None
 
@@ -759,9 +768,10 @@ def _build_rich_status(
             else None
         )
         if wallet_proj is not None:
-            _acc_now, est_reset, day_pace = wallet_proj
+            _acc_now, est_reset, day_pace, window_s = wallet_proj
             body.append(
-                f"| Pace ${day_pace:.2f}/d (measured) | @05:30 Reset ${est_reset:.2f} ",
+                f"| Pace ${day_pace:.2f}/d (measured {_duration_label(window_s)}) "
+                f"| @05:30 Reset ${est_reset:.2f} ",
                 style="green",
             )
         else:
