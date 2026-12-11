@@ -475,12 +475,19 @@ def _rescan_with_measured_friction(
     )
     ranked: list[Any] = []
     if not is_plain_opp_scanner:
-        ranked = list(
-            switcher.scanner.scan_and_rank_markets(
-                allocated_capital_usd=switcher.allocated_capital_usd,
-                quote_horizon_s=switcher.quote_horizon_s,
+        try:
+            ranked = list(
+                switcher.scanner.scan_and_rank_markets(
+                    allocated_capital_usd=switcher.allocated_capital_usd,
+                    quote_horizon_s=switcher.quote_horizon_s,
+                )
             )
-        )
+        except Exception as exc:  # noqa: BLE001 - a refusal must not kill the rescan
+            # One market whose hold is outside the measured markout support must
+            # not abort the whole rescan: treat it as no ranked candidate and
+            # let the full-universe supplement below decide.
+            log.warning(f"[MARKET SWITCH] Ranked rescan refused: {exc}")
+            ranked = []
     if isinstance(switcher.scanner, OpportunityScanner):
         lp_fn = getattr(getattr(ctx, "deps", None), "find_optimal_lp_markets", None) or find_optimal_lp_markets
         try:
