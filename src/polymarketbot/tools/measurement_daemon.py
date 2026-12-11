@@ -1,0 +1,280 @@
+"""Continuously refresh every measured artifact the live trader reads.
+
+Standing rule: **no static artifact may power live trading.** A file that was
+produced once and never updated is a stale measurement; the pricer, the exit
+gate and the sizing path must either read a fresh artifact or refuse the market.
+This daemon is the thing that keeps them fresh:
+
+* the pooled fill-intensity model (fast, every 30 min);
+* the per-market de-skew pathway mix (hourly);
+* the fill table and the single-leg markout (from the tape, every 6 h);
+* the census exit calibration (incremental pull + build, daily).
+
+Each job runs as a bounded subprocess; a failure is logged and retried on its
+next due time, never propagated into a trading process. State (last success,
+last error, next due) is written atomically to
+``data/derived/measurement_daemon.json`` for observability; the artifacts
+themselves are written atomically by their fitters.
+
+Every artifact writer replaces its file atomically (tmp + replace), so a reader
+never sees a half-written measurement. Freshness thresholds live with each
+loader (intensity, de-skew pathways, fill table, markout, exit calibration);
+this daemon's job is only to make those thresholds satisfiable.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from polymarketbot.logs import get_logger
+
+log = get_logger("tools.measurement_daemon")
+
+ROOT = Path(__file__).resolve().parents[3]
+STATE_PATH = ROOT / "data" / "derived" / "measurement_daemon.json"
+BACKUP_DIR = ROOT / "data" / "derived" / "backups"
+
+_STOP = threading.Event()
+
+
+def _on_stop(signum: int, _frame: object) -> None:
+    if not _STOP.is_set():
+        log.info(f"signal {signum}: stopping after the running job")
+    _STOP.set()
+
+
+@dataclass(frozen=True)
+class Job:
+    name: str
+    module: str
+    interval_s: float
+    timeout_s: float
+    args: tuple[str, ...] = ()
+    failure_retry_s: float = 300.0
+    validates_cells: bool = False
+
+
+JOBS: tuple[Job, ...] = (
+    Job("fill_intensity", "polymarketbot.tools.fit_intensity_model", 1800, 280),
+    Job("deskew_pathways", "polymarketbot.tools.fit_deskew_pathways", 3600, 280),
+    Job(
+        "fill_table",
+        "polymarketbot.tools.ctf_quote_fill_horizon",
+        21600,
+        280,
+        ("--merge", "--horizons", "5", "10", "30", "60", "225",
+         "600", "1200", "1800", "3600", "7200", "14400", "28800", "43200", "86400"),
+        failure_retry_s=21600.0,
+        validates_cells=True,
+    ),
+    Job(
+        "maker_markout",
+        "polymarketbot.tools.ctf_quote_fill_horizon",
+        21600,
+        280,
+        ("--markout", "--merge", "--horizons", "5", "10", "30", "60", "225",
+         "600", "1200", "1800", "3600", "7200", "14400", "28800", "43200", "86400"),
+        failure_retry_s=21600.0,
+        validates_cells=True,
+    ),
+    Job("exit_calibration", "polymarketbot.tools.exit_calibration", 86400, 280, ("census", "--seconds", "240")),
+)
+
+
+def _load_state() -> dict[str, Any]:
+    try:
+        state = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    state.setdefault("jobs", {})
+    return state
+
+
+def _save_state(state: dict[str, Any]) -> None:
+    try:
+        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_PATH.with_name(f".{STATE_PATH.name}.tmp")
+        tmp.write_text(json.dumps(state, indent=1), encoding="utf-8")
+        os.replace(tmp, STATE_PATH)
+    except OSError as exc:
+        log.warning(f"state write failed: {exc}")
+
+
+OUTPUTS = {
+    "fill_intensity": ROOT / "data" / "derived" / "market_fill_intensity.json",
+    "deskew_pathways": ROOT / "data" / "derived" / "deskew_pathways.json",
+    "fill_table": ROOT / "data" / "derived" / "ctf_quote_fill_horizon.json",
+    "maker_markout": ROOT / "data" / "derived" / "ctf_maker_markout.json",
+    "exit_calibration": ROOT / "data" / "derived" / "exit_calibration.json",
+}
+
+
+def _restore_latest_backup(target: Path) -> Path | None:
+    """Restore the newest backup that actually carries measured cells."""
+    import json as _json
+
+    files = sorted(
+        BACKUP_DIR.glob(f"{target.stem}.*{target.suffix}"), reverse=True
+    )
+    for candidate in files:
+        try:
+            payload = _json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        cells = payload.get("cells") or []
+        measured = any(
+            c.get("p_fill_exact") is not None
+            or c.get("p_fill") is not None
+            or c.get("mean_markout_usd_per_share") is not None
+            for c in cells
+        )
+        if not measured:
+            continue
+        try:
+            target.write_bytes(candidate.read_bytes())
+        except OSError as exc:
+            log.warning(f"restore {target.name} failed: {exc}")
+            return None
+        return candidate
+    return None
+
+
+def _backup_artifacts() -> None:
+    """Copy the artifacts a merge job rewrites, so a bad merge is recoverable."""
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    for name in ("ctf_maker_markout.json", "ctf_quote_fill_horizon.json"):
+        src = ROOT / "data" / "derived" / name
+        if src.exists():
+            dst = BACKUP_DIR / f"{src.stem}.{stamp}{src.suffix}"
+            try:
+                dst.write_bytes(src.read_bytes())
+            except OSError as exc:
+                log.warning(f"backup {name} failed: {exc}")
+
+
+def _run(job: Job) -> dict[str, Any]:
+    if job.name in ("fill_table", "maker_markout"):
+        _backup_artifacts()
+    cmd = [sys.executable, "-m", job.module, *job.args]
+    target = OUTPUTS.get(job.name)
+    before = target.stat().st_mtime if target and target.exists() else None
+    started = time.time()
+    log.info(f"{job.name}: start ({' '.join(cmd[2:]) or 'default'})")
+    try:
+        proc = subprocess.run(
+            cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=job.timeout_s, check=False
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "started": started, "duration_s": time.time() - started,
+            "ok": False, "error": f"timeout after {job.timeout_s:.0f}s",
+        }
+    except OSError as exc:
+        return {"started": started, "duration_s": time.time() - started,
+                "ok": False, "error": str(exc)}
+    tail = (proc.stdout or "").strip().splitlines()[-3:]
+    if proc.returncode != 0:
+        err = (proc.stderr or "").strip().splitlines()[-3:]
+        log.warning(f"{job.name}: failed rc={proc.returncode} {err}")
+        return {
+            "started": started, "duration_s": time.time() - started,
+            "ok": False, "error": f"rc={proc.returncode}", "stderr": err,
+        }
+    if job.validates_cells and target is not None and target.exists():
+        import json as _json
+
+        try:
+            cells = (_json.loads(target.read_text(encoding="utf-8")).get("cells") or [])
+        except (OSError, ValueError):
+            cells = []
+        measured = sum(
+            1 for c in cells if c.get("p_fill_exact") is not None
+            or c.get("p_fill") is not None
+            or c.get("mean_markout_usd_per_share") is not None
+        )
+        if measured == 0:
+            restored = _restore_latest_backup(target)
+            log.warning(
+                f"{job.name}: wrote no measured cells; "
+                f"{'restored ' + restored.name if restored else 'no backup to restore'}"
+            )
+            return {
+                "started": started, "duration_s": time.time() - started,
+                "ok": False,
+                "error": "no measured cells (tape insufficient); previous artifact kept",
+            }
+    if target is not None:
+        after = target.stat().st_mtime if target.exists() else None
+        if after is None or after == before:
+            log.warning(
+                f"{job.name}: ok but {target.name} was not rewritten - "
+                "the job does not refresh this artifact"
+            )
+    log.info(f"{job.name}: ok in {time.time() - started:.1f}s {tail}")
+    return {
+        "started": started, "duration_s": time.time() - started, "ok": True,
+        "tail": tail,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Continuously refresh live measurement artifacts")
+    ap.add_argument("--once", action="store_true", help="run every job once, then exit")
+    ap.add_argument("--job", default=None, help="only this job (implies one run)")
+    args = ap.parse_args(argv)
+    for sig in (getattr(signal, "SIGINT", None), getattr(signal, "SIGTERM", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_stop)
+            except (ValueError, OSError):
+                pass
+
+    jobs = [j for j in JOBS if args.job in (None, j.name)]
+    if not jobs:
+        ap.error(f"unknown job {args.job!r}; known: {[j.name for j in JOBS]}")
+    state = _load_state()
+    for job in jobs:
+        state["jobs"].setdefault(job.name, {"next_due": 0.0})
+        if args.once or args.job:
+            state["jobs"][job.name]["next_due"] = 0.0
+
+    while not _STOP.is_set():
+        now = time.time()
+        due = [
+            j for j in jobs
+            if float(state["jobs"][j.name].get("next_due") or 0.0) <= now
+        ]
+        if not due:
+            if args.once or args.job:
+                break
+            _STOP.wait(10.0)
+            continue
+        job = due[0]
+        result = _run(job)
+        state["jobs"][job.name].update(result)
+        state["jobs"][job.name]["next_due"] = time.time() + (
+            job.interval_s if result["ok"] else job.failure_retry_s
+        )
+        state["heartbeat"] = time.time()
+        _save_state(state)
+        if args.once or args.job:
+            jobs = [j for j in jobs if j.name != job.name]
+            if not jobs:
+                break
+    log.info("measurement daemon stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

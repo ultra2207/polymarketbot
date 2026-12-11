@@ -214,7 +214,10 @@ def load_quote_fill_horizon(path: Path | None = None) -> QuoteFillHorizon:
 
 def load_maker_markout(path: Path | None = None) -> MakerMarkout:
     """Load the measured single-leg markout; raise when it carries no cells."""
+    from polymarketbot.strategy.reward.artifact_freshness import require_fresh
+
     model_path = Path(path) if path is not None else DEFAULT_MAKER_MARKOUT_PATH
+    require_fresh(model_path, 604800.0, "maker markout table")
     with open(model_path, "r", encoding="utf-8") as fh:
         payload = json.load(fh)
     cells = []

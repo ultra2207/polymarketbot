@@ -42,8 +42,10 @@ tape has enough history; when they exist they enter the same design matrix.
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -232,3 +234,55 @@ def ratio_quantiles(
         return {"q_lo": 0.0, "q_hi": math.inf, "n": 0.0}
     lo, hi = np.quantile(r, q)
     return {"q_lo": float(lo), "q_hi": float(hi), "n": float(r.size)}
+
+
+_INTENSITY_PATH = (
+    Path(__file__).resolve().parents[4] / "data" / "derived" / "market_fill_intensity.json"
+)
+_INTENSITY_CACHE: dict[str, dict[str, Any]] | None = None
+_INTENSITY_CACHE_MTIME: float | None = None
+_INTENSITY_MAX_AGE_S = 7200.0
+
+
+def load_market_intensity(
+    path: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Per-market intensity rows from the fitted artifact.
+
+    Empty when the artifact is missing or older than the daemon's refresh
+    budget: a market without a fresh measured upper bound has no defensible
+    fills/day and the pricer refuses it. The file is re-read when a refresh
+    lands (mtime change) or after 5 minutes.
+    """
+    global _INTENSITY_CACHE, _INTENSITY_CACHE_MTIME
+    target = Path(path) if path is not None else _INTENSITY_PATH
+    try:
+        mtime = target.stat().st_mtime
+    except OSError:
+        _INTENSITY_CACHE = {}
+        _INTENSITY_CACHE_MTIME = None
+        return {}
+    if path is None and _INTENSITY_CACHE is not None and _INTENSITY_CACHE_MTIME == mtime:
+        return _INTENSITY_CACHE
+    from polymarketbot.strategy.reward.artifact_freshness import artifact_age_s
+
+    if artifact_age_s(target) is None or float(artifact_age_s(target)) > _INTENSITY_MAX_AGE_S:
+        _INTENSITY_CACHE = {}
+        _INTENSITY_CACHE_MTIME = mtime
+        return {}
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+        rows = payload.get("markets") or {}
+        table = {str(k): v for k, v in rows.items() if isinstance(v, dict)}
+    except (OSError, ValueError):
+        table = {}
+    if path is None:
+        _INTENSITY_CACHE = table
+        _INTENSITY_CACHE_MTIME = mtime
+    return table
+
+
+def reset_intensity_cache() -> None:
+    global _INTENSITY_CACHE, _INTENSITY_CACHE_MTIME
+    _INTENSITY_CACHE = None
+    _INTENSITY_CACHE_MTIME = None

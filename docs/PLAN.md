@@ -206,6 +206,27 @@ fill-table reference (queue-adjusted, required flow) is 0.30 prints/day, so the
 model sits at 3.4× its median - the expected gap between a queue-free upper
 bound and a queue-aware probability, not a contradiction.
 
+## No static artifacts power live trading
+
+Standing rule, recorded in AGENTS.md: every file the live trader reads is a
+measurement with a freshness budget, refreshed continuously by
+`polymarketbot.tools.measurement_daemon` (one bounded subprocess at a time, one
+CPU). A loader that finds its artifact older than the budget treats it as
+absent and the market is refused.
+
+| artifact | consumer | refresh | max age |
+|---|---|---|---:|
+| `market_fill_intensity.json` | pricer fill cap | 30 min | 2 h |
+| `deskew_pathways.json` | de-skew loss `L` | 1 h | 2 h |
+| `ctf_quote_fill_horizon.json` | `p_fill` | 6 h (merge) | 7 d |
+| `ctf_maker_markout.json` | inventory variance | 6 h (merge) | 7 d |
+| `exit_calibration.json` | volatility cutoff | daily census | 7 d |
+
+The fill-table/markout merge job backs up both JSON artifacts before rewriting
+them; if a run measures no cells (sparse tape) the daemon restores the backup
+and marks the job failed instead of shipping an empty table. The 7-day budget
+reflects that the tape can be too sparse to re-measure quickly.
+
 ## Deliverables
 
 - `data/derived/per_market_deskew_cost.json`: per-market `c[i][p]`, `w[i][p]`,

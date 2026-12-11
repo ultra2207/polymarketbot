@@ -336,7 +336,39 @@ def calculate_expected_yield(
     queue_multiplier = queue_fill_multiplier(
         queue_ratio, level_size_shares, quote_size
     )
-    fills_per_day = p_fill * (_SECONDS_PER_DAY / priced_horizon_s) * queue_multiplier
+    fills_per_day_raw = (
+        p_fill * (_SECONDS_PER_DAY / priced_horizon_s) * queue_multiplier
+    )
+    # The per-market trade-intensity model is a queue-free upper bound on how
+    # many prints at the touch can fill a resting quote in 24 h. Expected fills
+    # can never exceed it: cap the fill-table rate, never raise it. A market
+    # absent from the artifact has no measured bound and is refused by name.
+    from polymarketbot.strategy.reward.intensity_model import load_market_intensity
+
+    intensity = load_market_intensity().get(str(cid))
+    if intensity is None:
+        reason = (
+            "unmeasured: no per-market fill-intensity row for "
+            f"{cid!r} (run polymarketbot.tools.fit_intensity_model)"
+        )
+        logger.warning(f"yield not estimable: {reason}")
+        return _yield_refusal(reason)
+    intensity_lambda = intensity.get("lambda_day")
+    if intensity_lambda is None or float(intensity_lambda) <= 0.0:
+        reason = (
+            "unmeasured: fill-intensity row carries no positive lambda_day "
+            f"for {cid!r}"
+        )
+        logger.warning(f"yield not estimable: {reason}")
+        return _yield_refusal(reason)
+    intensity_lambda = float(intensity_lambda)
+    fills_per_day = min(fills_per_day_raw, intensity_lambda)
+    capped = fills_per_day < fills_per_day_raw
+    if capped:
+        logger.info(
+            f"fill-intensity cap: {cid[:12]} fill-table {fills_per_day_raw:.4f}/day "
+            f"-> market upper bound {intensity_lambda:.4f}/day"
+        )
     shares_per_fill = min(quote_size, print_size)
     spread_capture = fills_per_day * shares_per_fill * (s / 100.0)
 
@@ -416,6 +448,7 @@ def calculate_expected_yield(
         f"quote_size={quote_size:.2f} shares tick={float(tick_size):g} "
         f"quote_horizon={priced_horizon_s:g}s flow={float(min_size):g} shares "
         f"p_fill={p_fill:.3e} fills/day={fills_per_day:.4f} "
+        f"(raw={fills_per_day_raw:.4f} intensity_lambda={intensity_lambda:.4f}) "
         f"shares/fill={shares_per_fill:.2f} spread={s:.4f}c "
         f"deskew_basis={deskew.basis} deskew_costs={deskew_costs_log} "
         f"deskew_weights={deskew_weights_log} L={loss_per_share:.6f} $/share "
@@ -437,6 +470,10 @@ def calculate_expected_yield(
         "passed_payout_floor": passed_floor,
         "unmeasured_reason": None,
         "p_fill": p_fill,
+        "fills_per_day_raw": float(fills_per_day_raw),
+        "intensity_lambda_day": intensity_lambda,
+        "fills_capped_by_intensity": bool(capped),
+        "intensity_ci95_hi": float(intensity.get("ci95_hi") or 0.0),
         "priced_horizon_s": priced_horizon_s,
         "deskew_loss_per_share": loss_per_share,
         "deskew_hold_cost_usd_per_share": deskew.costs.get("hold_to_resolution"),

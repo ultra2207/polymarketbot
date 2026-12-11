@@ -44,6 +44,14 @@ runs have already wasted hours here.
   `--duration`) and reading its dashboard, its per-module logs and
   `data/paper_engine.db`, or by the narrowest bounded smoke of the changed path
   when the paper trader cannot reach it.
+- **No static artifact may power live trading.** Every measurement the live path
+  reads (fill-intensity model, de-skew pathway mix, fill table, markout, exit
+  calibration) is refreshed by `polymarketbot.tools.measurement_daemon`, which runs
+  continuously for 24/7 operation (`uv run python -m polymarketbot.tools.measurement_daemon`).
+  Each loader enforces a freshness budget on the file and treats a stale artifact as
+  absent, so the caller refuses the market instead of pricing on an old measurement.
+  A new artifact wired into live must ship with its daemon job and its freshness gate.
+
 
 
 ## Where code lives

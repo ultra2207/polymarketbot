@@ -353,8 +353,19 @@ def load_pathway_artifact(
     with _LOCK:
         if not _PATHWAY_TRIED:
             target = Path(path)
+            from polymarketbot.strategy.reward.artifact_freshness import (
+                StaleArtifactError,
+                require_fresh,
+            )
+
             try:
+                require_fresh(target, 7200.0, "deskew pathway artifact")
                 payload = json.loads(target.read_text(encoding="utf-8"))
+            except StaleArtifactError as exc:
+                logger.warning(f"{exc}; de-skew mix treated as unmeasured")
+                _PATHWAY_ARTIFACT = None
+                _PATHWAY_TRIED = True
+                return _PATHWAY_ARTIFACT
             except FileNotFoundError:
                 _PATHWAY_ARTIFACT = None
             else:

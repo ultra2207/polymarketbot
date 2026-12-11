@@ -66,6 +66,8 @@ from typing import Any
 
 from polymarketbot.logs import get_logger
 
+logger = get_logger(__name__)
+
 log = get_logger("exit_schedule")
 
 CALIBRATION_ARTIFACT = "data/derived/exit_calibration.json"
@@ -272,6 +274,15 @@ def load_exit_calibration(
         return None
     except OSError as exc:
         raise ValueError(f"exit calibration {target} unreadable: {exc}") from exc
+    from polymarketbot.strategy.reward.artifact_freshness import artifact_age_s
+
+    age = artifact_age_s(target)
+    if age is not None and age > 604800.0:
+        logger.warning(
+            f"exit calibration {target} is stale ({age / 86400.0:.1f}d old); "
+            "treating as unmeasured - run polymarketbot.tools.measurement_daemon"
+        )
+        return None
     key = (str(target.resolve()), stat.st_mtime_ns, stat.st_size)
     if key in _CACHE:
         return _CACHE[key]
