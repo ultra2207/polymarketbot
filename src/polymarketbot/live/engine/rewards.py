@@ -207,9 +207,19 @@ class RewardMixin:
         cash balance already held.
         """
         amt = float(amount)
-        if self.dry_run:
+        simulated = bool(getattr(getattr(self, "clob_client", None), "is_simulated", False))
+        if self.dry_run or simulated:
             self.cash += amt
             self.external_flows_usd += amt
+            # Paper is the only mode where this process is the source of the
+            # reward number: persist the row so the ledger carries the day.
+            self._insert_reward_payout_row(
+                date=time.strftime("%Y-%m-%d", time.gmtime()),
+                condition_id=condition_id,
+                usd=amt,
+                source="simulated",
+                observed_ts=time.time(),
+            )
             return
         logger.info(
             f"[REWARD TELEMETRY] Modelled reward ${amt:.6f} for {condition_id[:12]} "

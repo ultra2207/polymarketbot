@@ -1159,6 +1159,7 @@ class LifecycleMixin:
 
     def close(self) -> None:
         """Cancel quotes with venue confirmation, then close persistence."""
+        self.settle_pending_paper_accrual()
         try:
             tracker = getattr(self, "_markout_tracker", None)
             if tracker is not None:

@@ -154,6 +154,47 @@ class YieldMixin:
             self._reward_day_accrual = accrual
         return accrual
 
+    def settle_pending_paper_accrual(self) -> float:
+        """Credit the current UTC day's pending accrual on a simulated venue.
+
+        Paper mode is the only place this process is the source of the reward
+        number; live reads ``reward_income_usd`` from the venue API. Called from
+        every engine ``close`` path, which is mixin-shadowed, so the settlement
+        lives here rather than in one concrete close.
+        """
+        venue = getattr(self, "clob_client", None)
+        if not getattr(venue, "is_simulated", False):
+            return 0.0
+        try:
+            today = datetime.now(UTC).date()
+            pending = float(self.reward_day_accrual().pop_utc_day(today))
+            if pending <= 0.0:
+                return 0.0
+            self.credit_reward(
+                pending,
+                condition_id=str(getattr(self, "condition_id", "")),
+                note=f"paper: pending UTC-day accrual at slot close ({today.isoformat()})",
+            )
+            self.total_rewards_credited = float(
+                getattr(self, "total_rewards_credited", 0.0)
+            ) + pending
+            logger.info(
+                f"[PAPER REWARD SETTLE] credited ${pending:.4f} of pending "
+                f"{today.isoformat()} accrual at slot close"
+            )
+            # The shutdown path flushes the ledger before it closes engines, so
+            # without this the credit would exist only in memory.
+            flush = getattr(self, "flush_ledger", None)
+            if callable(flush):
+                try:
+                    flush()
+                except Exception as exc:  # noqa: BLE001 - the credit must survive a flush error
+                    logger.debug(f"Ledger flush after reward settlement failed: {exc}")
+            return pending
+        except Exception as exc:  # noqa: BLE001 - closing must not fail on accounting
+            logger.debug(f"Pending paper reward settlement at close failed: {exc}")
+            return 0.0
+
     def settle_completed_reward_days(self, now: datetime | None = None) -> float:
         """Pop and record every completed UTC day without applying a per-market $1 floor."""
         accrual = self.reward_day_accrual()
