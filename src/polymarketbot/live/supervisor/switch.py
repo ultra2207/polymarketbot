@@ -1321,8 +1321,17 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                     f"(${decision.amortized_cost_per_day:.2f}/day amortized) | "
                     f"{decision.reason}"
                 )
-                if decision.should_switch:
-                    log.info(_sw_msg)
+                # One scan per minute repeats the identical verdict while the
+                # migration is blocked; log a state change at INFO, not every
+                # pass, so a stuck switch is still visible exactly once.
+                key = (
+                    bool(decision.should_switch),
+                    str(decision.to_condition_id or ""),
+                    str(decision.reason or ""),
+                )
+                if key != getattr(ctx, "_last_switch_log_key", None):
+                    ctx._last_switch_log_key = key
+                    (log.info if decision.should_switch else log.debug)(_sw_msg)
                 else:
                     log.debug(_sw_msg)
                 candidate = decision.candidate
@@ -1534,6 +1543,11 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                         "[MARKET SWITCH] Migration deferred; keeping "
                                         f"{old_cid[:12]}: {exc}."
                                     )
+                                    # The target is decided but the book cannot
+                                    # move with inventory: price the residual as
+                                    # a forced exit on every subsequent tick
+                                    # instead of holding it to age out.
+                                    ctx.engine._switch_flatten_required = True
                                     if was_trading:
                                         ctx.engine.resume_trading()
                                     elif feed_stale:
@@ -1548,6 +1562,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                     )
                                     ctx.running = False
                                 else:
+                                    ctx.engine._switch_flatten_required = False
                                     unsubscribe = getattr(ctx.feed, "unsubscribe", None)
                                     if callable(unsubscribe):
                                         unsubscribe([old_yes, old_no])

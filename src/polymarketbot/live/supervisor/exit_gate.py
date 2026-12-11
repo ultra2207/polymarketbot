@@ -624,19 +624,25 @@ def _hourly_lr_yield_usd(
 ) -> float:
     """Measured hourly reward payout, else ``nan`` (kernel must fail safe)."""
     if engine is not None:
+        daily: float | None = None
         last = getattr(engine, "_last_reward_epoch", None)
         if isinstance(last, dict):
             daily = _num(last.get("projected_daily_usd"))
-            if daily is not None:
+        if daily is None:
+            getter = getattr(engine, "get_current_daily_yield", None)
+            if getter is not None:
+                try:
+                    daily = _num(getter())
+                except Exception:  # noqa: BLE001 - unmeasured yield stays missing
+                    daily = None
+        if daily is not None:
+            quotes = getattr(engine, "active_quotes", None)
+            if daily > 0.0 or quotes:
                 return daily / 24.0
-        getter = getattr(engine, "get_current_daily_yield", None)
-        if getter is not None:
-            try:
-                daily = _num(getter())
-            except Exception:  # noqa: BLE001 - unmeasured yield stays missing
-                daily = None
-            if daily is not None:
-                return daily / 24.0
+            # A zero read while nothing rests measures our own cancelled
+            # quotes (a breaker trip or a drain), not the market's payout:
+            # fall through to the candidate's measured reward instead of
+            # evicting the market on the engine's silence.
 
     for key in (
         "daily_reward_payout",

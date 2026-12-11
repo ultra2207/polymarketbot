@@ -759,6 +759,7 @@ class DynamicDeSkewOptimizer:
         micro_price_drift_cents: float = 0.0,
         time_to_resolution_days: float | None = None,
         spendable_cash_usd: float | None = None,
+        force_flatten: bool = False,
     ) -> DeSkewDecision:
         """Evaluate inventory and return the optimal cost-minimizing de-skewing trajectory.
 
@@ -771,6 +772,11 @@ class DynamicDeSkewOptimizer:
         slot's last dollar on a 1220-share NO fill, the optimizer kept choosing
         the 0.11c-cheaper merge BUY, every cross was refused for free cash, and
         the inventory went to the 02:51 shutdown.
+
+        ``force_flatten`` disables both hold branches: a caller that has
+        already decided to leave the market (a switch migration blocked by
+        inventory) must cross the residual, not price it as a passive leg that
+        will complete before the decision to leave.
         """
         net_q = shares_yes - shares_no  # q > 0: Long YES; q < 0: Long NO
         abs_q = abs(net_q)
@@ -950,7 +956,11 @@ class DynamicDeSkewOptimizer:
         expected_adverse_cents = max(
             abs(micro_price_drift_cents), float(self.drift_thresh_cents)
         )
-        if is_toxic_flow and expected_adverse_cents <= cross_friction_cents:
+        if (
+            is_toxic_flow
+            and expected_adverse_cents <= cross_friction_cents
+            and not force_flatten
+        ):
             return DeSkewDecision(
                 pathway=DeSkewPathway.HOLD_STABLE,
                 urgency_level="LOW",
@@ -1054,7 +1064,11 @@ class DynamicDeSkewOptimizer:
         # (``compute_holding_time``), and the age trigger above already fires on
         # it. Vetoing that exit here on a one-horizon markout is what kept a
         # one-sided 11255 NO held for 53 minutes on 2026-12-10.
-        if hold_cents >= best_exit_cents - 1e-12 and not is_aged_inventory:
+        if (
+            hold_cents >= best_exit_cents - 1e-12
+            and not is_aged_inventory
+            and not force_flatten
+        ):
             savings_cents = max(0.0, hold_cents - best_exit_cents)
             return DeSkewDecision(
                 pathway=DeSkewPathway.HOLD_STABLE,

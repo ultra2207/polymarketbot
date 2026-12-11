@@ -392,6 +392,10 @@ class QuotingMixin:
             # An exit that spends cash cannot be taken by a slot that cannot
             # fund it; the optimizer routes the one that can execute.
             spendable_cash_usd=spendable_cash_usd,
+            # A decided switch means the capital is leaving this market: the
+            # hold branches (which price the passive leg completing) no longer
+            # apply, so the residual must cross instead of aging out.
+            force_flatten=bool(getattr(self, "_switch_flatten_required", False)),
         )
         self.latest_deskew_decision = decision
 
