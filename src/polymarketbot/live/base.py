@@ -1586,6 +1586,12 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         if hasattr(self, "_external_mid_excluding_own_quotes"):
             ext_mid = self._external_mid_excluding_own_quotes("YES")
             if ext_mid is None:
+                # The only mid available includes our own resting quotes. A
+                # 1-2 tick "jump" from placing or pulling our own quote is not
+                # market volatility; measuring it trips the breaker on every
+                # deploy and drains the slot. Without an external mid there is
+                # no measurement, so the breaker stays quiet and the exit gate
+                # (which prices variance from measured range) owns the risk.
                 if now < self._volatility_cooldown_until:
                     if self.active_quotes:
                         self.cancel_all_quotes()
@@ -1621,7 +1627,18 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         if self.price_jump_threshold_cents is not None:
             dyn_thresh = self.price_jump_threshold_cents
         else:
-            dyn_thresh = compute_dynamic_volatility_breaker_threshold(mid_price=float(mid_yes), spread_cents=1.0)
+            spread_cents = 1.0
+            bid_ask = getattr(self, "get_best_bid_ask", None)
+            if callable(bid_ask):
+                try:
+                    bid, ask = bid_ask("YES")
+                except Exception:  # noqa: BLE001 - an unread book keeps the measured floor
+                    bid, ask = None, None
+                if bid is not None and ask is not None and float(ask) > float(bid):
+                    spread_cents = (float(ask) - float(bid)) * 100.0
+            dyn_thresh = compute_dynamic_volatility_breaker_threshold(
+                mid_price=float(mid_yes), spread_cents=spread_cents
+            )
 
         if jump_cents > dyn_thresh + 1e-9:
             if self.cooldown_duration_seconds is not None:

@@ -1063,6 +1063,18 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
                     continue
         pre_event_reason = gate_exit_reason(slot, now)
         drain_why = reason or pre_event_reason
+        if drain_why == "volatility_cooldown":
+            # The breaker already cancelled the quotes and suppresses quoting
+            # for its measured cooldown (234-900 s). Draining the slot instead
+            # forfeits the day's accrual in that pool and re-enters elsewhere
+            # with a fresh epoch. A 60 s jump is a pause signal, not a
+            # permanent exit; the exit kernel's own variance cutoff still
+            # drains the market when it is structurally too dangerous.
+            log.warning(
+                f"[PORTFOLIO] {slot.condition_id[:12]} is in a volatility "
+                "cooldown; pausing quotes and keeping the slot"
+            )
+            drain_why = None
         if drain_why == "missing_hourly_lr_yield":
             # A missing yield measurement is not an exit: the slot was funded
             # from a measured positive yield and its inventory is real. Draining
