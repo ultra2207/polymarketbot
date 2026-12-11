@@ -166,6 +166,46 @@ marginal net yield across all markets, not on this binary gate.
 No term in §3 is allowed to fall back to a constant. A missing pathway cost or a
 missing mix refuses the market and logs which term was missing.
 
+## Pooled fill-intensity model (built 2026-12-11)
+
+`strategy/reward/intensity_model.py` + `tools/fit_intensity_model.py`, artifact
+`data/derived/market_fill_intensity.json` (one row per census market).
+
+Target: a **fillable print** is a print of size ≥ `max(5, rewards_min_size)`,
+on the side that would hit a touch quote (SELL at or below the day's median
+price for a bid, BUY at or above it for an ask). This is the queue-free upper
+bound for a quote resting at the touch all day; the measured queue multiplier
+refines it later.
+
+Model: empirical-Bayes negative binomial.
+
+    lambda_i ~ Gamma(alpha, alpha/mu_i)
+    F_i | lambda_i ~ Poisson(lambda_i * d_i)
+    log(mu_i) = x_i . beta,   x = print rate, mean size, tick, days-left,
+                              4P(1-P), price vol, category dummies
+
+Fitted by marginal NB likelihood (alpha = 3.36); the posterior is
+`Gamma(alpha + F_i, alpha/mu_i + d_i)`. Daily burstiness exceeds the fitted
+shape (Pearson phi = 5.18: many zero days, event spikes), so the 95 % interval
+is the **measured pooled one-day ratio** `F_day/mu` (q025 = 0, q975 = 7.17),
+applied to the posterior mean. Per side, the measured bid/ask share of fillable
+prints splits the total.
+
+Validation (2026-12-11, 5,973 markets, 202,737 market-days):
+
+| test | n | 95 % coverage | mean predicted | mean observed |
+|---|---:|---:|---:|---:|
+| prior only, held-out markets, total over exposure | 1,126 | 1.000 | 89.8 | 85.3 |
+| temporal, last day held out | 664 | **0.953** | 1.70 | 1.49 |
+| temporal, 30 % tail aggregate (22 d median) | 664 | 0.586 | — | — |
+
+The 24 h interval is calibrated; a multi-day aggregate is **not** (bursts
+cluster beyond a one-day ratio), so the artifact's claim is one day only.
+Median model rate 1.01 fillable prints/day (median 49 shares/day); the
+fill-table reference (queue-adjusted, required flow) is 0.30 prints/day, so the
+model sits at 3.4× its median - the expected gap between a queue-free upper
+bound and a queue-aware probability, not a contradiction.
+
 ## Deliverables
 
 - `data/derived/per_market_deskew_cost.json`: per-market `c[i][p]`, `w[i][p]`,
