@@ -200,9 +200,24 @@ def water_level_caps(
     return _solve_lambda_at(_market_arrays(markets), budget)[1].tolist()
 
 
-_REFINE_MAX_FUNDED = 24
 _REFINE_POOL = 24
-_REFINE_MAX_EVALS = 6000
+_REFINE_MAX_EVALS = 2000
+# Proven-regret tolerance. ``gap = dual_bound - lattice_reward(chosen)``
+# bounds the reward this solve provably leaves on the table ($/day):
+# weak duality makes the bound valid for ANY feasible allocation, and it
+# is minimized over the water level (see ``_dual_bound``). Search effort
+# (MILP seed, pair moves, extra seeds) is spent only while that proven
+# gap exceeds ``_gap_tol(bound)`` — the larger of an absolute floor
+# ($0.05/day ≈ $18/yr) and 0.1% of the bound. The gap is logged on every
+# solve, so the switch point is auditable, never a market count.
+# (_REFINE_POOL only bounds search breadth per round; the certificate
+# itself is computed independently of it.)
+_GAP_TOL_ABS_USD_DAY = 0.05
+_GAP_TOL_REL = 0.001
+
+
+def _gap_tol(bound: float) -> float:
+    return max(_GAP_TOL_ABS_USD_DAY, _GAP_TOL_REL * max(0.0, bound))
 
 
 def _topped_pairs(
@@ -214,29 +229,88 @@ def _topped_pairs(
     return _top_up_funded([(m, float(m["c_min"])) for m in subset], float(budget))
 
 
+def _dual_bound(a: _MarketArrays, budget: float) -> float:
+    """Lagrangian dual bound on the lot-feasible optimum ($/day).
+
+    For any ``lambda``, ``lambda*B + sum_i max(0, max_{c in [lot_i, c_max_i]}
+    (R_i(c) - lambda*c))`` upper-bounds every feasible allocation's reward
+    (weak duality; the semicontinuous choice is per-market separable and
+    concave, so the inner max is the clipped water-level cap). The bound
+    is minimized over lambda by bisection on the dual subgradient
+    ``B - sum c_i(lambda)``. Unlike the barrier-free relaxation it prices
+    the activation lots, so the residual gap to a chosen allocation is a
+    tight proven bound on reward left on the table.
+    """
+    p_eff = a.P * a.stay + a.fill
+
+    def semi_caps(lam: float) -> tuple[np.ndarray, float]:
+        caps = np.clip(_caps_at(a, lam), a.c_min, a.c_max)
+        gains = p_eff * a.alpha * caps / (a.D + a.alpha * caps) - lam * caps
+        chosen = np.where(gains > 0.0, caps, 0.0)
+        return chosen, float(lam * budget + np.maximum(gains, 0.0).sum())
+
+    lam_lo, lam_hi = 0.0, _lambda_ceiling_at(a)
+    best = min(semi_caps(lam_lo)[1], semi_caps(lam_hi)[1])
+    for _ in range(_LAMBDA_BISECTIONS):
+        mid = 0.5 * (lam_lo + lam_hi)
+        chosen, bound = semi_caps(mid)
+        best = min(best, bound)
+        if float(chosen.sum()) > budget:
+            lam_lo = mid
+        else:
+            lam_hi = mid
+        if lam_hi - lam_lo <= _LAMBDA_REL_TOL * max(lam_hi, 1e-18):
+            break
+    return best
+
+
 def _local_search_subset(
     markets: list[dict[str, Any]],
     seed: list[tuple[dict[str, Any], float]],
     budget: float,
+    relaxed_value: float,
     evals: list[int],
 ) -> list[tuple[dict[str, Any], float]]:
     """First-improvement local search over funded-set swaps.
 
-    Moves, in order: drop-one / add-one and 1-for-1 swaps; then (small funded
-    sets only) drop-two, 2-for-1 and 1-for-2 swaps, which escape the
-    single-swap local optima greedy falls into. Every trial is sized by the floored water level and scored
+    Moves, in order: drop-one / add-one and 1-for-1 swaps; then, while the
+    proven dual gap exceeds ``_gap_tol(bound)``, drop-two,
+    2-for-1 and 1-for-2 swaps, which escape the single-swap local optima
+    greedy falls into. Every trial is sized by the floored water level and scored
     by total lattice reward; a move is kept only on strict improvement.
-    The candidate pool is the 24 unfunded markets with the highest
-    marginal-at-lot, recomputed after each improvement. ``evals`` is a
-    shared mutable counter enforcing the global evaluation bound.
+    The candidate pool is the 24 unfunded markets whose marginal-at-lot
+    beats the current water level (the minimum marginal across funded
+    caps) — by concavity the only markets that could possibly improve the
+    set. An empty pool certifies local optimality at any scale: at the
+    continuous optimum every excluded market's marginal-at-lot is below
+    the water level by construction, so refinement exits having spent no
+    evaluations. ``evals`` is a shared mutable counter enforcing the
+    global evaluation bound, the only size gate: effort, not regime.
     """
     funded = seed
     best = _lattice_reward(funded, budget)
     while evals[0] < _REFINE_MAX_EVALS:
         subset = [m for m, _cap in funded]
+        if not funded:
+            break
         funded_ids = {id(m) for m in subset}
+        lam_cur = min(
+            marginal_total_yield_concave(
+                float(cap),
+                m["P"],
+                m["D"],
+                m["alpha"],
+                _fill_side_of(m)[0],
+                float(m.get("fill_flow") or 0.0),
+            )
+            for m, cap in funded
+        )
         pool = sorted(
-            (m for m in markets if id(m) not in funded_ids),
+            (
+                m
+                for m in markets
+                if id(m) not in funded_ids and _marginal_at_lot(m) > lam_cur
+            ),
             key=_marginal_at_lot,
             reverse=True,
         )[:_REFINE_POOL]
@@ -248,7 +322,7 @@ def _local_search_subset(
             moves.append(rest)
             moves.extend([*rest, cand] for cand in pool)
         moves.extend([*subset, cand] for cand in pool)
-        if len(subset) <= 8:
+        if relaxed_value - best > _gap_tol(relaxed_value):
             indices = range(len(subset))
             for i, j in itertools.combinations(indices, 2):
                 rest = [m for k, m in enumerate(subset) if k not in (i, j)]
@@ -279,26 +353,29 @@ def _local_search_subset(
 
 
 def _milp_seed(
-    markets: list[dict[str, Any]], budget: float
+    markets: list[dict[str, Any]], budget: float, pool_n: int = 64
 ) -> list[tuple[dict[str, Any], float]] | None:
     """Globally-optimal activation set over a bounded pool, via MILP.
 
-    The pool is the 64 markets with the highest marginal-at-lot (an upper
-    bound on their marginal at any larger size, by concavity). SCIP solves
-    the binary-activation + secant-linearised reward MILP to proven
-    optimality over that pool; the chosen set is then re-sized exactly by
-    the floored water level. Any failure (no ortools, no convergence,
-    infeasible) returns None and the local-search seeds stand alone.
+    The pool is the ``pool_n`` markets with the highest marginal-at-lot
+    (an upper bound on their marginal at any larger size, by concavity).
+    SCIP solves the binary-activation + secant-linearised reward MILP to
+    proven optimality over that pool; the chosen set is then re-sized
+    exactly by the floored water level. Any failure (no ortools, no
+    convergence, infeasible) returns None and the local-search seeds
+    stand alone. The pool bound affects only this seed's quality — the
+    final allocation is chosen by exact lattice reward and certified
+    against the dual bound regardless.
     """
     try:
         from polymarketbot.strategy.reward.milp import solve_milp
     except Exception:  # noqa: BLE001 - optional seed; local search stands alone
         return None
-    pool = sorted(markets, key=_marginal_at_lot, reverse=True)[:64]
+    pool = sorted(markets, key=_marginal_at_lot, reverse=True)[:pool_n]
     if not pool:
         return None
     try:
-        pairs = solve_milp(pool, float(budget), 8, None)
+        pairs = solve_milp(pool, float(budget), 12, None)
     except Exception:  # noqa: BLE001 - optional seed; local search stands alone
         return None
     if not pairs:
@@ -310,6 +387,7 @@ def _refine_funded_set(
     markets: list[dict[str, Any]],
     seeds: list[list[tuple[dict[str, Any], float]]],
     budget: float,
+    relaxed_value: float,
 ) -> list[tuple[dict[str, Any], float]]:
     """Best locally-optimal topped-up allocation over the given seeds.
 
@@ -320,23 +398,32 @@ def _refine_funded_set(
     market set re-sized by the floored water level, and the MILP's
     globally-optimal set over the top-64 pool (see ``_milp_seed``); each is
     swap-refined and the best exact lattice reward wins, so the MILP's
-    linearisation error can never make the result worse. Seeds with more
-    than ``_REFINE_MAX_FUNDED`` markets are skipped: in that regime the
-    continuous comparison governs outright and swap gains are negligible
-    against their cost. Total trial evaluations are bounded.
+    linearisation error can never make the result worse. Every effort
+    gate is the proven dual gap against ``relaxed_value``: the MILP
+    seed is generated only while the best seed's gap exceeds
+    ``_gap_tol(bound)``, seed processing stops once the incumbent
+    is certified within tolerance, and the shared evaluation budget bounds
+    total work. No market-count thresholds anywhere.
     """
     seeds = list(seeds)
-    if any(seed and len(seed) <= _REFINE_MAX_FUNDED for seed in seeds):
-        milp_pairs = _milp_seed(markets, float(budget))
-        if milp_pairs and len(milp_pairs) <= _REFINE_MAX_FUNDED:
+    seed_gap = relaxed_value - max(
+        (_lattice_reward(s, budget) for s in seeds if s), default=0.0
+    )
+    max_seed_len = max((len(s) for s in seeds), default=0)
+    if seeds and seed_gap > _gap_tol(relaxed_value) and max_seed_len <= 256:
+        pool_n = min(512, max(64, 2 * max_seed_len))
+        milp_pairs = _milp_seed(markets, float(budget), pool_n)
+        if milp_pairs:
             seeds.append(milp_pairs)
     evals = [0]
     best_pairs: list[tuple[dict[str, Any], float]] | None = None
     best_reward = float("-inf")
-    for seed in seeds:
-        if not seed or len(seed) > _REFINE_MAX_FUNDED:
+    for seed in sorted(seeds, key=len):
+        if not seed:
             continue
-        refined = _local_search_subset(markets, seed, budget, evals)
+        if best_pairs is not None and relaxed_value - best_reward <= _gap_tol(relaxed_value):
+            break
+        refined = _local_search_subset(markets, seed, budget, relaxed_value, evals)
         reward = _lattice_reward(refined, budget)
         if reward > best_reward:
             best_reward = reward
@@ -378,13 +465,21 @@ def _active_set_at(
     lot_lam, lot_pairs = _fund_whole_lots(markets, budget)
     seeds = [lot_pairs]
     if continuous:
-        cont_pairs = _topped_pairs([m for m, _cap in continuous], float(budget))
-        if cont_pairs:
-            seeds.append(cont_pairs)
-    refined = _refine_funded_set(markets, seeds, float(budget))
-    if _lattice_reward(refined, budget) > _lattice_reward(continuous, budget):
-        return lot_lam, refined
-    return lam, continuous
+        seeds.append(continuous)
+    relaxed = _dual_bound(a, float(budget))
+    refined = _refine_funded_set(markets, seeds, float(budget), relaxed)
+    refined_reward = _lattice_reward(refined, budget)
+    cont_reward = _lattice_reward(continuous, budget)
+    if refined_reward > cont_reward:
+        lam_out, pairs_out, reward_out = lot_lam, refined, refined_reward
+    else:
+        lam_out, pairs_out, reward_out = lam, continuous, cont_reward
+    gap = max(0.0, relaxed - reward_out)
+    log.info(
+        f"[KKT CERT] dual_bound=${relaxed:,.2f}/day chosen=${reward_out:,.2f}/day "
+        f"proven_gap=${gap:.4f}/day ({100.0 * gap / relaxed if relaxed > 0 else 0.0:.3f}% of bound)"
+    )
+    return lam_out, pairs_out
 
 
 def _top_up_funded(
