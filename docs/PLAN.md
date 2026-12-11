@@ -89,6 +89,18 @@ many), so the effective sample is smaller. **Per-market counting cannot deliver
 the claim; a pooled intensity model is required**, with per-market covariates
 and random effects, producing a prediction interval per market.
 
+Backfill result (2026-12-11), 5,973 markets: **2.31 M trade prints** stored,
+median observed span **26.7 days** (p10 1.5, p90 195.8, max 510.5); markets with
+≥7 d: 4,398, ≥14 d: 3,685, ≥30 d: 2,844, ≥60 d: 2,199, ≥90 d: 1,521. Prices are
+stored at 300 s for the requested 7-day window (median 2,014 points/token);
+62 markets had no print in the window.
+
+The venue's `/v2/trades` ignores the requested `start`/`end` and returns deeper
+history; the stored metadata records the observed span, and every estimator
+slices by timestamp. That is why per-market trade-based intensity is feasible
+for thousands of markets now, while book-dependent fill modelling is not (book
+depth only starts with the continuous recorder).
+
 Required data layers, per market:
 
 | layer | determines | granularity | backfillable |

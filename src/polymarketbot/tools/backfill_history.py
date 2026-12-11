@@ -9,11 +9,14 @@ needs, and they can be pulled for the whole 5,973-market census, not a sample.
 
 Contract
 --------
-* One unit = one market: its YES/NO price series and its trade prints over the
-  requested window, written to
+* One unit = one market: its YES/NO price series and its trade prints, written to
   ``data/raw/polymarket_history/backfill/<condition_id>.parquet`` (trades) and
   ``.prices.json`` (both tokens). A unit that exists and matches the window is
-  skipped, so a bounded run resumes where the last one stopped.
+  skipped, so a bounded run resumes where the last one stopped. ``--days`` is
+  the *requested minimum*: the venue's trades endpoint returns deeper history
+  than the window (measured median span 26.7 days, max 510), which the
+  estimator slices by timestamp; the stored ``observed_days`` says what was
+  actually received. Prices honour the requested window (7 days at 300 s).
 * A run is bounded by ``--seconds`` (default 260) and never exceeds the repo's
   per-invocation rule; each finished market is durable.
 * The census supplies the market list and token ids; nothing is discovered by
@@ -57,6 +60,23 @@ PRICE_BUCKET_S = 300
 TRADES_MAX_PAGES = 40
 PRICE_PAGE_SIZE = 2500
 PRICE_MAX_PAGES = 4
+
+#: Explicit schema so a market with no prints in the window still writes a
+#: readable parquet (an empty ``from_pylist`` table has no columns and DuckDB
+#: refuses it).
+TRADES_SCHEMA = pa.schema(
+    [
+        ("recv_ts_ns", pa.int64()),
+        ("timestamp", pa.int64()),
+        ("condition_id", pa.string()),
+        ("token_id", pa.string()),
+        ("price", pa.float64()),
+        ("size", pa.float64()),
+        ("side", pa.string()),
+        ("transaction_hash", pa.string()),
+        ("raw_json", pa.string()),
+    ]
+)
 
 
 def _unit_paths(cid: str) -> tuple[Path, Path]:
@@ -149,17 +169,31 @@ def fetch_market(client: DataAPIClient, row: dict[str, Any], days: float) -> dic
                 "raw_json": json.dumps(t),
             }
             for t in trades
-        ]
+        ],
+        schema=TRADES_SCHEMA,
     )
     tmp = trades_path.with_name(f".{trades_path.stem}.tmp")
     pq.write_table(table, tmp)
     tmp.replace(trades_path)
+    # The venue's trades endpoint returns more than the requested window (it
+    # ignores start/end), which is a gain: the estimator slices by timestamp.
+    # Record what was actually observed so the stored history is not misread.
+    stamps = [int(t.get("timestamp") or 0) for t in trades]
+    observed_start = min(stamps) if stamps else None
+    observed_end = max(stamps) if stamps else None
     meta = {
         "condition_id": cid,
         "question": row.get("question"),
         "window_days": float(days),
         "window_start": start,
         "window_end": now,
+        "observed_start": observed_start,
+        "observed_end": observed_end,
+        "observed_days": (
+            (observed_end - observed_start) / 86_400.0
+            if observed_start is not None and observed_end is not None
+            else 0.0
+        ),
         "fetched_ts": time.time(),
         "trades": len(trades),
         "prices_yes": len(prices_yes),
