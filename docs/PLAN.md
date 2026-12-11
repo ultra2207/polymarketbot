@@ -206,6 +206,27 @@ fill-table reference (queue-adjusted, required flow) is 0.30 prints/day, so the
 model sits at 3.4× its median - the expected gap between a queue-free upper
 bound and a queue-aware probability, not a contradiction.
 
+## 24 h fill loss from the print tape (built 2026-12-11)
+
+`tools/markout_from_prints.py` replays the 30-day print backfill (2,311,911
+prints, 5,973 files): a bid rests at the day's median print price; a SELL print
+at or below it with size >= max(5, rewards_min_size) fills (queue-free upper
+bound); the position is marked at the first print at/after the holding horizon;
+loss per share is quote - mark. Horizon cells 1-24 h are merged additively into
+`ctf_maker_markout.json` (`basis = "print_replay"`), so the sizing can price any
+hold the live book tape cannot measure.
+
+Measured (2026-12-11): 207,298 fills; per-fill mean loss 1.7-2.6 c/share and
+CVaR95 75.5-91.3 c/share at 1-24 h (the tail is bids on outcomes that go to 0).
+Per-market artifact `market_fill_loss_24h.json`: 4,611 markets with fills/day,
+expected loss/day and its p10/p50/p90 across days.
+
+Validation is honest and limited: last-day holdout MAE $0.57/market-day; the
+0-3x interval covers only 31 % because a market's daily fill count is bursty
+(p50 ratio 0.0 - most days have no fills). The pooled per-fill cell is the input
+the sizing uses; the per-market daily loss needs a compound (zero-inflated)
+interval before it can be quoted as a 95 % daily bound.
+
 ## No static artifacts power live trading
 
 Standing rule, recorded in AGENTS.md: every file the live trader reads is a
@@ -219,7 +240,7 @@ absent and the market is refused.
 | `market_fill_intensity.json` | pricer fill cap | 30 min | 2 h |
 | `deskew_pathways.json` | de-skew loss `L` | 1 h | 2 h |
 | `ctf_quote_fill_horizon.json` | `p_fill` | 6 h (merge) | 7 d |
-| `ctf_maker_markout.json` | inventory variance | 6 h (merge) | 7 d |
+| `ctf_maker_markout.json` | inventory variance | 6 h (book + print replay) | 7 d |
 | `exit_calibration.json` | volatility cutoff | daily census | 7 d |
 
 The fill-table/markout merge job backs up both JSON artifacts before rewriting

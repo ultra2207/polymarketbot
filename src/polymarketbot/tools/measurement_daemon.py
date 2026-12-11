@@ -87,6 +87,14 @@ JOBS: tuple[Job, ...] = (
         failure_retry_s=21600.0,
         validates_cells=True,
     ),
+    Job(
+        "markout_prints",
+        "polymarketbot.tools.markout_from_prints",
+        21600,
+        280,
+        failure_retry_s=21600.0,
+        validates_cells=True,
+    ),
     Job("exit_calibration", "polymarketbot.tools.exit_calibration", 86400, 280, ("census", "--seconds", "240")),
 )
 
@@ -115,6 +123,7 @@ OUTPUTS = {
     "deskew_pathways": ROOT / "data" / "derived" / "deskew_pathways.json",
     "fill_table": ROOT / "data" / "derived" / "ctf_quote_fill_horizon.json",
     "maker_markout": ROOT / "data" / "derived" / "ctf_maker_markout.json",
+    "markout_prints": ROOT / "data" / "derived" / "ctf_maker_markout.json",
     "exit_calibration": ROOT / "data" / "derived" / "exit_calibration.json",
 }
 
