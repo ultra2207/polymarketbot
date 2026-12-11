@@ -1463,7 +1463,14 @@ def find_optimal_lp_markets(
                     cand["stay_fraction"] = max(0.0, 1.0 - p_fill_live)
                     cand["fill_horizon_s"] = horizon_s
             else:
-                effective_daily = float(cand.get("real_daily_payout") or 0.0)
+                # A candidate whose fill risk cannot be priced at its holding
+                # horizon is not quotable. Falling back to the gross payout is
+                # how a market whose realised adverse move was 5.5c/share
+                # ranked as profitable.
+                calm_rejects["fill_risk_unmeasured"] = (
+                    calm_rejects.get("fill_risk_unmeasured", 0) + 1
+                )
+                return None
 
             fee_penalty = 1.5 if float(cand.get("fee_rate_bps") or 0) > 0 else 1.0
             effective_roi_pct = (effective_daily / max(float(cand["capital_required"]), 1e-6)) * 100.0
