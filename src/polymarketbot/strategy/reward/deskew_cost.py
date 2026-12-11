@@ -52,6 +52,7 @@ PATHWAYS: tuple[str, ...] = (
 
 PATHWAYS_ARTIFACT = Path("data/derived/deskew_pathways.json")
 DESKEW_CALIBRATION_ARTIFACT = Path("data/derived/deskew_calibration.json")
+ROUTE_PROXY_ARTIFACT = Path("data/derived/route_proxy.json")
 
 #: Own round trips a realized-cost cell needs before pricing prefers it over
 #: the modeled cost. Single source: the fit tool imports this constant, so
@@ -97,6 +98,11 @@ class PathwayArtifact:
     cohorts: Mapping[str, Mapping[str, float]]
     min_matched_round_trips: int
     measured_at: str | None
+    prior_strength_alpha: float = 0.0
+    """Empirical-Bayes prior strength (pseudo-counts) already inside the
+    posterior weights; the route-proxy blend treats the posterior as
+    pseudo-counts of size ``sample + alpha`` so the cohort prior is not
+    shrunk twice."""
 
 
 @dataclass(frozen=True)
@@ -553,9 +559,140 @@ def load_pathway_artifact(
                         payload.get("min_matched_round_trips") or 0
                     ),
                     measured_at=payload.get("measured_at"),
+                    prior_strength_alpha=float(
+                        payload.get("prior_strength_alpha") or 0.0
+                    ),
                 )
             _PATHWAY_TRIED = True
     return _PATHWAY_ARTIFACT
+
+# ---------------------------------------------------------------------------
+# Prints-only route proxy (below realized, below measured-live)
+# ---------------------------------------------------------------------------
+
+#: Fallback cap on the proxy sample entering the blend when an artifact
+#: predates the header field; the fitter writes the same cap in its header.
+PROXY_EFFECTIVE_SAMPLE_CAP = 20.0
+
+
+@dataclass(frozen=True)
+class RouteProxyCell:
+    """One market's raw prints-only proxy fractions (unshrunk)."""
+
+    weights: Mapping[str, float]
+    sample: int
+
+
+@dataclass(frozen=True)
+class RouteProxyArtifact:
+    """The fitted proxy artifact: raw per-market fractions plus the
+    overlap-validation discount that sizes their effective sample."""
+
+    markets: Mapping[str, RouteProxyCell]
+    discount: float
+    effective_sample_cap: float
+
+
+_ROUTE_PROXY: RouteProxyArtifact | None = None
+_ROUTE_PROXY_MTIME: float | None = None
+_ROUTE_PROXY_TRIED = False
+
+
+def load_route_proxy(
+    path: str | Path = ROUTE_PROXY_ARTIFACT,
+) -> RouteProxyArtifact | None:
+    """The route-proxy artifact, mtime-cached; ``None`` when unusable.
+
+    A missing or malformed artifact (including a missing/invalid validation
+    discount) returns ``None`` so pricing keeps the measured-live weights
+    exactly as before the proxy existed.
+    """
+    global _ROUTE_PROXY, _ROUTE_PROXY_MTIME, _ROUTE_PROXY_TRIED
+    target = Path(path)
+    try:
+        mtime = target.stat().st_mtime
+    except OSError:
+        return None
+    with _LOCK:
+        if _ROUTE_PROXY_TRIED and _ROUTE_PROXY_MTIME == mtime:
+            return _ROUTE_PROXY
+    proxy: RouteProxyArtifact | None = None
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        payload = None
+    if isinstance(payload, dict):
+        validation = payload.get("validation")
+        discount_raw = validation.get("discount") if isinstance(validation, dict) else None
+        try:
+            discount = float(discount_raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            discount = math.nan
+        raw_markets = payload.get("markets")
+        if (
+            math.isfinite(discount)
+            and 0.0 < discount <= 1.0
+            and isinstance(raw_markets, dict)
+        ):
+            markets: dict[str, RouteProxyCell] = {}
+            for cid, row in raw_markets.items():
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    weights = _parse_weights(row.get("weights"), f"proxy market {cid}")
+                except (TypeError, ValueError):
+                    continue
+                try:
+                    sample = int(row.get("sample") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if sample > 0:
+                    markets[str(cid)] = RouteProxyCell(weights=weights, sample=sample)
+            try:
+                cap = float(payload.get("effective_sample_cap") or PROXY_EFFECTIVE_SAMPLE_CAP)
+            except (TypeError, ValueError):
+                cap = PROXY_EFFECTIVE_SAMPLE_CAP
+            if not math.isfinite(cap) or cap <= 0.0:
+                cap = PROXY_EFFECTIVE_SAMPLE_CAP
+            proxy = RouteProxyArtifact(
+                markets=markets, discount=discount, effective_sample_cap=cap
+            )
+    with _LOCK:
+        _ROUTE_PROXY = proxy
+        _ROUTE_PROXY_MTIME = mtime
+        _ROUTE_PROXY_TRIED = True
+    return proxy
+
+
+def blended_weights(
+    mix: PathwayMix, alpha: float, proxy: RouteProxyArtifact | None
+) -> tuple[dict[str, float], str]:
+    """Measured-live posterior blended with proxy pseudo-counts.
+
+    The pathways posterior already contains the cohort prior at strength
+    ``alpha``; it enters as pseudo-counts of size ``sample + alpha`` so the
+    prior is not shrunk twice. Proxy pseudo-counts are
+    ``discount * min(proxy_sample, cap)`` with the discount derived from
+    overlap validation in the proxy artifact. No proxy row (or no usable
+    artifact) returns the measured weights and basis unchanged.
+    """
+    weights = {p: float(mix.weights.get(p, 0.0)) for p in PATHWAYS}
+    if proxy is None:
+        return weights, mix.basis
+    cell = proxy.markets.get(str(mix.condition_id))
+    if cell is None:
+        return weights, mix.basis
+    proxy_eff = proxy.discount * min(float(cell.sample), proxy.effective_sample_cap)
+    live_mass = float(mix.sample) + max(float(alpha), 0.0)
+    total = live_mass + proxy_eff
+    if proxy_eff <= 0.0 or total <= 0.0:
+        return weights, mix.basis
+    blended = {
+        p: (live_mass * weights[p] + proxy_eff * float(cell.weights.get(p, 0.0))) / total
+        for p in PATHWAYS
+    }
+    basis = f"{mix.basis}; proxy-blend(live_n={mix.sample},proxy_eff={proxy_eff:.1f})"
+    return blended, basis
 
 
 def load_deskew_diagnostics(
@@ -623,6 +760,7 @@ def reset_caches() -> None:
     global _DIAGNOSTICS, _DIAGNOSTICS_TRIED
     global _MARKOUT, _MARKOUT_TRIED
     global _REALIZED_COSTS, _REALIZED_COSTS_MTIME, _REALIZED_COSTS_TRIED
+    global _ROUTE_PROXY, _ROUTE_PROXY_MTIME, _ROUTE_PROXY_TRIED
     with _LOCK:
         _PATHWAY_ARTIFACT = None
         _PATHWAY_TRIED = False
@@ -633,6 +771,9 @@ def reset_caches() -> None:
         _REALIZED_COSTS = None
         _REALIZED_COSTS_MTIME = None
         _REALIZED_COSTS_TRIED = False
+        _ROUTE_PROXY = None
+        _ROUTE_PROXY_MTIME = None
+        _ROUTE_PROXY_TRIED = False
 
 
 # ---------------------------------------------------------------------------
@@ -704,13 +845,19 @@ def price_market(market: DeskewMarket) -> MarketDeskew:
             None,
             f"unmeasured: no de-skew pathway row for {market.condition_id}",
         )
+    # Prints-only proxy blend: below realized costs (which replace route
+    # cells below) and below measured-live weights; absent/unusable proxy
+    # artifact leaves the measured posterior exactly as fitted.
+    eff_weights, eff_basis = blended_weights(
+        mix, artifact.prior_strength_alpha, load_route_proxy()
+    )
     diagnostics = load_deskew_diagnostics()
     if diagnostics is None:
         return MarketDeskew(
             market.condition_id,
-            mix.basis,
+            eff_basis,
             mix.sample,
-            mix.weights,
+            eff_weights,
             empty_costs,
             None,
             "unmeasured: de-skew calibration diagnostics absent",
@@ -719,9 +866,9 @@ def price_market(market: DeskewMarket) -> MarketDeskew:
     if markouts is None:
         return MarketDeskew(
             market.condition_id,
-            mix.basis,
+            eff_basis,
             mix.sample,
-            mix.weights,
+            eff_weights,
             empty_costs,
             None,
             "unmeasured: single-leg markout artifact absent",
@@ -730,9 +877,9 @@ def price_market(market: DeskewMarket) -> MarketDeskew:
     if adverse_drift is None:
         return MarketDeskew(
             market.condition_id,
-            mix.basis,
+            eff_basis,
             mix.sample,
-            mix.weights,
+            eff_weights,
             empty_costs,
             None,
             "unmeasured: maker adverse drift at the "
@@ -782,15 +929,15 @@ def price_market(market: DeskewMarket) -> MarketDeskew:
         "realized:" + ",".join(realized_used) if realized_used else None
     )
     priced_basis = (
-        f"{mix.basis}; {cost_basis}" if cost_basis else mix.basis
+        f"{eff_basis}; {cost_basis}" if cost_basis else eff_basis
     )
-    loss, reason = expected_loss_per_share(mix.weights, costs)
+    loss, reason = expected_loss_per_share(eff_weights, costs)
     if loss is None:
         return MarketDeskew(
             market.condition_id,
             priced_basis,
             mix.sample,
-            mix.weights,
+            eff_weights,
             costs,
             None,
             f"{reason} for {market.condition_id}",
@@ -800,7 +947,7 @@ def price_market(market: DeskewMarket) -> MarketDeskew:
         market.condition_id,
         priced_basis,
         mix.sample,
-        mix.weights,
+        eff_weights,
         costs,
         loss,
         None,
