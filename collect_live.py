@@ -161,7 +161,7 @@ def _child_command(args: argparse.Namespace) -> list[str]:
         "--max-shards", str(args.shards),
         "--tokens-per-shard", str(args.tokens_per_shard),
         "--shard-stagger", str(args.shard_stagger),
-        "--poll-interval", "2.0",
+        "--poll-interval", "30.0",
         "--with-events",
     ]
 
@@ -241,13 +241,21 @@ def _run_refits() -> dict:
     return results
 
 
-def _prune_tape(retain_days: int) -> list[str]:
-    """Delete whole-day tape partitions older than the retention window."""
+def _prune_tape(retain_days: int, event_days: int) -> list[str]:
+    """Delete whole-day tape partitions older than the retention window.
+
+    Trades are tiny and kept for the intensity model's history; book events
+    are ~3 MB/min at 5,000 tokens and get a short rolling window, which is
+    all the route refit consumes.
+    """
     removed: list[str] = []
-    if retain_days <= 0:
+    if retain_days <= 0 and event_days <= 0:
         return removed
-    cutoff = datetime.now(UTC).date().toordinal() - retain_days
-    for stream in ("clob_trades", "clob_events"):
+    today = datetime.now(UTC).date().toordinal()
+    for stream, days in (("clob_trades", retain_days), ("clob_events", event_days)):
+        if days <= 0:
+            continue
+        cutoff = today - days
         root = TAPE / stream
         if not root.is_dir():
             continue
@@ -277,9 +285,9 @@ def main() -> int:
                     help="seconds to run (0 = forever)")
     ap.add_argument("--max-markets", type=int, default=20000,
                     help="reward universe size to record (default: all discovered)")
-    ap.add_argument("--shards", type=int, default=160,
+    ap.add_argument("--shards", type=int, default=24,
                     help="book WebSocket shards (tokens_per_shard * shards must cover 2x markets)")
-    ap.add_argument("--tokens-per-shard", type=int, default=120,
+    ap.add_argument("--tokens-per-shard", type=int, default=1000,
                     help="book tokens per socket; 2 tokens per market, so "
                          "shards*tokens_per_shard must exceed 2*markets")
     ap.add_argument("--child-flush", type=float, default=60.0,
@@ -292,6 +300,8 @@ def main() -> int:
                     help="seconds between shard connections")
     ap.add_argument("--refit-interval", type=float, default=3600.0,
                     help="seconds between artifact refits")
+    ap.add_argument("--retain-event-days", type=int, default=4,
+                    help="days of book-event tape to keep (0 disables)")
     ap.add_argument("--retain-days", type=int, default=60,
                     help="keep this many days of tape (0 disables pruning)")
     ap.add_argument("--no-refit", action="store_true")
@@ -355,7 +365,7 @@ def main() -> int:
                 last_refit = now
                 refit_results = _run_refits()
                 if not args.no_retention:
-                    _prune_tape(args.retain_days)
+                    _prune_tape(args.retain_days, args.retain_event_days)
 
             last_payload = {
                 "state": "recording",

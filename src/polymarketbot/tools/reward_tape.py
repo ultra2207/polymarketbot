@@ -358,12 +358,12 @@ def _meta(markets: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 async def run(args: argparse.Namespace) -> int:
     """Record trades across the reward universe, sharded over WS connections.
 
-    One connection cannot hold the whole universe: at ~336 tokens the CLOB
-    subscription does not take effect and the feed silently falls back to REST
-    polling, which returns books and no trades at all (measured: 0 prints in
-    77 s across 336 tokens, versus 541 prints in 60 s on 8 tokens). Sharding
-    fixes it the same way the deleted collector did, with a stagger so the
-    venue's connection-rate limit is not tripped.
+    Measured on the venue (2026-12-11): 1,000 assets per subscription frame
+    are accepted; 5 sockets x 1,000 tokens stayed connected with zero drops
+    and ~19 prints/min, while 160 sockets all timed out on handshake (each
+    feed also runs a REST fallback poller). Fewer, fatter sockets win. The
+    earlier "~336 tokens silently does nothing" observation was made with the
+    trade-stream flag absent from the frame and is not a subscription limit.
     """
     TAPE.mkdir(parents=True, exist_ok=True)
     buf = MinuteParquetBuffer(TAPE, COLUMNS, DTYPES)
@@ -464,7 +464,9 @@ async def run(args: argparse.Namespace) -> int:
                 if markets is not None:
                     meta = _meta(markets)
                     buf.set_meta(meta)
-                    want = sorted(meta)
+                    # Rate order, not token-id order: when the shard cap
+                    # truncates, the highest-rate markets keep their book.
+                    want = list(meta)
                     per = max(1, args.tokens_per_shard)
                     chunks = [want[i:i + per] for i in range(0, len(want), per)]
                     if len(chunks) > args.max_shards:
