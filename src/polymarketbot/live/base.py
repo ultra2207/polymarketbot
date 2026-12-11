@@ -1901,6 +1901,26 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
 
     def close(self) -> None:
         """Close SQLite connection and unquote cleanly."""
+        # Paper mode credits rewards from this process; live reads them from the
+        # venue API. A closed slot must not silently drop the UTC day it spent
+        # resting, so the pending accrual is settled into the ledger here.
+        if getattr(self, "dry_run", False):
+            try:
+                today = datetime.fromtimestamp(time.time(), UTC).date()
+                pending = float(self.reward_day_accrual().pop_utc_day(today))
+                if pending > 0.0:
+                    self.credit_reward(
+                        pending,
+                        condition_id=self.condition_id,
+                        note=f"paper: pending UTC-day accrual at slot close ({today.isoformat()})",
+                    )
+                    self.total_rewards_credited += pending
+                    logger.info(
+                        f"[PAPER REWARD SETTLE] credited ${pending:.4f} of pending "
+                        f"{today.isoformat()} accrual at slot close"
+                    )
+            except Exception as e:  # noqa: BLE001 - closing must not fail on accounting
+                logger.debug(f"Pending reward settlement at close failed: {e}")
         tracker = getattr(self, "_markout_tracker", None)
         if tracker is not None:
             try:

@@ -564,7 +564,9 @@ def _rescan_with_measured_friction(
     switcher.check_opportunity_switch(ranked, exclude_condition_ids=eval_excluded)
     decision = switcher.last_decision
     if not force_cooldown_evict:
-        decision = _apply_accrual_hurdle(decision, active, now=time.time())
+        decision = _apply_accrual_hurdle(
+            decision, active, now=time.time(), live_yield=live_yield
+        )
     if force_cooldown_evict and (decision is None or not decision.should_switch):
         fallback = _cooldown_eviction_decision(
             ctx,
@@ -592,6 +594,7 @@ def _apply_accrual_hurdle(
     active: Any,
     *,
     now: float,
+    live_yield: float | None = None,
 ) -> "SwitchDecision | None":
     """Refuse a switch whose gain over the remaining day cannot pay the ramp.
 
@@ -604,7 +607,11 @@ def _apply_accrual_hurdle(
     """
     if decision is None or not decision.should_switch:
         return decision
-    old_rate = float(getattr(active, "net_expected_yield", 0.0) or 0.0) if active is not None else 0.0
+    # The realized rate the engine is actually accruing is the honest "old
+    # rate"; the scanner projection is the fallback before the first epoch.
+    realized = float(live_yield) if live_yield is not None and float(live_yield) > 0.0 else 0.0
+    projected = float(getattr(active, "net_expected_yield", 0.0) or 0.0) if active is not None else 0.0
+    old_rate = realized if realized > 0.0 else projected
     if old_rate <= 0.0:
         return decision
     t_days = max(0.0, (_next_utc_reset_ts(now) - now) / 86_400.0)
