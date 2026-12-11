@@ -84,7 +84,8 @@ BACKGROUND_POOL_WORKERS = 16
 def init_state(ctx: RunContext) -> None:
     """Reset the per-run session and every timer/latch before the first tick."""
     ctx.l2_session = create_pooled_http_session(64)
-    ctx.start_time = time.time()
+    if not float(getattr(ctx, "start_time", 0.0) or 0.0):
+        ctx.start_time = time.time()
     ctx.last_orders_sync = 0.0
     ctx.last_balance_sync = 0.0
     # Startup sizing just measured competing_score; avoid repeating an L2 book
@@ -1888,7 +1889,16 @@ async def run_loop(ctx: RunContext) -> int:
         # the rate-limit-sized semaphore; see ``shutdown_trading_and_flatten``.
         shutdown_slots = list(getattr(ctx, "slots", None) or [])
         shutdown_engines = [s.engine for s in shutdown_slots] if shutdown_slots else [ctx.engine]
-        await shutdown_trading_and_flatten(ctx, shutdown_engines)
+        try:
+            await asyncio.wait_for(
+                shutdown_trading_and_flatten(ctx, shutdown_engines), timeout=90.0
+            )
+        except TimeoutError:
+            log.critical(
+                "[SHUTDOWN] flatten exceeded its 90 s budget; residual inventory "
+                "must be checked manually: "
+                + _residual_inventory_text([e for e, _ in shutdown_engines])
+            )
 
         portfolio = getattr(ctx, "portfolio", None)
         if portfolio is not None and shutdown_slots:

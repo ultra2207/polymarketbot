@@ -248,6 +248,10 @@ async def run_live_runner_async(args: argparse.Namespace) -> int:
         is_paper = False
 
     ctx = RunContext(args=args, deps=_phase_deps(), dry_run=dry_run)
+    # The run's clock starts at process launch, not when the loop starts: a
+    # 600 s run whose startup takes 346 s must stop at 600 s, or the harness
+    # cap kills it mid-shutdown.
+    ctx.start_time = time.time()
 
     if bool(getattr(args, "profile", False)):
         _profiling.enable_profiling(
