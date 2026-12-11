@@ -31,6 +31,17 @@ their ``pooled|<bucket>`` curve, pooled-bucket cells toward the overall
 pooled curve. Cells with fewer than ``MIN_CELL_N`` fills carry their parent
 curve exactly (basis-labelled, never hidden).
 
+Above the cohort level, a market's own fills earn a market cell
+``condition_id|bucket`` when it has at least ``MIN_MARKET_N`` (10) fills in
+the bucket -- chosen from the store counts (367 markets in the store, 22
+with >=10 fills overall and 19 market|bucket cells >=10 at fit time; a
+threshold of 30 would leave only 3 markets, pure per-market would chase
+n=1 noise). Market cells shrink toward their ``cohort|bucket`` parent
+curve with the same k=30 weight, giving the hierarchy market ->
+cohort|bucket -> pooled|bucket -> pooled. Markets below the threshold
+carry no market cell and resolve through the cohort chain (never hidden:
+the artifact reports the counts).
+
 Records are persisted in ``data/derived/patience_fills.parquet`` (one row per
 classified fill: condition_id, cohort, utc_hour_bucket, fill_ts_ns,
 completion_offset_s, fraction-event offset/value lists, censored flag) so
@@ -126,6 +137,10 @@ SHRINKAGE_K = 30.0
 
 #: Below this many fills a cell carries its parent (pooled) curve exactly.
 MIN_CELL_N = 30
+
+#: Below this many fills in one market|bucket a market carries no own cell
+#: and resolves through its cohort|bucket parent (see module docstring).
+MIN_MARKET_N = 10
 
 _TOL = 1e-9
 
@@ -341,7 +356,7 @@ def _write_store(path: Path, records: list[dict[str, Any]]) -> None:
 
 def _curve_record(
     row: dict[str, Any],
-) -> tuple[str, str, float | None, tuple[tuple[float, float], ...]]:
+) -> tuple[str, str, float | None, tuple[tuple[float, float], ...], str]:
     events = tuple(
         zip(row["fraction_event_offsets_s"], row["fraction_event_values"], strict=True)
     )
@@ -350,23 +365,27 @@ def _curve_record(
         str(row["utc_hour_bucket"]),
         row["completion_offset_s"],
         events,
+        str(row["condition_id"]),
     )
 
 
 def _fit_cells(
     records: list[
-        tuple[str, str, float | None, tuple[tuple[float, float], ...]]
+        tuple[str, str, float | None, tuple[tuple[float, float], ...], str]
     ],
     grid: list[float],
-) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Pooled, pooled|bucket and cohort|bucket cells with shrinkage.
+) -> tuple[
+    dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]],
+    dict[str, dict[str, Any]],
+]:
+    """Pooled, pooled|bucket, cohort|bucket and market|bucket cells.
 
     Both curves (full-completion CDF and mean-fraction curve F) shrink with
     the identical weights/rules toward their parent curve.
     """
-    pooled_offsets = [offset for _, _, offset, _ in records]
+    pooled_offsets = [offset for _, _, offset, _, _ in records]
     pooled_cdf, _ = _empirical_cdf(pooled_offsets, grid)
-    pooled_frac = _mean_fraction_curve([ev for *_, ev in records], grid)
+    pooled_frac = _mean_fraction_curve([ev for _, _, _, ev, _ in records], grid)
     pooled = _cell(
         cohort="pooled",
         bucket="all",
@@ -382,7 +401,7 @@ def _fit_cells(
     by_cell: dict[str, list[float | None]] = defaultdict(list)
     by_cell_events: dict[str, list[tuple[tuple[float, float], ...]]] = defaultdict(list)
     cell_cohort_bucket: dict[str, tuple[str, str]] = {}
-    for cohort, bucket, offset, events in records:
+    for cohort, bucket, offset, events, _cid in records:
         by_bucket[bucket].append(offset)
         by_bucket_events[bucket].append(events)
         key = f"{cohort}|{bucket}"
@@ -441,7 +460,52 @@ def _fit_cells(
             cohort=cohort, bucket=bucket, offsets=offsets, grid=grid,
             cdf=cdf, frac_cdf=frac, basis=basis,
         )
-    return pooled, pooled_buckets, cells
+
+    # Market level: own empirical curves shrunk toward the cohort|bucket
+    # parent (already shrunk toward pooled|bucket), same k=30 weight.
+    by_market: dict[str, list[float | None]] = defaultdict(list)
+    by_market_events: dict[str, list[tuple[tuple[float, float], ...]]] = defaultdict(list)
+    market_meta: dict[str, tuple[str, str]] = {}
+    market_cohort_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for cohort, bucket, offset, events, cid in records:
+        mkey = f"{cid}|{bucket}"
+        by_market[mkey].append(offset)
+        by_market_events[mkey].append(events)
+        market_cohort_counts[cid][cohort] += 1
+        if mkey not in market_meta:
+            market_meta[mkey] = (cid, bucket)
+    market_cells: dict[str, dict[str, Any]] = {}
+    for mkey, offsets in sorted(by_market.items()):
+        n = len(offsets)
+        if n < MIN_MARKET_N:
+            continue
+        cid, bucket = market_meta[mkey]
+        cohort = max(
+            market_cohort_counts[cid].items(), key=lambda kv: kv[1]
+        )[0]
+        parent = cells.get(f"{cohort}|{bucket}")
+        if parent is None:
+            parent = pooled_buckets[bucket]
+            parent_label = f"pooled|{bucket}"
+        else:
+            parent_label = f"{cohort}|{bucket}"
+        parent_cdf = [float(v) for v in parent["cdf"]]
+        parent_frac = [float(v) for v in parent["expected_fraction_completed"]]
+        empirical, _ = _empirical_cdf(offsets, grid)
+        emp_frac = _mean_fraction_curve(by_market_events[mkey], grid)
+        cdf = _shrink(empirical, parent_cdf, n, SHRINKAGE_K)
+        frac = _shrink(emp_frac, parent_frac, n, SHRINKAGE_K)
+        cell = _cell(
+            cohort=cohort, bucket=bucket, offsets=offsets, grid=grid,
+            cdf=cdf, frac_cdf=frac,
+            basis=(
+                f"market {cid}|{bucket} empirical shrunk to {parent_label}:"
+                f" w={n / (n + SHRINKAGE_K):.3f} (n={n}, k={SHRINKAGE_K:g})"
+            ),
+        )
+        cell["condition_id"] = cid
+        market_cells[mkey] = cell
+    return pooled, pooled_buckets, cells, market_cells
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -601,8 +665,10 @@ def main(argv: list[str] | None = None) -> int:
         + (" (force rebuild)" if args.force else "")
     )
 
-    pooled, pooled_buckets, cells = _fit_cells(records, grid)
-    completed_total = sum(1 for _, _, offset, _ in records if offset is not None)
+    pooled, pooled_buckets, cells, market_cells = _fit_cells(records, grid)
+    completed_total = sum(
+        1 for _, _, offset, _, _ in records if offset is not None
+    )
 
     def _curve_at(values: list[float], t: float) -> float:
         value = 0.0
@@ -628,7 +694,7 @@ def main(argv: list[str] | None = None) -> int:
     _prev_30m = grid[grid.index(_next_30m) - 1] if grid.index(_next_30m) > 0 else 0.0
     _delta_positive = sum(
         1
-        for *_, events in records
+        for _, _, _, events, _ in records
         if any(_prev_30m < off <= _next_30m for off, _ in events)
     )
     frac_delta_30m = {
@@ -664,6 +730,23 @@ def main(argv: list[str] | None = None) -> int:
         f"cohorts={dict(sorted(cohort_counts.items()))}, "
         f"thin cells (n<{MIN_CELL_N}, pooled fallback): {thin or 'none'}"
     )
+    per_market_counts: dict[str, int] = defaultdict(int)
+    for row in store_records:
+        per_market_counts[str(row["condition_id"])] += 1
+    market_n_buckets = {
+        "n=1": sum(1 for v in per_market_counts.values() if v == 1),
+        "2-9": sum(1 for v in per_market_counts.values() if 2 <= v < MIN_MARKET_N),
+        "10-29": sum(
+            1 for v in per_market_counts.values() if MIN_MARKET_N <= v < MIN_CELL_N
+        ),
+        ">=30": sum(1 for v in per_market_counts.values() if v >= MIN_CELL_N),
+    }
+    log.info(
+        f"patience market cells: {len(market_cells)} cells for "
+        f"{len({k.rsplit('|', 1)[0] for k in market_cells})} markets "
+        f"(n>={MIN_MARKET_N} per market|bucket), per-market n distribution "
+        f"over {len(per_market_counts)} markets: {market_n_buckets}"
+    )
 
     artifact = {
         "schema_version": 1,
@@ -671,12 +754,15 @@ def main(argv: list[str] | None = None) -> int:
         "basis": (
             "empirical passive-completion CDF per cohort x UTC 6h bucket, "
             "Beta-style shrinkage w=n/(n+k) toward parent pooled curve, "
-            "cells with n<30 carry the parent curve (see per-cell basis)"
+            "cells with n<30 carry the parent curve (see per-cell basis); "
+            "market|bucket cells with n>=10 shrunk toward cohort|bucket "
+            "with the same k (see market_cells)"
         ),
         "horizon_s": round(horizon_s, 3),
         "grid_seconds": grid,
         "shrinkage_k": SHRINKAGE_K,
         "min_cell_n": MIN_CELL_N,
+        "min_market_n": MIN_MARKET_N,
         "source": {
             "census": str(args.census),
             "markets_with_prints": len(traded),
@@ -699,6 +785,7 @@ def main(argv: list[str] | None = None) -> int:
             "cohort": "census category when carried, else infer_market_category(question), else pooled",
             "time_bucket": "UTC hour of the fill in 6h buckets 00-06/06-12/12-18/18-24",
             "median_s_p90_s": "first grid time the CDF reaches 0.5/0.9; null when the censored tail never reaches it within the horizon",
+            "market_cell": "per-market empirical CDF/F shrunk toward cohort|bucket with k=30 when the market has >=10 fills in the bucket; below that the market resolves through cohort|bucket -> pooled|bucket -> pooled",
         },
         "totals": {
             "classified_fills": len(records),
@@ -706,6 +793,11 @@ def main(argv: list[str] | None = None) -> int:
             "censored_fills": len(records) - completed_total,
             "new_fills_this_run": int(new_fills),
             "carried_fills": int(carried),
+            "market_cells": len(market_cells),
+            "markets_with_market_cells": len(
+                {k.rsplit("|", 1)[0] for k in market_cells}
+            ),
+            "per_market_n_buckets": market_n_buckets,
         },
         "pooled_cdf_at": pooled_cdf_at,
         "pooled_fraction_at": pooled_fraction_at,
@@ -713,6 +805,7 @@ def main(argv: list[str] | None = None) -> int:
         "pooled": pooled,
         "buckets": pooled_buckets,
         "cells": cells,
+        "market_cells": market_cells,
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     temp = args.out.with_suffix(".tmp")

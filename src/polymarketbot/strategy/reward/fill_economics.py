@@ -50,6 +50,7 @@ from typing import Any
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.accrual import SECONDS_PER_DAY
+from polymarketbot.strategy.reward.depth_economics import resolve_depth_economics
 from polymarketbot.strategy.reward.deskew_cost import (
     PATHWAYS,
     expected_loss_per_share,
@@ -60,7 +61,11 @@ from polymarketbot.strategy.reward.deskew_cost import (
     taker_pair_cost_per_share,
 )
 from polymarketbot.strategy.reward.fill_measurement import seconds_to_reward_reset
-from polymarketbot.strategy.reward.intensity_model import load_market_intensity
+from polymarketbot.strategy.reward.intensity_model import (
+    ZERO_VOLUME_MIN_EXPOSURE_DAYS,
+    load_market_intensity,
+    rule_of_three_upper,
+)
 from polymarketbot.strategy.reward.measurement import (
     DEFAULT_MAKER_MARKOUT_PATH,
     load_maker_markout,
@@ -163,6 +168,110 @@ def live_window_fills(
         if len(_LIVE_WINDOW_CACHE) > 5000:
             _LIVE_WINDOW_CACHE.clear()
         _LIVE_WINDOW_CACHE[key] = result
+    return result
+
+_CENSUS_LISTING_PATH = ROOT / "data" / "derived" / "reward_market_measurements.json"
+_CENSUS_LISTING_CACHE: tuple[dict[str, float], float] | None = None
+_OBSERVABLE_CACHE: dict[tuple[str, int], tuple[float | None, str]] = {}
+_TAPE_START_CACHE: dict[int, float | None] = {}
+
+
+def _census_listing_ts(cid: str) -> float | None:
+    """Listing time (``raw_market.created_at``) from the census, cached by mtime."""
+    global _CENSUS_LISTING_CACHE
+    try:
+        mtime = _CENSUS_LISTING_PATH.stat().st_mtime
+    except OSError:
+        return None
+    if _CENSUS_LISTING_CACHE is None or _CENSUS_LISTING_CACHE[1] != mtime:
+        table: dict[str, float] = {}
+        try:
+            payload = json.loads(_CENSUS_LISTING_PATH.read_text(encoding="utf-8"))
+            for row in payload.get("candidates") or []:
+                raw = row.get("raw_market") if isinstance(row.get("raw_market"), dict) else {}
+                stamp = raw.get("created_at")
+                if not stamp:
+                    for cfg in raw.get("rewards_config") or []:
+                        if isinstance(cfg, dict) and cfg.get("start_date"):
+                            stamp = cfg["start_date"]
+                            break
+                if not stamp:
+                    continue
+                try:
+                    dt = datetime.fromisoformat(str(stamp))
+                except ValueError:
+                    continue
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=UTC)
+                table[str(row.get("condition_id") or "").lower()] = dt.timestamp()
+        except (OSError, ValueError):
+            table = {}
+        _CENSUS_LISTING_CACHE = (table, mtime)
+    return _CENSUS_LISTING_CACHE[0].get(cid)
+
+
+def live_tape_observable_days(
+    condition_id: str, *, now_ts: float | None = None
+) -> tuple[float | None, str]:
+    """Days ``cid`` was observable on the live tape up to ``now_ts``.
+
+    Intersection of ``[listing, now]`` with the tape's own coverage: the
+    listing bound is the census ``created_at`` where available (basis
+    ``census:created_at``), else the market's first print anywhere on the
+    tape (basis ``tape:first_print`` - a conservative, shorter bound).
+    Returns ``(None, reason)`` when neither bound nor the tape is readable.
+    Cached per (market, hour bucket) like the live-window fallback.
+    """
+    cid = str(condition_id or "").strip().lower()
+    if not cid:
+        return None, "no-listing-bound"
+    end_s = time.time() if now_ts is None else float(now_ts)
+    hour_bucket = int(end_s // 3600)
+    key = (cid, hour_bucket)
+    with _LIVE_WINDOW_LOCK:
+        if key in _OBSERVABLE_CACHE:
+            return _OBSERVABLE_CACHE[key]
+    result: tuple[float | None, str] = (None, "tape-unavailable")
+    try:
+        import duckdb
+
+        with _LIVE_WINDOW_LOCK:
+            tape_start = _TAPE_START_CACHE.get(hour_bucket, False)
+        con = duckdb.connect()
+        try:
+            if tape_start is False:
+                row = con.execute(
+                    f"SELECT min(recv_ts_ns) FROM read_parquet('{TAPE_TRADES_GLOB}')"
+                ).fetchone()
+                tape_start = float(row[0]) / 1e9 if row and row[0] else None
+                with _LIVE_WINDOW_LOCK:
+                    _TAPE_START_CACHE[hour_bucket] = tape_start
+            first_row = con.execute(
+                f"SELECT min(recv_ts_ns) FROM read_parquet('{TAPE_TRADES_GLOB}') "
+                "WHERE condition_id = ?",
+                [cid],
+            ).fetchone()
+        finally:
+            con.close()
+        listing = _census_listing_ts(cid)
+        basis = "census:created_at"
+        if listing is None and first_row and first_row[0]:
+            listing = float(first_row[0]) / 1e9
+            basis = "tape:first_print"
+        if listing is None:
+            result = (None, "no-listing-bound")
+        elif tape_start is None:
+            result = (None, "tape-unavailable")
+        else:
+            start = max(listing, float(tape_start))
+            result = (max(0.0, (end_s - start) / SECONDS_PER_DAY), basis)
+    except Exception as exc:  # noqa: BLE001 - unreadable tape is not evidence
+        log.warning(f"live-tape observable query failed for {cid[:12]}: {exc}")
+        result = (None, "tape-unavailable")
+    with _LIVE_WINDOW_LOCK:
+        if len(_OBSERVABLE_CACHE) > 5000:
+            _OBSERVABLE_CACHE.clear()
+        _OBSERVABLE_CACHE[key] = result
     return result
 
 _LOCK = threading.Lock()
@@ -457,21 +566,62 @@ def resolve_fill_economics(
         )
 
     # ---- fills/day: long-window posterior, else the 24 h measure ----
+    # Zero-volume split: a market observable >= threshold with zero fillable
+    # prints is MEASURED zero - price it at ci95_hi, which the fitter sets to
+    # the rule-of-three upper bound 3/exposure (free rewards, never infinite,
+    # never the prior mean). A short-exposure zero is insufficient data: its
+    # posterior lambda is prior-only, so skip it and fall through to the
+    # live-window split below, which refuses distinctly.
     intensity = load_market_intensity().get(cid) or {}
     lambda_day = intensity.get("lambda_day")
     lambda_hi = intensity.get("ci95_hi")
-    fills_day = float(lambda_day) if _finite_positive(lambda_day) else None
+    exp_days_raw = intensity.get("exposure_days")
+    exp_days = float(exp_days_raw) if _finite_positive(exp_days_raw) else 0.0
+    observed_fillable = intensity.get("observed_fillable")
+    is_zero_measured = bool(intensity.get("zero_volume")) or (
+        intensity.get("zero_class") == "zero_volume_measured"
+    )
+    is_insufficient = bool(intensity.get("insufficient_data")) or (
+        intensity.get("zero_class") == "insufficient_data"
+    )
+    if (
+        not is_zero_measured
+        and not is_insufficient
+        and observed_fillable is not None
+        and float(observed_fillable) == 0.0
+        and exp_days < ZERO_VOLUME_MIN_EXPOSURE_DAYS
+    ):
+        # Legacy artifact without the flags: a zero with short exposure is
+        # insufficient data, not a measurement.
+        is_insufficient = True
     mean_fill_size = (
         float(intensity["mean_print_size"])
         if _finite_positive(intensity.get("mean_print_size"))
         else None
     )
-    fills_risk = (
-        float(lambda_hi)
-        if lambda_hi is not None and _finite_positive(lambda_hi)
-        else None
-    )
     basis = "intensity"
+    fills_day: float | None = None
+    fills_risk: float | None = None
+    if is_zero_measured:
+        upper = (
+            float(lambda_hi)
+            if lambda_hi is not None and _finite_positive(lambda_hi)
+            else rule_of_three_upper(exp_days)
+        )
+        if math.isfinite(upper) and upper > 0.0:
+            fills_day = upper
+            fills_risk = upper
+            basis = (
+                f"zero-volume measured (exposure {exp_days:.1f}d, "
+                f"upper 3/{exp_days:.1f}={upper:.4f}/day)"
+            )
+    elif not is_insufficient:
+        fills_day = float(lambda_day) if _finite_positive(lambda_day) else None
+        fills_risk = (
+            float(lambda_hi)
+            if lambda_hi is not None and _finite_positive(lambda_hi)
+            else None
+        )
     if fills_day is None:
         row24 = _load_loss_24h().get(cid) or {}
         f24 = row24.get("fills_day")
@@ -488,6 +638,42 @@ def resolve_fill_economics(
             fills_risk = fb.fills_per_day
             basis = f"live-window fallback (tape 24h, n={fb.n})"
             mean_fill_size = fb.mean_size
+        elif fb is not None and fb.n == 0:
+            obs_days, obs_basis = live_tape_observable_days(cid, now_ts=window_start)
+            if obs_days is not None and obs_days >= ZERO_VOLUME_MIN_EXPOSURE_DAYS:
+                # Same split as the fitter: observable >= threshold with zero
+                # fillable prints on the live tape is measured zero, priced
+                # conservatively at the rule-of-three upper bound.
+                fills_day = rule_of_three_upper(obs_days)
+                fills_risk = fills_day
+                basis = (
+                    f"zero-volume measured (live tape observable {obs_days:.1f}d "
+                    f"via {obs_basis}, upper 3/{obs_days:.1f}={fills_day:.4f}/day)"
+                )
+                mean_fill_size = fb.mean_size
+            else:
+                obs_text = (
+                    f"{obs_days:.1f}d via {obs_basis}"
+                    if obs_days is not None
+                    else obs_basis
+                )
+                return FillEconomics(
+                    condition_id=cid,
+                    fills_per_day=0.0,
+                    fills_per_day_risk=0.0,
+                    hold_horizon_s=hold_s,
+                    loss_per_share=float("nan"),
+                    routes={},
+                    basis="unmeasured",
+                    adverse_drift_usd=float("nan"),
+                    exposure_fraction=exposure,
+                    window_start_ts=window_start,
+                    refusal=(
+                        "insufficient_data: live tape 24h n=0 and observable "
+                        f"{obs_text} < {ZERO_VOLUME_MIN_EXPOSURE_DAYS:g}d "
+                        "(or no listing bound); no measured fills/day"
+                    ),
+                )
         else:
             n_evidence = fb.n if fb is not None else "tape-unavailable"
             return FillEconomics(
@@ -621,6 +807,23 @@ def resolve_fill_economics(
             window_start_ts=window_start,
             refusal=reason or "routed cost unmeasured",
         )
+    # ---- per-market print-size depth (depth_economics hook) ----
+    # Delimited hook at this success return only: when depth is measured
+    # for this market, the fill size priced below is this market's shrunk
+    # E[min(fillable print size, quote_size)] instead of the pooled mean
+    # print size. Depth refusal (e.g. zero fillable prints) leaves the
+    # pooled value and basis untouched; it never overrides the
+    # zero-volume / refusal paths above.
+    depth = resolve_depth_economics(
+        cid,
+        quote_size=float(quote_size),
+        category=category,
+        fills_per_day=fills_day,
+    )
+    depth_tag = ""
+    if depth.measured and depth.expected_filled_shares_per_fill is not None:
+        mean_fill_size = depth.expected_filled_shares_per_fill
+        depth_tag = f"+depth:n={depth.n_fillable}"
     return FillEconomics(
         condition_id=cid,
         fills_per_day=fills_day,
@@ -628,7 +831,7 @@ def resolve_fill_economics(
         hold_horizon_s=hold_s,
         loss_per_share=max(0.0, float(loss)),
         routes={p: float(weights.get(p, 0.0)) for p in PATHWAYS},
-        basis=f"{basis}+{mix_basis}+{season_tag}",
+        basis=f"{basis}+{mix_basis}+{season_tag}{depth_tag}",
         adverse_drift_usd=adverse_drift,
         exposure_fraction=exposure,
         window_start_ts=window_start,

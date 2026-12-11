@@ -20,6 +20,7 @@ One process to leave running in the background. It:
      * ``fit_deskew_pathways``     -> per-market maker/merge/taker mix (posterior)
        (incremental recount; no ``--force``)
      * ``fit_patience``            -> patience/CDF cohort curves
+     * ``fit_realized_costs``      -> realized deskew costs from our fill ledgers [per-job 1 h]
      * ``fit_intensity_model``     -> per-market fills/day posterior + 95% bound
      * ``markout_from_prints``     -> per-market fills/day and loss/fill at 1-24 h
      * ``ctf_quote_fill_horizon`` fill table + maker markout (``--merge``,
@@ -105,6 +106,7 @@ REFITS = (
     ("polymarketbot.tools.tape_to_backfill", [], 300),
     ("polymarketbot.tools.fit_deskew_pathways", [], 300),
     ("polymarketbot.tools.fit_patience", [], 300),
+    ("polymarketbot.tools.fit_realized_costs", [], 300, 3600),
     ("polymarketbot.tools.fit_intensity_model", [], 900),
     ("polymarketbot.tools.markout_from_prints", [], 1800),
     (

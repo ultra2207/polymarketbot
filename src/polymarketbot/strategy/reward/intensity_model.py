@@ -67,6 +67,39 @@ FEATURES: tuple[str, ...] = (
     "cat_crypto",
 )
 
+#: Minimum observable exposure (days) for a zero-fillable market to count as
+#: *measured* zero volume rather than insufficient data. One week spans the
+#: full hour-of-week cycle. At the 2026-12-11 backfill the zero-fillable
+#: markets' honest exposures (listing..window end, capped) had median 9.3d
+#: (p25 3.7d, p75 18.7d), so 7d classifies ~60% as measured instead of
+#: leaving the long tail prior-driven; the rule-of-three upper bound there
+#: is 3/7 ~= 0.43 fills/day, still a meaningful price.
+ZERO_VOLUME_MIN_EXPOSURE_DAYS = 7.0
+
+
+def rule_of_three_upper(exposure_days: float) -> float:
+    """95% upper bound on a Poisson rate/days after zero events (``3/n``)."""
+    days = float(exposure_days)
+    return 3.0 / days if days > 0.0 and math.isfinite(days) else math.inf
+
+
+def classify_zero_fillable(
+    observed_fillable: float, exposure_days: float, *, active: bool = True
+) -> str:
+    """Split a market's fillable history: measured zero vs insufficient data.
+
+    Returns ``"has_fillable"`` when the market has any fillable print,
+    ``"zero_volume_measured"`` when it was observable-and-active for at
+    least :data:`ZERO_VOLUME_MIN_EXPOSURE_DAYS` with none, else
+    ``"insufficient_data"`` (short exposure: a refusal downstream, never a
+    prior-driven rate dressed up as a measurement).
+    """
+    if float(observed_fillable) > 0.0:
+        return "has_fillable"
+    if active and float(exposure_days) >= ZERO_VOLUME_MIN_EXPOSURE_DAYS:
+        return "zero_volume_measured"
+    return "insufficient_data"
+
 
 @dataclass(frozen=True)
 class IntensityModel:

@@ -443,6 +443,7 @@ class QuotingMixin:
             # apply, so the residual must cross instead of aging out.
             force_flatten=bool(getattr(self, "_switch_flatten_required", False)),
             patience_cohort=patience_cohort,
+            patience_condition_id=self.condition_id,
             patience_utc_hour=datetime.fromtimestamp(ts, UTC).hour,
             capital_marginal_rate_per_hour=capital_marginal_rate_per_hour,
         )

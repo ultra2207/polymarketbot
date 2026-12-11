@@ -56,10 +56,13 @@ import pyarrow as pa
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.intensity_model import (
     FEATURES,
+    ZERO_VOLUME_MIN_EXPOSURE_DAYS,
     IntensityModel,
+    classify_zero_fillable,
     fit_model,
     predictive_interval,
     ratio_quantiles,
+    rule_of_three_upper,
 )
 
 log = get_logger("tools.fit_intensity_model")
@@ -76,6 +79,65 @@ PROFILE_OUT = ROOT / "data" / "derived" / "hour_dow_profile.json"
 SEASONALITY_PRIOR_FRACTION = 0.01
 #: Exposure is capped: a market that traded once years ago is not 500 days of
 #: evidence about today's flow.
+
+def _parse_ts(value: Any) -> float | None:
+    """Epoch seconds for an ISO timestamp/date string, else ``None``."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) or None
+    try:
+        dt = datetime.fromisoformat(str(value).strip())
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return dt.timestamp()
+
+
+def _observable_exposure(
+    row: dict, agg: dict | None, tape_lo: float, tape_hi: float, fetched_at: float | None
+) -> tuple[float, str, bool]:
+    """Honest observable exposure: ``(days_capped, basis_label, active)``.
+
+    Window is ``[listing, min(tape_end, end_date))`` intersected with the
+    backfill tape coverage ``[tape_lo, tape_hi]``. The listing lower bound is
+    the census ``raw_market.created_at`` (else a rewards-config / sponsored
+    start date, else the market's first print day, else the census snapshot
+    time) and is labelled in the basis so a weak bound is visible. A market
+    is *active* for this purpose when it had not already ended before the
+    window end and the census still gives it time left.
+    """
+    raw = row.get("raw_market") if isinstance(row.get("raw_market"), dict) else {}
+    listing: float | None = None
+    basis = ""
+    for key, label in (("created_at", "created_at"), ("start_date", "start_date")):
+        listing = _parse_ts(raw.get(key))
+        if listing is not None:
+            basis = f"listing:{label}"
+            break
+    if listing is None:
+        for cfg in raw.get("rewards_config") or []:
+            if isinstance(cfg, dict) and (listing := _parse_ts(cfg.get("start_date"))) is not None:
+                basis = "listing:rewards_config.start_date"
+                break
+    if listing is None and (listing := _parse_ts(row.get("sponsored_start_date"))) is not None:
+        basis = "listing:sponsored_start_date"
+    if listing is None and agg is not None:
+        listing = float(agg["first_day"]) * 86400.0
+        basis = "first_print"
+    if listing is None:
+        listing = fetched_at
+        basis = "census_snapshot"
+    end_ts = _parse_ts(row.get("end_date_iso")) or _parse_ts(raw.get("end_date"))
+    end = min(tape_hi, end_ts) if end_ts is not None else tape_hi
+    start = max(listing, tape_lo) if listing is not None else tape_lo
+    days = max(0.0, (end - start) / 86400.0) if listing is not None else 0.0
+    days_left = row.get("days_left")
+    active = (end_ts is None or end_ts >= tape_hi) and (
+        days_left is None or float(days_left) >= 0.0
+    )
+    return min(days, MAX_EXPOSURE_DAYS), basis, bool(active)
 MAX_EXPOSURE_DAYS = 120.0
 #: Temporal holdout needs enough days to observe a training segment.
 MIN_DAYS_FOR_TEMPORAL = 10
@@ -159,8 +221,16 @@ def _seasonality_payload(bucket_rows: list[tuple]) -> dict[str, Any]:
 
 def _market_prints(
     rows: dict[str, dict[str, Any]],
-) -> tuple[dict[str, dict], dict[str, list[tuple[int, int]]], dict[str, Any]]:
+) -> tuple[dict[str, dict], dict[str, list[tuple[int, int]]], dict[str, Any], dict[str, float]]:
     """Per-market aggregates, per-market (day, fillable-count) series, profile."""
+    coverage_row = duckdb.connect().execute(
+        f"SELECT min(timestamp), max(timestamp) "
+        f"FROM read_parquet('{PRINTS}') WHERE timestamp > 0"
+    ).fetchone()
+    coverage = {
+        "tape_start_ts": float(coverage_row[0]) if coverage_row and coverage_row[0] else 0.0,
+        "tape_end_ts": float(coverage_row[1]) if coverage_row and coverage_row[1] else 0.0,
+    }
     census = [
         {
             "condition_id": cid,
@@ -248,12 +318,14 @@ def _market_prints(
             "bid_fillable": sum(d[4] for d in days),
             "ask_fillable": sum(d[5] for d in days),
             "span_days": float(min(span, MAX_EXPOSURE_DAYS)),
+            "first_day": int(days[0][0]),
+            "last_day": int(days[-1][0]),
             "active_days": len(days),
             "mean_size": (sum(d[2] * d[1] for d in days) / prints) if prints else 0.0,
             "price_vol": (sum(d[6] * d[1] for d in days) / prints) if prints else 0.0,
             "days": [(d[0], d[3]) for d in days],
         }
-    return aggregates, per_market, profile_payload
+    return aggregates, per_market, profile_payload, coverage
 
 
 def _features(row: dict, agg: dict | None) -> list[float]:
@@ -389,7 +461,13 @@ def main(argv: list[str] | None = None) -> int:
     started = time.time()
     rows = _census_rows()
     log.info(f"intensity: census markets={len(rows)}")
-    aggregates, _per_market, profile_payload = _market_prints(rows)
+    aggregates, _per_market, profile_payload, coverage = _market_prints(rows)
+    try:
+        fetched_at = _parse_ts(json.loads(CENSUS.read_text(encoding="utf-8")).get("fetched_at"))
+    except (OSError, ValueError):
+        fetched_at = None
+    tape_lo = coverage["tape_start_ts"] or 0.0
+    tape_hi = coverage["tape_end_ts"] or (fetched_at or 0.0)
     log.info(
         f"intensity: markets with prints={len(aggregates)} "
         f"market-days={sum(len(v['days']) for v in aggregates.values())} "
@@ -414,15 +492,45 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     X, y, exposure, ids = [], [], [], []
+    exposure_basis: dict[str, str] = {}
+    exposure_active: dict[str, bool] = {}
+    zero_exposures: list[float] = []
     for cid, row in rows.items():
         agg = aggregates.get(cid)
+        exp_days, exp_basis, is_active = _observable_exposure(
+            row, agg, tape_lo, tape_hi, fetched_at
+        )
+        exposure_basis[cid] = exp_basis
+        exposure_active[cid] = is_active
         X.append(_features(row, agg))
         y.append(float(agg["fillable"]) if agg else 0.0)
-        exposure.append(float(agg["span_days"]) if agg else 0.0)
+        if y[-1] == 0.0:
+            zero_exposures.append(exp_days)
+        exposure.append(exp_days)
         ids.append(cid)
     X = np.asarray(X, dtype=float)
     y = np.asarray(y, dtype=float)
     exposure = np.asarray(exposure, dtype=float)
+    zero_arr = np.asarray(zero_exposures, dtype=float)
+    n_zero = int(zero_arr.size)
+    zero_class_by_cid = {
+        cid: classify_zero_fillable(
+            float(yy), float(ee), active=exposure_active[cid]
+        )
+        for cid, yy, ee in zip(ids, y, exposure, strict=True)
+    }
+    n_measured_zero = sum(1 for v in zero_class_by_cid.values() if v == "zero_volume_measured")
+    n_insufficient = sum(1 for v in zero_class_by_cid.values() if v == "insufficient_data")
+    if zero_arr.size:
+        log.info(
+            f"intensity: zero-fillable markets={n_zero} "
+            f"zero_volume_measured={n_measured_zero} insufficient_data={n_insufficient} "
+            f"(threshold {ZERO_VOLUME_MIN_EXPOSURE_DAYS:g}d) "
+            f"zero exposure p10={np.percentile(zero_arr, 10):.1f} "
+            f"p25={np.percentile(zero_arr, 25):.1f} p50={np.percentile(zero_arr, 50):.1f} "
+            f"p75={np.percentile(zero_arr, 75):.1f} p90={np.percentile(zero_arr, 90):.1f} "
+            f"tape coverage {tape_lo:.0f}..{tape_hi:.0f}"
+        )
 
     train_mask = np.asarray([_split(cid) for cid in ids])
     model = fit_model(X[train_mask], y[train_mask], exposure[train_mask])
@@ -526,6 +634,30 @@ def main(argv: list[str] | None = None) -> int:
         mean = rate
         lo = rate * interval["q_lo"]
         hi = rate * interval["q_hi"]
+        zero_class = zero_class_by_cid[cid]
+        is_zero_measured = zero_class == "zero_volume_measured"
+        is_insufficient = zero_class == "insufficient_data"
+        exp_days = float(exposure[i])
+        rule3 = rule_of_three_upper(exp_days) if is_zero_measured else None
+        if is_zero_measured:
+            # Measured zero: the rule-of-three bound IS the ci95_hi (Poisson
+            # 95% upper after zero events); lambda_day stays the posterior
+            # mean for reference, downstream pricing uses ci95_hi.
+            lo = 0.0
+            hi = float(rule3)
+        basis_suffix = (
+            f"zero_volume_measured: exposure {exp_days:.1f}d "
+            f"({exposure_basis[cid]}), rule-of-three upper 3/{exp_days:.1f}="
+            f"{hi:.4f}/day as ci95_hi"
+            if is_zero_measured
+            else (
+                f"insufficient_data: exposure {exp_days:.1f}d "
+                f"({exposure_basis[cid]}) < {ZERO_VOLUME_MIN_EXPOSURE_DAYS:g}d; "
+                "refused downstream"
+                if is_insufficient
+                else f"exposure {exp_days:.1f}d ({exposure_basis[cid]})"
+            )
+        )
         fillable_total = float(y[i])
         bid_share = (
             float(agg["bid_fillable"]) / fillable_total
@@ -544,13 +676,19 @@ def main(argv: list[str] | None = None) -> int:
             "prior_mu": float(pred["mu"][i]),
             "observed_fillable": float(y[i]),
             "exposure_days": float(exposure[i]),
+            "zero_volume": is_zero_measured,
+            "zero_class": zero_class,
+            "insufficient_data": is_insufficient,
+            "exposure_basis": exposure_basis[cid],
+            "rule_of_three_upper": rule3,
             "active_days": int(agg["active_days"]) if agg else 0,
             "mean_print_size": mean_size,
             "tick": float(row.get("tick_size") or 0.01),
             "flow": max(5.0, float(row.get("min_size") or 5.0)),
             "category": _category(str(row.get("question") or "")),
             "basis": "upper_bound_touch_no_queue; side split is the measured "
-                     "fillable-print proportion, interval applies to the total",
+                     "fillable-print proportion, interval applies to the total; "
+                     + basis_suffix,
         }
 
     reference = _fill_table_reference(rows)
@@ -564,6 +702,14 @@ def main(argv: list[str] | None = None) -> int:
             "covariates": list(FEATURES),
             "horizon_days": 1.0,
             "max_exposure_days": MAX_EXPOSURE_DAYS,
+            "zero_volume_min_exposure_days": ZERO_VOLUME_MIN_EXPOSURE_DAYS,
+            "tape_coverage": coverage,
+            "exposure": "days observable in the backfill print window: "
+                        "[listing, min(end_date, tape_end)) intersected with "
+                        "[tape_start, tape_end], capped at max_exposure_days; "
+                        "listing = census raw_market.created_at where present, "
+                        "else first print day or census snapshot (see "
+                        "per-market exposure_basis)",
         },
         "model": {"beta": list(model.beta), "alpha": model.alpha, "fit": model.fit},
         "validation": {"market_split": market_split, "temporal": temporal},
@@ -577,6 +723,17 @@ def main(argv: list[str] | None = None) -> int:
             "markets_with_prints": len(aggregates),
             "market_days": int(sum(len(v["days"]) for v in aggregates.values())),
             "exposure_days_total": float(exposure.sum()),
+            "zero_fillable_markets": n_zero,
+            "zero_volume_measured": n_measured_zero,
+            "insufficient_data": n_insufficient,
+            "zero_exposure_days_percentiles": (
+                {
+                    f"p{int(p)}": float(np.percentile(zero_arr, p))
+                    for p in (10, 25, 50, 75, 90)
+                }
+                if zero_arr.size
+                else {}
+            ),
         },
         "markets": markets,
     }

@@ -53,6 +53,13 @@ PATHWAYS: tuple[str, ...] = (
 PATHWAYS_ARTIFACT = Path("data/derived/deskew_pathways.json")
 DESKEW_CALIBRATION_ARTIFACT = Path("data/derived/deskew_calibration.json")
 
+#: Own round trips a realized-cost cell needs before pricing prefers it over
+#: the modeled cost. Single source: the fit tool imports this constant, so
+#: the artifact's basis labels and the consumer threshold cannot drift.
+MIN_REALIZED_N = 5
+
+REALIZED_COSTS_ARTIFACT = Path("data/derived/realized_costs.json")
+
 #: Seconds in a day: the unit every daily rate is quoted in.
 SECONDS_PER_DAY = 86_400.0
 #: Basis points per unit fraction (1 bp = 1/10,000).
@@ -139,6 +146,9 @@ class MarketDeskew:
     costs: Mapping[str, float | None]
     loss_per_share: float | None
     refusal_reason: str | None = None
+    cost_basis: str | None = None
+    """Which cells priced the routes: ``realized:<route>(n=..),...`` for every
+    route the realized artifact replaced, else ``None`` (all modeled)."""
 
     @property
     def measured(self) -> bool:
@@ -331,6 +341,144 @@ _MARKOUT: MakerMarkout | None = None
 _MARKOUT_TRIED = False
 
 
+@dataclass(frozen=True)
+class RealizedCostCell:
+    """One route's measured cost from ``realized_costs.json`` (USD/share)."""
+
+    cost_usd_per_share: float
+    n: int
+    basis: str
+
+
+@dataclass(frozen=True)
+class RealizedCosts:
+    """The fitted realized-cost artifact: market, cohort and pooled cells."""
+
+    markets: Mapping[str, Mapping[str, RealizedCostCell]]
+    cohorts: Mapping[str, Mapping[str, RealizedCostCell]]
+    pooled: Mapping[str, RealizedCostCell]
+
+    def cell_for(
+        self, condition_id: str, category: str | None, route: str
+    ) -> RealizedCostCell | None:
+        """The realized cell for one route, or ``None`` to stay modeled.
+
+        Preference order market -> cohort -> pooled, each level only when
+        its basis is ``realized`` with ``n >= MIN_REALIZED_N`` own round
+        trips. A shrunk cell (parent data only) never prices: it is the
+        modeled fallback's neighbour, not a measurement of this market.
+        """
+        levels: list[Mapping[str, RealizedCostCell] | None] = [
+            self.markets.get(str(condition_id)),
+            self.cohorts.get(str(category)) if category else None,
+            self.pooled,
+        ]
+        for level in levels:
+            cell = level.get(route) if level else None
+            if (
+                cell is not None
+                and cell.basis == "realized"
+                and cell.n >= MIN_REALIZED_N
+            ):
+                return cell
+        return None
+
+
+_REALIZED_COSTS: RealizedCosts | None = None
+_REALIZED_COSTS_MTIME: float | None = None
+_REALIZED_COSTS_TRIED = False
+_REALIZED_WARNED_MTIME: float | None = None
+_REALIZED_WARNED_DONE = False
+
+
+def _parse_realized_routes(raw: Any) -> dict[str, RealizedCostCell]:
+    cells: dict[str, RealizedCostCell] = {}
+    if not isinstance(raw, dict):
+        return cells
+    for route in ("maker_pair", "taker_pair", "merge"):
+        entry = raw.get(route)
+        if not isinstance(entry, dict):
+            continue
+        cost_cents = entry.get("cost_cents_per_share")
+        try:
+            n = int(entry.get("n") or 0)
+            cost = float(cost_cents) / 100.0 if cost_cents is not None else None
+        except (TypeError, ValueError):
+            continue
+        basis = str(entry.get("basis") or "none")
+        if (
+            cost is None
+            or not math.isfinite(cost)
+            or n < 0
+            or basis not in ("realized", "shrunk", "none")
+        ):
+            continue
+        cells[route] = RealizedCostCell(cost_usd_per_share=cost, n=n, basis=basis)
+    return cells
+
+
+def load_realized_costs(
+    path: str | Path = REALIZED_COSTS_ARTIFACT,
+) -> RealizedCosts | None:
+    """The realized-cost artifact, mtime-cached; ``None`` when unusable.
+
+    A missing or malformed artifact warns once per file state and returns
+    ``None`` so pricing keeps the modeled cells; realized data can only
+    replace a modeled cost, never gate it.
+    """
+    global _REALIZED_COSTS, _REALIZED_COSTS_MTIME, _REALIZED_COSTS_TRIED
+    global _REALIZED_WARNED_MTIME, _REALIZED_WARNED_DONE
+    target = Path(path)
+    try:
+        mtime = target.stat().st_mtime
+    except OSError:
+        if not _REALIZED_WARNED_DONE or _REALIZED_WARNED_MTIME is not None:
+            _REALIZED_WARNED_DONE = True
+            _REALIZED_WARNED_MTIME = None
+            logger.warning(
+                "realized deskew costs unavailable (data/derived/"
+                "realized_costs.json missing); modeled pathway costs stand"
+            )
+        return None
+    with _LOCK:
+        if _REALIZED_COSTS_TRIED and _REALIZED_COSTS_MTIME == mtime:
+            return _REALIZED_COSTS
+    realized: RealizedCosts | None = None
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        payload = None
+    if isinstance(payload, dict):
+        markets: dict[str, dict[str, RealizedCostCell]] = {}
+        raw_markets = payload.get("markets")
+        if isinstance(raw_markets, dict):
+            for cid, row in raw_markets.items():
+                if isinstance(row, dict):
+                    markets[str(cid)] = _parse_realized_routes(row.get("routes"))
+        cohorts: dict[str, dict[str, RealizedCostCell]] = {}
+        raw_cohorts = payload.get("cohorts")
+        if isinstance(raw_cohorts, dict):
+            for name, routes in raw_cohorts.items():
+                cohorts[str(name)] = _parse_realized_routes(routes)
+        realized = RealizedCosts(
+            markets=markets,
+            cohorts=cohorts,
+            pooled=_parse_realized_routes(payload.get("pooled")),
+        )
+    if realized is None and (not _REALIZED_WARNED_DONE or _REALIZED_WARNED_MTIME != mtime):
+        _REALIZED_WARNED_DONE = True
+        _REALIZED_WARNED_MTIME = mtime
+        logger.warning(
+            "realized deskew costs unusable (data/derived/realized_costs.json "
+            "malformed); modeled pathway costs stand"
+        )
+    with _LOCK:
+        _REALIZED_COSTS = realized
+        _REALIZED_COSTS_MTIME = mtime
+        _REALIZED_COSTS_TRIED = True
+    return realized
+
+
 def _parse_weights(raw: Any, context: str) -> dict[str, float]:
     if not isinstance(raw, dict):
         raise TypeError(f"{context} pathway fractions must be a JSON object")
@@ -474,6 +622,7 @@ def reset_caches() -> None:
     global _PATHWAY_ARTIFACT, _PATHWAY_TRIED
     global _DIAGNOSTICS, _DIAGNOSTICS_TRIED
     global _MARKOUT, _MARKOUT_TRIED
+    global _REALIZED_COSTS, _REALIZED_COSTS_MTIME, _REALIZED_COSTS_TRIED
     with _LOCK:
         _PATHWAY_ARTIFACT = None
         _PATHWAY_TRIED = False
@@ -481,6 +630,9 @@ def reset_caches() -> None:
         _DIAGNOSTICS_TRIED = False
         _MARKOUT = None
         _MARKOUT_TRIED = False
+        _REALIZED_COSTS = None
+        _REALIZED_COSTS_MTIME = None
+        _REALIZED_COSTS_TRIED = False
 
 
 # ---------------------------------------------------------------------------
@@ -612,25 +764,47 @@ def price_market(market: DeskewMarket) -> MarketDeskew:
             category=market.category,
         ),
     }
+    # Realized-feedback overlay: a route whose own round trips clear
+    # MIN_REALIZED_N prices from cash actually paid, not the modeled
+    # algebra above; every other route keeps its modeled cell. The
+    # replacement is recorded in the basis so logs distinguish the two.
+    realized_used: list[str] = []
+    realized = load_realized_costs()
+    if realized is not None:
+        for route in ("maker_pair", "taker_pair", "merge"):
+            cell = realized.cell_for(
+                market.condition_id, market.category, route
+            )
+            if cell is not None:
+                costs[route] = cell.cost_usd_per_share
+                realized_used.append(f"{route}=realized(n={cell.n})")
+    cost_basis = (
+        "realized:" + ",".join(realized_used) if realized_used else None
+    )
+    priced_basis = (
+        f"{mix.basis}; {cost_basis}" if cost_basis else mix.basis
+    )
     loss, reason = expected_loss_per_share(mix.weights, costs)
     if loss is None:
         return MarketDeskew(
             market.condition_id,
-            mix.basis,
+            priced_basis,
             mix.sample,
             mix.weights,
             costs,
             None,
             f"{reason} for {market.condition_id}",
+            cost_basis,
         )
     return MarketDeskew(
         market.condition_id,
-        mix.basis,
+        priced_basis,
         mix.sample,
         mix.weights,
         costs,
         loss,
         None,
+        cost_basis,
     )
 
 

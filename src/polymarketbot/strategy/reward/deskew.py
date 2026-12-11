@@ -470,6 +470,7 @@ class DynamicDeSkewOptimizer:
         spendable_cash_usd: float | None = None,
         force_flatten: bool = False,
         patience_cohort: str | None = None,
+        patience_condition_id: str | None = None,
         patience_utc_hour: int | None = None,
         capital_marginal_rate_per_hour: float | None = None,
     ) -> DeSkewDecision:
@@ -490,12 +491,15 @@ class DynamicDeSkewOptimizer:
         inventory) must cross the residual, not price it as a passive leg that
         will complete before the decision to leave.
 
-        ``patience_cohort`` / ``patience_utc_hour`` select the fitted
-        passive-completion cell for the Tier-2 patience test. Defaults keep
-        the pooled curve: no cohort (the quoting caller does not carry the
-        market question into this method) and the current UTC hour from the
-        system clock. A fitted curve replaces the scalar holding gates
-        below; without one they stand unchanged.
+        ``patience_cohort`` / ``patience_utc_hour`` /
+        ``patience_condition_id`` select the fitted passive-completion
+        cell for the Tier-2 patience test (market cell first, then the
+        cohort chain). Defaults keep the pooled curve: no cohort and no
+        condition id (the quoting caller does not carry the market
+        question into this method, and the optimizer instance carries no
+        condition id of its own) and the current UTC hour from the system
+        clock. A fitted curve replaces the scalar holding gates below;
+        without one they stand unchanged.
         """
         net_q = shares_yes - shares_no  # q > 0: Long YES; q < 0: Long NO
         abs_q = abs(net_q)
@@ -711,6 +715,7 @@ class DynamicDeSkewOptimizer:
                     ),
                 ),
                 cohort=patience_cohort,
+                condition_id=patience_condition_id,
                 utc_hour=patience_utc_hour,
                 capital_marginal_rate_per_hour=capital_marginal_rate_per_hour,
                 # Proceeds/share the cross would free now: the better exit

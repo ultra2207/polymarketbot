@@ -13,7 +13,7 @@ import itertools
 import json
 import math
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -113,12 +113,25 @@ class PatienceCurve:
     pooled: PatienceCell | None = None
     horizon_s: float | None = None
     measured_at: str | None = None
+    market_cells: dict[str, PatienceCell] = field(default_factory=dict)
+    """Per-market cells keyed ``condition_id|bucket`` (own n>=10 fills,
+    shrunk toward the cohort cell); empty on pre-market artifacts."""
 
     def cell_for(
-        self, cohort: str | None, utc_hour: int
+        self, cohort: str | None, utc_hour: int, condition_id: str | None = None
     ) -> tuple[str, PatienceCell] | None:
-        """The cell for ``cohort`` at ``utc_hour``, degrading to pooled cells."""
+        """The cell for this market/cohort at ``utc_hour``, degrading down.
+
+        Resolution order: market ``condition_id|bucket`` (when the caller
+        carries one and the fit gave that market its own cell), then
+        ``cohort|bucket``, ``pooled|bucket``, and finally the pooled curve.
+        """
         bucket = _patience_time_bucket(utc_hour)
+        if condition_id:
+            market_key = f"{condition_id}|{bucket}"
+            market_cell = self.market_cells.get(market_key)
+            if market_cell is not None:
+                return market_key, market_cell
         candidates: list[str] = []
         if cohort:
             candidates.append(f"{cohort}|{bucket}")
@@ -285,6 +298,13 @@ def load_patience_curve(
                 parsed = _parse_patience_cell(_with_grid(raw_cell))
                 if parsed is not None:
                     cells[str(key)] = parsed
+        market_cells: dict[str, PatienceCell] = {}
+        raw_market_cells = payload.get("market_cells")
+        if isinstance(raw_market_cells, dict):
+            for key, raw_cell in raw_market_cells.items():
+                parsed = _parse_patience_cell(_with_grid(raw_cell))
+                if parsed is not None:
+                    market_cells[str(key)] = parsed
         pooled = _parse_patience_cell(_with_grid(payload.get("pooled")))
         horizon_raw = payload.get("horizon_s")
         try:
@@ -299,6 +319,7 @@ def load_patience_curve(
                 pooled=pooled,
                 horizon_s=horizon_s,
                 measured_at=str(payload.get("measured_at") or "") or None,
+                market_cells=market_cells,
             )
     if curve is None:
         _warn_patience_once(mtime, "artifact unusable")
@@ -315,6 +336,7 @@ def patience_decision(
     passive_saving_cents: float,
     adverse_rate_cents_per_s: float,
     cohort: str | None = None,
+    condition_id: str | None = None,
     utc_hour: int | None = None,
     curve: PatienceCurve | None = None,
     capital_marginal_rate_per_hour: float | None = None,
@@ -382,7 +404,7 @@ def patience_decision(
     hour = int(utc_hour) if utc_hour is not None else datetime.now(UTC).hour
     if not 0 <= hour <= 23:
         raise ValueError(f"utc_hour must be in [0, 23], got {utc_hour!r}")
-    found = active.cell_for(cohort, hour)
+    found = active.cell_for(cohort, hour, condition_id=condition_id)
     if found is None:
         return None
     cell_key, cell = found
