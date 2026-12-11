@@ -413,7 +413,7 @@ def resolve_fill_economics(
             window_start_ts=window_start,
             refusal=f"markout table unusable: {exc}",
         )
-    drift = markout.markout(hold_s, d)
+    drift = markout.markout(hold_s, float(tick))
     if drift is None:
         return FillEconomics(
             condition_id=cid,

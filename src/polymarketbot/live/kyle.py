@@ -83,7 +83,7 @@ def _finite(value: object) -> float | None:
     """``value`` as a finite float, or ``None`` when it is not one."""
     try:
         number = float(value)  # type: ignore[arg-type]
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         return None
     return number if math.isfinite(number) else None
 
