@@ -1,0 +1,44 @@
+[Unit]
+Description=Polymarket continuous reward-universe tape recorder (trades + L2 events)
+Documentation=https://github.com/ultra2207/polymarketbot
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+
+[Service]
+Type=simple
+User=polymarketbot
+Group=polymarketbot
+WorkingDirectory=/opt/polymarketbot
+UMask=0077
+
+EnvironmentFile=-/etc/polymarketbot/polymarketbot.env
+Environment=PYTHONUNBUFFERED=1
+
+# The supervisor starts `python -m polymarketbot.tools.reward_tape --duration 0`
+# and restarts it on exit or on a stale heartbeat. One instance only: two
+# collectors append to the same minute parts.
+ExecStart=/opt/polymarketbot/.venv/bin/python -m polymarketbot.tools.tape_daemon --min-rate 0 --max-markets 250
+
+# Always restart: the tape is the measurement input; a gap is lost data, not a
+# clean completion. The supervisor's own backoff prevents a hot restart loop.
+Restart=always
+RestartSec=10s
+TimeoutStopSec=45s
+KillMode=mixed
+FinalKillSignal=SIGKILL
+
+# Disk is the only growth: ~2-3 MB/hour of trades plus book events. The tape is
+# append-only by minute partition; retention is a separate job.
+LimitNOFILE=65535
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/polymarketbot/data /tmp
+PrivateTmp=true
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=polymarket-tape
+
+[Install]
+WantedBy=multi-user.target

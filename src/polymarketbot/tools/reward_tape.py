@@ -40,6 +40,7 @@ import argparse
 import asyncio
 import json
 import os
+import signal
 import threading
 import time
 from contextlib import AsyncExitStack
@@ -63,6 +64,28 @@ TAPE = ROOT / "data" / "tape" / "clob_trades"
 EVENTS_TAPE = ROOT / "data" / "tape" / "clob_events"
 #: Resumable discovery state: the keyset cursor plus the markets found so far.
 CURSOR_PATH = ROOT / "data" / "derived" / "reward_tape_cursor.json"
+#: Liveness state the supervisor reads: last flush, rows written, shard health.
+HEARTBEAT_PATH = ROOT / "data" / "derived" / "reward_tape_heartbeat.json"
+
+#: Set by SIGINT/SIGTERM; the recording loop exits normally so buffers flush.
+_STOP = threading.Event()
+
+
+def _on_stop(signum: int, _frame: object) -> None:
+    if not _STOP.is_set():
+        log.info(f"signal {signum}: flushing and stopping")
+    _STOP.set()
+
+
+def _write_heartbeat(**fields: Any) -> None:
+    payload = {"ts": time.time(), **fields}
+    try:
+        HEARTBEAT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp = HEARTBEAT_PATH.with_name(f".{HEARTBEAT_PATH.name}.tmp")
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(tmp, HEARTBEAT_PATH)
+    except OSError as exc:  # a heartbeat failure must not stop recording
+        log.warning(f"heartbeat write failed: {exc}")
 
 # Exactly the columns the existing parts carry; see the module docstring.
 COLUMNS = [
@@ -406,11 +429,20 @@ async def run(args: argparse.Namespace) -> int:
     state: dict[str, Any] = {"last_discover": 0.0, "last_flush": time.time(),
                              "last_report": time.time()}
     started = time.time()
-    deadline = started + args.duration
+    # ``--duration 0`` (or negative) records until a signal: the continuous mode
+    # the supervisor runs. A positive duration stays available for bounded probes.
+    forever = args.duration <= 0
+    deadline = float("inf") if forever else started + args.duration
+    for sig in (getattr(signal, "SIGINT", None), getattr(signal, "SIGTERM", None)):
+        if sig is not None:
+            try:
+                signal.signal(sig, _on_stop)
+            except (ValueError, OSError):
+                pass  # not the main thread: the caller stops the task instead
 
     async with AsyncExitStack() as stack:
         await add_shard(stack)
-        while time.time() < deadline:
+        while time.time() < deadline and not _STOP.is_set():
             now = time.time()
 
             if now - state["last_discover"] >= args.rediscover:
@@ -482,9 +514,16 @@ async def run(args: argparse.Namespace) -> int:
                 conn = sum(1 for s in shards if s["feed"].is_ws_connected)
                 held = sum(len(s["tokens"]) for s in shards)
                 dropped = sum(s["feed"].event_dropped_count for s in shards)
-                log.info(f"running {now - started:.0f}s/{args.duration}s "
+                span = "forever" if forever else f"{args.duration}s"
+                log.info(f"running {now - started:.0f}s/{span} "
                          f"shards={conn}/{len(shards)} tokens={held} "
                          f"buffered={len(buf.rows)} written={buf.written} dropped={dropped}")
+                _write_heartbeat(
+                    started=started, duration=args.duration, written=buf.written,
+                    events=ev_buf.written if ev_buf is not None else None,
+                    shards_connected=conn, shards=len(shards), tokens=held,
+                    dropped=dropped, markets=len(buf.meta) if hasattr(buf, "meta") else None,
+                )
 
             await asyncio.sleep(0.25)
 
@@ -520,7 +559,8 @@ def probe(args: argparse.Namespace) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Trades-only tape for reward pools")
-    ap.add_argument("--duration", type=int, default=3600, help="seconds to run")
+    ap.add_argument("--duration", type=int, default=3600,
+                    help="seconds to run; <=0 records until SIGINT/SIGTERM (continuous mode)")
     ap.add_argument("--flush", type=float, default=60.0)
     ap.add_argument("--rediscover", type=float, default=300.0)
     ap.add_argument("--min-rate", type=float, default=15.0,
@@ -540,8 +580,11 @@ def main() -> int:
     ap.add_argument("--shard-stagger", type=float, default=2.0,
                     help="seconds between connections; the venue resets bursts")
     ap.add_argument("--poll-interval", type=float, default=2.0)
-    ap.add_argument("--with-events", action="store_true",
-                    help="also record raw L2 book/price_change/best_bid_ask events to data/tape/clob_events")
+    ap.add_argument("--with-events", dest="with_events", action="store_true", default=True,
+                    help="also record raw L2 book/price_change/best_bid_ask events to "
+                         "data/tape/clob_events (on by default: the fill and markout fits need them)")
+    ap.add_argument("--no-events", dest="with_events", action="store_false",
+                    help="trades only")
     ap.add_argument("--probe", action="store_true", help="discovery only, then exit")
     a = ap.parse_args()
     if a.max_shards < 1 or a.tokens_per_shard < 1:
