@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import sys
 import time
 from typing import Any
@@ -272,9 +273,20 @@ async def _run_phases(ctx: RunContext) -> int:
         await _startup.stop_calibration_collection(ctx)
 
 
+@contextlib.contextmanager
+def _startup_phase(name: str):
+    """Time one startup phase and log it at INFO; startup cost must be visible."""
+    started = time.perf_counter()
+    try:
+        with _profiling.phase(name):
+            yield
+    finally:
+        log.info(f"[STARTUP] phase={name} {time.perf_counter() - started:.2f}s")
+
+
 async def _run_supervision(ctx: RunContext) -> int:
-    """Startup phases in order, each timed when ``--profile`` is on."""
-    phase = _profiling.phase
+    """Startup phases in order, each timed and logged."""
+    phase = _startup_phase
     startup_t0 = time.perf_counter()
     with phase("startup"):
         with phase("prepare_venue"):

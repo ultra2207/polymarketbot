@@ -41,10 +41,12 @@ class _ConnectionMixin:
         """Send subscription payload over active WebSocket."""
         if not self._active_ws or not token_ids:
             return
+        # The venue rejects any unknown field on the market channel with
+        # 1008 (policy violation), which produced a reconnect storm: send the
+        # documented frame only.
         payload = {
             "assets_ids": token_ids,
             "type": "market",
-            "custom_feature_enabled": True,
         }
         try:
             await self._active_ws.send(json.dumps(payload))
@@ -74,7 +76,6 @@ class _ConnectionMixin:
                     # No data has arrived on this connection yet: keep the REST
                     # fallback engaged until the first parsed frame re-seeds it.
                     self._last_ws_data_time = 0.0
-                    reconnect_delay = self.initial_reconnect_delay
                     # Deltas received after a gap cannot be applied to depth that
                     # accumulated before it. Drop the books and let the exchange's
                     # first `book` frame re-seed them.
@@ -101,6 +102,11 @@ class _ConnectionMixin:
                             try:
                                 msg = await asyncio.wait_for(ws.recv(), timeout=20.0)
                                 await self._process_ws_payload(msg)
+                                # Reset the backoff only when the venue actually
+                                # delivers a frame, never on a bare connect: a
+                                # rejected subscription must back off instead of
+                                # reconnecting every ~1.2 s.
+                                reconnect_delay = self.initial_reconnect_delay
                             except TimeoutError:
                                 # Re-verify connection with explicit ping
                                 try:
