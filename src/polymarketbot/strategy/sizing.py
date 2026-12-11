@@ -562,6 +562,7 @@ def spread_policy_table(
                 # bound, so the point-estimate sampling error is inside it.
                 "net_stderr_daily": 0.0,
                 "fills_basis": econ.basis,
+                "exposure_fraction": round(float(econ.exposure_fraction), 6),
             }
         )
     if not rows:
@@ -990,8 +991,6 @@ def live_microstructure_summary(
             adverse_drift *= 1.0 + spon_share * vpin
         if realized_markout_usd_per_share is not None and float(realized_markout_usd_per_share) < 0.0:
             adverse_drift = max(adverse_drift, abs(float(realized_markout_usd_per_share)))
-        cost_y_sh = exit_y + adverse_drift
-        cost_n_sh = exit_n + adverse_drift
 
         decay_y = math.exp(-max(0.0, s_y_c - 0.5 * touch_c) / max(1.0, touch_c))
         decay_n = math.exp(-max(0.0, s_n_c - 0.5 * touch_c) / max(1.0, touch_c))

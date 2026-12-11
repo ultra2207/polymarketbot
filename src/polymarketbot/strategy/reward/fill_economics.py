@@ -17,7 +17,11 @@ This module reads the two artifacts that *are* long-window measurements:
   hold horizon), with print-replay cells out to 24 h.
 
 The hold horizon is the time left until the venue's payout reset (00:00 UTC),
-because a filled leg is carried until it is flattened or the day rolls.
+because a filled leg is carried until it is flattened or the day rolls. Expected
+fills over that actual hold window scale the daily rate by the measured
+hour-of-week profile (``hour_dow_profile.json``, UTC, mean 1) integrated over
+the window; with no measured profile the uniform profile (exposure 1.0) is
+used and the basis says so.
 
 The per-fill loss is the *routed* de-skew cost, not a bare markout:
 
@@ -37,8 +41,10 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -64,10 +70,133 @@ log = get_logger("strategy.fill_economics")
 
 ROOT = Path(__file__).resolve().parents[4]
 LOSS_24H_ARTIFACT = ROOT / "data" / "derived" / "market_fill_loss_24h.json"
+HOUR_DOW_ARTIFACT = ROOT / "data" / "derived" / "hour_dow_profile.json"
 
 _LOCK = threading.Lock()
 _LOSS_24H: dict[str, dict[str, Any]] | None = None
 _LOSS_24H_MTIME: float | None = None
+
+#: Uniform hour-of-week profile (mean 1.0): the graceful fallback used only
+#: when the measured profile artifact is missing or unusable. It is the
+#: honest "no seasonality measured" prior, never a fabricated pattern.
+_UNIFORM_PROFILE: tuple[tuple[float, ...], ...] = tuple(
+    tuple(1.0 for _ in range(24)) for _ in range(7)
+)
+_PROFILE_CACHE: tuple[tuple[tuple[float, ...], ...], str] | None = None
+_PROFILE_CACHE_MTIME: float | None = None
+_PROFILE_WARNED_MTIME: float | None = None
+
+
+def _valid_profile(raw: Any) -> tuple[tuple[float, ...], ...] | None:
+    """A validated 7x24 (Monday=0, UTC hour) profile renormalised to mean 1."""
+    if not isinstance(raw, list) or len(raw) != 7:
+        return None
+    rows: list[tuple[float, ...]] = []
+    total = 0.0
+    for row in raw:
+        if not isinstance(row, list) or len(row) != 24:
+            return None
+        vals: list[float] = []
+        for value in row:
+            try:
+                cell = float(value)
+            except (TypeError, ValueError):
+                return None
+            if not math.isfinite(cell) or cell < 0.0:
+                return None
+            vals.append(cell)
+            total += cell
+        rows.append(tuple(vals))
+    mean = total / (7.0 * 24.0)
+    if mean <= 0.0:
+        return None
+    if abs(mean - 1.0) > 1e-9:
+        rows = [tuple(v / mean for v in row) for row in rows]
+    return tuple(rows)
+
+
+def _warn_profile_once(mtime: float | None, reason: str) -> None:
+    global _PROFILE_WARNED_MTIME
+    if _PROFILE_WARNED_MTIME != mtime:
+        _PROFILE_WARNED_MTIME = mtime
+        log.warning(
+            "hour_of_week profile %s; fills priced with the uniform profile",
+            reason,
+        )
+
+
+def load_hour_dow_profile() -> tuple[tuple[tuple[float, ...], ...], str]:
+    """The measured 7x24 UTC hour-of-week fill profile, else uniform.
+
+    Cached by file mtime like the other artifacts. A missing or malformed
+    ``hour_dow_profile.json`` returns the uniform profile (exposure 1.0
+    everywhere) and warns once per file state; a non-uniform profile is
+    never fabricated trader-side.
+    """
+    global _PROFILE_CACHE, _PROFILE_CACHE_MTIME
+    try:
+        mtime = HOUR_DOW_ARTIFACT.stat().st_mtime
+    except OSError:
+        _warn_profile_once(None, "artifact missing")
+        return _UNIFORM_PROFILE, "uniform-fallback"
+    with _LOCK:
+        if _PROFILE_CACHE is not None and _PROFILE_CACHE_MTIME == mtime:
+            return _PROFILE_CACHE
+    profile: tuple[tuple[float, ...], ...] | None = None
+    basis = "uniform-fallback"
+    try:
+        payload = json.loads(HOUR_DOW_ARTIFACT.read_text(encoding="utf-8"))
+        profile = _valid_profile(payload.get("profile"))
+        if profile is not None:
+            raw_basis = str(payload.get("basis") or "").strip()
+            basis = raw_basis or "hour_dow_profile"
+    except (OSError, ValueError):
+        profile = None
+    if profile is None:
+        _warn_profile_once(mtime, "artifact unusable")
+        profile = _UNIFORM_PROFILE
+        basis = "uniform-fallback"
+    with _LOCK:
+        _PROFILE_CACHE = (profile, basis)
+        _PROFILE_CACHE_MTIME = mtime
+    return profile, basis
+
+
+def _local_exposure_fraction(
+    profile: tuple[tuple[float, ...], ...], start_ts: float, end_ts: float
+) -> float:
+    """Integral of ``profile`` over [start, end) UTC / window hours."""
+    start = float(start_ts)
+    end = float(end_ts)
+    window_h = (end - start) / 3600.0
+    if window_h <= 0.0:
+        return 1.0
+    total = 0.0
+    t = start
+    while t < end:
+        stamp = datetime.fromtimestamp(t, tz=UTC)
+        seg_end = min(end, (math.floor(t / 3600.0) + 1) * 3600.0)
+        total += profile[stamp.weekday()][stamp.hour] * ((seg_end - t) / 3600.0)
+        t = seg_end
+    return total / window_h
+
+
+def window_exposure_fraction(start_ts: float, end_ts: float) -> float:
+    """Seasonal exposure of [start, end) under the measured hour-of-week profile.
+
+    Delegates to ``intensity_model.exposure_fraction`` when the fitter's
+    helper is present (the shared contract) and falls back to the identical
+    local integral otherwise, so the trader never waits on the fitter.
+    Uniform profile => 1.0.
+    """
+    profile, _ = load_hour_dow_profile()
+    try:
+        from polymarketbot.strategy.reward.intensity_model import (
+            exposure_fraction as _shared_exposure,
+        )
+    except ImportError:
+        return _local_exposure_fraction(profile, start_ts, end_ts)
+    return float(_shared_exposure(profile, start_ts, end_ts))
 
 
 def _load_loss_24h() -> dict[str, dict[str, Any]]:
@@ -132,22 +261,53 @@ class FillEconomics:
     routes: Mapping[str, float]
     basis: str
     adverse_drift_usd: float
+    #: Measured hour-of-week exposure of the hold window [window_start_ts,
+    #: window_start_ts + hold_horizon_s): 1.0 under a uniform profile.
+    exposure_fraction: float = 1.0
+    window_start_ts: float | None = None
     refusal: str | None = None
 
     @property
     def measured(self) -> bool:
         return self.refusal is None and math.isfinite(self.loss_per_share)
 
-    def fills_over(self, seconds: float) -> float:
-        """Expected fills in ``seconds`` at the measured daily rate (mean)."""
-        return max(0.0, self.fills_per_day) * max(0.0, float(seconds)) / SECONDS_PER_DAY
+    def _exposure_over(self, seconds: float, start_ts: float | None) -> float:
+        start = (
+            float(start_ts)
+            if start_ts is not None
+            else self.window_start_ts
+        )
+        if start is None or seconds <= 0.0:
+            return 1.0
+        return window_exposure_fraction(start, start + seconds)
 
-    def fills_over_risk(self, seconds: float) -> float:
+    def fills_over(
+        self, seconds: float, start_ts: float | None = None
+    ) -> float:
+        """Expected fills in ``seconds`` at the measured daily rate (mean).
+
+        Seasonally scaled: ``fills_day * (window_h/24) * exposure`` where the
+        exposure integrates the measured hour-of-week profile over the actual
+        window (default: from this row's resolve time). Uniform => unscaled.
+        """
+        secs = max(0.0, float(seconds))
+        return (
+            max(0.0, self.fills_per_day)
+            * secs
+            / SECONDS_PER_DAY
+            * self._exposure_over(secs, start_ts)
+        )
+
+    def fills_over_risk(
+        self, seconds: float, start_ts: float | None = None
+    ) -> float:
         """Upper-bound expected fills in ``seconds`` used to price risk."""
+        secs = max(0.0, float(seconds))
         return (
             max(0.0, self.fills_per_day_risk)
-            * max(0.0, float(seconds))
+            * secs
             / SECONDS_PER_DAY
+            * self._exposure_over(secs, start_ts)
         )
 
 
@@ -180,7 +340,11 @@ def resolve_fill_economics(
     naming the term; it is never replaced by the 400 s trial table.
     """
     cid = str(condition_id or "")
-    hold_s = float(seconds_to_reward_reset(now_ts))
+    window_start = time.time() if now_ts is None else float(now_ts)
+    hold_s = float(seconds_to_reward_reset(window_start))
+    _profile, profile_basis = load_hour_dow_profile()
+    exposure = window_exposure_fraction(window_start, window_start + hold_s)
+    season_tag = f"hour_dow:{profile_basis}"
     d = max(0.0, float(mid) - float(price))
     if not cid or not 0.0 < float(mid) < 1.0 or not 0.0 < float(price) < 1.0:
         return FillEconomics(
@@ -192,6 +356,8 @@ def resolve_fill_economics(
             routes={},
             basis="unmeasured",
             adverse_drift_usd=float("nan"),
+            exposure_fraction=exposure,
+            window_start_ts=window_start,
             refusal="no measured mid/price",
         )
 
@@ -223,6 +389,8 @@ def resolve_fill_economics(
             routes={},
             basis="unmeasured",
             adverse_drift_usd=float("nan"),
+            exposure_fraction=exposure,
+            window_start_ts=window_start,
             refusal="no measured fills/day (intensity or 24 h artifact)",
         )
 
@@ -239,8 +407,10 @@ def resolve_fill_economics(
             hold_horizon_s=hold_s,
             loss_per_share=float("nan"),
             routes={},
-            basis=basis,
+            basis=f"{basis}+{season_tag}",
             adverse_drift_usd=float("nan"),
+            exposure_fraction=exposure,
+            window_start_ts=window_start,
             refusal=f"markout table unusable: {exc}",
         )
     drift = markout.markout(hold_s, d)
@@ -252,8 +422,10 @@ def resolve_fill_economics(
             hold_horizon_s=hold_s,
             loss_per_share=float("nan"),
             routes={},
-            basis=basis,
+            basis=f"{basis}+{season_tag}",
             adverse_drift_usd=float("nan"),
+            exposure_fraction=exposure,
+            window_start_ts=window_start,
             refusal=(
                 f"no measured markout at {d * 100:g}c depth and "
                 f"{hold_s / 3600.0:.2f}h hold"
@@ -288,8 +460,10 @@ def resolve_fill_economics(
             hold_horizon_s=hold_s,
             loss_per_share=float("nan"),
             routes={},
-            basis=f"{basis}+no-mix",
+            basis=f"{basis}+{season_tag}+no-mix",
             adverse_drift_usd=adverse_drift,
+            exposure_fraction=exposure,
+            window_start_ts=window_start,
             refusal="no measured de-skew pathway mix",
         )
 
@@ -328,8 +502,10 @@ def resolve_fill_economics(
             hold_horizon_s=hold_s,
             loss_per_share=float("nan"),
             routes={p: float(costs[p]) if costs.get(p) is not None else float("nan") for p in PATHWAYS},
-            basis=f"{basis}+{mix_basis}",
+            basis=f"{basis}+{mix_basis}+{season_tag}",
             adverse_drift_usd=adverse_drift,
+            exposure_fraction=exposure,
+            window_start_ts=window_start,
             refusal=reason or "routed cost unmeasured",
         )
     return FillEconomics(
@@ -339,6 +515,8 @@ def resolve_fill_economics(
         hold_horizon_s=hold_s,
         loss_per_share=max(0.0, float(loss)),
         routes={p: float(weights.get(p, 0.0)) for p in PATHWAYS},
-        basis=f"{basis}+{mix_basis}",
+        basis=f"{basis}+{mix_basis}+{season_tag}",
         adverse_drift_usd=adverse_drift,
+        exposure_fraction=exposure,
+        window_start_ts=window_start,
     )

@@ -45,6 +45,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -234,6 +235,72 @@ def ratio_quantiles(
         return {"q_lo": 0.0, "q_hi": math.inf, "n": 0.0}
     lo, hi = np.quantile(r, q)
     return {"q_lo": float(lo), "q_hi": float(hi), "n": float(r.size)}
+
+
+def _epoch_seconds(ts: float | datetime) -> float:
+    """Epoch seconds for a numeric timestamp or a datetime (naive = UTC)."""
+    if isinstance(ts, datetime):
+        aware = ts if ts.tzinfo is not None else ts.replace(tzinfo=UTC)
+        return aware.timestamp()
+    return float(ts)
+
+
+def exposure_fraction(
+    profile: list[list[float]] | np.ndarray,
+    start_ts: float | datetime,
+    end_ts: float | datetime,
+) -> float:
+    """Mean seasonality multiplier over ``[start_ts, end_ts)``.
+
+    ``profile`` is a 7x24 hour-of-week profile (Monday=0, UTC hour) with
+    overall mean 1.0, as written to ``hour_dow_profile.json``. The profile is
+    integrated over the UTC hour buckets overlapping the window, partial
+    hours weighted by their overlap, weeks tile for windows longer than
+    seven days, and the integral is divided by the window length in hours.
+    Expected fills in the window are therefore
+    ``fills_day * (window_hours / 24) * exposure_fraction(...)``. A uniform
+    profile (or any whole number of weeks) returns the profile mean - 1.0
+    for a normalised profile. An empty or reversed window returns 0.0.
+    Pure function: no I/O.
+    """
+    arr = np.asarray(profile, dtype=float)
+    if arr.shape != (7, 24):
+        raise ValueError(f"profile must be 7x24 (dow x hour), got shape {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("profile contains non-finite values")
+    start = _epoch_seconds(start_ts)
+    end = _epoch_seconds(end_ts)
+    if not (math.isfinite(start) and math.isfinite(end)):
+        raise ValueError("window bounds must be finite")
+    if end <= start:
+        return 0.0
+    total_hours = (end - start) / 3600.0
+    week_mean = float(arr.mean())
+    # Exact shortcuts: a constant profile, and any whole number of weeks
+    # (the weekly profile tiles, so the integral is weeks * 168 * mean
+    # regardless of where the window starts), both equal the mean exactly.
+    if float(arr.min()) == float(arr.max()):
+        return float(arr.flat[0])
+    whole_weeks = round(total_hours / 168.0)
+    if whole_weeks >= 1 and math.isclose(
+        total_hours, whole_weeks * 168.0, rel_tol=0.0, abs_tol=1e-9
+    ):
+        return week_mean
+    integral = 0.0
+    hour_epoch = math.floor(start / 3600.0)
+    while hour_epoch * 3600.0 < end:
+        bucket_start = hour_epoch * 3600.0
+        if bucket_start >= start and bucket_start + 604800.0 <= end:
+            integral += 168.0 * week_mean
+            hour_epoch += 168
+            continue
+        overlap_h = (min(bucket_start + 3600.0, end) - max(bucket_start, start)) / 3600.0
+        if overlap_h > 0.0:
+            # Epoch day 0 (1970-01-01) was a Thursday; Monday is 0 here.
+            dow = (hour_epoch // 24 + 3) % 7
+            integral += float(arr[dow, hour_epoch % 24]) * overlap_h
+        hour_epoch += 1
+    return integral / total_hours
 
 
 _INTENSITY_PATH = (

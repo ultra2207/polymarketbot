@@ -571,8 +571,17 @@ class QuotingMixin:
                     best_ask_no=best_ask_no,
                     tick=tick,
                 )
-                deskew_size = max(self.quote_size, net_q)
-                if self.should_reprice(self.active_quotes.get("BUY_NO"), target_bid_no, deskew_size, ts):
+                # Both passive deskew legs rest at the same size: the one-sided
+                # remainder |net_q|. Whichever completes first (BUY NO pair
+                # completion or SELL YES exit) closes the skew passively; the
+                # uncompleted remainder is crossed at the Tier-2 deadline.
+                deskew_size = abs(net_q)
+                if (
+                    deskew_size + 1e-9 >= CLOB_MIN_ORDER_SHARES
+                    and deskew_size * target_bid_no + 1e-9
+                    >= CLOB_MIN_ORDER_NOTIONAL_USD
+                    and self.should_reprice(self.active_quotes.get("BUY_NO"), target_bid_no, deskew_size, ts)
+                ):
                     self._set_quote("NO", "BUY", target_bid_no, deskew_size, ts)
                 if self.should_reprice(
                     self.active_quotes.get("BUY_YES"), faded_bid_yes, self.quote_size, ts
@@ -619,9 +628,14 @@ class QuotingMixin:
                     best_ask_no=best_ask_no,
                     tick=tick,
                 )
-                deskew_size = max(self.quote_size, abs(net_q))
-                if self.should_reprice(
-                    self.active_quotes.get("BUY_YES"), target_bid_yes, deskew_size, ts
+                deskew_size = abs(net_q)
+                if (
+                    deskew_size + 1e-9 >= CLOB_MIN_ORDER_SHARES
+                    and deskew_size * target_bid_yes + 1e-9
+                    >= CLOB_MIN_ORDER_NOTIONAL_USD
+                    and self.should_reprice(
+                        self.active_quotes.get("BUY_YES"), target_bid_yes, deskew_size, ts
+                    )
                 ):
                     self._set_quote("YES", "BUY", target_bid_yes, deskew_size, ts)
                 if self.should_reprice(
@@ -658,17 +672,42 @@ class QuotingMixin:
             self._cancel_quote("SELL_NO" if net_q > 0 else "SELL_YES")
             return
 
-        # Legacy Single-Token Mode
+        # Legacy Single-Token Mode: rest BOTH passive deskew options at the
+        # same size (the decision's one-sided remainder) - sell the held leg
+        # and buy the opposite leg concurrently, never one sequenced after
+        # the other. Whichever fills first closes the pair passively; the
+        # uncompleted remainder is crossed at the Tier-2 deadline.
         tick = self.quote_tick_size if self.quote_tick_size > 0 else 0.001
+        deskew_size = max(0.0, float(decision.target_size))
+        best_bid_no, best_ask_no = self.get_best_bid_ask("NO")
+        mid_no = (
+            (best_bid_no + best_ask_no) / 2.0
+            if best_bid_no is not None and best_ask_no is not None
+            else None
+        )
         if decision.target_token == "YES" and decision.action_side == "SELL":
             faded_ask = max(
                 self.round_quote_price(decision.target_price, "YES"),
                 self.round_quote_price(best_bid_yes + tick, "YES"),
             )
+            owned_yes = float(getattr(self, "shares_yes", 0.0) or 0.0)
+            sell_size = min(owned_yes, deskew_size) if owned_yes > 0.0 else deskew_size
             if self.should_reprice(
-                self.active_quotes.get("SELL_YES"), faded_ask, self.quote_size, ts
+                self.active_quotes.get("SELL_YES"), faded_ask, sell_size, ts
             ):
-                self._set_quote("YES", "SELL", faded_ask, self.quote_size, ts)
+                self._set_quote("YES", "SELL", faded_ask, sell_size, ts)
+            if mid_no is not None and best_ask_no is not None:
+                buy_no = self._value_bounded_bid(
+                    1.00 - faded_ask, "NO", mid=mid_no, own_ask=best_ask_no, tick=tick
+                )
+                if (
+                    deskew_size + 1e-9 >= CLOB_MIN_ORDER_SHARES
+                    and deskew_size * buy_no + 1e-9 >= CLOB_MIN_ORDER_NOTIONAL_USD
+                    and self.should_reprice(
+                        self.active_quotes.get("BUY_NO"), buy_no, deskew_size, ts
+                    )
+                ):
+                    self._set_quote("NO", "BUY", buy_no, deskew_size, ts)
             self._cancel_quote("BID_YES")
             self._cancel_quote("BUY_YES")
         elif decision.target_token == "YES" and decision.action_side == "BUY":
@@ -677,9 +716,21 @@ class QuotingMixin:
                 self.round_quote_price(best_ask_yes - tick, "YES"),
             )
             if self.should_reprice(
-                self.active_quotes.get("BUY_YES"), faded_bid, self.quote_size, ts
+                self.active_quotes.get("BUY_YES"), faded_bid, deskew_size, ts
             ):
-                self._set_quote("YES", "BUY", faded_bid, self.quote_size, ts)
+                self._set_quote("YES", "BUY", faded_bid, deskew_size, ts)
+            if best_ask_no is not None:
+                owned_no = float(getattr(self, "shares_no", 0.0) or 0.0)
+                sell_no_size = min(owned_no, deskew_size) if owned_no > 0.0 else deskew_size
+                sell_no = self.round_quote_price(best_ask_no, "NO")
+                if (
+                    sell_no_size + 1e-9 >= CLOB_MIN_ORDER_SHARES
+                    and sell_no_size * sell_no + 1e-9 >= CLOB_MIN_ORDER_NOTIONAL_USD
+                    and self.should_reprice(
+                        self.active_quotes.get("SELL_NO"), sell_no, sell_no_size, ts
+                    )
+                ):
+                    self._set_quote("NO", "SELL", sell_no, sell_no_size, ts)
             self._cancel_quote("ASK_YES")
             self._cancel_quote("SELL_YES")
 
@@ -949,7 +1000,7 @@ class QuotingMixin:
             size_value = float(size_value or 0.0)
         except (TypeError, ValueError):
             size_value = 0.0
-        allowed, basis = self._front_queue_authorized(
+        allowed, _basis = self._front_queue_authorized(
             tok=tok_u,
             side=side_u,
             price=rounded,

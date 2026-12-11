@@ -23,6 +23,15 @@ posterior, not a normal approximation around a mean. Held-out coverage is
 reported both ways (market split, temporal) so the interval's honesty is
 visible in the artifact.
 
+Seasonality
+----------
+Every run also writes a pooled UTC hour-of-week profile of fillable-print
+counts (``data/derived/hour_dow_profile.json``, mean normalised to 1.0,
+smoothed toward uniform). Consumers scale a daily fill rate to a specific
+window with ``exposure_fraction`` from the intensity model; the fills/day
+rates in this artifact stay on their daily basis, unchanged.
+
+
 Usage::
 
     python -m polymarketbot.tools.fit_intensity_model
@@ -59,6 +68,12 @@ ROOT = Path(__file__).resolve().parents[3]
 CENSUS = ROOT / "data" / "derived" / "reward_market_measurements.json"
 PRINTS = ROOT / "data" / "raw" / "polymarket_history" / "backfill" / "*.parquet"
 OUT = ROOT / "data" / "derived" / "market_fill_intensity.json"
+PROFILE_OUT = ROOT / "data" / "derived" / "hour_dow_profile.json"
+# Additive prior toward uniform for the hour-of-week profile, expressed as
+# a pseudo-count fraction of the mean bucket count: sparse buckets (a quiet
+# hour on a quiet day, over a short tape) shrink toward 1.0 instead of
+# swinging on a handful of prints, while well-populated buckets barely move.
+SEASONALITY_PRIOR_FRACTION = 0.01
 #: Exposure is capped: a market that traded once years ago is not 500 days of
 #: evidence about today's flow.
 MAX_EXPOSURE_DAYS = 120.0
@@ -83,8 +98,69 @@ def _census_rows() -> dict[str, dict[str, Any]]:
     return rows
 
 
-def _market_prints(rows: dict[str, dict[str, Any]]) -> tuple[dict[str, dict], dict[str, list[tuple[int, int]]]]:
-    """Per-market aggregates and per-market (day, fillable-count) series."""
+def _seasonality_payload(bucket_rows: list[tuple]) -> dict[str, Any]:
+    """Hour-of-week profile payload from (dow, hour, count, min_ts, max_ts) rows.
+
+    ``profile[dow][hour]`` is the bucket's fillable-print rate relative to
+    uniform, Monday=0, UTC hour from the trade ``timestamp``. Each bucket's
+    expected count under uniformity is scaled by how many times that
+    dow/hour actually occurs in the observed window, so a window that is
+    not a whole number of weeks does not inflate the extra weekdays. An
+    additive pseudo-count (``SEASONALITY_PRIOR_FRACTION`` of the mean
+    bucket count) is added to both the observed and expected counts,
+    shrinking sparse buckets toward 1.0; the result is renormalised so
+    the profile mean is exactly 1.0.
+    """
+    counts = np.zeros((7, 24), dtype=float)
+    first_ts: int | None = None
+    last_ts: int | None = None
+    for dow, hour, count, lo_ts, hi_ts in bucket_rows:
+        counts[int(dow), int(hour)] = float(count)
+        first_ts = int(lo_ts) if first_ts is None else min(first_ts, int(lo_ts))
+        last_ts = int(hi_ts) if last_ts is None else max(last_ts, int(hi_ts))
+    n_prints = int(counts.sum())
+    if n_prints == 0 or first_ts is None or last_ts is None:
+        profile = np.ones((7, 24), dtype=float)
+        basis = (
+            "fillable prints (size >= max(5, rewards_min_size), at/through "
+            "the day's median price, on the side that would hit a touch "
+            "quote) on census markets; no fillable prints observed, uniform"
+        )
+    else:
+        bucket_hours = np.zeros((7, 24), dtype=float)
+        for hour_epoch in range(first_ts // 3600, last_ts // 3600 + 1):
+            # Epoch day 0 (1970-01-01) was a Thursday; Monday is 0 here.
+            bucket_hours[(hour_epoch // 24 + 3) % 7, hour_epoch % 24] += 1.0
+        total_hours = float(bucket_hours.sum())
+        expected = (n_prints / total_hours) * bucket_hours
+        pseudo = SEASONALITY_PRIOR_FRACTION * (n_prints / 168.0)
+        smoothed = (counts + pseudo) / (expected + pseudo)
+        profile = smoothed / float(smoothed.mean())
+        window = (
+            f"{datetime.fromtimestamp(first_ts, UTC).isoformat()}.."
+            f"{datetime.fromtimestamp(last_ts, UTC).isoformat()}"
+        )
+        basis = (
+            "fillable prints (size >= max(5, rewards_min_size), at/through "
+            "the day's median price, on the side that would hit a touch "
+            "quote) on census markets, UTC hour-of-week from trade "
+            f"timestamp over {window}; per-bucket counts corrected for "
+            "bucket occurrences in the window and smoothed toward uniform "
+            f"with a pseudo-count of {SEASONALITY_PRIOR_FRACTION:.0%} of "
+            f"the mean bucket count ({pseudo:.1f} prints)"
+        )
+    return {
+        "profile": [[float(v) for v in row] for row in profile],
+        "basis": basis,
+        "measured_at": datetime.now(UTC).isoformat(),
+        "n_prints": n_prints,
+    }
+
+
+def _market_prints(
+    rows: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict], dict[str, list[tuple[int, int]]], dict[str, Any]]:
+    """Per-market aggregates, per-market (day, fillable-count) series, profile."""
     census = [
         {
             "condition_id": cid,
@@ -96,16 +172,19 @@ def _market_prints(rows: dict[str, dict[str, Any]]) -> tuple[dict[str, dict], di
     con = duckdb.connect()
     con.execute("SET threads=4")
     con.register("census", pa.Table.from_pylist(census))
+    con.execute(
+        f"""
+        CREATE TEMP TABLE day_mid AS
+        SELECT condition_id,
+               CAST(floor(timestamp / 86400) AS BIGINT) AS day,
+               median(price) AS mid
+        FROM read_parquet('{PRINTS}')
+        WHERE timestamp > 0
+        GROUP BY 1, 2
+        """
+    )
     day_rows = con.execute(
         f"""
-        WITH day_mid AS (
-            SELECT condition_id,
-                   CAST(floor(timestamp / 86400) AS BIGINT) AS day,
-                   median(price) AS mid
-            FROM read_parquet('{PRINTS}')
-            WHERE timestamp > 0
-            GROUP BY 1, 2
-        )
         SELECT p.condition_id,
                day_mid.day,
                count(*) AS prints,
@@ -126,6 +205,30 @@ def _market_prints(rows: dict[str, dict[str, Any]]) -> tuple[dict[str, dict], di
         GROUP BY p.condition_id, day_mid.day
         """
     ).fetchall()
+    # Same fillable definition, pooled over census markets by UTC
+    # hour-of-week. Epoch day 0 was a Thursday, hence the +3 for Monday=0.
+    seasonality_rows = con.execute(
+        f"""
+        SELECT (CAST(floor(p.timestamp / 86400) AS BIGINT) + 3) % 7 AS dow,
+               CAST(floor(p.timestamp / 3600) AS BIGINT) % 24 AS hour,
+               count(*) AS prints,
+               min(p.timestamp) AS first_ts,
+               max(p.timestamp) AS last_ts
+        FROM read_parquet('{PRINTS}') p
+        JOIN day_mid
+          ON day_mid.condition_id = p.condition_id
+         AND day_mid.day = CAST(floor(p.timestamp / 86400) AS BIGINT)
+        JOIN census c ON c.condition_id = p.condition_id
+        WHERE p.timestamp > 0
+          AND p.size >= c.flow
+          AND (
+              (upper(p.side) = 'SELL' AND p.price <= day_mid.mid)
+              OR (upper(p.side) = 'BUY' AND p.price >= day_mid.mid)
+          )
+        GROUP BY 1, 2
+        """
+    ).fetchall()
+    profile_payload = _seasonality_payload(seasonality_rows)
     per_market: dict[str, list[tuple[int, int, float, int, float]]] = {}
     for cid, day, prints, bid_fillable, ask_fillable, mean_size, price_vol in day_rows:
         per_market.setdefault(str(cid), []).append(
@@ -150,7 +253,7 @@ def _market_prints(rows: dict[str, dict[str, Any]]) -> tuple[dict[str, dict], di
             "price_vol": (sum(d[6] * d[1] for d in days) / prints) if prints else 0.0,
             "days": [(d[0], d[3]) for d in days],
         }
-    return aggregates, per_market
+    return aggregates, per_market, profile_payload
 
 
 def _features(row: dict, agg: dict | None) -> list[float]:
@@ -280,17 +383,34 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Fit the pooled fill-intensity model")
     ap.add_argument("--no-temporal", action="store_true")
     ap.add_argument("--out", default=str(OUT))
+    ap.add_argument("--profile-out", default=str(PROFILE_OUT))
     args = ap.parse_args(argv)
 
     started = time.time()
     rows = _census_rows()
     log.info(f"intensity: census markets={len(rows)}")
-    aggregates, _per_market = _market_prints(rows)
+    aggregates, _per_market, profile_payload = _market_prints(rows)
     log.info(
         f"intensity: markets with prints={len(aggregates)} "
         f"market-days={sum(len(v['days']) for v in aggregates.values())} "
         f"(fillable = a print of size >= flow at/through the day's median price, "
         "on the side that would hit a touch quote)"
+    )
+    profile_path = Path(args.profile_out)
+    profile_path.parent.mkdir(parents=True, exist_ok=True)
+    profile_tmp = profile_path.with_name(f".{profile_path.name}.tmp")
+    profile_tmp.write_text(json.dumps(profile_payload), encoding="utf-8")
+    profile_tmp.replace(profile_path)
+    profile_arr = np.asarray(profile_payload["profile"], dtype=float)
+    peak_dow, peak_hour = divmod(int(np.argmax(profile_arr)), 24)
+    trough_dow, trough_hour = divmod(int(np.argmin(profile_arr)), 24)
+    dow_names = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    log.info(
+        f"seasonality: profile min={profile_arr.min():.3f} "
+        f"({dow_names[trough_dow]} {trough_hour:02d}:00 UTC) "
+        f"max={profile_arr.max():.3f} ({dow_names[peak_dow]} {peak_hour:02d}:00 UTC) "
+        f"mean={profile_arr.mean():.3f} n_prints={int(profile_payload['n_prints'])} "
+        f"wrote {profile_path}"
     )
 
     X, y, exposure, ids = [], [], [], []

@@ -4,14 +4,23 @@ For every reward-census market this tool replays its recorded one-sided fills
 and asks which de-skew pathway could have resolved the resulting inventory
 within the measured holding horizon:
 
-* ``merge`` - an opposite-leg SELL print reaches the resting opposite bid, so
-  the complete set can be merged;
-* ``maker_pair`` - a same-leg BUY print reaches the resting held-leg ask, so the
-  leg is sold passively;
-* ``taker_pair`` - nothing completed inside the horizon and a crossable book
-  still existed (the deskew had to cross);
-* ``hold_to_resolution`` - nothing completed and either the market resolved
-  inside the horizon or no crossable book was left.
+Each fill is split into FRACTIONS (summing to 1) completed by the two
+resting passive legs, walked in print order against the held size:
+
+* ``merge`` - opposite-leg SELL prints at/below the resting opposite bid
+  complete at least the held size, so both legs are held at equal size and
+  the complete set merges at par (whole fill);
+* ``maker_pair`` - the fraction completed passively but short of a complete
+  set: opposite-leg fills totalling less than the held size (those shares
+  are paired via the opposite bid, not merged), plus same-leg BUY prints
+  at/above the resting held-leg ask filling the remaining size;
+* ``taker_pair`` - the remainder after the horizon when a crossable book
+  still exists (the remainder had to cross);
+* ``hold_to_resolution`` - the remainder when the market resolved inside
+  the horizon or no crossable book was left at the horizon.
+
+Per-market ``counts`` are effective fraction sums (one fill contributes
+fractions summing to 1); ``sample`` still counts fills (1 per fill).
 
 The horizon is the measured median round-trip holding time published in
 ``data/derived/deskew_calibration.json`` diagnostics - not a hand-set window.
@@ -39,7 +48,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
-from collections import Counter, defaultdict
+from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -169,9 +178,24 @@ def _classify_market(
     trades: list[tuple[int, str, float, float, str]],
     books: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
     horizon_ns: int,
-) -> tuple[Counter[str], int]:
-    """Replay every one-sided fill of one market; return pathway counts."""
-    counts: Counter[str] = Counter()
+) -> tuple[dict[str, float], int]:
+    """Replay every one-sided fill; return effective fraction sums and fill count.
+
+    Branching rule (operator's model): rest both passive options - sell the
+    held leg at its ask, buy the opposite leg at its bid. Walk subsequent
+    prints in time order within the horizon, consuming ``remaining`` =
+    held size: opposite SELLs at/below the resting opposite bid complete
+    against that bid; same-leg BUYs at/above the resting held ask complete
+    against that ask. Attribution of the opposite-leg total: if it reaches
+    the held size (>= held_size), the whole fill is ``merge`` (complete set
+    at par); if it is positive but short, that fraction is ``maker_pair``
+    (paired passively via the opposite bid, not a complete-set merge), as
+    is any held-ask fraction. The remainder after the horizon is forced:
+    ``taker_pair`` if a crossable book exists at the horizon, else
+    ``hold_to_resolution``; resolution inside the horizon also sends the
+    remainder to ``hold_to_resolution``. Fractions sum to exactly 1 per fill.
+    """
+    counts: dict[str, float] = {pathway: 0.0 for pathway in PATHWAYS}
     yes = str(row.get("yes_token") or "")
     no = str(row.get("no_token") or "")
     if not yes or not no:
@@ -209,37 +233,47 @@ def _classify_market(
             continue
         deadline = ts + horizon_ns
         held_size = min(float(size), quote_size) if quote_size > 0.0 else float(size)
+        if held_size <= 0.0:
+            continue
+        remaining = held_size
         opposite_filled = 0.0
-        held_ask_filled = False
+        held_ask_filled = 0.0
         for ts2, asset2, price2, size2, side2 in trades[index + 1 :]:
-            if ts2 > deadline:
+            if ts2 > deadline or remaining <= _TOL:
                 break
             if asset2 == opposite and side2 == "SELL" and price2 <= bid_opp + _TOL:
-                opposite_filled += float(size2)
+                filled = min(float(size2), remaining)
+                opposite_filled += filled
+                remaining -= filled
             elif asset2 == asset_id and side2 == "BUY" and price2 >= ask_held - _TOL:
-                held_ask_filled = True
+                filled = min(float(size2), remaining)
+                held_ask_filled += filled
+                remaining -= filled
+        fractions: dict[str, float] = {pathway: 0.0 for pathway in PATHWAYS}
         if opposite_filled + _TOL >= held_size:
-            # Both legs are held at equal size: the complete set merges at par.
-            outcome = "merge"
-        elif opposite_filled > 0.0 or held_ask_filled:
-            # The pair completed partially, or the held leg was sold passively.
-            outcome = "maker_pair"
+            fractions["merge"] = 1.0
         else:
-            if end_ns is not None and end_ns - ts <= horizon_ns:
-                outcome = "hold_to_resolution"
-            else:
-                held_end = _book_at(books, asset_id, deadline)
-                opp_end = _book_at(books, opposite, deadline)
-                if (
-                    held_end is not None
-                    and opp_end is not None
-                    and held_end[0] > 0.0
-                    and opp_end[1] < 1.0
-                ):
-                    outcome = "taker_pair"
+            fractions["maker_pair"] = (opposite_filled + held_ask_filled) / held_size
+            if remaining > _TOL:
+                if end_ns is not None and end_ns - ts <= horizon_ns:
+                    remainder_pathway = "hold_to_resolution"
                 else:
-                    outcome = "hold_to_resolution"
-        counts[outcome] += 1
+                    held_end = _book_at(books, asset_id, deadline)
+                    opp_end = _book_at(books, opposite, deadline)
+                    if (
+                        held_end is not None
+                        and opp_end is not None
+                        and held_end[0] > 0.0
+                        and opp_end[1] < 1.0
+                    ):
+                        remainder_pathway = "taker_pair"
+                    else:
+                        remainder_pathway = "hold_to_resolution"
+                fractions[remainder_pathway] += remaining / held_size
+        total_fraction = sum(fractions.values())
+        assert abs(total_fraction - 1.0) <= 1e-9, (cid, ts, fractions)
+        for pathway in PATHWAYS:
+            counts[pathway] += fractions[pathway]
         classified += 1
     return counts, classified
 
@@ -269,8 +303,8 @@ def _read_bucket(index: int) -> dict[str, dict[str, Any]] | None:
     return payload
 
 
-def _dirichlet_multinomial_loglik(counts: list[int], alpha: float, prior: list[float]) -> float:
-    """log P(counts) under DirMult(alpha*prior) for one market."""
+def _dirichlet_multinomial_loglik(counts: list[float], alpha: float, prior: list[float]) -> float:
+    """log P(counts) under DirMult(alpha*prior) for one market (effective counts)."""
     n = float(sum(counts))
     a0 = float(alpha)
     value = math.lgamma(a0) - math.lgamma(a0 + n)
@@ -284,7 +318,7 @@ def _dirichlet_multinomial_loglik(counts: list[int], alpha: float, prior: list[f
 
 
 def _fit_prior_strength(
-    counts_by_market: list[list[int]], prior: list[float]
+    counts_by_market: list[list[float]], prior: list[float]
 ) -> float:
     """Empirical-Bayes prior strength (pseudo-counts) maximising the marginal likelihood.
 
@@ -305,11 +339,11 @@ def _fit_prior_strength(
     return best_alpha
 
 
-def _fractions(counts: dict[str, int]) -> dict[str, float]:
-    total = sum(int(counts.get(pathway, 0)) for pathway in PATHWAYS)
+def _fractions(counts: dict[str, float]) -> dict[str, float]:
+    total = sum(float(counts.get(pathway, 0.0)) for pathway in PATHWAYS)
     if total <= 0:
         raise ValueError("cannot take fractions of an empty pathway sample")
-    return {pathway: int(counts.get(pathway, 0)) / total for pathway in PATHWAYS}
+    return {pathway: float(counts.get(pathway, 0.0)) / total for pathway in PATHWAYS}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -368,14 +402,16 @@ def main(argv: list[str] | None = None) -> int:
             continue
         rows: dict[str, dict[str, Any]] = {}
         for cid in cids:
-            counts: Counter[str] = Counter()
+            counts: dict[str, float] = {pathway: 0.0 for pathway in PATHWAYS}
             seen = 0
             if cid in trades:
                 counts, seen = _classify_market(
                     cid, markets[cid], trades[cid], books, horizon_ns
                 )
             rows[cid] = {
-                "counts": {pathway: int(counts.get(pathway, 0)) for pathway in PATHWAYS},
+                "counts": {
+                    pathway: float(counts.get(pathway, 0.0)) for pathway in PATHWAYS
+                },
                 "sample": int(seen),
             }
             classified_total += seen
@@ -401,33 +437,35 @@ def main(argv: list[str] | None = None) -> int:
             f"partials cover {len(combined)} markets, census has {len(condition_ids)}"
         )
 
-    cohort_counts: dict[str, Counter[str]] = defaultdict(Counter)
+    cohort_counts: dict[str, dict[str, float]] = defaultdict(
+        lambda: {pathway: 0.0 for pathway in PATHWAYS}
+    )
     cohort_of: dict[str, str] = {}
-    all_counts: Counter[str] = Counter()
+    all_counts: dict[str, float] = {pathway: 0.0 for pathway in PATHWAYS}
     for cid, row in combined.items():
         counts = row.get("counts") or {}
         cohort = infer_market_category(str(markets[cid].get("question") or ""))
         cohort_of[cid] = cohort
         for pathway in PATHWAYS:
-            value = int(counts.get(pathway, 0))
+            value = float(counts.get(pathway, 0.0))
             cohort_counts[cohort][pathway] += value
             all_counts[pathway] += value
     if sum(all_counts.values()) <= 0:
         raise SystemExit("no classified fill in the tape; refusing to write a mix")
 
     cohort_fractions = {
-        name: _fractions(dict(counts))
+        name: _fractions(counts)
         for name, counts in cohort_counts.items()
         if sum(counts.values()) > 0
     }
-    all_fractions = _fractions(dict(all_counts))
+    all_fractions = _fractions(all_counts)
 
     # Empirical-Bayes shrinkage: every market gets its own posterior mix, a
     # cohort prior updated by its own matched round trips. A market with no
     # round trips keeps the cohort exactly; one with many converges to its own
     # counts. The prior strength is fitted, not a hard 20-sample cutoff.
     counts_matrix = [
-        [int((combined[cid].get("counts") or {}).get(pathway, 0)) for pathway in PATHWAYS]
+        [float((combined[cid].get("counts") or {}).get(pathway, 0.0)) for pathway in PATHWAYS]
         for cid in condition_ids
     ]
     prior_all = [all_fractions[pathway] for pathway in PATHWAYS]
@@ -436,8 +474,9 @@ def main(argv: list[str] | None = None) -> int:
     out_markets: dict[str, dict[str, Any]] = {}
     measured_rows = pooled_rows = 0
     for cid, counts_row in zip(condition_ids, counts_matrix):
-        counts = dict(zip(PATHWAYS, counts_row))
-        sample = sum(counts_row)
+        # sample counts fills (1 per fill); counts are effective fraction sums
+        # totalling ~sample, and the shrinkage denominator uses the fill count.
+        sample = int(combined[cid].get("sample") or 0)
         cohort = cohort_of[cid]
         prior = cohort_fractions.get(cohort) or all_fractions
         prior_vec = [prior[pathway] for pathway in PATHWAYS]
@@ -474,11 +513,11 @@ def main(argv: list[str] | None = None) -> int:
             "classified_fills": sum(int(row["sample"]) for row in combined.values()),
         },
         "definition": {
-            "fill": "a SELL print at or below the prevailing held-leg best bid",
-            "merge": "opposite-leg SELL prints at or below the resting opposite bid that reach the held size within the horizon (both legs equal, merge the complete set)",
-            "maker_pair": "a partial opposite-leg fill, or a same-leg BUY print at or above the resting held-leg ask, within the horizon",
-            "taker_pair": "no passive completion, a crossable book still exists at the horizon",
-            "hold_to_resolution": "no passive completion and either resolution lands inside the horizon or no crossable book is left",
+            "fill": "a SELL print at or below the prevailing held-leg best bid; each fill splits into fractions summing to 1 over the pathways below",
+            "merge": "fraction of a fill exiting via complete-set merge: opposite-leg SELL prints at/below the resting opposite bid totalling >= held size within the horizon (whole fill, both legs equal, merge at par); if the opposite total is positive but < held size, that fraction is maker_pair, not merge",
+            "maker_pair": "fraction completed passively short of a complete set: opposite-leg fills (total < held size) paired via the opposite bid, plus same-leg BUY prints at/above the resting held-leg ask filling the remaining held size, within the horizon",
+            "taker_pair": "remainder fraction after the horizon that had to cross: passive legs incomplete and a crossable book still exists at the horizon",
+            "hold_to_resolution": "remainder fraction: passive legs incomplete and either resolution lands inside the horizon or no crossable book is left at the horizon",
             "cohort": "census question category (polymarketbot.strategy.reward.scanner.candidates.infer_market_category)",
             "horizon": "measured median round-trip holding time from the de-skew calibration diagnostics",
         },

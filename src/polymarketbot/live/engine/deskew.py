@@ -971,6 +971,14 @@ class DeskewMixin:
         intended_size = self._tier2_target_size(decision, target_token, target_side)
         if residual_cap is not None:
             intended_size = min(intended_size, residual_cap)
+        # Cross only the uncompleted remainder: passive fills landed during
+        # the measured flight shrink the one-sided position, and the decision
+        # size was struck before them. Cap at the position as it stands now.
+        _shares_yes = getattr(self, "shares_yes", None)
+        _shares_no = getattr(self, "shares_no", None)
+        if _shares_yes is not None and _shares_no is not None:
+            _current_net = abs(float(_shares_yes) - float(_shares_no))
+            intended_size = min(intended_size, _current_net)
         if intended_size <= 0.0:
             logger.warning(
                 f"Tier 2 de-skew skipped: size after caps at landing is "
@@ -1037,6 +1045,17 @@ class DeskewMixin:
         )
 
         token_id = self.asset_id_yes if target_token == "YES" else self.asset_id_no
+        # The cross replaces both passive deskew options: pull the resting
+        # sell of the held leg (BUY cross) or the completing opposite bid
+        # (SELL cross) so neither can also fill against the crossed remainder.
+        if target_side == "BUY":
+            self._cancel_quote(
+                f"SELL_{'NO' if target_token == 'YES' else 'YES'}"
+            )
+        else:
+            self._cancel_quote(
+                f"BUY_{'NO' if target_token == 'YES' else 'YES'}"
+            )
         place_started = time.perf_counter()
         res = self.clob_client.place_order(
             token_id=token_id,
