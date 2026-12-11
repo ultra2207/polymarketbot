@@ -56,7 +56,7 @@ from polymarketbot.strategy.reward.switching import (
     evaluate_switching_hurdle,
     solve_switching_hurdle_inputs,
 )
-from polymarketbot.strategy.sizing import resolve_min_k_ticks
+from polymarketbot.strategy.sizing import SizingInputsUnmeasured, resolve_min_k_ticks
 
 if TYPE_CHECKING:
     from polymarketbot.live.supervisor.context import RunContext
@@ -2378,18 +2378,23 @@ def plan_live_portfolio(
                     cand_i,
                     expected_net_daily=float(plan_item["expected_net_daily"]),
                 )
-                sized_i = size_market_for_allocation(
-                    ctx,
-                    market=market_i,
-                    allocation_usd=float(plan_item["allocated_capital_usd"]),
-                    remaining_wallet_slack_usd=0.0,
-                    http_session=session,
-                    # The solved candidate's measured score (micro-validated
-                    # for waitlist entries), never the older market copy.
-                    competing_score_override=_coerce_float(
-                        (cand_i or {}).get("competing_score")
-                    ),
-                )
+                try:
+                    sized_i = size_market_for_allocation(
+                        ctx,
+                        market=market_i,
+                        allocation_usd=float(plan_item["allocated_capital_usd"]),
+                        remaining_wallet_slack_usd=0.0,
+                        http_session=session,
+                        # The solved candidate's measured score (micro-validated
+                        # for waitlist entries), never the older market copy.
+                        competing_score_override=_coerce_float(
+                            (cand_i or {}).get("competing_score")
+                        ),
+                    )
+                except SizingInputsUnmeasured as exc:
+                    # One market's missing measurement must not abort the portfolio:
+                    # refuse that market for this cycle and fund the priceable set.
+                    return cid_i, "exclude_unmeasured", exc
                 return cid_i, "ok" if sized_i is not None else "drop_size", (
                     market_i,
                     sized_i,
@@ -2422,6 +2427,13 @@ def plan_live_portfolio(
                     if status == "exclude_error":
                         log.warning(f"[PORTFOLIO KKT] Skipping {cid[:12]}: {payload}")
                         ctx.switch_excluded_conditions.add(cid)
+                        unviable_cids.add(cid)
+                        progressed = True
+                        continue
+                    if status == "exclude_unmeasured":
+                        log.warning(
+                            f"[PORTFOLIO KKT] Skipping {cid[:12]}: unmeasured input: {payload}"
+                        )
                         unviable_cids.add(cid)
                         progressed = True
                         continue
