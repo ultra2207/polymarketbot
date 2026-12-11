@@ -63,6 +63,7 @@ _YEAR_INFERENCE_GRACE = timedelta(days=90)
 # within a day as agreement; beyond this the two sources disagree materially.
 _MATERIAL_DISAGREEMENT = timedelta(days=2)
 _HOUR_S = 3600.0
+_DAY_S = 86400.0
 _MONTHS = {
     "january": 1, "jan": 1,
     "february": 2, "feb": 2,
@@ -152,8 +153,9 @@ def resolve_market_end(
     question_hint_ts:
         Optional question-derived epoch seconds (an intraday clock window the
         day+month parser cannot express, or a scanner candidate date).  Used
-        only when it is not later than the parsed question deadline; a later
-        value would contradict the question text and is ignored.
+        when it refines the same day's deadline (an intraday clock can land up
+        to one UTC offset later than the date-only base); a value a day or
+        more beyond that contradicts the question text and is ignored.
     """
     now_dt = _as_utc(now)
     now_ts = now_dt.timestamp()
@@ -164,7 +166,13 @@ def resolve_market_end(
         except (TypeError, ValueError):
             hint_ts = float("nan")
         if math.isfinite(hint_ts) and hint_ts > 0.0:
-            if q is None or hint_ts <= q.ts:
+            # A question-stated clock time ("by 9:59 PM ET") is later in UTC
+            # than the date-only parser's 23:59:59 UTC base for the same day,
+            # so a bare ``<= q.ts`` test silently dropped the only exact
+            # instant the question carried.  A clock window can shift the
+            # boundary by at most one UTC offset (< 24h); anything beyond
+            # that is a different day and contradicts the text.
+            if q is None or hint_ts < q.ts + _DAY_S:
                 # The hint refines the same question (usually the intraday
                 # clock window inside a date-only deadline); it does not add a
                 # competing source, so it keeps the question's confidence tier.
