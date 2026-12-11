@@ -40,8 +40,10 @@ import math
 import re
 import statistics
 import sys
+import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -52,12 +54,22 @@ if str(_ROOT / "src") not in sys.path:
 
 from polymarketbot.dataapi import DataAPIClient  # noqa: E402
 from polymarketbot.gamma import GammaClient  # noqa: E402
+from polymarketbot.logs import get_logger  # noqa: E402
+
+log = get_logger("exit_calibration")
 
 RAW_DIR = _ROOT / "data" / "raw" / "polymarket_history"
 PARTIAL_DIR = RAW_DIR / "_analysis"
 CANDIDATES = RAW_DIR / "_candidates.json"
 ARTIFACT = _ROOT / "data" / "derived" / "exit_calibration.json"
 QUEUE_FIT = _ROOT / "data" / "derived" / "queue_fit.json"
+#: The reward census the refit must cover (5,985 rows today).
+CENSUS = _ROOT / "data" / "derived" / "reward_market_measurements.json"
+#: Census units are open markets: the boundary is the parsed question/venue
+#: event timestamp, so their raws and partials never mix with the resolved
+#: discovery cache in ``RAW_DIR``.
+CENSUS_RAW_DIR = RAW_DIR / "census"
+CENSUS_PARTIAL_DIR = PARTIAL_DIR / "census"
 
 # Buckets are (label, tau_high_hours, tau_low_hours): a bucket covers
 # (tau_low, tau_high].  The far edge is the quoted time-to-resolution.
@@ -95,13 +107,43 @@ PRICE_CEIL = 0.95
 # A bucket's rate is a cohort median; with fewer than three measured markets it
 # is one market's print, not a category property, so it cannot set a cutoff.
 MIN_RATES_PER_BUCKET = 3
+#: Price bands of the per-cell fit, ``[low, high)`` (the last band includes the
+#: ceiling).  The Bernoulli variance ``4 P (1 - P)`` changes by ~4x across
+#: these bands, so a category's toxicity is fitted per band rather than
+#: assuming one price shape for every market.
+PRICE_BANDS: tuple[tuple[str, float, float], ...] = (
+    ("0.05-0.15", PRICE_FLOOR, 0.15),
+    ("0.15-0.35", 0.15, 0.35),
+    ("0.35-0.65", 0.35, 0.65),
+    ("0.65-0.85", 0.65, 0.85),
+    ("0.85-0.95", 0.85, PRICE_CEIL),
+)
+#: Census price pull: the 7-day window the resolved pipeline already uses.
+#: A census market can only be measured when its boundary is close enough for
+#: that window to reach the earliest measured bucket ``(48h, 168h]``; farther
+#: markets are covered by the cohort rows, never by a fetch that cannot see a
+#: bucket.
+CENSUS_PRICE_WINDOW_H = 168.0
+MAX_BUCKET_HOURS = max(high for _, high, _ in BUCKETS)
+CENSUS_MEASURE_MAX_HOURS = CENSUS_PRICE_WINDOW_H + MAX_BUCKET_HOURS
+CENSUS_PRICE_MAX_PAGES = 6
+#: Data API prices-history response cap (measured: 300 s x 7 d -> 2013 rows in
+#: one page when the limit is set to the cap, instead of five 500-row pages).
+CENSUS_PRICE_PAGE_SIZE = 2500
+CENSUS_TRADES_MAX_PAGES = 2
+CENSUS_PULL_WORKERS = 4
+#: Documented Data API limit for /v2/prices-history (200 req / 10 s).  Each
+#: worker is throttled to ``workers / rate`` so the pool stays inside it.
+DATA_API_MAX_REQ_PER_S = 20.0
+CENSUS_PULL_DEFAULT_SECONDS = 300.0
 # Bumped whenever the classifier or measurement changes; a cached partial from
 # an older build would otherwise keep a market in the wrong category.  v3 added
 # the per-bucket ``thin`` marker; v4 caps each market's hourly loss at the
 # economic bound ``1 / tau_high`` because a binary position cannot lose more
 # than its notional over the bucket window; v5 adds the single-fill p95
-# markout rate and the conservative p95 cohort rate.
-ANALYSIS_VERSION = 5
+# markout rate and the conservative p95 cohort rate; v6 adds the price-band
+# cells and the reward-census raw units.
+ANALYSIS_VERSION = 6
 
 CATEGORIES = ("earnings", "macro", "politics", "sports", "crypto", "other")
 
@@ -286,6 +328,29 @@ def classify_category(question: str) -> str:
         if _matches(text, needles):
             return category
     return "other"
+
+
+def price_band(price: float) -> str | None:
+    """Measured price band label for ``price``; ``None`` outside the band."""
+    value = float(price)
+    last = len(PRICE_BANDS) - 1
+    for index, (label, low, high) in enumerate(PRICE_BANDS):
+        if low <= value < high or (index == last and low <= value <= high):
+            return label
+    return None
+
+
+def tau_bucket(tau_hours: float | None) -> str | None:
+    """Bucket label containing ``tau_hours``; ``None`` beyond the far edge."""
+    if tau_hours is None or not math.isfinite(float(tau_hours)):
+        return None
+    value = float(tau_hours)
+    if value <= 0.0:
+        return None
+    for label, high, low in BUCKETS:
+        if low < value <= high:
+            return label
+    return None
 
 
 def _now_ts() -> float:
@@ -732,6 +797,217 @@ def pull_all(
     return pulled
 
 
+# ----------------------------------------------------------------- census pull
+def _census_rows() -> list[dict[str, Any]]:
+    if not CENSUS.exists():
+        raise SystemExit(f"no reward census at {CENSUS}")
+    payload = _load_json(CENSUS)
+    rows = payload.get("candidates") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        raise SystemExit(f"reward census {CENSUS} has no candidates list")
+    return rows
+
+
+def _census_raw_path(condition_id: str) -> Path:
+    return CENSUS_RAW_DIR / f"{condition_id}.json"
+
+
+def _census_measurable(row: dict[str, Any]) -> bool:
+    """Whether a 7-day price pull can reach any measured bucket.
+
+    The boundary must sit inside ``CENSUS_PRICE_WINDOW_H + MAX_BUCKET_HOURS``
+    and the market inside the rewarded probability band; otherwise no price
+    point or print lands in ``(0, 168h]`` and the unit contributes nothing.
+    """
+    if "up or down" in str(row.get("question") or "").lower():
+        return False
+    token = str(row.get("yes_token") or "")
+    boundary = row.get("explicit_event_ts")
+    price = row.get("mid_yes")
+    if not token or boundary is None or price is None:
+        return False
+    try:
+        boundary = float(boundary)
+        price = float(price)
+    except (TypeError, ValueError):
+        return False
+    if not (PRICE_FLOOR <= price <= PRICE_CEIL):
+        return False
+    hours = (boundary - _now_ts()) / 3600.0
+    return 0.0 < hours <= CENSUS_MEASURE_MAX_HOURS
+
+
+def _census_unit(
+    client: DataAPIClient, row: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Fetch and persist one census market's history; skips an existing raw."""
+    cid = str(row.get("condition_id") or "").lower()
+    if not cid:
+        return None
+    target = _census_raw_path(cid)
+    if target.exists():
+        return _load_json(target)
+    boundary = float(row["explicit_event_ts"])
+    now = int(_now_ts())
+    end = int(min(boundary, now))
+    start = int(end - CENSUS_PRICE_WINDOW_H * 3600)
+    params = [
+        ("token_id", str(row["yes_token"])),
+        ("bucket_seconds", str(PRICE_BUCKET_S)),
+        ("start", str(start)),
+        ("end", str(end)),
+    ]
+    prices = list(
+        client.paginate(
+            "/v2/prices-history",
+            params,
+            max_pages=CENSUS_PRICE_MAX_PAGES,
+            page_size=CENSUS_PRICE_PAGE_SIZE,
+        )
+    )
+    trades = client.trades(
+        condition=cid, start=start, end=end, max_pages=CENSUS_TRADES_MAX_PAGES
+    )
+    # One print per (timestamp, token, size, price, side) when the condition
+    # filter returned both legs for the same fill.
+    dedup: dict[tuple, dict] = {}
+    for trade in trades:
+        key = (
+            trade.get("timestamp"),
+            trade.get("token_id"),
+            trade.get("size"),
+            trade.get("price"),
+            trade.get("side"),
+        )
+        dedup[key] = trade
+    trades = sorted(dedup.values(), key=lambda item: int(item.get("timestamp") or 0))
+    payload = {
+        "fetched_at": _iso(_now_ts()),
+        "fetched_ts": _now_ts(),
+        "condition_id": cid,
+        "question": row.get("question") or "",
+        "category": classify_category(row.get("question") or ""),
+        "source": "census_reward",
+        "boundary_source": row.get("explicit_event_source"),
+        "explicit_event_ts": boundary,
+        "resolution_ts": boundary,
+        "token_id": str(row["yes_token"]),
+        "no_token": row.get("no_token"),
+        "mid_yes": row.get("mid_yes"),
+        "days_left": row.get("days_left"),
+        "params": {
+            "price_bucket_s": PRICE_BUCKET_S,
+            "window_s": int(CENSUS_PRICE_WINDOW_H * 3600),
+            "trades_max_pages": CENSUS_TRADES_MAX_PAGES,
+        },
+        "counts": {
+            "prices": len(prices),
+            "final_prices": 0,
+            "trades": len(trades),
+        },
+        "prices": prices,
+        "final_prices": [],
+        "trades": trades,
+    }
+    _write_json(target, payload)
+    return payload
+
+
+def pull_census(
+    *,
+    seconds: float = CENSUS_PULL_DEFAULT_SECONDS,
+    workers: int = CENSUS_PULL_WORKERS,
+    limit: int | None = None,
+) -> dict[str, int]:
+    """Pull the measurable census units inside a bounded, resumable run.
+
+    A unit is complete when its raw file exists; the next run skips it.  The
+    pool is throttled so the aggregate request rate stays under the venue's
+    documented prices-history limit, and no unit is submitted after the time
+    budget is spent.
+    """
+    CENSUS_RAW_DIR.mkdir(parents=True, exist_ok=True)
+    census = _census_rows()
+    measurable = [row for row in census if _census_measurable(row)]
+    todo = [
+        row
+        for row in measurable
+        if not _census_raw_path(str(row.get("condition_id") or "").lower()).exists()
+    ]
+    if limit is not None:
+        todo = todo[:limit]
+    log.info(
+        "census: markets=%d measurable=%d already_done=%d todo=%d seconds=%.0f workers=%d",
+        len(census),
+        len(measurable),
+        len(measurable) - len(todo),
+        len(todo),
+        seconds,
+        workers,
+    )
+    if not todo:
+        return {"done": 0, "failed": 0, "remaining": 0}
+    workers = max(1, int(workers))
+    interval = workers / DATA_API_MAX_REQ_PER_S
+    local = threading.local()
+    lock = threading.Lock()
+    done = 0
+    failed = 0
+    remaining = len(todo)
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    run_start = time.monotonic()
+
+    def _client() -> DataAPIClient:
+        client = getattr(local, "client", None)
+        if client is None:
+            client = DataAPIClient(min_interval_s=interval)
+            local.client = client
+        return client
+
+    def _work(row: dict[str, Any]) -> None:
+        nonlocal done, failed, remaining
+        if time.monotonic() > deadline:
+            return
+        cid = str(row.get("condition_id") or "").lower()
+        try:
+            _census_unit(_client(), row)
+        except Exception as exc:  # noqa: BLE001 - one unit must not end the run
+            with lock:
+                failed += 1
+                remaining -= 1
+                log.warning("census: %s failed: %s", cid[:12], exc)
+            return
+        with lock:
+            done += 1
+            remaining -= 1
+            log.info(
+                "census: %s done=%d failed=%d remaining=%d elapsed=%.1fs",
+                cid[:12],
+                done,
+                failed,
+                remaining,
+                time.monotonic() - run_start,
+            )
+
+    t0 = time.time()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for offset in range(0, len(todo), workers):
+            if time.monotonic() > deadline:
+                break
+            chunk = todo[offset : offset + workers]
+            futures = [pool.submit(_work, row) for row in chunk]
+            for future in as_completed(futures):
+                future.result()
+    log.info(
+        "census: run done=%d failed=%d skipped_by_budget=%d in %.1fs",
+        done,
+        failed,
+        remaining,
+        time.time() - t0,
+    )
+    return {"done": done, "failed": failed, "remaining": remaining}
+
+
 # ---------------------------------------------------------------------- analyze
 def _series(raw: dict[str, Any]) -> list[tuple[float, float]]:
     """Merged (timestamp_s, price) series: 300 s window plus 60 s final window."""
@@ -890,6 +1166,7 @@ def measure_market(raw: dict[str, Any], *, markout_s: float = MARKOUT_HORIZON_S)
             "n_trades": n_trades,
             "active_hours": active_hours,
             "mean_price": mean_price,
+            "price_band": price_band(mean_price),
             "mean_adverse_usd_per_share": mean_adverse,
             "p95_adverse_usd_per_share": p95_adverse,
             "prints_per_hour": prints_per_hour,
@@ -908,8 +1185,8 @@ def measure_market(raw: dict[str, Any], *, markout_s: float = MARKOUT_HORIZON_S)
     return out
 
 
-def _aggregate(per_market: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Per-bucket representative statistics across markets.
+def _bucket_stats(rows: list[dict[str, Any]], high: float) -> dict[str, Any]:
+    """Representative statistics over one cohort's per-market bucket rows.
 
     The representative loss rate is the **median across markets** of each
     market's rate, not a dollar-weighted sum: one long-shot market with a
@@ -917,89 +1194,188 @@ def _aggregate(per_market: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     would set the cutoff for every market in the category.  The mean and the
     exposure-weighted rate are stored beside it for audit.
     """
-    pooled: dict[str, dict[str, Any]] = {}
-    for label, high, low in BUCKETS:
-        rates: list[float] = []
-        rates_p95_markout: list[float] = []
-        var_rates: list[float] = []
-        n_trades = 0
-        n_winsorized = 0
-        n_p95_winsorized = 0
-        prices: list[float] = []
-        markets = 0
-        exposure = 0.0
-        for market in per_market:
-            bucket = market["buckets"].get(label)
-            if not bucket:
+    rates: list[float] = []
+    rates_p95_markout: list[float] = []
+    var_rates: list[float] = []
+    prices: list[float] = []
+    n_trades = 0
+    n_winsorized = 0
+    n_p95_winsorized = 0
+    exposure = 0.0
+    for row in rows:
+        n_trades += int(row.get("n_trades") or 0)
+        n_winsorized += int(bool(row.get("winsorized")))
+        n_p95_winsorized += int(bool(row.get("p95_winsorized")))
+        exposure += float(row.get("active_hours") or 0.0)
+        rate = row.get("loss_rate_per_usd_hour")
+        if rate is not None:
+            rates.append(float(rate))
+            if row.get("price") is not None:
+                prices.append(float(row["price"]))
+        rate_p95 = row.get("loss_rate_p95_markout_per_usd_hour")
+        if rate_p95 is not None:
+            rates_p95_markout.append(float(rate_p95))
+        variance = row.get("realized_var_per_hour")
+        if variance is not None:
+            var_rates.append(float(variance))
+    # Conservative cohort rate: the 95th percentile across markets of both the
+    # single-fill tail rate and the median rate.  Nearest-rank, so a thin
+    # cohort keeps its one measured print instead of extrapolating.
+    p95_markout = _nearest_rank(rates_p95_markout, 0.95)
+    p95_market = _nearest_rank(rates, 0.95)
+    p95_candidates = [
+        value for value in (p95_markout, p95_market) if value is not None
+    ]
+    p95_rate = max(p95_candidates) if p95_candidates else None
+    rate_cap = 1.0 / high
+    p95_winsorized = p95_rate is not None and p95_rate > rate_cap
+    if p95_winsorized:
+        p95_rate = rate_cap
+    return {
+        "n_markets": len(rows),
+        "n_rates": len(rates),
+        "n_trades": n_trades,
+        "n_winsorized": n_winsorized,
+        "n_p95_winsorized": n_p95_winsorized,
+        "exposure_hours": exposure,
+        "loss_rate_per_usd_hour": statistics.median(rates) if rates else None,
+        "mean_loss_rate_per_usd_hour": (
+            statistics.fmean(rates) if rates else None
+        ),
+        "loss_rate_p95_markout_per_usd_hour": p95_markout,
+        "loss_rate_p95_market_per_usd_hour": p95_market,
+        "loss_rate_p95_per_usd_hour": p95_rate,
+        "p95_winsorized": p95_winsorized,
+        "realized_var_per_hour": (
+            statistics.median(var_rates) if var_rates else None
+        ),
+        "mean_price": statistics.fmean(prices) if prices else None,
+    }
+
+
+def _bucket_rows(
+    per_market: list[dict[str, Any]], *, source: str
+) -> dict[str, list[dict[str, Any]]]:
+    """Compact per-market rows for every measured bucket, kept in partials.
+
+    ``build`` re-aggregates these across the resolved and census measurement
+    sets, so a category's cohort can grow by a bounded census run without
+    re-reading every raw file.
+    """
+    rows: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for market in per_market:
+        for label, bucket in (market.get("buckets") or {}).items():
+            if bucket.get("loss_rate_per_usd_hour") is None:
                 continue
-            markets += 1
-            n_trades += int(bucket["n_trades"])
-            n_winsorized += int(bool(bucket.get("winsorized")))
-            n_p95_winsorized += int(bool(bucket.get("p95_winsorized")))
-            exposure += float(bucket["active_hours"])
-            if bucket["loss_rate_per_usd_hour"] is not None:
-                rates.append(float(bucket["loss_rate_per_usd_hour"]))
-                prices.append(float(bucket["mean_price"]))
-            if bucket.get("loss_rate_p95_markout_per_usd_hour") is not None:
-                rates_p95_markout.append(
-                    float(bucket["loss_rate_p95_markout_per_usd_hour"])
-                )
-            if bucket["realized_var_per_hour"] is not None:
-                var_rates.append(float(bucket["realized_var_per_hour"]))
-        # Conservative cohort rate: the 95th percentile across markets of both
-        # the single-fill tail rate and the median rate.  Nearest-rank, so a
-        # thin bucket keeps its one measured print instead of extrapolating.
-        p95_markout = _nearest_rank(rates_p95_markout, 0.95)
-        p95_market = _nearest_rank(rates, 0.95)
-        p95_candidates = [
-            value for value in (p95_markout, p95_market) if value is not None
-        ]
-        p95_rate = max(p95_candidates) if p95_candidates else None
-        rate_cap = 1.0 / high
-        p95_winsorized = p95_rate is not None and p95_rate > rate_cap
-        if p95_winsorized:
-            p95_rate = rate_cap
-        pooled[label] = {
-            "label": label,
-            "tau_high_hours": high,
-            "tau_low_hours": low,
-            "n_markets": markets,
-            "n_rates": len(rates),
-            # A thin bucket is measured but its median is one or two markets'
-            # prints, not a cohort property.  It is kept for the term structure
-            # (and marked) but cannot set a category cutoff.
-            "thin": len(rates) < MIN_RATES_PER_BUCKET,
-            "n_trades": n_trades,
-            "n_winsorized": n_winsorized,
-            "n_p95_winsorized": n_p95_winsorized,
-            "exposure_hours": exposure,
-            "loss_rate_per_usd_hour": (
-                statistics.median(rates) if rates else None
-            ),
-            "mean_loss_rate_per_usd_hour": (
-                statistics.fmean(rates) if rates else None
-            ),
-            "loss_rate_p95_markout_per_usd_hour": p95_markout,
-            "loss_rate_p95_market_per_usd_hour": p95_market,
-            "loss_rate_p95_per_usd_hour": p95_rate,
-            "p95_winsorized": p95_winsorized,
-            "realized_var_per_hour": (
-                statistics.median(var_rates) if var_rates else None
-            ),
-            "mean_price": statistics.fmean(prices) if prices else None,
-        }
-    return pooled
+            rows[label].append(
+                {
+                    "condition_id": market["condition_id"],
+                    "price": bucket.get("mean_price"),
+                    "price_band": bucket.get("price_band"),
+                    "loss_rate_per_usd_hour": bucket["loss_rate_per_usd_hour"],
+                    "loss_rate_p95_markout_per_usd_hour": bucket.get(
+                        "loss_rate_p95_markout_per_usd_hour"
+                    ),
+                    "n_trades": bucket.get("n_trades"),
+                    "active_hours": bucket.get("active_hours"),
+                    "realized_var_per_hour": bucket.get("realized_var_per_hour"),
+                    "winsorized": bucket.get("winsorized"),
+                    "p95_winsorized": bucket.get("p95_winsorized"),
+                    "source": source,
+                }
+            )
+    return dict(rows)
+
+
+def _aggregate_rows(
+    rows_by_bucket: dict[str, list[dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    """Per-bucket representative statistics for one merged cohort."""
+    out: list[dict[str, Any]] = []
+    for label, high, low in BUCKETS:
+        rows = rows_by_bucket.get(label) or []
+        stats = _bucket_stats(rows, high)
+        # A thin bucket is measured but its median is one or two markets'
+        # prints, not a cohort property.  It is kept for the term structure
+        # (and marked) but cannot set a category cutoff.
+        thin = stats["n_rates"] < MIN_RATES_PER_BUCKET
+        out.append(
+            {
+                "label": label,
+                "tau_high_hours": high,
+                "tau_low_hours": low,
+                **stats,
+                "thin": thin,
+            }
+        )
+    return out
+
+
+def _band_cells(
+    rows_by_bucket: dict[str, list[dict[str, Any]]],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    """Per (tau bucket, price band) measured cells for one cohort."""
+    cells: dict[str, dict[str, dict[str, Any]]] = {}
+    for label, high, low in BUCKETS:
+        rows = rows_by_bucket.get(label) or []
+        for band_label, _, _ in PRICE_BANDS:
+            band_rows = [row for row in rows if row.get("price_band") == band_label]
+            if not band_rows:
+                continue
+            stats = _bucket_stats(band_rows, high)
+            cells.setdefault(label, {})[band_label] = {
+                "label": label,
+                "price_band": band_label,
+                "tau_high_hours": high,
+                "tau_low_hours": low,
+                **stats,
+                "thin": stats["n_rates"] < MIN_RATES_PER_BUCKET,
+            }
+    return cells
 
 
 def analyze_one(raw: dict[str, Any]) -> dict[str, Any]:
     return measure_market(raw)
 
 
-def analyze(*, refresh: bool = False) -> dict[str, Any]:
-    """Measure every cached market, write category partials, build artifact."""
-    raw_files = sorted(RAW_DIR.glob("0x*.json"))
+def _measure_raws(
+    raws: list[dict[str, Any]], *, source: str
+) -> list[dict[str, Any]]:
+    measured: list[dict[str, Any]] = []
+    for raw in raws:
+        try:
+            market = analyze_one(raw)
+        except (KeyError, TypeError, ValueError) as exc:
+            log.info(
+                "analyze: skip %s %s: %s",
+                source,
+                str(raw.get("condition_id") or "?")[:12],
+                exc,
+            )
+            continue
+        if market.get("buckets"):
+            measured.append(market)
+    return measured
+
+
+def _analyze_set(
+    *,
+    raw_dir: Path,
+    partial_dir: Path,
+    source: str,
+    refresh: bool,
+    recent_only: bool,
+) -> dict[str, dict[str, Any]]:
+    """Measure one raw set (resolved discovery or reward census) by category.
+
+    A category partial is reused only when it carries this build's
+    ``ANALYSIS_VERSION`` and is newer than every raw file it covers, so a
+    bounded census run resumes instead of re-measuring completed units.
+    """
+    raw_files = sorted(raw_dir.glob("0x*.json"))
     if not raw_files:
-        raise SystemExit(f"no raw pulls under {RAW_DIR}")
+        raise SystemExit(f"no raw pulls under {raw_dir}")
+    paths_by_cid = {_cid_of(path): path for path in raw_files}
     by_category: dict[str, list[dict[str, Any]]] = defaultdict(list)
     t0 = time.time()
     for path in raw_files:
@@ -1009,7 +1385,9 @@ def analyze(*, refresh: bool = False) -> dict[str, Any]:
             continue
         if "up or down" in str(raw.get("question") or "").lower():
             continue
-        if float(raw.get("resolution_ts") or 0.0) < _now_ts() - MAX_HISTORY_DAYS * 86_400:
+        if recent_only and float(raw.get("resolution_ts") or 0.0) < (
+            _now_ts() - MAX_HISTORY_DAYS * 86_400
+        ):
             continue
         # Classify from the question at analyze time: the raw cache can outlive
         # a classifier fix (an "eps" substring once filed DeepSeek releases as
@@ -1019,36 +1397,39 @@ def analyze(*, refresh: bool = False) -> dict[str, Any]:
         if category == "other" and str(raw.get("source") or "").startswith("gamma_tag:"):
             category = str(raw.get("category") or "other")
         by_category[category].append(raw)
-    print(
-        "analyze: raw markets="
-        + str(sum(len(rows) for rows in by_category.values()))
-        + " categories="
-        + str({category: len(rows) for category, rows in by_category.items()})
+    log.info(
+        "analyze: %s raw markets=%d categories=%s",
+        source,
+        sum(len(rows) for rows in by_category.values()),
+        {category: len(rows) for category, rows in by_category.items()},
     )
-    PARTIAL_DIR.mkdir(parents=True, exist_ok=True)
+    partial_dir.mkdir(parents=True, exist_ok=True)
     partials: dict[str, dict[str, Any]] = {}
     for category, raws in sorted(by_category.items()):
-        partial_path = PARTIAL_DIR / f"{category}.json"
-        newest_raw = max(path.stat().st_mtime for path in raw_files if _cid_of(path) in {
-            raw["condition_id"] for raw in raws
-        })
+        partial_path = partial_dir / f"{category}.json"
+        newest_raw = max(
+            paths_by_cid[raw["condition_id"]].stat().st_mtime
+            for raw in raws
+            if raw["condition_id"] in paths_by_cid
+        )
+        cached = None
+        if partial_path.exists() and not refresh:
+            try:
+                cached = _load_json(partial_path)
+            except (OSError, ValueError):
+                cached = None
         if (
-            partial_path.exists()
-            and not refresh
+            cached is not None
             and partial_path.stat().st_mtime >= newest_raw
-            and _load_json(partial_path).get("version") == ANALYSIS_VERSION
+            and cached.get("version") == ANALYSIS_VERSION
         ):
-            partial = _load_json(partial_path)
-            print(f"analyze: {category} cached n_markets={partial.get('n_markets')}")
+            partial = cached
+            log.info("analyze: %s %s cached n_markets=%s", source, category, partial.get("n_markets"))
         else:
-            measured: list[dict[str, Any]] = []
-            for raw in raws:
-                try:
-                    measured.append(analyze_one(raw))
-                except (KeyError, TypeError, ValueError) as exc:
-                    print(f"analyze: skip {raw.get('condition_id', '?')[:12]}: {exc}")
-            buckets = _aggregate(measured)
-            measured = [row for row in measured if row.get("buckets")]
+            measured = _measure_raws(raws, source=source)
+            rows = _bucket_rows(measured, source=source)
+            buckets = _aggregate_rows(rows)
+            bands = _band_cells(rows)
             measured_ids = {str(row["condition_id"]) for row in measured}
             resolutions = [
                 float(raw["resolution_ts"])
@@ -1060,6 +1441,7 @@ def analyze(*, refresh: bool = False) -> dict[str, Any]:
             )
             partial = {
                 "version": ANALYSIS_VERSION,
+                "source": source,
                 "category": category,
                 "n_markets": len(measured),
                 "months_covered": months,
@@ -1070,7 +1452,9 @@ def analyze(*, refresh: bool = False) -> dict[str, Any]:
                 "n_raw": len(raws),
                 "coverage": {
                     "price_rows": sum(len(raw.get("prices") or []) for raw in raws),
-                    "final_price_rows": sum(len(raw.get("final_prices") or []) for raw in raws),
+                    "final_price_rows": sum(
+                        len(raw.get("final_prices") or []) for raw in raws
+                    ),
                     "trade_rows": sum(len(raw.get("trades") or []) for raw in raws),
                     "markets_with_prices": sum(
                         1 for raw in raws if raw.get("prices")
@@ -1082,50 +1466,80 @@ def analyze(*, refresh: bool = False) -> dict[str, Any]:
                         1 for raw in raws if raw.get("final_prices")
                     ),
                 },
-                "buckets": [buckets[label] for label, _, _ in BUCKETS if label in buckets],
+                "buckets": buckets,
+                "bands": bands,
+                "market_buckets": rows,
                 "market_rates": {
                     label: [
-                        float(market["buckets"][label]["loss_rate_per_usd_hour"])
-                        for market in measured
-                        if market["buckets"].get(label)
-                        and market["buckets"][label]["loss_rate_per_usd_hour"] is not None
+                        float(row["loss_rate_per_usd_hour"])
+                        for row in rows.get(label, [])
+                        if row.get("loss_rate_per_usd_hour") is not None
                     ]
                     for label, _, _ in BUCKETS
                 },
                 "market_rates_p95_markout": {
                     label: [
-                        float(
-                            market["buckets"][label][
-                                "loss_rate_p95_markout_per_usd_hour"
-                            ]
-                        )
-                        for market in measured
-                        if market["buckets"].get(label)
-                        and market["buckets"][label].get(
-                            "loss_rate_p95_markout_per_usd_hour"
-                        )
-                        is not None
+                        float(row["loss_rate_p95_markout_per_usd_hour"])
+                        for row in rows.get(label, [])
+                        if row.get("loss_rate_p95_markout_per_usd_hour") is not None
                     ]
                     for label, _, _ in BUCKETS
                 },
                 "built_ts": _now_ts(),
             }
             _write_json(partial_path, partial)
-            print(
-                f"analyze: {category} measured={len(measured)} "
-                f"months={months} loss_rates="
-                + str({
+            log.info(
+                "analyze: %s %s measured=%d months=%s buckets=%s",
+                source,
+                category,
+                len(measured),
+                months,
+                {
                     row["label"]: (
                         round(row["loss_rate_per_usd_hour"], 8)
                         if row["loss_rate_per_usd_hour"] is not None
                         else None
                     )
                     for row in partial["buckets"]
-                })
+                },
             )
         partials[category] = partial
-    print(f"analyze: {len(partials)} categories in {time.time() - t0:.1f}s")
+    log.info("analyze: %s %d categories in %.1fs", source, len(partials), time.time() - t0)
     return partials
+
+
+def analyze(*, refresh: bool = False) -> dict[str, Any]:
+    """Measure the resolved discovery cache."""
+    return _analyze_set(
+        raw_dir=RAW_DIR,
+        partial_dir=PARTIAL_DIR,
+        source="resolved",
+        refresh=refresh,
+        recent_only=True,
+    )
+
+
+def analyze_census(*, refresh: bool = False) -> dict[str, Any]:
+    """Measure the reward-census units pulled under ``CENSUS_RAW_DIR``.
+
+    Census raws carry the parsed event boundary as ``resolution_ts``, so the
+    same bucket/markout measurement applies: every price point and print is
+    bucketed by its remaining hours to that boundary.
+    """
+    if not CENSUS_RAW_DIR.exists():
+        log.info("analyze: census raw dir %s is empty", CENSUS_RAW_DIR)
+        return {}
+    try:
+        return _analyze_set(
+            raw_dir=CENSUS_RAW_DIR,
+            partial_dir=CENSUS_PARTIAL_DIR,
+            source="census",
+            refresh=refresh,
+            recent_only=False,
+        )
+    except SystemExit:
+        log.info("analyze: no census raws under %s", CENSUS_RAW_DIR)
+        return {}
 
 
 def _cid_of(path: Path) -> str:
@@ -1190,12 +1604,291 @@ def _cutoff(buckets: list[dict[str, Any]], hourly_yield: float | None) -> tuple[
     return max(float(row["tau_high_hours"]) for row in crossing), "measured crossing"
 
 
-def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
+def _merge_category_rows(
+    partials: list[dict[str, Any]],
+) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    """Merge compact per-market bucket rows per category across raw sets."""
+    merged: dict[str, dict[str, list[dict[str, Any]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for partial in partials:
+        category = str(partial.get("category") or "other")
+        for label, rows in (partial.get("market_buckets") or {}).items():
+            merged[category][label].extend(rows)
+    return merged
+
+
+def _market_cohort(
+    category_block: dict[str, Any],
+    pooled_by_label: dict[str, dict[str, Any]],
+    label: str,
+    band: str | None,
+) -> dict[str, Any] | None:
+    """Chosen measured cohort at one (category, bucket, band) cell.
+
+    Hierarchy: the market's own price-band cell, then the category bucket,
+    then the pooled all-category bucket.  A level below the minimum cohort is
+    skipped and the next wider measured cohort is used; nothing is set by hand.
+    """
+    if band is not None:
+        cell = ((category_block.get("bands") or {}).get(label) or {}).get(band)
+        if cell is not None and int(cell.get("n_rates") or 0) >= MIN_RATES_PER_BUCKET:
+            return {"cohort": "cell", "row": cell}
+    bucket = next(
+        (row for row in category_block.get("buckets") or [] if row.get("label") == label),
+        None,
+    )
+    if bucket is not None and int(bucket.get("n_rates") or 0) >= MIN_RATES_PER_BUCKET:
+        return {"cohort": "category_bucket", "row": bucket}
+    pooled = pooled_by_label.get(label)
+    if pooled is not None and int(pooled.get("n_rates") or 0) >= MIN_RATES_PER_BUCKET:
+        return {"cohort": "all_categories_bucket", "row": pooled}
+    return None
+
+
+def _cohort_basis(cohort: dict[str, Any]) -> str:
+    source = str(cohort["cohort"])
+    return "measured" if source == "cell" else f"pooled:{source}"
+
+
+def _market_cutoff(
+    category_block: dict[str, Any],
+    pooled_by_label: dict[str, dict[str, Any]],
+    band: str | None,
+    price: float,
+    hourly_rate: float,
+) -> tuple[float | None, str | None]:
+    """Price-scaled crossing: farthest bucket whose p95 rate beats the yield.
+
+    The measured rate is per USD of notional per hour; the Bernoulli variance
+    ratio ``4 P (1 - P)`` scales it to this market's price.  A bucket the fit
+    cannot measure is skipped, never filled, so it cannot set a crossing.
+    Returns ``(cutoff_hours, cohort_label_of_the_farthest_crossing)``.
+    """
+    variance_ratio = 4.0 * price * (1.0 - price)
+    crossing: list[tuple[float, str]] = []
+    for label, high, _ in BUCKETS:
+        cohort = _market_cohort(category_block, pooled_by_label, label, band)
+        if cohort is None:
+            continue
+        rate = _cutoff_rate(cohort["row"])
+        if rate is None:
+            continue
+        if rate * variance_ratio > hourly_rate:
+            crossing.append((high, str(cohort["cohort"])))
+    if not crossing:
+        return None, None
+    high, source = max(crossing, key=lambda item: item[0])
+    return high, source
+
+
+def _per_market_rows(
+    census: list[dict[str, Any]],
+    categories: dict[str, dict[str, Any]],
+    pooled_by_label: dict[str, dict[str, Any]],
+    hourly_rate: float | None,
+) -> list[dict[str, Any]]:
+    """One labelled row per reward-census market.
+
+    A row is ``measured`` when the market's own (category, bucket, band) cell
+    clears the minimum cohort, ``pooled`` when it carries a wider measured
+    cohort's curve, and ``refused`` when no measured term exists.  A market
+    farther than the far bucket is labelled ``pooled:beyond_far_bucket`` and
+    uses the far bucket's measured cohort, never a fabricated bucket.
+    """
+    now = _now_ts()
+    rows: list[dict[str, Any]] = []
+    for market in census:
+        category = classify_category(str(market.get("question") or ""))
+        block = categories.get(category) or {}
+        row: dict[str, Any] = {
+            "condition_id": str(market.get("condition_id") or ""),
+            "category": category,
+        }
+        try:
+            boundary = float(market["explicit_event_ts"])
+            price = float(market["mid_yes"])
+        except (KeyError, TypeError, ValueError):
+            row.update(
+                {
+                    "tau_hours": None,
+                    "price": None,
+                    "price_band": None,
+                    "tau_bucket": "missing",
+                    "cutoff_hours": None,
+                    "basis": "refused:missing_boundary_or_price",
+                    "status": "refused",
+                    "cohort": None,
+                    "cutoff_cohort": None,
+                    "n": 0,
+                    "n_cell": 0,
+                }
+            )
+            rows.append(row)
+            continue
+        tau_hours = (boundary - now) / 3600.0
+        band = price_band(price)
+        label = tau_bucket(tau_hours)
+        if label is not None:
+            bucket_label = label
+        elif tau_hours > MAX_BUCKET_HOURS:
+            bucket_label = "beyond_far_bucket"
+        else:
+            bucket_label = "past_boundary"
+        row.update(
+            {
+                "tau_hours": tau_hours,
+                "price": price,
+                "price_band": band,
+                "tau_bucket": bucket_label,
+            }
+        )
+        refusal: str | None = None
+        own = None
+        cell = None
+        cutoff: float | None = None
+        cutoff_cohort: str | None = None
+        if hourly_rate is None:
+            refusal = "refused:no_measured_reward_yield"
+        elif tau_hours <= 0.0:
+            refusal = "refused:past_boundary"
+        elif band is None:
+            refusal = "refused:price_out_of_band"
+        else:
+            own_label = label or BUCKETS[0][0]
+            own = _market_cohort(block, pooled_by_label, own_label, band)
+            cell = ((block.get("bands") or {}).get(own_label) or {}).get(band)
+            if own is None:
+                refusal = "refused:no_cohort_rate"
+        if refusal is None and own is not None:
+            cutoff, cutoff_cohort = _market_cutoff(
+                block, pooled_by_label, band, price, float(hourly_rate)
+            )
+        if refusal is not None or own is None:
+            row.update(
+                {
+                    "cutoff_hours": None,
+                    "basis": refusal or "refused:no_cohort_rate",
+                    "status": "refused",
+                    "cohort": None,
+                    "cutoff_cohort": None,
+                    "n": 0,
+                    "n_cell": int((cell or {}).get("n_rates") or 0),
+                }
+            )
+            rows.append(row)
+            continue
+        if label is None:
+            basis = "pooled:beyond_far_bucket"
+            status = "pooled"
+        else:
+            basis = _cohort_basis(own)
+            status = "measured" if own["cohort"] == "cell" else "pooled"
+        if cutoff is None:
+            row.update(
+                {
+                    "cutoff_hours": None,
+                    "basis": f"{basis}:no_crossing",
+                    "status": "refused",
+                    "cohort": own["cohort"],
+                    "cutoff_cohort": None,
+                    "n": int(own["row"].get("n_rates") or 0),
+                    "n_cell": int((cell or {}).get("n_rates") or 0),
+                }
+            )
+        else:
+            row.update(
+                {
+                    "cutoff_hours": cutoff,
+                    "basis": basis,
+                    "status": status,
+                    "cohort": own["cohort"],
+                    "cutoff_cohort": cutoff_cohort,
+                    "n": int(own["row"].get("n_rates") or 0),
+                    "n_cell": int((cell or {}).get("n_rates") or 0),
+                }
+            )
+        rows.append(row)
+    return rows
+
+
+def _log_build_report(artifact: dict[str, Any]) -> None:
+    summary = artifact["per_market_summary"]
+    status = summary["by_status"]
+    log.info(
+        "build: artifact=%s rows=%d measured=%d pooled=%d refused=%d",
+        ARTIFACT,
+        summary["n_rows"],
+        int(status.get("measured", 0)),
+        int(status.get("pooled", 0)),
+        int(status.get("refused", 0)),
+    )
+    for category in CATEGORIES:
+        block = artifact["categories"][category]
+        log.info(
+            "build: %s n_markets=%d cutoff=%s bucket_n=%s",
+            category,
+            block["n_markets"],
+            block["cutoff_hours"],
+            {row["label"]: row["n_rates"] for row in block["buckets"]},
+        )
+    for row in artifact["per_market_rows"][:10]:
+        tau = row["tau_hours"]
+        price = row["price"]
+        cutoff = row["cutoff_hours"]
+        log.info(
+            "sample: %s category=%s tau=%s bucket=%s P=%s band=%s cutoff=%s basis=%s n=%d",
+            row["condition_id"][:12],
+            row["category"],
+            f"{tau:.2f}" if tau is not None else "none",
+            row["tau_bucket"],
+            f"{price:.3f}" if price is not None else "none",
+            row["price_band"],
+            f"{cutoff:.2f}" if cutoff is not None else "none",
+            row["basis"],
+            row["n"],
+        )
+
+
+def build(
+    partials: dict[str, dict[str, Any]],
+    census_partials: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     hourly = _hourly_yield()
     hourly_rate = hourly["hourly_per_usd"] if hourly else None
+    sources: list[dict[str, Any]] = list((partials or {}).values())
+    if census_partials:
+        sources.extend(census_partials.values())
+    merged = _merge_category_rows(sources)
     categories: dict[str, dict[str, Any]] = {}
-    for category, partial in sorted(partials.items()):
-        cutoff, basis = _cutoff(partial["buckets"], hourly_rate)
+    for category in CATEGORIES:
+        rows_by_bucket = merged.get(category) or {}
+        buckets = _aggregate_rows(rows_by_bucket)
+        bands = _band_cells(rows_by_bucket)
+        cutoff, basis = _cutoff(buckets, hourly_rate)
+        category_partials = [
+            partial
+            for partial in sources
+            if str(partial.get("category") or "other") == category
+        ]
+        ids = {
+            str(row["condition_id"])
+            for label_rows in rows_by_bucket.values()
+            for row in label_rows
+        }
+        months = sorted(
+            {
+                str(month)
+                for partial in category_partials
+                for month in (partial.get("months_covered") or [])
+            }
+        )
+        resolutions = [
+            float(partial[key])
+            for partial in category_partials
+            for key in ("resolution_ts_min", "resolution_ts_max")
+            if partial.get(key) is not None
+        ]
         categories[category] = {
             "cutoff_hours": cutoff,
             "cutoff_basis": basis,
@@ -1207,16 +1900,19 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
                 if cutoff is not None
                 else (
                     "fewer than 3 measured markets"
-                    if partial["n_markets"] < 3
+                    if len(ids) < MIN_RATES_PER_BUCKET
                     else basis
                 )
             ),
-            "n_markets": partial["n_markets"],
-            "n_raw": partial.get("n_raw"),
-            "months_covered": partial["months_covered"],
-            "resolution_ts_min": partial.get("resolution_ts_min"),
-            "resolution_ts_max": partial.get("resolution_ts_max"),
-            "buckets": partial["buckets"],
+            "n_markets": len(ids),
+            "n_raw": sum(
+                int(partial.get("n_raw") or 0) for partial in category_partials
+            ),
+            "months_covered": months,
+            "resolution_ts_min": min(resolutions) if resolutions else None,
+            "resolution_ts_max": max(resolutions) if resolutions else None,
+            "buckets": buckets,
+            "bands": bands,
         }
     # Pooled curve used by schedule.expected_hourly_adverse_usd: the median of
     # the per-market rates is kept for the legacy median curve, and the
@@ -1224,75 +1920,46 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
     all_ids: set[str] = set()
     all_months: set[str] = set()
     raw_count = 0
-    for partial in partials.values():
-        all_ids.update(partial.get("measured_condition_ids") or [])
-        all_months.update(partial.get("months_covered") or [])
-        raw_count += int(partial.get("n_raw") or 0)
-    pooled_buckets: list[dict[str, Any]] = []
-    for label, high, low in BUCKETS:
-        rates: list[float] = []
-        rates_p95_markout: list[float] = []
-        n_trades = 0
-        n_winsorized = 0
-        n_p95_winsorized = 0
-        markets = 0
-        for partial in partials.values():
-            rates.extend(
-                float(value)
-                for value in (partial.get("market_rates") or {}).get(label, [])
-            )
-            rates_p95_markout.extend(
-                float(value)
-                for value in (partial.get("market_rates_p95_markout") or {}).get(
-                    label, []
-                )
-            )
-            row = next(
-                (candidate for candidate in partial["buckets"] if candidate["label"] == label),
-                None,
-            )
-            if row is not None:
-                markets += int(row["n_markets"])
-                n_trades += int(row["n_trades"])
-                n_winsorized += int(row.get("n_winsorized") or 0)
-                n_p95_winsorized += int(row.get("n_p95_winsorized") or 0)
-        p95_markout = _nearest_rank(rates_p95_markout, 0.95)
-        p95_market = _nearest_rank(rates, 0.95)
-        p95_candidates = [
-            value for value in (p95_markout, p95_market) if value is not None
-        ]
-        p95_rate = max(p95_candidates) if p95_candidates else None
-        rate_cap = 1.0 / high
-        p95_winsorized = p95_rate is not None and p95_rate > rate_cap
-        if p95_winsorized:
-            p95_rate = rate_cap
-        pooled_buckets.append(
-            {
-                "label": label,
-                "tau_high_hours": high,
-                "tau_low_hours": low,
-                "n_markets": markets,
-                "n_rates": len(rates),
-                "thin": len(rates) < MIN_RATES_PER_BUCKET,
-                "n_trades": n_trades,
-                "n_winsorized": n_winsorized,
-                "n_p95_winsorized": n_p95_winsorized,
-                "loss_rate_per_usd_hour": (
-                    statistics.median(rates) if rates else None
-                ),
-                "mean_loss_rate_per_usd_hour": (
-                    statistics.fmean(rates) if rates else None
-                ),
-                "loss_rate_p95_markout_per_usd_hour": p95_markout,
-                "loss_rate_p95_market_per_usd_hour": p95_market,
-                "loss_rate_p95_per_usd_hour": p95_rate,
-                "p95_winsorized": p95_winsorized,
-            }
+    for partial in sources:
+        all_ids.update(
+            str(value) for value in (partial.get("measured_condition_ids") or [])
         )
+        all_months.update(
+            str(value) for value in (partial.get("months_covered") or [])
+        )
+        raw_count += int(partial.get("n_raw") or 0)
+    pooled_rows_by_bucket: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rows_by_bucket in merged.values():
+        for label, rows in rows_by_bucket.items():
+            pooled_rows_by_bucket[label].extend(rows)
+    pooled_buckets = _aggregate_rows(pooled_rows_by_bucket)
+    pooled_by_label = {row["label"]: row for row in pooled_buckets}
+    try:
+        census = _census_rows()
+    except SystemExit:
+        census = []
+    market_rows = _per_market_rows(census, categories, pooled_by_label, hourly_rate)
+    summary = {
+        "n_rows": len(market_rows),
+        "by_status": dict(Counter(row["status"] for row in market_rows)),
+        "by_basis": dict(Counter(str(row["basis"]) for row in market_rows)),
+        "by_category": dict(Counter(row["category"] for row in market_rows)),
+        "by_tau_bucket": dict(Counter(str(row["tau_bucket"]) for row in market_rows)),
+        "by_price_band": dict(Counter(str(row["price_band"]) for row in market_rows)),
+        "cohort_n": {
+            category: {
+                row["label"]: row["n_rates"] for row in categories[category]["buckets"]
+            }
+            for category in CATEGORIES
+        },
+    }
     artifact = {
         "schema_version": 1,
+        "refit_version": ANALYSIS_VERSION,
         "measured_ts": _iso(_now_ts()),
-        "n_markets": len(all_ids),
+        "n_markets": len(census),
+        "n_census_markets": len(census),
+        "n_measured_markets": len(all_ids),
         "n_raw_markets": raw_count,
         "months_covered": sorted(all_months),
         "lr_yield": hourly,
@@ -1305,10 +1972,21 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
             "markout_tolerance_s": MARKOUT_TOLERANCE_S,
             "price_series": "Data API /v2/prices-history last-trade price (mid proxy)",
             "price_band": [PRICE_FLOOR, PRICE_CEIL],
+            "price_bands": [
+                {"label": label, "low": low, "high": high}
+                for label, low, high in PRICE_BANDS
+            ],
             "buckets": [
                 {"label": label, "tau_high_hours": high, "tau_low_hours": low}
                 for label, high, low in BUCKETS
             ],
+            "census": {
+                "path": "data/derived/reward_market_measurements.json",
+                "price_window_hours": CENSUS_PRICE_WINDOW_H,
+                "measure_max_hours": CENSUS_MEASURE_MAX_HOURS,
+                "price_page_size": CENSUS_PRICE_PAGE_SIZE,
+                "trades_max_pages": CENSUS_TRADES_MAX_PAGES,
+            },
         },
         "definition": {
             "category_cutoff": (
@@ -1375,46 +2053,62 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
                 "nearer bucket can print below a farther one, and the loader "
                 "log-interpolates the measured edges rather than forcing a shape"
             ),
+            "price_bands": (
+                "the cohort is fitted per (category, tau bucket, price band); the "
+                "band bounds the Bernoulli variance 4*P*(1-P) of the included markets"
+            ),
+            "per_market_row": (
+                "one row per reward-census condition_id with its category, its "
+                "tau hours to the parsed event boundary, its mid price and band, "
+                "and the cutoff implied by its measured cohort under 4*P*(1-P)"
+            ),
+            "per_market_cutoff": (
+                "farthest bucket whose conservative p95 rate times 4*P*(1-P) "
+                "exceeds the measured hourly reward yield; a bucket with no "
+                "measured cohort is skipped, never filled"
+            ),
+            "per_market_basis": (
+                "measured when the market's own (category, bucket, price band) "
+                "cell has at least minimum_cohort_markets measured markets; "
+                "pooled:<level> when it uses the next wider measured cohort "
+                "(category bucket, then all-category bucket); refused:<reason> "
+                "when no measured term exists"
+            ),
         },
         "categories": categories,
         "toxicity_curve": pooled_buckets,
         "coverage": {
-            "price_rows": sum(
-                int((partial.get("coverage") or {}).get("price_rows") or 0)
-                for partial in partials.values()
-            ),
-            "final_price_rows": sum(
-                int((partial.get("coverage") or {}).get("final_price_rows") or 0)
-                for partial in partials.values()
-            ),
-            "trade_rows": sum(
-                int((partial.get("coverage") or {}).get("trade_rows") or 0)
-                for partial in partials.values()
-            ),
-            "markets_with_prices": sum(
-                int((partial.get("coverage") or {}).get("markets_with_prices") or 0)
-                for partial in partials.values()
-            ),
-            "markets_with_trades": sum(
-                int((partial.get("coverage") or {}).get("markets_with_trades") or 0)
-                for partial in partials.values()
-            ),
-            "fine_grain_markets": sum(
-                int((partial.get("coverage") or {}).get("fine_grain_markets") or 0)
-                for partial in partials.values()
+            key: sum(
+                int((partial.get("coverage") or {}).get(key) or 0)
+                for partial in sources
+            )
+            for key in (
+                "price_rows",
+                "final_price_rows",
+                "trade_rows",
+                "markets_with_prices",
+                "markets_with_trades",
+                "fine_grain_markets",
+            )
+        },
+        "census": {
+            "n_markets": len(census),
+            "n_measurable": sum(1 for row in census if _census_measurable(row)),
+            "n_measured_units": len(
+                {row["condition_id"] for row in market_rows if row["status"] != "refused"}
             ),
         },
+        "per_market_rows": market_rows,
+        "per_market_summary": summary,
         "sample": {
-            "categories": {category: partial["n_markets"] for category, partial in partials.items()},
+            "categories": {
+                category: categories[category]["n_markets"] for category in CATEGORIES
+            },
             "condition_ids": sorted(all_ids),
         },
     }
     _write_json(ARTIFACT, artifact)
-    print(
-        f"build: artifact={ARTIFACT} n_markets={artifact['n_markets']} "
-        f"months={artifact['months_covered']} "
-        f"cutoffs={ {c: row['cutoff_hours'] for c, row in categories.items()} }"
-    )
+    _log_build_report(artifact)
     return artifact
 
 
@@ -1422,7 +2116,10 @@ def build(partials: dict[str, dict[str, Any]]) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "phase", choices=("discover", "pull", "analyze", "build", "all"), nargs="?", default="all"
+        "phase",
+        choices=("discover", "pull", "census", "census-pull", "census-analyze", "analyze", "build", "all"),
+        nargs="?",
+        default="all",
     )
     parser.add_argument("--pages", type=int, default=12, help="Gamma pages of 100 closed markets")
     parser.add_argument("--per-category", type=int, default=4)
@@ -1432,6 +2129,18 @@ def main() -> None:
         "--categories",
         default=None,
         help="comma-separated categories to pull (default: every discovered category)",
+    )
+    parser.add_argument(
+        "--seconds",
+        type=float,
+        default=CENSUS_PULL_DEFAULT_SECONDS,
+        help="time budget for one census pull run (resumable)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=CENSUS_PULL_WORKERS,
+        help="census pull workers (the pool is rate-limited to the Data API cap)",
     )
     parser.add_argument("--refresh", action="store_true", help="redo analysis partials")
     args = parser.parse_args()
@@ -1444,10 +2153,15 @@ def main() -> None:
         discover(pages=args.pages, per_category=args.per_category, days=args.days)
     if args.phase in ("pull", "all"):
         pull_all(limit=args.limit, categories=categories)
-    if args.phase in ("analyze", "build", "all"):
-        partials = analyze(refresh=args.refresh)
-        if args.phase in ("build", "all"):
-            build(partials)
+    if args.phase in ("census", "census-pull"):
+        pull_census(seconds=args.seconds, workers=args.workers, limit=args.limit)
+    if args.phase in ("analyze", "build", "all", "census", "census-analyze"):
+        partials: dict[str, dict[str, Any]] = {}
+        if args.phase != "census-analyze":
+            partials = analyze(refresh=args.refresh)
+        census_partials = analyze_census(refresh=args.refresh)
+        if args.phase in ("build", "all", "census"):
+            build(partials, census_partials)
 
 
 if __name__ == "__main__":

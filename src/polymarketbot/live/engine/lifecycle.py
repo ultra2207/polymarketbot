@@ -10,7 +10,7 @@ from typing import Any
 from polymarketbot.live.engine.orders import UNKNOWN_PLACEMENT_STATUSES
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.deskew import DeSkewDecision, DeSkewPathway
-from polymarketbot.strategy.reward.fill_measurement import markout_tail_cents
+from polymarketbot.strategy.reward.deskew_cost import hold_to_boundary_cents
 from polymarketbot.strategy.sizing import (
     CLOB_MIN_ORDER_NOTIONAL_USD,
     CLOB_MIN_ORDER_SHARES,
@@ -19,18 +19,6 @@ from polymarketbot.strategy.venue.clob import ClobAPIError
 
 logger = get_logger("real_money_engine")
 
-
-def measured_hold_horizon_s() -> float:
-    """Holding horizon of a filled leg: now to the venue's daily reward reset.
-
-    A fill is carried until 00:00 UTC (05:30 IST) when the day's pools settle.
-    The flatten's markout bound is read at that horizon, because that is the
-    drift the exit avoids by crossing now. The reset instant is a protocol
-    constant; the distance to it is computed from the clock, never fixed.
-    """
-    from polymarketbot.strategy.reward.fill_measurement import hold_horizon_s
-
-    return hold_horizon_s()
 
 def venue_lot_shares(shares: float, *, round_up: bool = False) -> float:
     """``shares`` expressed on the venue's 0.01-share order grid.
@@ -407,10 +395,18 @@ class LifecycleMixin:
         """
         tok = str(token_side).upper()
         waited_for_tail = False
-        # The measured bound is the holding loss this exit avoids, read at the
-        # inventory's measured holding horizon. It is resolved once per side,
-        # not per re-plan.
-        hold_horizon_s = measured_hold_horizon_s()
+        # The bound is the deskew model's hold-to-resolution pathway cost: the
+        # measured adverse markout from the exit calibration at this market's
+        # real remaining life. The reset-distance markout is not used. It is
+        # resolved once per side, not per re-plan.
+        resolution_ts = getattr(self, "resolution_ts", None)
+        tau_hours = (
+            max(0.0, (float(resolution_ts) - time.time()) / 3_600.0)
+            if resolution_ts is not None
+            else None
+        )
+        if tau_hours is not None and tau_hours <= 0.0:
+            tau_hours = None
         # Deepest displayed price this side has already swept. ``None`` on the
         # first pass: nothing is exhausted yet.
         below_price: float | None = None
@@ -536,11 +532,11 @@ class LifecycleMixin:
                 )
                 return
             limit_price, size, mid = plan
-            # The measured tail is the cost of *holding* the inventory for its
-            # holding horizon (the de-skew fit's measured median round trip), so
-            # the exit compares its cross against the CVaR95 markout of the cell
-            # nearest that horizon. It is never compared against a pool of
-            # shorter cells: a 5 s bound does not describe a 225 s hold.
+            # The bound is the deskew model's cost of *holding* the inventory
+            # to resolution, from the exit calibration at the market's real
+            # remaining life. It is the same pathway model the quote decision
+            # prices. A 5 s markout cell does not describe a multi-day hold, and
+            # the reset-distance markout is no longer used.
             #
             # 2026-12-10 17:09: the flatten sold 232.88 NO at 0.5917 against a
             # 0.69 mid (9.8c) when the measured worst markout was 6.5c, and the
@@ -548,11 +544,9 @@ class LifecycleMixin:
             # cheaper exit: it carries the position to resolution, where the
             # loss is bounded by 100c, against a 2-10c measured crossing cost.
             patience_s = self._flatten_patience_s(deadline_ts)
-            tick = float(getattr(self, "tick_size", 0.01) or 0.01)
-            tail_cents = (
-                markout_tail_cents(tick, horizon_s=hold_horizon_s)
-                if hold_horizon_s is not None
-                else None
+            tail_cents, tail_reason = hold_to_boundary_cents(
+                avg_price=float(mid),
+                tau_hours=tau_hours,
             )
             cross_cents = max(0.0, (float(mid) - float(limit_price)) * 100.0)
             if tail_cents is not None and cross_cents > tail_cents + 1e-9:
@@ -568,24 +562,25 @@ class LifecycleMixin:
                             remaining,
                             report,
                             f"{tok} exit waiting: cross {cross_cents:.2f}c exceeds "
-                            f"the measured CVaR95 markout {tail_cents:.2f}c at the "
-                            f"{hold_horizon_s:.0f}s holding horizon; "
+                            f"the measured deskew hold-to-resolution cost "
+                            f"{tail_cents:.2f}c at {tau_hours:.3f}h to the "
+                            f"resolution boundary; "
                             f"{patience_s:.3f}s of flatten budget left to cross "
                             "inside it",
                         )
                     continue
                 report["reasons"].append(
                     f"{tok} exit crosses {cross_cents:.2f}c against the measured "
-                    f"CVaR95 markout {tail_cents:.2f}c at the {hold_horizon_s:.0f}s "
-                    "holding horizon and the flatten budget is spent: the residual "
-                    f"is sold rather than carrying {remaining:.2f} shares to "
-                    "resolution"
+                    f"deskew hold-to-resolution cost {tail_cents:.2f}c at "
+                    f"{tau_hours:.3f}h to the resolution boundary and the flatten "
+                    "budget is spent: the residual is sold rather than carrying "
+                    f"{remaining:.2f} shares to resolution"
                 )
             elif tail_cents is None:
                 report["reasons"].append(
-                    f"{tok} exit bound unmeasured: no CVaR95 markout cell at the "
-                    f"inventory's measured holding horizon; the residual is sold "
-                    f"rather than carrying {remaining:.2f} shares to resolution"
+                    f"{tok} exit bound unmeasured: {tail_reason}; the residual is "
+                    f"sold rather than carrying {remaining:.2f} shares to "
+                    "resolution"
                 )
             # The deadline bounds *patience*, not submission. This plan was
             # already paid for (a book refresh and a measured flight), the order

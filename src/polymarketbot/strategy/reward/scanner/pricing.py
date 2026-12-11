@@ -1,8 +1,12 @@
-"""Measured yield pricing: the fill/markout tables and the capture arithmetic.
+"""Measured yield pricing: the fill table, deskew costs and the capture arithmetic.
 
 ``calculate_expected_yield`` reads the measured horizon-fill probability and the
-measured single-leg markout, and prices spread capture and adverse selection
-from them. A cell the measurement does not cover is refused, never estimated.
+per-market deskew pathway costs, and prices spread capture and adverse selection
+from them. The adverse term is the expected non-volatile loss
+``E = N * s * L`` (fills/day x shares/fill x $/share) from
+:mod:`polymarketbot.strategy.reward.deskew_cost`; the old hold-to-reset markout is
+not used. A cell, pathway row or pathway cost the measurement does not cover is
+refused with the missing term named, never estimated.
 """
 
 from __future__ import annotations
@@ -12,6 +16,12 @@ from typing import Any
 
 from polymarketbot.fill_model import queue_fill_multiplier
 from polymarketbot.logs import get_logger
+from polymarketbot.strategy.reward.deskew_cost import (
+    DeskewMarket,
+    expected_nonvol_loss_24h,
+    price_market,
+    reset_caches as reset_deskew_cost_caches,
+)
 from polymarketbot.strategy.reward.regime import MarketRegime
 from polymarketbot.strategy.reward.scoring import (
     quadratic_order_score,
@@ -42,13 +52,17 @@ def _yield_refusal(reason: str) -> dict[str, Any]:
         "markout_usd_per_share": None,
         "quote_size_shares": None,
         "expected_fills_per_day": None,
+        "shares_per_fill": None,
+        "deskew_loss_usd_per_share": None,
+        "deskew_costs_usd_per_share": None,
+        "deskew_weights": None,
+        "deskew_basis": None,
+        "nonvol_loss_24h_usd": None,
     }
 
 
 _FILL_HORIZON: Any | None = None
 _FILL_HORIZON_TRIED = False
-_MAKER_MARKOUT: Any | None = None
-_MAKER_MARKOUT_TRIED = False
 
 # The loaders run on the scanner's thread pool. Publishing the tried flag before
 # the table was assigned let a thread entering during the load window read
@@ -90,34 +104,13 @@ def _fill_horizon_table() -> Any | None:
     return _FILL_HORIZON
 
 
-def _maker_markout_table() -> Any | None:
-    """The measured single-leg markout, or ``None`` when it cannot be loaded."""
-    global _MAKER_MARKOUT, _MAKER_MARKOUT_TRIED
-    if _MAKER_MARKOUT_TRIED:
-        return _MAKER_MARKOUT
-    with _TABLE_LOCK:
-        if not _MAKER_MARKOUT_TRIED:
-            try:
-                from polymarketbot.strategy.reward.measurement import load_maker_markout
-
-                _MAKER_MARKOUT = load_maker_markout()
-            except Exception as exc:  # noqa: BLE001 - a missing measurement is data
-                logger.warning(
-                    f"signed markout unavailable, yield not estimable: {exc}"
-                )
-                _MAKER_MARKOUT = None
-            _MAKER_MARKOUT_TRIED = True
-    return _MAKER_MARKOUT
-
-
 def reset_measured_tables() -> None:
     """Drop the cached measurement tables (test isolation)."""
-    global _FILL_HORIZON, _FILL_HORIZON_TRIED, _MAKER_MARKOUT, _MAKER_MARKOUT_TRIED
+    global _FILL_HORIZON, _FILL_HORIZON_TRIED
     with _TABLE_LOCK:
         _FILL_HORIZON = None
         _FILL_HORIZON_TRIED = False
-        _MAKER_MARKOUT = None
-        _MAKER_MARKOUT_TRIED = False
+    reset_deskew_cost_caches()
 
 
 def calculate_expected_yield(
@@ -135,6 +128,12 @@ def calculate_expected_yield(
     quote_sides: int = 2,
     queue_ratio: float | None = None,
     level_size_shares: float | None = None,
+    condition_id: str | None = None,
+    fee_rate_bps: float | None = None,
+    maker_rebate_usd_per_share: float | None = None,
+    tau_hours: float | None = None,
+    category: str | None = None,
+    mean_print_size: float | None = None,
 ) -> dict[str, Any]:
     """Net expected marginal yield on the capital **the caller** allocates.
 
@@ -267,36 +266,26 @@ def calculate_expected_yield(
         return _yield_refusal(reason)
     p_fill, priced_horizon_s = float(pinned[0]), float(pinned[1])
 
-    markout_table = _maker_markout_table()
-    if markout_table is None:
-        reason = "unmeasured: single-leg markout measurement unavailable"
-        logger.warning(f"yield not estimable: {reason}")
-        return _yield_refusal(reason)
-    # The fill is carried to the day reset, so the adverse move is measured over
-    # that hold, not over the quote's resting lifetime.
-    from polymarketbot.strategy.reward.fill_measurement import hold_horizon_s
-
-    hold_s = hold_horizon_s()
-    markout_usd_per_share = markout_table.markout(hold_s, float(tick_size))
-    if markout_usd_per_share is None:
+    print_size = (
+        float(mean_print_size)
+        if mean_print_size is not None
+        else (
+            float(regime.mean_trade_size_shares)
+            if regime is not None and regime.mean_trade_size_shares is not None
+            else None
+        )
+    )
+    if print_size is None or not 0.0 < print_size:
         reason = (
-            "unmeasured: no measured markout for "
-            f"tick={float(tick_size):g} at the {hold_s:.0f}s holding horizon "
-            f"(now to the 00:00 UTC reset; measured: "
-            f"{markout_table.supported_horizons(float(tick_size)) or 'none'})"
+            "unmeasured: mean print size "
+            f"(mean_print_size={mean_print_size!r}, "
+            f"regime_prints={None if regime is None else regime.mean_trade_size_shares!r})"
         )
         logger.warning(f"yield not estimable: {reason}")
         return _yield_refusal(reason)
-
-    if regime is None:
-        reason = "unmeasured: no tape regime for this market"
-        logger.warning(f"yield not estimable: {reason}")
-        return _yield_refusal(reason)
-    if regime.mean_trade_size_shares is None or regime.mean_trade_size_shares <= 0.0:
-        reason = (
-            "unmeasured: tape regime carries no mean print size "
-            f"({regime.mean_trade_size_shares!r})"
-        )
+    cid = condition_id or (regime.condition_id if regime is not None else None)
+    if not cid:
+        reason = "unmeasured: no condition_id to read the de-skew pathway mix"
         logger.warning(f"yield not estimable: {reason}")
         return _yield_refusal(reason)
 
@@ -329,45 +318,77 @@ def calculate_expected_yield(
     passed_floor = gross_payout >= 1.00
     daily_reward_payout = gross_payout
 
-    # 3. Expected Spread Capture E[Spread Capture]
+    # 3. Expected spread capture and the deskew loss
     #
     # Fills per day is the measured arrival probability over the quote's own
-    # lifetime, repeated: ``p_fill * 86400 / horizon``. ``p_fill`` is read at
-    # the venue's published minimum order size - the smallest print that can
-    # meet our resting order - so a market with no such flow in the measured
-    # cells was refused above rather than given a fill share.
-    fills_per_day = p_fill * (_SECONDS_PER_DAY / priced_horizon_s)
-    fills_per_day *= queue_fill_multiplier(queue_ratio, level_size_shares, quote_size)
-    # One fill cannot take more shares than the market's own measured average
-    # print, and cannot exceed what we display.
-    shares_per_fill = min(quote_size, regime.mean_trade_size_shares)
+    # lifetime, repeated: ``p_fill * 86400 / horizon``, times the measured
+    # queue-position multiplier. One fill cannot take more shares than the
+    # market's own measured average print, and cannot exceed what we display.
+    queue_multiplier = queue_fill_multiplier(
+        queue_ratio, level_size_shares, quote_size
+    )
+    fills_per_day = p_fill * (_SECONDS_PER_DAY / priced_horizon_s) * queue_multiplier
+    shares_per_fill = min(quote_size, print_size)
     spread_capture = fills_per_day * shares_per_fill * (s / 100.0)
 
-    # 4. Expected Adverse Selection E[Adverse Selection]
+    # 4. Expected Adverse Selection = the deskew model's 24 h non-volatile loss
     #
-    # The measured per-share best-bid drift over the same (horizon, tick) cell,
-    # applied to the shares each fill takes. No jump probability, no jump mean,
-    # no decay ratio: those were category constants with no measurement.
-    adverse_selection = fills_per_day * shares_per_fill * markout_usd_per_share
+    # The fill is no longer carried to the day reset. Its inventory is restored
+    # by the market's measured mix of de-skew pathways, priced from this
+    # market's own book and the measured artifacts; a missing pathway row or a
+    # missing pathway cost refuses the market rather than pricing a stand-in.
+    half_spread_usd = (s / 100.0) / 2.0
+    deskew_market = DeskewMarket(
+        condition_id=str(cid),
+        mid_held=float(mid_price),
+        bid_held=float(mid_price) - half_spread_usd,
+        ask_held=float(mid_price) + half_spread_usd,
+        mid_opp=1.0 - float(mid_price),
+        bid_opp=1.0 - float(mid_price) - half_spread_usd,
+        ask_opp=1.0 - float(mid_price) + half_spread_usd,
+        fee_rate_bps=None if fee_rate_bps is None else float(fee_rate_bps),
+        maker_rebate_usd_per_share=(
+            None
+            if maker_rebate_usd_per_share is None
+            else float(maker_rebate_usd_per_share)
+        ),
+        tick_size=float(tick_size),
+        quote_size=quote_size,
+        mean_print_size=print_size,
+        tau_hours=None if tau_hours is None else float(tau_hours),
+        category=category,
+    )
+    deskew = price_market(deskew_market)
+    if not deskew.measured:
+        reason = deskew.refusal_reason or "unmeasured: de-skew pathway cost"
+        logger.warning(f"market {cid} refused - {reason}")
+        return _yield_refusal(reason)
+    loss_per_share = float(deskew.loss_per_share)
+    nonvol = expected_nonvol_loss_24h(
+        p_fill=p_fill,
+        quote_horizon_s=priced_horizon_s,
+        queue_multiplier=queue_multiplier,
+        quote_size=quote_size,
+        mean_print_size=print_size,
+        loss_per_share=loss_per_share,
+    )
+    if nonvol["E"] is None:
+        reason = (
+            "unmeasured: 24 h non-volatile loss (N/s/L) "
+            f"(N={nonvol['N']!r}, s={nonvol['s']!r}, L={loss_per_share!r})"
+        )
+        logger.warning(f"yield not estimable: {reason}")
+        return _yield_refusal(reason)
+    adverse_selection = float(nonvol["E"])
+    markout_usd_per_share = deskew.costs.get("hold_to_resolution")
 
-    logger.info(
-        "measured yield inputs: capital=$%.2f quote_size=%.2f shares "
-        "tick=%g quote_horizon=%gs hold_horizon=%.0fs flow=%g shares p_fill=%.3e fills/day=%.4f "
-        "shares/fill=%.2f markout=%.6f $/share spread=%.4fc "
-        f"tape[prints={regime.trades} rate=%.3f/min mean_size=%.2f "
-        "vol=%.1f bps/min jump_freq=%.4f window=%.1f h]"
+    regime_note = (
+        "tape[none]"
+        if regime is None
+        else "tape[prints=%d rate=%.3f/min mean_size=%.2f vol=%.1f bps/min "
+        "jump_freq=%.4f window=%.1f h]"
         % (
-            allocated_capital,
-            quote_size,
-            float(tick_size),
-            priced_horizon_s,
-            hold_s,
-            float(min_size),
-            p_fill,
-            fills_per_day,
-            shares_per_fill,
-            markout_usd_per_share,
-            s,
+            regime.trades,
             regime.trades_per_min,
             regime.mean_trade_size_shares,
             regime.realised_vol_bps_per_min
@@ -375,6 +396,36 @@ def calculate_expected_yield(
             else float("nan"),
             regime.jump_freq,
             regime.window_hours,
+        )
+    )
+    logger.info(
+        "measured yield inputs: capital=$%.2f quote_size=%.2f shares "
+        "tick=%g quote_horizon=%gs flow=%g shares p_fill=%.3e fills/day=%.4f "
+        "shares/fill=%.2f spread=%.4fc deskew_basis=%s "
+        "deskew_costs=%s deskew_weights=%s L=%.6f $/share "
+        "E[nonvol_loss_24h]=%.6f $/day %s"
+        % (
+            allocated_capital,
+            quote_size,
+            float(tick_size),
+            priced_horizon_s,
+            float(min_size),
+            p_fill,
+            fills_per_day,
+            shares_per_fill,
+            s,
+            deskew.basis,
+            {
+                pathway: (None if cost is None else round(float(cost), 9))
+                for pathway, cost in deskew.costs.items()
+            },
+            {
+                pathway: round(float(weight), 6)
+                for pathway, weight in (deskew.weights or {}).items()
+            },
+            loss_per_share,
+            adverse_selection,
+            regime_note,
         )
     )
 
@@ -396,5 +447,11 @@ def calculate_expected_yield(
         "priced_horizon_s": priced_horizon_s,
         "markout_usd_per_share": markout_usd_per_share,
         "quote_size_shares": quote_size,
-        "expected_fills_per_day": fills_per_day,
+        "expected_fills_per_day": float(nonvol["N"]),
+        "shares_per_fill": float(nonvol["s"]),
+        "deskew_loss_usd_per_share": loss_per_share,
+        "deskew_costs_usd_per_share": dict(deskew.costs),
+        "deskew_weights": dict(deskew.weights or {}),
+        "deskew_basis": deskew.basis,
+        "nonvol_loss_24h_usd": adverse_selection,
     }
