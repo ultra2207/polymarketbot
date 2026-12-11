@@ -1,0 +1,132 @@
+# PLAN — the three per-market statistics that decide whether to quote
+
+Status as of 2026-12-11. Applies to every market in the reward census
+(`data/derived/reward_market_measurements.json`, 5,985 rows today).
+
+A market is quotable only if all three statistics exist for **that market**.
+A pooled number is not a substitute; it is recorded as pooled and the market
+carries that label in telemetry.
+
+## 1. Closing date (resolution boundary)
+
+`resolve_market_end(question, gamma_row)` returns `EndEstimate(ts, source,
+confidence)`.
+
+- Question date wins when usable; a venue date later than the question is the
+  outer bound and is not used.
+- Nomination/primary questions resolve before the venue's padded date. The
+  measured class lag (`data/derived/resolution_lag.json`) is subtracted when the
+  cohort has at least 20 resolved markets; otherwise the estimate is marked
+  `gamma_end_date_unanchored` and the exit gate treats time-to-resolution as
+  missing, so the market is refused rather than priced on an overstated τ.
+- No estimate is ever fabricated. Missing means refused.
+
+Current coverage (recomputed 2026-12-11): 5,985 markets, 0 with no date, 5,893
+usable, 92 refused as unanchored, 13 past-dated rows to drop.
+
+## 2. Exit cutoff — when the market becomes too volatile to hold
+
+The exit kernel (Avellaneda–Stoikov / Glosten–Milgrom structure) compares, per
+market:
+
+- liquidity-reward yield per hour `R_LR`,
+- adverse-selection cost at the current time-to-close,
+- inventory-variance risk,
+
+and exits at the stopping time where marginal adverse-selection loss crosses
+marginal reward yield. Three payoff models:
+
+| model | markets | inputs | status |
+|---|---|---|---|
+| A — diffusive underlying | crypto digitals | spot, strike, realized/implied vol, τ | mechanism done, crypto only |
+| B — scheduled catalyst | earnings, macro, sports, politics | measured per-category variance/toxicity curve by `(τ bucket, P)` | calibration thin: 65 markets, 1 h bucket n≈0–1 |
+| C — deadline/first-passage | "by date T" | price `P`, τ, implied hazard `λ = −ln(1−P)/τ` | done; needs the boundary from §1 |
+
+Requirement: §2 must be fitted **for every reward market**, not a 65-market
+sample. That means one row per market with its category, its measured
+pre-event toxicity buckets, and the price scaling `4·P·(1−P)`. Markets whose
+category has no measured cohort are refused, never given a category constant.
+
+## 3. Fill probability and deskew cost at the current (quiet) period
+
+Two separate measurements, multiplied into one expected 24 h non-volatile loss.
+
+### 3a. Fill probability
+
+- Source: **recorded real-time tape** (`data/tape/clob_events` and
+  `clob_trades`), not an API request. The artifact is
+  `data/derived/ctf_quote_fill_horizon.json`: 40 cells keyed by
+  `(horizon, tick, required flow in shares)`, measured from 683,094 tape
+  placements over 4–7 recorded hour partitions (2026-12-06 20–23,
+  2026-12-07 04–05, 2026-12-09 18).
+- Per market: `p_fill` at the cell matching its tick, its `rewards_min_size`
+  (the flow our bid must be met with), and the quote's resting horizon.
+- Sufficiency: coverage is 5,982/5,985 markets at the 225 s cell. **Statistical
+  sufficiency for hundreds of dollars of risk is not established**: 4–7
+  disjoint hours across three days is one regime sample, the flow buckets are
+  coarse, and the tails (large prints) have few observations. It is adequate
+  for a tens-of-dollars probe; hundreds per market requires continuous
+  multi-week recording and a per-market refit.
+
+### 3b. Deskew cost — every pathway, per market
+
+After a one-sided fill the inventory can be restored to neutral by several
+different actions. All of them are priced, per market, in cents per share:
+
+| pathway | what it is | cost per share |
+|---|---|---|
+| `maker_pair` | rest a limit bid on the opposite leg and/or a limit ask on the held leg; wait for the pair | measured adverse drift over the holding horizon + half-spread paid on the completing leg − maker rebate |
+| `taker_pair` | sell the held leg at its bid and/or buy the opposite leg at its ask, immediately | `(mid_held − bid_held) + (ask_opp − mid_opp) + fee_bps/1e4·notional` |
+| `merge` | both legs held at equal size, merge the complete set | measured gas per merge ÷ merge shares (≈ $0.0014 / batch) |
+| `hold_to_resolution` | no completion; carry the leg to settlement | measured markout to resolution, bounded by `P` and τ |
+
+The **mix** is not assumed. `w[i][p]` is the measured fraction of filled-quote
+events in market `i` that were resolved by pathway `p`, from the deskew replay
+over the tape. When a market has fewer than the minimum matched round trips, the
+row is labelled pooled and carries the measured cohort's mixture; it is never
+given a hand-set percentage.
+
+### 3c. The 24 h expected non-volatile loss (the number compared to rewards)
+
+For market `i`:
+
+```
+N_i = p_fill_i(225 s) · (86 400 / 225) · Q_i          # expected fills in 24 h
+s_i = min(quote_size_i, mean_print_size_i)            # shares per fill
+L_i = Σ_{p ∈ P} w[i][p] · c[i][p]                     # expected deskew loss / share
+P   = { maker_pair, taker_pair, merge, hold_to_resolution }
+
+E[nonvol_loss_24h]_i = N_i · s_i · L_i                # USD / day
+E[lr_24h]_i          = daily_pool_i · share_i         # USD / day
+```
+
+`Q_i` is the measured queue-position fill multiplier. `share_i` is the venue's
+quadratic-score share on our in-band depth. The market is kept only when
+`E[lr_24h]_i > E[nonvol_loss_24h]_i`; the portfolio optimizer then allocates on
+marginal net yield across all markets, not on this binary gate.
+
+No term in §3 is allowed to fall back to a constant. A missing pathway cost or a
+missing mix refuses the market and logs which term was missing.
+
+## Deliverables
+
+- `data/derived/per_market_deskew_cost.json`: per-market `c[i][p]`, `w[i][p]`,
+  `N_i`, `s_i`, `E[nonvol_loss_24h]`, `E[lr_24h]`, and a `basis` field stating
+  measured vs pooled.
+- `data/derived/exit_calibration.json`: refitted for the full reward universe,
+  per category with `n`, per τ bucket.
+- The scanner reads both artifacts; a market with an incomplete row is refused
+  with the missing term named in the log.
+
+## Codebase rules (cleanup program)
+
+- No Python file above 1,000 lines; target under 600. A file that exceeds it is
+  split by capability, not by convenience.
+- One capability per module: pricing, measurement, persistence, and I/O do not
+  share a file.
+- Import and reuse instead of copying a block; a duplicated formula is a bug.
+- Behaviour is preserved during a split: the public entry point (`python -m ...`
+  or the imported symbol) keeps its name; the split is verified by import
+  compilation and the file's own smoke path, not by the full test suite.
+- Order: leaf tools first, then packages, then the live runtime modules listed
+  in `11-12-2026_todo.md`.
