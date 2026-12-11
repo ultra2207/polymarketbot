@@ -641,41 +641,50 @@ def _compute_net_daily_projection(
             exp_net,
             float(rew_mkt) + (mkt_gross / 86_400.0) * secs_to_reset,
             float(rew_day) + day_trading_net + rate_net_per_sec * secs_to_reset,
-            "est",
+            "model",
         )
 
     if not has_open_orders:
         return None
 
     rate_rew_per_sec: float | None = None
-    # One full minute is the venue's reward-scoring epoch (1440/day); a rate
-    # measured over less than one epoch is not a rate yet.
-    if delta_rew > 0.0 and session_elapsed >= 60.0:
+    window_s = 0.0
+    # A rate needs a full measurement window before it is extrapolated: the
+    # venue scores rewards per minute (1440/day) and the market's own accrual
+    # needs the same 300 s the fallback below already requires.
+    if delta_rew > 0.0 and session_elapsed >= 300.0:
         rate_rew_per_sec = delta_rew / session_elapsed
+        window_s = session_elapsed
     elif float(rew_mkt) > 0.0 and mkt_elapsed_today >= 300.0:
         rate_rew_per_sec = float(rew_mkt) / mkt_elapsed_today
+        window_s = mkt_elapsed_today
 
     if rate_rew_per_sec is not None:
-        active_day_secs = max(day_elapsed_today, session_elapsed)
-        trading_rate = (day_trading_net / active_day_secs) if active_day_secs >= 60.0 else 0.0
+        # Numerator and denominator must cover the same period: this market's
+        # accrual delta and this session's trading P&L over this session's
+        # clock. Earlier losses belong to other markets and are not a rate.
+        trading_rate = (
+            float(session_trading_net_usd) / session_elapsed
+            if session_elapsed >= 300.0
+            else 0.0
+        )
         rate_net_per_sec = rate_rew_per_sec + trading_rate
         return (
             rate_net_per_sec * 86_400.0,
             float(rew_mkt) + rate_rew_per_sec * secs_to_reset,
             float(rew_day) + day_trading_net + rate_net_per_sec * secs_to_reset,
-            "obs",
+            f"measured {window_s / 60.0:.0f}m",
         )
 
-    if float(rew_day) > 0.0 and day_elapsed_today >= 10.0:
+    if float(rew_day) > 0.0 and day_elapsed_today >= 60.0:
         rate_rew_per_sec = float(rew_day) / day_elapsed_today
-        active_day_secs = max(day_elapsed_today, session_elapsed)
-        trading_rate = (day_trading_net / active_day_secs) if active_day_secs >= 60.0 else 0.0
+        trading_rate = day_trading_net / day_elapsed_today
         rate_net_per_sec = rate_rew_per_sec + trading_rate
         return (
             rate_net_per_sec * 86_400.0,
             float(rew_mkt) + rate_rew_per_sec * secs_to_reset,
             float(rew_day) + day_trading_net + rate_net_per_sec * secs_to_reset,
-            "obs",
+            f"measured {day_elapsed_today / 60.0:.0f}m",
         )
     return None
 
@@ -752,7 +761,7 @@ def _build_rich_status(
         if wallet_proj is not None:
             _acc_now, est_reset, day_pace = wallet_proj
             body.append(
-                f"| Pace ${day_pace:.2f}/d (obs) | @05:30 Reset ${est_reset:.2f} ",
+                f"| Pace ${day_pace:.2f}/d (measured) | @05:30 Reset ${est_reset:.2f} ",
                 style="green",
             )
         else:
@@ -769,11 +778,10 @@ def _build_rich_status(
                 now_ts=now_ts,
             )
             if proj is not None:
-                pace_day, est_mkt, est_net_day, src = proj
-                tag = "est" if src == "est" else "obs"
+                pace_day, est_mkt, est_net_day, tag = proj
                 body.append(
                     f"| Pace ${pace_day:.2f}/d ({tag}) | @05:30 LR ${est_mkt:.2f} Net ${est_net_day:.2f} ",
-                    style="green" if src == "obs" else "cyan",
+                    style="cyan" if tag == "model" else "green",
                 )
             else:
                 body.append("| Pace waiting (reset 05:30 IST) ", style="dim cyan")
