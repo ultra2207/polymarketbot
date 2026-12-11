@@ -17,6 +17,13 @@
      with ``reward_accrual(k) = pool * S(k) / (S(k) + competing)`` and the
      venue's quadratic order score ``S(k) = ((v - s_k) / v)^2 * size`` at the
      distance ``s_k`` that the tick grid actually realises.
+   - The adverse markout is priced at the **holding horizon**: a filled leg
+     stays open until the opposite leg fills (or the exit crosses), which is
+     ``fill_horizon_s / P(fill)`` for that depth, not the shorter window the
+     fill policy was measured over. When that hold exceeds the measured
+     markout support the market is refused as unmeasured; when it is inside,
+     the measured CVaR95 tail at the hold is charged (never the mean at a
+     shorter horizon, which is how a 5s 0.19c number admitted a 5.5c fill).
    - ``P(fill | k)`` and ``E[adverse markout | fill, k]`` are **measured by a
      FIFO replay over the L2 tape at every integer depth**
      (``data/derived/spread_policy_fill_by_ticks.json``, built by
@@ -40,6 +47,15 @@ from pathlib import Path
 from typing import Any
 
 from polymarketbot.logs import get_logger
+
+
+def markout_tail_cents(tick: float, horizon_s: float) -> float | None:
+    """Measured CVaR95 markout at ``horizon_s``; ``None`` outside the support."""
+    from polymarketbot.strategy.reward.fill_measurement import (
+        markout_tail_cents as _tail,
+    )
+
+    return _tail(tick, horizon_s)
 
 logger = get_logger("strategy.sizing")
 
@@ -516,7 +532,28 @@ def spread_policy_table(
         fills_per_day = min(raw_fills_per_day, prints_per_day) if prints_per_day > 0.0 else 0.0
         capped = fills_per_day + 1e-12 < raw_fills_per_day
 
-        markout_usd = measured.adverse_markout_cents / 100.0
+        # Holding horizon: the filled quiet leg stays open until the opposite
+        # leg fills (or the exit crosses). With a fill probability p over the
+        # measured window, the expected wait is horizon / p, so pricing the
+        # adverse move at the fill window alone prices the wrong exposure.
+        p_fill = max(float(measured.p_fill), 1e-12)
+        hold_horizon_s = float(horizon) / p_fill
+        hold_markout_cents = float(measured.adverse_markout_cents)
+        if hold_horizon_s > float(horizon) + 1e-9:
+            from polymarketbot.strategy.reward.fill_measurement import (
+                markout_tail_cents,
+            )
+
+            hold_tail = markout_tail_cents(tick_cents / 100.0, hold_horizon_s)
+            if hold_tail is None:
+                raise SizingInputsUnmeasured(
+                    f"hold horizon {hold_horizon_s:.0f}s ({float(horizon):g}s / "
+                    f"p_fill {p_fill:.4f}) is outside the measured markout "
+                    f"support at tick {tick_cents:g}c; the fill risk cannot be "
+                    "priced at the fill window instead"
+                )
+            hold_markout_cents = max(hold_markout_cents, float(hold_tail))
+        markout_usd = hold_markout_cents / 100.0
         adverse = fills_per_day * size * markout_usd
         fees = fills_per_day * size * fee
         net = reward - adverse - fees
@@ -541,7 +578,8 @@ def spread_policy_table(
                 "fills_capped_by_prints": capped,
                 "reward_daily": round(reward, 6),
                 "reward_unfloored_daily": round(gross, 6),
-                "adverse_markout_cents": measured.adverse_markout_cents,
+                "adverse_markout_cents": round(hold_markout_cents, 6),
+                "adverse_hold_horizon_s": round(hold_horizon_s, 3),
                 "adverse_daily": round(adverse, 6),
                 "fees_daily": round(fees, 6),
                 "net_daily": round(net, 6),
@@ -978,8 +1016,30 @@ def live_microstructure_summary(
             burst_y * jump_overshoot_y + burst_n * jump_overshoot_n
         ) * sh_per_fill * (0.5 + 0.5 * vpin)
 
+        # Holding horizon: a filled YES leg stays open until the NO leg fills
+        # (and vice versa), so its adverse exposure is the measured markout
+        # over that wait, not the per-fill step. The measured CVaR95 tail at
+        # the wait is charged; when the wait is outside the measured markout
+        # support the depth is refused rather than priced at a shorter window.
+        hold_risk_y = hold_risk_n = 0.0
+        if fills_y > 0.0:
+            hold_s = SECONDS_PER_DAY / fills_y
+            tail_c = markout_tail_cents(tick, hold_s)
+            if tail_c is None:
+                continue
+            hold_risk_n = max(0.0, float(tail_c)) / 100.0
+        if fills_n > 0.0:
+            hold_s = SECONDS_PER_DAY / fills_n
+            tail_c = markout_tail_cents(tick, hold_s)
+            if tail_c is None:
+                continue
+            hold_risk_y = max(0.0, float(tail_c)) / 100.0
+
         fills_day = fills_y + fills_n
-        base_loss_day = (fills_y * cost_y_sh + fills_n * cost_n_sh) * sh_per_fill
+        base_loss_day = (
+            fills_y * (exit_y + max(adverse_drift, hold_risk_y))
+            + fills_n * (exit_n + max(adverse_drift, hold_risk_n))
+        ) * sh_per_fill
         loss_day = base_loss_day + jump_loss_day
         fees_day = fills_day * sh_per_fill * float(maker_fee_usd_per_share)
         live_net = rew - loss_day - fees_day
