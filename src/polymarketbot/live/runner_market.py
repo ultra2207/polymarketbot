@@ -364,7 +364,6 @@ def build_switching_engine(
     if not market.get("auto_selected"):
         return None
     from polymarketbot.live.engine.deskew import persisted_clob_rtt_s
-
     from polymarketbot.strategy.reward.capital_curve import dynamic_scan_interval
 
     interval = dynamic_scan_interval(float(bankroll_usd))
@@ -372,9 +371,19 @@ def build_switching_engine(
         f"[SCAN POLICY] bankroll ${float(bankroll_usd):,.2f} -> re-scan "
         f"interval {interval:.0f}s (max(60, 2x last measured pass))"
     )
+    from polymarketbot.strategy.reward.fill_measurement import (
+        seconds_to_reward_reset,
+    )
+
     config = SwitchingConfig(
         scan_interval_seconds=interval,
         round_trip_latency_seconds=persisted_clob_rtt_s(),
+        # The real hold horizon: a migrated dollar earns in the destination
+        # only until the venue's 00:00 UTC payout reset, so a one-off switching
+        # cost is amortised over the time actually left, not over the payback
+        # point solved from the same cost (which made every positive delta its
+        # own breakeven and let zero-margin churn through).
+        amortization_horizon_hours=seconds_to_reward_reset() / 3600.0,
     )
     switcher = OpportunisticSwitchingEngine(
         scanner=OpportunityScanner(),
