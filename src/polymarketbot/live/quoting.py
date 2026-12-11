@@ -28,7 +28,11 @@ from polymarketbot.strategy.reward.scoring import (
     compute_minimum_score,
     order_spread_cents,
 )
-from polymarketbot.strategy.sizing import minimum_pair_shares
+from polymarketbot.strategy.sizing import (
+    CLOB_MIN_ORDER_NOTIONAL_USD,
+    CLOB_MIN_ORDER_SHARES,
+    minimum_pair_shares,
+)
 
 logger = get_logger("trading.base")
 
@@ -574,6 +578,28 @@ class QuotingMixin:
                     self.active_quotes.get("BUY_YES"), faded_bid_yes, self.quote_size, ts
                 ):
                     self._set_quote("YES", "BUY", faded_bid_yes, self.quote_size, ts)
+                # Two-sided deskew: the underweight NO bid works to complete
+                # sets while the overweight YES leg is offered back at the ask.
+                # Fills on either end move the book toward neutral without
+                # paying the spread to cross, which a one-sided fade paid.
+                sell_yes = (
+                    self.round_quote_price(best_ask_yes, "YES")
+                    if best_ask_yes is not None
+                    else None
+                )
+                sell_yes_size = min(
+                    float(getattr(self, "shares_yes", 0.0) or 0.0), deskew_size
+                )
+                if (
+                    sell_yes is not None
+                    and sell_yes_size + 1e-9 >= CLOB_MIN_ORDER_SHARES
+                    and sell_yes_size * sell_yes + 1e-9
+                    >= CLOB_MIN_ORDER_NOTIONAL_USD
+                    and self.should_reprice(
+                        self.active_quotes.get("SELL_YES"), sell_yes, sell_yes_size, ts
+                    )
+                ):
+                    self._set_quote("YES", "SELL", sell_yes, sell_yes_size, ts)
             elif net_q < 0:
                 # Long NO -> tighten YES bid to complete sets; fade/widen NO bid
                 target_bid_yes = self.round_quote_price(decision.target_price, "YES")
@@ -602,12 +628,34 @@ class QuotingMixin:
                     self.active_quotes.get("BUY_NO"), faded_bid_no, self.quote_size, ts
                 ):
                     self._set_quote("NO", "BUY", faded_bid_no, self.quote_size, ts)
+                # Two-sided deskew: BUY YES completes the pair, SELL NO offers
+                # the overweight leg back at the ask. Whichever fills first
+                # reduces the skew without crossing the spread.
+                sell_no = (
+                    self.round_quote_price(best_ask_no, "NO")
+                    if best_ask_no is not None
+                    else None
+                )
+                sell_no_size = min(
+                    float(getattr(self, "shares_no", 0.0) or 0.0), deskew_size
+                )
+                if (
+                    sell_no is not None
+                    and sell_no_size + 1e-9 >= CLOB_MIN_ORDER_SHARES
+                    and sell_no_size * sell_no + 1e-9
+                    >= CLOB_MIN_ORDER_NOTIONAL_USD
+                    and self.should_reprice(
+                        self.active_quotes.get("SELL_NO"), sell_no, sell_no_size, ts
+                    )
+                ):
+                    self._set_quote("NO", "SELL", sell_no, sell_no_size, ts)
             else:
                 self._execute_neutral_maker_quoting(mid_yes, best_bid_yes, best_ask_yes, ts)
                 return
 
-            self._cancel_quote("SELL_YES")
-            self._cancel_quote("SELL_NO")
+            # Keep the deskew offer on the overweight leg; only the opposite
+            # (unwanted) sell is pulled.
+            self._cancel_quote("SELL_NO" if net_q > 0 else "SELL_YES")
             return
 
         # Legacy Single-Token Mode

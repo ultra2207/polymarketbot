@@ -104,8 +104,21 @@ def markout_tail_cents(tick: float, horizon_s: float | None = None) -> float | N
         candidates = cells
     else:
         requested = float(horizon_s)
-        nearest = min((cell[0] for cell in cells), key=lambda h: abs(h - requested))
-        candidates = [cell for cell in cells if abs(cell[0] - nearest) <= 1e-9]
+        exact = [cell for cell in cells if abs(cell[0] - requested) <= 1e-9]
+        if exact:
+            candidates = exact
+        else:
+            lower = [cell for cell in cells if cell[0] < requested]
+            upper = [cell for cell in cells if cell[0] > requested]
+            bracket = (lower[-1:] if lower else []) + (upper[:1] if upper else [])
+            if len(bracket) < 2:
+                # The requested hold is outside the measured horizon support.
+                # Substituting the nearest (shorter) cell here is how a 5s
+                # markout bounded a minutes-long hold at 0.19c/share against a
+                # realised 5.7c move: the tape cannot price this horizon, so
+                # return unmeasured instead of inventing a bound.
+                return None
+            candidates = bracket
     chosen_horizon, value, estimator = max(candidates, key=lambda cell: cell[1])
     tail = value * 100.0
     _MARKOUT_TAIL_CACHE[key] = tail
@@ -174,8 +187,18 @@ def markout_worst_case_cents(tick: float, horizon_s: float | None = None) -> flo
         candidates = cells
     else:
         requested = float(horizon_s)
-        nearest = min((cell[0] for cell in cells), key=lambda h: abs(h - requested))
-        candidates = [cell for cell in cells if abs(cell[0] - nearest) <= 1e-9]
+        exact = [cell for cell in cells if abs(cell[0] - requested) <= 1e-9]
+        if exact:
+            candidates = exact
+        else:
+            lower = [cell for cell in cells if cell[0] < requested]
+            upper = [cell for cell in cells if cell[0] > requested]
+            bracket = (lower[-1:] if lower else []) + (upper[:1] if upper else [])
+            if len(bracket) < 2:
+                # Outside the measured horizon support: an unmeasured hold is
+                # refused, never bounded by a shorter window's tail.
+                return None
+            candidates = bracket
     chosen_horizon, value, estimator = max(candidates, key=lambda cell: cell[1])
     worst = value * 100.0
     _MARKOUT_WORST_CACHE[key] = worst
