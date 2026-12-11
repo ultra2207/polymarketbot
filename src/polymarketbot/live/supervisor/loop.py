@@ -1080,8 +1080,9 @@ def _flatten_exit_levels(engine: Any) -> int:
     attempt count.
 
     ``0`` means the engine carries no readable depth snapshot; the caller then
-    budgets the established measured chain (``FLATTEN_MAX_ATTEMPTS`` attempt
-    equivalents) rather than inventing a deeper book.
+    budgets a fixed conservative timeout bound
+    (:data:`SHUTDOWN_FLATTEN_FALLBACK_EXIT_LEVELS`) rather than inventing a
+    book, and that number only sizes the deadline, never a trade.
     """
     try:
         yes = abs(float(getattr(engine, "shares_yes", 0.0) or 0.0))
@@ -1116,6 +1117,12 @@ def _flatten_exit_levels(engine: Any) -> int:
     return total
 
 
+# Timeout budget only, used when an engine's depth snapshot is unreadable. It
+# bounds the shutdown flatten deadline (four exit flights, two per side); it is
+# never a trade-size or price input.
+SHUTDOWN_FLATTEN_FALLBACK_EXIT_LEVELS = 4
+
+
 def _flatten_chain_cost_s(
     rtt_s: float, clob_client: Any, levels: int
 ) -> tuple[float, float] | None:
@@ -1146,8 +1153,6 @@ def _flatten_chain_cost_s(
     timeout), so no deadline can be derived; the caller refuses the pathway
     rather than assuming zero.
     """
-    from polymarketbot.live.engine.lifecycle import FLATTEN_MAX_ATTEMPTS
-
     if rtt_s is None or float(rtt_s) <= 0.0:
         return None
     rtt = float(rtt_s)
@@ -1164,10 +1169,11 @@ def _flatten_chain_cost_s(
         if timeout_s <= 0.0:
             return None
         rest_timeout = timeout_s
-    # Unreadable depth falls back to the established attempt-equivalent bound:
-    # two sides, ``FLATTEN_MAX_ATTEMPTS`` measured chains each.
+    # Unreadable depth falls back to a fixed timeout bound (not a book model).
     exit_levels = (
-        max(1, int(levels)) if int(levels) > 0 else 2 * int(FLATTEN_MAX_ATTEMPTS)
+        max(1, int(levels))
+        if int(levels) > 0
+        else SHUTDOWN_FLATTEN_FALLBACK_EXIT_LEVELS
     )
     flights_per_level = 4.0
     reads_per_level = 4.0
