@@ -103,10 +103,15 @@ Shares, not just counts, need the fill-size variance:
 joint (paired) behaviour must be modelled, not two independent counts.
 
 Consequence for the 6,000: trades and prices are backfilled for the whole
-census; book depth covers only what the venue lets one recorder subscribe to
-(measured: 30 shards × 200 tokens held 6,000 tokens; the full census needs
-12,000). Markets without book coverage are model-extrapolated and labelled,
-never presented as measured. `tools/backfill_history.py` pulls the trade/price
+census; book depth covers only what the venue lets one recorder subscribe to.
+Measured ceiling on one host/IP: **30 shards × 200 tokens = 6,000 tokens
+(3,000 markets) is stable** (30/30 connected, ~30k book events/min, 0 dropped);
+40 shards × 200 (8,000 tokens) and 60 shards × 200 (12,000 tokens) are rejected
+with WS close 1008 "invalid subscription payload", as is 30 × 250. The full
+census needs 12,000 tokens, so it requires a second recorder process on another
+IP/host whose tape is merged, or those markets stay trades/prices-only and
+model-extrapolated, labelled as such.
+ `tools/backfill_history.py` pulls the trade/price
 layers per market, resumable, one durable file per market.
 
 ### 3b. Deskew cost — every pathway, per market
