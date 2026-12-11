@@ -1785,6 +1785,7 @@ def solve_portfolio_kkt(
     skip_neg_risk: bool,
     excluded_conditions: set[str] | None = None,
     now: float | None = None,
+    water_out: list[float] | None = None,
 ) -> list[dict[str, Any]]:
     """Run KKT water-filling across calm candidates and return funded plans.
 
@@ -1881,6 +1882,13 @@ def solve_portfolio_kkt(
         result=result,
         budget_usd=float(budget_usd),
     )
+    if water_out is not None:
+        water_out.append(
+            float(result.shadow_yield_floor_usd_per_usd_per_day)
+            if result is not None
+            and result.shadow_yield_floor_usd_per_usd_per_day is not None
+            else float("nan")
+        )
     return plans
 
 
@@ -3101,6 +3109,44 @@ def rotate_crowded_slots(
         return None
     slot_yields.sort(key=lambda item: item[0])
 
+    # One portfolio-wide solve over the active slots at their current capital
+    # plus every new candidate. Its shadow yield is the marginal yield a freed
+    # dollar would earn, so a slot is drained only when redeploying its capital
+    # at that marginal beats its current yield plus the switching hurdle.
+    # Draining N slots into one candidate no longer credits the same
+    # first-slice yield N times: the concave reward sets the water level once,
+    # and every additional dollar lands at that lower marginal.
+    combined: list[dict[str, Any]] = []
+    for slot in active_slots:
+        base_cand = (
+            scan_by_cid.get(slot.condition_id)
+            or _active_slot_candidate(slot)
+            or slot.market
+        )
+        cand = dict(base_cand)
+        cand["condition_id"] = slot.condition_id
+        cand["already_active"] = True
+        cand["existing_capital_usd"] = float(slot.allocated_capital_usd)
+        combined.append(cand)
+    combined.extend(pool_new)
+    total_capital = max(
+        sum(float(s.allocated_capital_usd) for s in active_slots),
+        float(getattr(ctx, "trading_bankroll", 0.0) or 0.0),
+    )
+    water: list[float] = []
+    plans = solve_portfolio_kkt(
+        candidates=combined,
+        budget_usd=total_capital,
+        skip_neg_risk=skip_neg_risk,
+        now=now,
+        water_out=water,
+    )
+    if not plans or not water or not math.isfinite(water[0]) or water[0] <= 0.0:
+        return None
+    water_yield = float(water[0])  # USD per USD per day at the margin
+    top_cand = plans[0]["candidate"]
+    top_cid = str(plans[0]["condition_id"])
+
     measure_friction = friction_fn or _sizing_mod.measure_crossing_friction_pct
     budget_s = _rotation_budget_seconds(active_slots)
     started = time.monotonic()
@@ -3121,24 +3167,13 @@ def rotate_crowded_slots(
         y_now = _slot_live_daily_yield(slot, scan_by_cid, now=now)
         if y_now is None:
             continue
-        best_plans = solve_portfolio_kkt(
-            candidates=pool_new,
-            budget_usd=cap,
-            skip_neg_risk=skip_neg_risk,
-            now=now,
-        )
-        if not best_plans:
-            continue
-        top = best_plans[0]
-        top_cand = top["candidate"]
-        top_cid = str(top["condition_id"])
-        y_cand = float(top["expected_net_daily"])
+        # The freed capital lands at the margin, so it earns the water level,
+        # not the top candidate's first-slice yield.
+        y_cand = water_yield * cap
         if y_cand <= y_now:
             continue
 
         eng = slot.engine
-        pos = eng.get_position(slot.condition_id) if hasattr(eng, "get_position") else None
-        is_flat = bool(pos is None or (abs(pos.shares_yes) <= 1e-6 and abs(pos.shares_no) <= 1e-6))
         crossing_pct = measure_friction(
             condition_id=top_cid,
             token_yes=str(top_cand.get("yes_token") or ""),
@@ -3185,8 +3220,9 @@ def rotate_crowded_slots(
             ctx.budget_rebalance_needed = True
             log.info(
                 f"[PORTFOLIO ROTATE] Crowding rotation: draining {slot.condition_id[:12]} "
-                f"(${y_now:.2f}/d, D={float(slot.comp_score or 0.0):.1f}) -> candidate {top_cid[:12]} "
-                f"(${y_cand:.2f}/d, hurdle=${hurdle_thr:.2f}/d): {reason}"
+                f"(${y_now:.2f}/d, D={float(slot.comp_score or 0.0):.1f}) -> water "
+                f"${water_yield * cap:.2f}/d at margin (${water_yield:.6f}/$/d, "
+                f"hurdle=${hurdle_thr:.2f}/d): {reason}"
             )
             if first_drained is None:
                 first_drained = slot
