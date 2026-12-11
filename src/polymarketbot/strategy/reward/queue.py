@@ -22,7 +22,11 @@ from typing import Any
 
 from polymarketbot.fill_model import FillModel, get_fill_model
 from polymarketbot.logs import get_logger
-from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
+from polymarketbot.strategy.reward.accrual import (
+    REWARD_ELIGIBILITY_SECONDS,
+    SECONDS_PER_DAY,
+    SWITCH_ACCRUAL_FORFEIT_SECONDS,
+)
 
 logger = get_logger("queue_valuation")
 
@@ -698,80 +702,27 @@ class CapitalMigrationEngine:
 
     def compute_switching_cost(
         self,
-        q_a: float,
-        p_mid_a: float,
-        p_bid_a: float,
-        p_ask_opp_a: float,
-        resting_bid_size: float,
-        resting_ask_size: float,
-        queue_ahead_bid: float,
-        queue_ahead_ask: float,
-        half_spread_cents_a: float,
+        *,
         daily_yield_a: float,
-        taker_fee_rate: float,
-        transit_latency_seconds: float,
-        has_matched_complete_sets: bool = True,
     ) -> SwitchingCostDecomposition:
-        """Compute the full economic switching friction: Cost_switch(A -> B).
+        """The economic cost of moving capital from market A to market B.
 
-        ``taker_fee_rate`` is the market's measured
-        :attr:`polymarketbot.fees.FeeSchedule.rate`; without it the taker exit
-        is unmeasured and the call refuses.
-
-        ``transit_latency_seconds`` is one measured one-way CLOB round trip and
-        has no default: the previous 4.5 s placeholder was 8-14x the measured
-        p50 (322-570 ms) and priced every migration's downtime on it.
+        A migration costs the reward accrual forgone while the new quotes ramp:
+        the documented ten minutes of A's rate. Queue priority is deliberately
+        not priced - the fills a queue protects are the risk this strategy
+        exists to avoid, so valuing a queue's fill potential as lost revenue
+        charged every migration for something we do not want. Inventory is
+        unchanged by the move (deskew owns it), and merge/redeem are gasless.
         """
-        fee_rate = _validated_fee_rate(
-            taker_fee_rate, "CapitalMigrationEngine.compute_switching_cost"
+        forfeit = max(0.0, float(daily_yield_a)) * (
+            SWITCH_ACCRUAL_FORFEIT_SECONDS / SECONDS_PER_DAY
         )
-        # Merging a complete set is free: there is no on-chain cost to
-        # measure, so nothing here is unmeasured and nothing is refused.
-        # 1. Queue Priority Loss
-        q_loss = self.compute_queue_loss(
-            resting_bid_size=resting_bid_size,
-            resting_ask_size=resting_ask_size,
-            queue_ahead_bid=queue_ahead_bid,
-            queue_ahead_ask=queue_ahead_ask,
-            half_spread_cents=half_spread_cents_a,
-            mid_price=p_mid_a,
-        )
-
-        # 2. Inventory Liquidation Friction
-        liq = solve_inventory_liquidation_friction(
-            q=q_a,
-            p_mid=p_mid_a,
-            p_bid=p_bid_a,
-            p_ask_opp=p_ask_opp_a,
-            taker_fee_rate=fee_rate,
-        )
-
-        # 3. Merge/redeem are off-chain gasless operations, so migration
-        # friction is queue loss + liquidation + downtime only.
-
-        # 4. Downtime Opportunity Cost
-        # A migration is sequential: the old quote pays its cancel flight, the
-        # new quote pays its placement flight, and it earns nothing until it has
-        # rested the venue's 3.5 s eligibility age. One transit latency cannot
-        # cover the unquoted interval of a cancel-then-place move.
-        opp_cost = self.compute_downtime_cost(
-            daily_yield_a=daily_yield_a,
-            latency_seconds=(
-                2.0 * max(0.0, transit_latency_seconds) + REWARD_ELIGIBILITY_SECONDS
-            ),
-        )
-
-        # The total is the sum of measured components. A former ``max(0.02, ...)``
-        # floor added $0.02 of switching friction that no measurement produced,
-        # so a migration whose whole cost was $0.005 was priced at 4x.
-        total_cost = q_loss + liq.optimal_friction_usd + opp_cost
-
         return SwitchingCostDecomposition(
-            queue_value_lost_usd=q_loss,
-            liquidation_friction_usd=liq.optimal_friction_usd,
-            opportunity_cost_downtime_usd=opp_cost,
-            total_switching_cost_usd=total_cost,
-            liquidation_route=liq.route,
+            queue_value_lost_usd=0.0,
+            liquidation_friction_usd=0.0,
+            opportunity_cost_downtime_usd=forfeit,
+            total_switching_cost_usd=forfeit,
+            liquidation_route=LiquidationRoute.ZERO_INVENTORY,
         )
 
     def evaluate_switching_hurdle(

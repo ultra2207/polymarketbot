@@ -42,6 +42,7 @@ import shutil
 import sys
 import threading
 import time
+import zlib
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -75,6 +76,43 @@ LOG_DIR = _resolve_log_dir(os.environ.get("LOG_DIR", "data/logs"))
 _LOG_TAG = os.environ.get("POLYMARKETBOT_LOG_TAG", "").strip()
 # Human-facing timestamps are IST. Parquet partitions and epoch fields stay UTC.
 IST = timezone(timedelta(hours=5, minutes=30), "IST")
+_TAG_RE = re.compile(r"\[([A-Z][A-Z0-9 _/&-]{1,40})\]")
+_TAG_COLORS = (
+    "\x1b[1;35m",
+    "\x1b[1;36m",
+    "\x1b[1;33m",
+    "\x1b[1;32m",
+    "\x1b[1;34m",
+    "\x1b[1;91m",
+)
+
+
+def _colorize_tags(text: str) -> str:
+    """Colour every ``[UPPERCASE TAG]`` in a rendered console line.
+
+    Tags are the operator's landmarks (``[MARKET SWITCH]``, ``[SCANNER BOOKS]``,
+    ``[STATUS]``...), so they get one stable colour per tag: the hash is
+    deterministic across processes, not Python's randomised ``hash()``.
+    """
+
+    def repl(match: re.Match[str]) -> str:
+        tag = match.group(1)
+        color = _TAG_COLORS[zlib.crc32(tag.encode("utf-8")) % len(_TAG_COLORS)]
+        return f"{color}[{tag}]\x1b[0m"
+
+    return _TAG_RE.sub(repl, text)
+
+
+def _write_tagged_stderr(msg: str) -> None:
+    if sys.stderr is None:
+        return
+    try:
+        is_tty = bool(sys.stderr.isatty())
+    except (AttributeError, ValueError):
+        is_tty = False
+    sys.stderr.write(_colorize_tags(msg) if is_tty else msg)
+
+
 _FORMAT = (
     "{time:YYYY-MM-DD HH:mm:ss} IST | {level: <7} | {extra[name]} | "
     "{file.name}:{line} | {message}"
@@ -455,7 +493,7 @@ def get_logger(
             stderr_id: int | None = None
             if sys.stderr is not None:
                 stderr_id = logger.add(
-                    lambda msg: sys.stderr.write(msg) if sys.stderr is not None else None,
+                    _write_tagged_stderr,
                     level=effective_level,
                     format=_CONSOLE_FORMAT,
                     colorize=True,

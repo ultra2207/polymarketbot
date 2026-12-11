@@ -28,6 +28,15 @@ for rewards is 3.5 seconds" (``data/raw/docs/llms-full.txt:53855``). Time
 before that is not accruable, whatever the order's quoted rate says.
 """
 
+SWITCH_ACCRUAL_FORFEIT_SECONDS = 600.0
+"""Accrual forgone when capital moves: the operator's ten-minute ramp.
+
+A migration pulls the old quotes and the new ones need time to ramp to full
+score, so the old market's rate is lost for this window. It is the only
+switching cost the strategy charges: a cancelled quote's fill potential is the
+risk the strategy exists to avoid, not revenue it loses.
+"""
+
 SECONDS_PER_DAY = 86_400.0
 """Length of the venue's payout period (one UTC day, i.e. the 05:30 IST reset)."""
 

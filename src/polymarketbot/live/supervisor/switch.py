@@ -23,12 +23,12 @@ from polymarketbot.live.runner_market import (
     rebind_engine_to_market,
     resolve_candidate_market_details,
 )
-from polymarketbot.strategy.reward.capital_curve import dynamic_scan_interval
 from polymarketbot.live.store import (
     get_cached_catalyst_analyses_bulk,
     measured_switch_costs,
     resolve_catalyst_db_path,
 )
+from polymarketbot.live.supervisor.exit_gate import exit_reason as gate_exit_reason
 from polymarketbot.live.supervisor.kkt_cache import (
     DEFAULT_WAITLIST_CATALYST_LIMIT,
     ContinuousKktCache,
@@ -55,7 +55,7 @@ from polymarketbot.live.supervisor.sizing import (
 )
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
-from polymarketbot.live.supervisor.exit_gate import exit_reason as gate_exit_reason
+from polymarketbot.strategy.reward.capital_curve import dynamic_scan_interval
 from polymarketbot.strategy.reward.marginal import calculate_alpha, marginal_total_yield
 from polymarketbot.strategy.reward.switching import SwitchDecision, SwitchEvent
 from polymarketbot.strategy.sizing import resolve_min_k_ticks
@@ -590,12 +590,12 @@ def _next_utc_reset_ts(now: float) -> float:
 
 
 def _apply_accrual_hurdle(
-    decision: "SwitchDecision | None",
+    decision: SwitchDecision | None,
     active: Any,
     *,
     now: float,
     live_yield: float | None = None,
-) -> "SwitchDecision | None":
+) -> SwitchDecision | None:
     """Refuse a switch whose gain over the remaining day cannot pay the ramp.
 
     Scored reward minutes are per-epoch (1440/day) and are never forfeited; a
@@ -1423,12 +1423,11 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
             if decision is not None:
                 _sw_msg = (
                     f"[MARKET SWITCH] {'SWITCH' if decision.should_switch else 'HOLD'} "
-                    f"'{decision.from_question[:40]}' -> '{decision.to_question[:40]}' "
-                    f"({decision.from_condition_id or 'none'} -> "
-                    f"{decision.to_condition_id or 'none'}) | "
-                    f"expected gain ${decision.expected_gain_per_day:+.2f}/day | "
-                    f"switching cost ${decision.switching_cost_usd:.4f} "
-                    f"(${decision.amortized_cost_per_day:.2f}/day amortized) | "
+                    f"'{decision.from_question[:40]}' -> "
+                    f"'{decision.to_question[:40]}' | "
+                    f"gain ${decision.expected_gain_per_day:+.2f}/day | "
+                    f"forfeit ${decision.switching_cost_usd:.4f} "
+                    f"(${decision.amortized_cost_per_day:.2f}/day over the hold) | "
                     f"{decision.reason}"
                 )
                 # One scan per minute repeats the identical verdict while the

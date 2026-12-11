@@ -10,8 +10,6 @@ import time
 from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING, Any
 
-import requests
-
 from polymarketbot import profiling as _profiling
 from polymarketbot.live.base import (
     PullAllMicrostructureGate,
@@ -23,25 +21,25 @@ from polymarketbot.live.base import (
 from polymarketbot.live.runner_ui import render_dashboard, write_final_summary
 from polymarketbot.live.store import database_write_lock, resolve_catalyst_db_path
 from polymarketbot.live.supervisor import feed, lifecycle, refit, switch
+from polymarketbot.live.supervisor.helpers import (
+    _close_engine_quietly,
+    _thread_optional,
+)
 from polymarketbot.live.supervisor.kkt_cache import (
     DEFAULT_KKT_CACHE_REFRESH_INTERVAL_S,
     DEFAULT_WAITLIST_CATALYST_LIMIT,
     build_prioritized_catalyst_targets,
     create_pooled_http_session,
 )
+from polymarketbot.live.supervisor.markets import (
+    _compute_competing_score,
+    _format_open_order_ids,
+)
 from polymarketbot.live.supervisor.portfolio import sync_engine_capital_limits
 from polymarketbot.live.supervisor.sizing import (
     fit_pair_to_budget,
     matched_pair_quote_size,
     sync_dynamic_sizing_cap,
-)
-from polymarketbot.live.supervisor.helpers import (
-    _close_engine_quietly,
-    _thread_optional,
-)
-from polymarketbot.live.supervisor.markets import (
-    _compute_competing_score,
-    _format_open_order_ids,
 )
 from polymarketbot.logs import get_logger, set_console_quiet_loggers
 from polymarketbot.strategy.reward.catalyst_researcher import CatalystQueueCoordinator
@@ -611,29 +609,11 @@ def _compute_net_daily_projection(
     prior_trading_net = float(summary.get("prior_trading_net_usd") or 0.0)
     day_trading_net = prior_trading_net + float(session_trading_net_usd)
 
-    rate_rew_per_sec: float | None = None
-    source = "obs"
-    if delta_rew > 0.0 and session_elapsed >= 1.0:
-        rate_rew_per_sec = delta_rew / session_elapsed
-    elif float(rew_mkt) > 0.0 and mkt_elapsed_today >= 300.0:
-        rate_rew_per_sec = float(rew_mkt) / mkt_elapsed_today
-
     utc_now = datetime.fromtimestamp(t_now, UTC)
     next_reset = datetime.combine(
         utc_now.date() + timedelta(days=1), dt_time(0, 0), tzinfo=UTC
     )
     secs_to_reset = max(0.0, (next_reset - utc_now).total_seconds())
-
-    if rate_rew_per_sec is not None:
-        active_day_secs = max(day_elapsed_today, session_elapsed)
-        trading_rate = (day_trading_net / active_day_secs) if active_day_secs >= 60.0 else 0.0
-        rate_net_per_sec = rate_rew_per_sec + trading_rate
-        return (
-            rate_net_per_sec * 86_400.0,
-            float(rew_mkt) + rate_rew_per_sec * secs_to_reset,
-            float(rew_day) + day_trading_net + rate_net_per_sec * secs_to_reset,
-            source,
-        )
 
     exp_net = (
         float(expected_daily_net_usd)
@@ -647,6 +627,9 @@ def _compute_net_daily_projection(
     if exp_net is None and float(measured_daily_yield_usd) > 0.0:
         exp_net = float(measured_daily_yield_usd)
 
+    # The modelled rate wins while it exists: an observed rate extrapolated
+    # from a few minutes of accrual is noise, and dividing a whole-day trading
+    # loss by an equally short window turns it into a four-figure daily pace.
     if has_open_orders and exp_net is not None and exp_net > 0.0:
         mkt_gross = (
             float(measured_daily_yield_usd)
@@ -663,6 +646,25 @@ def _compute_net_daily_projection(
 
     if not has_open_orders:
         return None
+
+    rate_rew_per_sec: float | None = None
+    # One full minute is the venue's reward-scoring epoch (1440/day); a rate
+    # measured over less than one epoch is not a rate yet.
+    if delta_rew > 0.0 and session_elapsed >= 60.0:
+        rate_rew_per_sec = delta_rew / session_elapsed
+    elif float(rew_mkt) > 0.0 and mkt_elapsed_today >= 300.0:
+        rate_rew_per_sec = float(rew_mkt) / mkt_elapsed_today
+
+    if rate_rew_per_sec is not None:
+        active_day_secs = max(day_elapsed_today, session_elapsed)
+        trading_rate = (day_trading_net / active_day_secs) if active_day_secs >= 60.0 else 0.0
+        rate_net_per_sec = rate_rew_per_sec + trading_rate
+        return (
+            rate_net_per_sec * 86_400.0,
+            float(rew_mkt) + rate_rew_per_sec * secs_to_reset,
+            float(rew_day) + day_trading_net + rate_net_per_sec * secs_to_reset,
+            "obs",
+        )
 
     if float(rew_day) > 0.0 and day_elapsed_today >= 10.0:
         rate_rew_per_sec = float(rew_day) / day_elapsed_today
@@ -803,7 +805,18 @@ def _build_rich_status(
             f"LR ${float(row.get('actual_market_reward_usd') or 0.0):.4f}",
             style="dim white",
         )
-    return Panel(body, title="Polymarket Live", border_style="cyan", expand=False)
+    # A panel wider than the terminal wraps its own border and the live region
+    # leaves fragments behind on every refresh; clamp it to the current width.
+    from shutil import get_terminal_size
+
+    width = max(40, min(get_terminal_size((100, 24)).columns - 1, 100))
+    return Panel(
+        body,
+        title="Polymarket Live",
+        border_style="cyan",
+        expand=False,
+        width=width,
+    )
 
 
 async def render_tick(ctx: RunContext, now: float) -> None:
@@ -858,6 +871,12 @@ async def render_tick(ctx: RunContext, now: float) -> None:
                 clear_screen=not ctx.args.no_clear,
             )
         elif rich_live is not None:
+            size = rich_live.console.size
+            if getattr(ctx, "_last_live_size", None) != size:
+                # Rich tracks the previous render's height; after a resize it
+                # clears the wrong region and leaves stacked panels behind.
+                ctx._last_live_size = size
+                rich_live.console.clear()
             rich_live.update(
                 _build_rich_status(telemetry, ctx.market, ctx.start_time),
                 refresh=True,
@@ -1659,6 +1678,7 @@ async def run_loop(ctx: RunContext) -> int:
             refresh_per_second=2,
             redirect_stderr=True,
             transient=False,
+            vertical_overflow="visible",
         )
     try:
         mode = "dry_run" if (ctx.args.dry_run or not ctx.args.live) else "live"

@@ -12,7 +12,6 @@ from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.accrual import RewardDayAccrual
 from polymarketbot.strategy.reward.queue import (
     HurdleDecision,
-    LiquidationRoute,
     SwitchingCostDecomposition,
 )
 from polymarketbot.strategy.reward.scoring import calculate_epoch_payout
@@ -209,95 +208,15 @@ class YieldMixin:
     def compute_switching_cost(
         self,
         daily_yield: float | None = None,
-        transit_latency_seconds: float | None = None,
     ) -> SwitchingCostDecomposition:
-        """Compute exact economic switching friction to migrate away from active market.
+        """The forfeited accrual a migration pays, in dollars.
 
-        ``transit_latency_seconds`` is the downtime a migration pays: the capital
-        cannot quote while the move is in flight. It has no default — the
-        measured CLOB round trip (the same probe every venue action pays) is
-        used, and an unmeasured flight makes the cost infinite instead of
-        pricing the downtime at 4.5 s.
+        No book, fee schedule or latency is read: the cost is the old market's
+        rate over the documented ramp, and a missing taker fee cannot make a
+        cost that is not a taker exit unknown.
         """
-        pos = self.get_position(self.condition_id)
-        net_q = pos.shares_yes - pos.shares_no
-        flight_s = (
-            float(transit_latency_seconds)
-            if transit_latency_seconds is not None
-            else self._measured_clob_rtt_s()
-        )
-
-        b_yes, a_yes = self.get_best_bid_ask("YES")
-        _b_no, a_no = self.get_best_bid_ask("NO")
-        if b_yes is None or a_yes is None or a_no is None:
-            # Fail closed: without a real book the switching friction is unknown,
-            # so report an infinite cost instead of inventing a mid/liquidation.
-            logger.debug(
-                f"No complete book for {self.condition_id}; switching cost unknown"
-            )
-            decomp = SwitchingCostDecomposition(
-                queue_value_lost_usd=0.0,
-                liquidation_friction_usd=0.0,
-                opportunity_cost_downtime_usd=0.0,
-                total_switching_cost_usd=float("inf"),
-                liquidation_route=LiquidationRoute.ZERO_INVENTORY,
-            )
-            self.latest_switching_cost = decomp
-            return decomp
-        mid_yes = (b_yes + a_yes) / 2.0
-
-        bid_quote = self.active_quotes.get("BUY_YES")
-        ask_quote = self.active_quotes.get("BUY_NO") or self.active_quotes.get("SELL_YES")
-
-        resting_bid_sz = float(bid_quote.get("size", 0.0)) if bid_quote else 0.0
-        q_ahead_bid = float(bid_quote.get("queue_ahead", 0.0)) if bid_quote else 0.0
-
-        resting_ask_sz = float(ask_quote.get("size", 0.0)) if ask_quote else 0.0
-        q_ahead_ask = float(ask_quote.get("queue_ahead", 0.0)) if ask_quote else 0.0
-
         y_a = daily_yield if daily_yield is not None else self.get_current_daily_yield()
-
-        try:
-            fee_schedule = getattr(self, "fee_schedule", None)
-            if fee_schedule is None:
-                raise ValueError(
-                    "measured fee schedule unavailable; refusing to price the "
-                    "taker exit as free"
-                )
-            if flight_s is None:
-                raise ValueError(
-                    "transit latency unmeasured (no CLOB round trip yet); refusing "
-                    "to price the migration downtime as free"
-                )
-            decomp = self.migration_engine.compute_switching_cost(
-                q_a=net_q,
-                p_mid_a=mid_yes,
-                p_bid_a=b_yes,
-                p_ask_opp_a=a_no,
-                resting_bid_size=resting_bid_sz,
-                resting_ask_size=resting_ask_sz,
-                queue_ahead_bid=q_ahead_bid,
-                queue_ahead_ask=q_ahead_ask,
-                half_spread_cents_a=self.spread_offset_cents,
-                daily_yield_a=y_a,
-                taker_fee_rate=float(fee_schedule.rate),
-                has_matched_complete_sets=(pos.complete_sets > 0),
-                transit_latency_seconds=float(flight_s),
-            )
-        except Exception as exc:  # noqa: BLE001 - an unmeasured fee is a refusal
-            # Fail closed, exactly as the no-book branch does: an unpriced merge
-            # makes the switching friction unknown, so report an infinite cost
-            # instead of substituting a number.
-            logger.warning(
-                f"Switching cost unknown for {self.condition_id}: {exc}"
-            )
-            decomp = SwitchingCostDecomposition(
-                queue_value_lost_usd=0.0,
-                liquidation_friction_usd=0.0,
-                opportunity_cost_downtime_usd=0.0,
-                total_switching_cost_usd=float("inf"),
-                liquidation_route=LiquidationRoute.ZERO_INVENTORY,
-            )
+        decomp = self.migration_engine.compute_switching_cost(daily_yield_a=y_a)
         self.latest_switching_cost = decomp
         return decomp
 
