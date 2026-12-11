@@ -106,6 +106,7 @@ REFITS = (
     ("polymarketbot.tools.tape_to_backfill", [], 300),
     ("polymarketbot.tools.fit_deskew_pathways", [], 300),
     ("polymarketbot.tools.fit_patience", [], 300),
+    ("polymarketbot.tools.fit_market_depth", [], 300, 3600),
     ("polymarketbot.tools.fit_realized_costs", [], 300, 3600),
     ("polymarketbot.tools.fit_intensity_model", [], 900),
     ("polymarketbot.tools.markout_from_prints", [], 1800),
