@@ -479,22 +479,31 @@ def _evaluate(
     ticks: Sequence[float],
     min_flows: Sequence[float],
 ) -> tuple[dict[tuple[float, float, float], list[int]], int, dict[float, list[int]]]:
-    """Count placements and fills for every (horizon, tick, min_flow) cell."""
-    # _evaluate fills a third slot (exact-price fills) that the decay path does
-    # not use, so it carries the same width.
+    """Count placements and fills for every (horizon, tick, min_flow) cell.
+
+    Per-horizon denominators: a placement priced at horizon ``h`` needs ``h``
+    seconds of tape after it, so its grid is ``[ts[0], ts[-1] - h)``. A single
+    grid over the longest horizon instead would be empty for every token in a
+    one-hour partition whenever ``max(horizons)`` exceeds the partition span
+    (the 86400 s cell zeroed every cell). The per-horizon grids are prefixes
+    of the shortest-horizon grid (same start and step), so one cumsum per
+    distinct quote price serves all horizons and each horizon only counts the
+    prefix placements it can observe. Horizons longer than the partition span
+    legitimately count zero placements. The returned placement total counts
+    the shortest-horizon grid once per token; incidence is also computed on
+    that grid, i.e. over the longest placement span available, matching its
+    "would this token have filled at all" meaning.
+    """
     cells: dict[tuple[float, float, float], list[int]] = {
         (h, t, f): [0, 0, 0] for h in horizons for t in ticks for f in min_flows
     }
-    # Per-tick incidence: how many of the quoted tokens ever printed a SELL at
-    # or below the quote at any point in the hour.  This is the most generous
-    # horizon there is, i.e. "would this token have filled at all".
     incidence: dict[float, list[int]] = {t: [0, 0] for t in ticks}
-    max_h = max(horizons)
+    min_h = min(horizons)
     placements = 0
     for asset, (ts, bid) in series.items():
         if ts.size < 2:
             continue
-        start, stop = ts[0], ts[-1] - max_h
+        start, stop = ts[0], ts[-1] - min_h
         if stop <= start:
             continue
         grid = np.arange(start, stop, grid_s)
@@ -506,6 +515,10 @@ def _evaluate(
         if grid.size == 0:
             continue
         placements += int(grid.size)
+        # Prefix length of the shortest-horizon grid observable at horizon h.
+        prefix = {
+            h: int(np.searchsorted(grid, ts[-1] - h, side="left")) for h in horizons
+        }
         empty = np.empty(0)
         sell_ts, sell_price, sell_size = prints.get(asset, (empty, empty, empty))
 
@@ -515,28 +528,17 @@ def _evaluate(
             if (
                 sell_ts.size
                 and np.any(sell_price <= float(quote.max()) + 1e-12)
-                # The token printed at or below its best quote at some point.
                 and float(quote.max()) >= float(sell_price.min())
             ):
                 incidence[tick][1] += 1
-            # Placements sharing a quote price share one filtered print series,
-            # so the crossing test is exact and the work is one cumsum per
-            # distinct quote price instead of one pass per placement.
             for quote_value in np.unique(quote):
                 sel = quote == quote_value
+                sel_idx = np.flatnonzero(sel)
+                group_times = grid[sel]
                 if sell_ts.size:
-                    # Two events, both counted:
-                    #   crossing - a SELL print at or below our price: what the
-                    #              maker gate historically priced, an upper bound.
-                    #   exact    - a SELL print AT our price (within half a tick):
-                    #              the event the paper engine books, because the
-                    #              tape records the maker price a taker got, so a
-                    #              print at our price is a taker who hit the level
-                    #              we stand on. A print strictly below it filled
-                    #              somebody else.
-                    # Measured 2026-11-10: exact is 10.75 % of crossing at a 225 s
-                    # horizon, so a gate charging the crossing probability prices
-                    # nine fills for every one the execution model can produce.
+                    # crossing / exact definitions as before: crossing is a SELL
+                    # at or below our price (upper bound); exact is a SELL AT our
+                    # price within half a tick (what the paper engine books).
                     mask = sell_price <= quote_value + 1e-12
                     st, ss = sell_ts[mask], sell_size[mask]
                     half = 0.5 * float(tick)
@@ -549,24 +551,31 @@ def _evaluate(
                     et, es = sell_ts, sell_size
                 if st.size:
                     cumulative = np.concatenate(([0.0], np.cumsum(ss)))
-                    lo = np.searchsorted(st, grid[sel], side="right")
+                    lo = np.searchsorted(st, group_times, side="right")
                     exact_cumulative = np.concatenate(([0.0], np.cumsum(es)))
-                    exact_lo = np.searchsorted(et, grid[sel], side="right")
+                    exact_lo = np.searchsorted(et, group_times, side="right")
                     for horizon in horizons:
-                        hi = np.searchsorted(st, grid[sel] + horizon, side="right")
-                        flow = cumulative[hi] - cumulative[lo]
-                        exact_hi = np.searchsorted(et, grid[sel] + horizon, side="right")
-                        exact_flow = exact_cumulative[exact_hi] - exact_cumulative[exact_lo]
+                        keep = sel_idx < prefix[horizon]
+                        count_h = int(keep.sum())
+                        if count_h == 0:
+                            continue
+                        times_h = group_times[keep]
+                        hi = np.searchsorted(st, times_h + horizon, side="right")
+                        flow = cumulative[hi] - cumulative[lo[keep]]
+                        exact_hi = np.searchsorted(et, times_h + horizon, side="right")
+                        exact_flow = exact_cumulative[exact_hi] - exact_cumulative[exact_lo[keep]]
                         for min_flow in min_flows:
                             cell = cells[(horizon, tick, min_flow)]
-                            cell[0] += int(sel.sum())
+                            cell[0] += count_h
                             cell[1] += int((flow >= min_flow).sum())
                             cell[2] += int((exact_flow >= min_flow).sum())
                 else:
                     for horizon in horizons:
+                        count_h = int((sel_idx < prefix[horizon]).sum())
+                        if count_h == 0:
+                            continue
                         for min_flow in min_flows:
-                            cell = cells[(horizon, tick, min_flow)]
-                            cell[0] += int(sel.sum())
+                            cells[(horizon, tick, min_flow)][0] += count_h
     return cells, placements, incidence
 
 
@@ -618,17 +627,23 @@ def _markout_evaluate(
     min_flow: float,
     stale_after_s: float,
 ) -> dict[tuple[float, float], dict]:
-    """Markout, entry slip and fill delay for every (horizon, tick) fill sample."""
+    """Markout, entry slip and fill delay for every (horizon, tick) fill sample.
+
+    Same per-horizon denominator rule as ``_evaluate``: placements are drawn
+    from the shortest-horizon grid and each horizon only counts the prefix
+    with ``h`` seconds of tape after it, so a one-hour partition cannot zero
+    every cell via the longest horizon.
+    """
     cells: dict[tuple[float, float], dict] = {
         (h, t): {"n": 0.0, "sum": 0.0, "sq": 0.0, "slip": 0.0, "delay": 0.0, "drifts": []}
         for h in horizons
         for t in ticks
     }
-    max_h = max(horizons)
+    min_h = min(horizons)
     for asset, (ts, bid) in series.items():
         if ts.size < 2:
             continue
-        start, stop = ts[0], ts[-1] - max_h
+        start, stop = ts[0], ts[-1] - min_h
         if stop <= start:
             continue
         grid = np.arange(start, stop, grid_s)
@@ -639,6 +654,9 @@ def _markout_evaluate(
         if not np.any(ok):
             continue
         grid, quote_bid = grid[ok], bid[idx[ok]]
+        prefix = {
+            h: int(np.searchsorted(grid, ts[-1] - h, side="left")) for h in horizons
+        }
         empty = np.empty(0)
         sell_ts, sell_price, sell_size = prints.get(asset, (empty, empty, empty))
         if sell_ts.size == 0:
@@ -650,6 +668,8 @@ def _markout_evaluate(
                 sel = quote == quote_value
                 if not np.any(sel):
                     continue
+                sel_idx = np.flatnonzero(sel)
+                group_times = grid[sel]
                 exact = (sell_price >= quote_value - half) & (
                     sell_price <= quote_value + half
                 )
@@ -657,21 +677,24 @@ def _markout_evaluate(
                 if et.size == 0:
                     continue
                 cumulative = np.concatenate(([0.0], np.cumsum(es)))
-                lo = np.searchsorted(et, grid[sel], side="right")
+                lo = np.searchsorted(et, group_times, side="right")
                 for horizon in horizons:
-                    hi = np.searchsorted(et, grid[sel] + horizon, side="right")
-                    flow = cumulative[hi] - cumulative[lo]
+                    keep = sel_idx < prefix[horizon]
+                    if not np.any(keep):
+                        continue
+                    times_h = group_times[keep]
+                    lo_h = lo[keep]
+                    hi = np.searchsorted(et, times_h + horizon, side="right")
+                    flow = cumulative[hi] - cumulative[lo_h]
                     filled = flow >= min_flow
                     if not np.any(filled):
                         continue
                     # First print that completes the minimum order for these
                     # placements; cumulative sums are monotone, so one lookup
-                    # resolves it without a per-placement loop.  ``cum[k]`` is
-                    # the size of ``et[:k]``, so the completing print is the
-                    # one *before* the index where the target is first reached.
-                    target = cumulative[lo[filled]] + min_flow
+                    # resolves it without a per-placement loop.
+                    target = cumulative[lo_h[filled]] + min_flow
                     completing = np.searchsorted(cumulative, target, side="left") - 1
-                    completing = np.maximum(completing, lo[filled])
+                    completing = np.maximum(completing, lo_h[filled])
                     completing = np.minimum(completing, et.size - 1)
                     fill_ts = et[completing]
                     entry = _as_of(ts, bid, fill_ts, stale_after_s)
@@ -681,7 +704,7 @@ def _markout_evaluate(
                         continue
                     drift = entry[good] - exit_mark[good]
                     slip = float(quote_value) - entry[good]
-                    delay = fill_ts[good] - grid[sel][filled][good]
+                    delay = fill_ts[good] - times_h[filled][good]
                     cell = cells[(horizon, tick)]
                     cell["n"] += float(good.sum())
                     cell["sum"] += float(drift.sum())
@@ -1011,11 +1034,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.merge and target.exists():
             prior = json.loads(target.read_text(encoding="utf-8"))
             keyed = {(c["horizon_s"], c["tick"]): c for c in prior.get("cells", [])}
+            replaced = 0
+            skipped = 0
             for cell in artifact["cells"]:
-                keyed[(cell["horizon_s"], cell["tick"])] = cell
+                key = (cell["horizon_s"], cell["tick"])
+                prior_cell = keyed.get(key)
+                # Merge guard: a bounded rerun that measured nothing for a cell
+                # must never null out a prior measured cell; keep the prior
+                # cell (and its coverage) whole.
+                if (
+                    prior_cell is not None
+                    and prior_cell.get("mean_markout_usd_per_share") is not None
+                    and cell.get("mean_markout_usd_per_share") is None
+                ):
+                    skipped += 1
+                    continue
+                if prior_cell is not None:
+                    replaced += 1
+                keyed[key] = cell
             prior["cells"] = [keyed[key] for key in sorted(keyed)]
-            # The definition describes the cells that were just re-measured, and
-            # every cell carries its own stale_after_s for the ones that were not.
             prior["definition"] = artifact["definition"]
             prior["last_merge"] = {
                 "generated_at": artifact["generated_at"],
@@ -1023,8 +1060,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "coverage": artifact["coverage"],
                 "horizons": list(horizons),
                 "stale_after_s": artifact["definition"]["stale_after_s"],
+                "cells_replaced": replaced,
+                "cells_skipped_null_replacement": skipped,
             }
             artifact = prior
+            log.info(
+                f"merged markout {len(horizons)} horizon(s): {replaced} cell(s) replaced, "
+                f"{skipped} null replacement(s) skipped (prior measured cell kept), "
+                f"{len(keyed)} cell(s) total"
+            )
         target.parent.mkdir(parents=True, exist_ok=True)
         with open(target, "w", encoding="utf-8") as fh:
             json.dump(artifact, fh, indent=2)
@@ -1068,9 +1112,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             for cell in prior.get("cells", [])
         }
         replaced = 0
+        skipped = 0
         for cell in artifact["cells"]:
             key = (cell["horizon_s"], cell["tick"], cell["min_flow_shares"])
-            if key in keyed:
+            prior_cell = keyed.get(key)
+            # Merge guard: never replace a prior measured cell with a null one
+            # (e.g. a bounded run over partitions too short for that horizon);
+            # the prior cell and its coverage stay whole.
+            if prior_cell is not None and (
+                (
+                    prior_cell.get("p_fill_exact") is not None
+                    and cell.get("p_fill_exact") is None
+                )
+                or (
+                    prior_cell.get("p_fill") is not None
+                    and cell.get("p_fill") is None
+                )
+            ):
+                skipped += 1
+                continue
+            if prior_cell is not None:
                 replaced += 1
             keyed[key] = cell
         prior["cells"] = [keyed[key] for key in sorted(keyed)]
@@ -1080,11 +1141,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             "coverage": artifact["coverage"],
             "horizons": list(horizons),
             "cells_replaced": replaced,
+            "cells_skipped_null_replacement": skipped,
         }
         artifact = prior
         log.info(
             f"merged {len(horizons)} horizon(s) at {args.grid_s:g}s grid: "
-            f"{replaced} cell(s) replaced, {len(keyed)} cell(s) total"
+            f"{replaced} cell(s) replaced, {skipped} null replacement(s) skipped "
+            f"(prior measured cell kept), {len(keyed)} cell(s) total"
         )
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w", encoding="utf-8") as fh:
