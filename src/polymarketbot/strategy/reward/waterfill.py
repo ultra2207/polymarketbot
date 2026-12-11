@@ -34,6 +34,7 @@ Three things make the result the venue's, not the algebra's:
 
 from __future__ import annotations
 
+import itertools
 import math
 from typing import Any, NamedTuple
 
@@ -199,6 +200,150 @@ def water_level_caps(
     return _solve_lambda_at(_market_arrays(markets), budget)[1].tolist()
 
 
+_REFINE_MAX_FUNDED = 24
+_REFINE_POOL = 24
+_REFINE_MAX_EVALS = 6000
+
+
+def _topped_pairs(
+    subset: list[dict[str, Any]], budget: float
+) -> list[tuple[dict[str, Any], float]] | None:
+    """Topped-up allocation for a market subset, or None if its lots bust."""
+    if sum(float(m["c_min"]) for m in subset) > budget + 1e-9:
+        return None
+    return _top_up_funded([(m, float(m["c_min"])) for m in subset], float(budget))
+
+
+def _local_search_subset(
+    markets: list[dict[str, Any]],
+    seed: list[tuple[dict[str, Any], float]],
+    budget: float,
+    evals: list[int],
+) -> list[tuple[dict[str, Any], float]]:
+    """First-improvement local search over funded-set swaps.
+
+    Moves, in order: drop-one / add-one and 1-for-1 swaps; then (small funded
+    sets only) drop-two, 2-for-1 and 1-for-2 swaps, which escape the
+    single-swap local optima greedy falls into. Every trial is sized by the floored water level and scored
+    by total lattice reward; a move is kept only on strict improvement.
+    The candidate pool is the 24 unfunded markets with the highest
+    marginal-at-lot, recomputed after each improvement. ``evals`` is a
+    shared mutable counter enforcing the global evaluation bound.
+    """
+    funded = seed
+    best = _lattice_reward(funded, budget)
+    while evals[0] < _REFINE_MAX_EVALS:
+        subset = [m for m, _cap in funded]
+        funded_ids = {id(m) for m in subset}
+        pool = sorted(
+            (m for m in markets if id(m) not in funded_ids),
+            key=_marginal_at_lot,
+            reverse=True,
+        )[:_REFINE_POOL]
+        if not pool:
+            break
+        moves: list[list[dict[str, Any]]] = []
+        for index in range(len(subset)):
+            rest = [m for j, m in enumerate(subset) if j != index]
+            moves.append(rest)
+            moves.extend([*rest, cand] for cand in pool)
+        moves.extend([*subset, cand] for cand in pool)
+        if len(subset) <= 8:
+            indices = range(len(subset))
+            for i, j in itertools.combinations(indices, 2):
+                rest = [m for k, m in enumerate(subset) if k not in (i, j)]
+                moves.append(rest)
+                moves.extend([*rest, cand] for cand in pool)
+            for index in range(len(subset)):
+                rest = [m for j, m in enumerate(subset) if j != index]
+                moves.extend(
+                    [*rest, a, b] for a, b in itertools.combinations(pool, 2)
+                )
+        improved = False
+        for trial_subset in moves:
+            if evals[0] >= _REFINE_MAX_EVALS:
+                break
+            trial = _topped_pairs(trial_subset, budget)
+            if trial is None:
+                continue
+            evals[0] += 1
+            reward = _lattice_reward(trial, budget)
+            if reward > best + 1e-9:
+                funded = trial
+                best = reward
+                improved = True
+                break
+        if not improved:
+            break
+    return funded
+
+
+def _milp_seed(
+    markets: list[dict[str, Any]], budget: float
+) -> list[tuple[dict[str, Any], float]] | None:
+    """Globally-optimal activation set over a bounded pool, via MILP.
+
+    The pool is the 64 markets with the highest marginal-at-lot (an upper
+    bound on their marginal at any larger size, by concavity). SCIP solves
+    the binary-activation + secant-linearised reward MILP to proven
+    optimality over that pool; the chosen set is then re-sized exactly by
+    the floored water level. Any failure (no ortools, no convergence,
+    infeasible) returns None and the local-search seeds stand alone.
+    """
+    try:
+        from polymarketbot.strategy.reward.milp import solve_milp
+    except Exception:  # noqa: BLE001 - optional seed; local search stands alone
+        return None
+    pool = sorted(markets, key=_marginal_at_lot, reverse=True)[:64]
+    if not pool:
+        return None
+    try:
+        pairs = solve_milp(pool, float(budget), 8, None)
+    except Exception:  # noqa: BLE001 - optional seed; local search stands alone
+        return None
+    if not pairs:
+        return None
+    return _topped_pairs([m for m, _cap in pairs], float(budget))
+
+
+def _refine_funded_set(
+    markets: list[dict[str, Any]],
+    seeds: list[list[tuple[dict[str, Any], float]]],
+    budget: float,
+) -> list[tuple[dict[str, Any], float]]:
+    """Best locally-optimal topped-up allocation over the given seeds.
+
+    Greedy activation ranks by marginal yield *at the lot* (~$20), but the
+    optimum is judged at final sizes after the residual top-up, where
+    marginals have decayed at market-specific rates. Seeds are the greedy
+    whole-lots allocation, (when present) the continuous allocation's
+    market set re-sized by the floored water level, and the MILP's
+    globally-optimal set over the top-64 pool (see ``_milp_seed``); each is
+    swap-refined and the best exact lattice reward wins, so the MILP's
+    linearisation error can never make the result worse. Seeds with more
+    than ``_REFINE_MAX_FUNDED`` markets are skipped: in that regime the
+    continuous comparison governs outright and swap gains are negligible
+    against their cost. Total trial evaluations are bounded.
+    """
+    seeds = list(seeds)
+    if any(seed and len(seed) <= _REFINE_MAX_FUNDED for seed in seeds):
+        milp_pairs = _milp_seed(markets, float(budget))
+        if milp_pairs and len(milp_pairs) <= _REFINE_MAX_FUNDED:
+            seeds.append(milp_pairs)
+    evals = [0]
+    best_pairs: list[tuple[dict[str, Any], float]] | None = None
+    best_reward = float("-inf")
+    for seed in seeds:
+        if not seed or len(seed) > _REFINE_MAX_FUNDED:
+            continue
+        refined = _local_search_subset(markets, seed, budget, evals)
+        reward = _lattice_reward(refined, budget)
+        if reward > best_reward:
+            best_reward = reward
+            best_pairs = refined
+    return best_pairs if best_pairs is not None else (seeds[0] if seeds else [])
+
+
 def _active_set_at(
     a: _MarketArrays, markets: list[dict[str, Any]], budget: float
 ) -> tuple[float, list[tuple[dict[str, Any], float]]]:
@@ -231,15 +376,67 @@ def _active_set_at(
     # the budget sits between two lot counts; compare the lattice-achievable
     # rewards and take the better.
     lot_lam, lot_pairs = _fund_whole_lots(markets, budget)
-    if _lattice_reward(lot_pairs, budget) > _lattice_reward(continuous, budget):
-        return lot_lam, lot_pairs
+    seeds = [lot_pairs]
+    if continuous:
+        cont_pairs = _topped_pairs([m for m, _cap in continuous], float(budget))
+        if cont_pairs:
+            seeds.append(cont_pairs)
+    refined = _refine_funded_set(markets, seeds, float(budget))
+    if _lattice_reward(refined, budget) > _lattice_reward(continuous, budget):
+        return lot_lam, refined
     return lam, continuous
+
+
+def _top_up_funded(
+    funded: list[tuple[dict[str, Any], float]], budget: float
+) -> list[tuple[dict[str, Any], float]]:
+    """Water-fill the post-lot residual over already-funded markets.
+
+    Floors are the activation lots just bought; caps are each market's
+    ``c_max``. The same closed-form ``c_i(lambda)`` as the continuous solve,
+    bisected so total deployed equals ``budget`` unless every funded market
+    is exhausted (at ``c_max`` or non-positive marginal), in which case the
+    unplaceable remainder stays idle by construction.
+    """
+    markets = [m for m, _cap in funded]
+    floors = np.fromiter(
+        (float(m["c_min"]) for m in markets), dtype=np.float64, count=len(markets)
+    )
+    arrays = _market_arrays(markets)
+
+    def caps_at(lam: float) -> np.ndarray:
+        return np.clip(
+            np.maximum(_caps_at(arrays, lam), floors), floors, arrays.c_max
+        )
+
+    total = float(budget)
+    if float(caps_at(0.0).sum()) <= total + 1e-9:
+        caps = caps_at(0.0)
+    else:
+        lam_lo, lam_hi = 0.0, _lambda_ceiling_at(arrays)
+        for _ in range(_LAMBDA_BISECTIONS):
+            mid = 0.5 * (lam_lo + lam_hi)
+            if float(caps_at(mid).sum()) > total:
+                lam_lo = mid
+            else:
+                lam_hi = mid
+            if lam_hi - lam_lo <= _LAMBDA_REL_TOL * max(lam_hi, 1e-18):
+                break
+        caps = caps_at(lam_hi)
+    return [(m, float(c)) for m, c in zip(markets, caps, strict=True)]
 
 
 def _fund_whole_lots(
     markets: list[dict[str, Any]], budget: float
 ) -> tuple[float, list[tuple[dict[str, Any], float]]]:
-    """Spend a below-lot budget on whole activation lots, best marginal first."""
+    """Spend a below-lot budget on whole activation lots, best marginal first.
+
+    Residual below the next activation lot is NOT stranded: it tops up the
+    funded set by the same water level (floors at the lots just bought), so a
+    $35 budget that clears one $19.61 lot deploys the other ~$15 into that
+    market while its marginal yield is still positive. Capital stays idle
+    only when every funded market is at ``c_max`` / non-positive marginal.
+    """
     ranked = sorted(markets, key=_marginal_at_lot, reverse=True)
     funded: list[tuple[dict[str, Any], float]] = []
     remaining = float(budget)
@@ -248,6 +445,8 @@ def _fund_whole_lots(
         if lot <= remaining + 1e-9:
             funded.append((market, lot))
             remaining -= lot
+    if funded and remaining > 1e-9:
+        funded = _top_up_funded(funded, float(budget))
     lam = _marginal_at_lot(funded[-1][0]) if funded else 0.0
     return lam, funded
 
@@ -294,10 +493,11 @@ def _spend_lattice_residual(
     """Give the flooring remainder to the highest-marginal notch that fits.
 
     Flooring onto the share grid frees less than one notch per funded market,
-    so at most one extra step per slice can ever be paid for. Each slice is
-    visited once, best marginal first; anything the notches cannot absorb stays
-    undeployed rather than being pushed into a slice at a non-positive
-    marginal.
+    but a whole-lot allocation can also strand a sub-lot residual; either way
+    each slice absorbs notches repeatedly, best marginal first, while its
+    marginal stays positive and under ``c_max``. Anything the notches cannot
+    absorb stays undeployed rather than being pushed into a slice at a
+    non-positive marginal.
     """
     remaining = budget - sum(float(entry[1]) for entry in slices)
     if remaining <= 0.0 or not slices:
@@ -315,26 +515,38 @@ def _spend_lattice_residual(
         reverse=True,
     )
     for index in order:
-        market, capital, _shares = slices[index]
+        market = slices[index][0]
         notch = SHARE_GRID * pair_capital_per_share(market)
-        if notch <= 0.0 or notch > remaining + 1e-9:
+        if notch <= 0.0:
             continue
         stay, _fill_yield = _fill_side_of(market)
-        if (
-            marginal_total_yield_concave(
-                float(capital) + notch,
-                market["P"],
-                market["D"],
-                market["alpha"],
-                stay,
-                float(market.get("fill_flow") or 0.0),
-            )
-            <= 0.0
-        ):
-            continue
-        value, shares = integer_slice_capital(market, float(capital) + notch)
-        slices[index] = [market, value, shares]
-        remaining -= notch
+        c_max = market.get("c_max")
+        while notch <= remaining + 1e-9:
+            capital = float(slices[index][1])
+            if c_max is not None and capital + notch > float(c_max) + 1e-9:
+                break
+            if (
+                marginal_total_yield_concave(
+                    capital + notch,
+                    market["P"],
+                    market["D"],
+                    market["alpha"],
+                    stay,
+                    float(market.get("fill_flow") or 0.0),
+                )
+                <= 0.0
+            ):
+                break
+            value, shares = integer_slice_capital(market, capital + notch)
+            if shares <= 0.0 or value <= 0.0:
+                break
+            spent = value - capital
+            if spent <= 0.0:
+                break
+            slices[index] = [market, value, shares]
+            remaining -= spent
+            if remaining <= 1e-9:
+                break
         if remaining <= 1e-9:
             break
     return slices, max(0.0, remaining)
