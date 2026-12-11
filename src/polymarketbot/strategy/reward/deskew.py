@@ -110,6 +110,12 @@ class PatienceCell:
     median_s: float | None = None
     p90_s: float | None = None
     basis: str = ""
+    expected_fraction_completed: tuple[float, ...] = ()
+    """F(t): mean cumulative passive fraction completed by each grid time.
+
+    Empty on artifacts fitted before fractional completions were priced;
+    the patience test then falls back to the full-completion hazard.
+    """
 
     def cdf_at(self, elapsed_s: float) -> float:
         """Completion share by ``elapsed_s`` (step function on the grid)."""
@@ -120,15 +126,31 @@ class PatienceCell:
             value = share
         return value
 
-    def floor_seconds(self) -> float:
-        """First grid time at which the CDF reaches 0.05 (curve-derived floor).
+    def fraction_at(self, elapsed_s: float) -> float:
+        """Mean completed fraction by ``elapsed_s`` (step on the grid)."""
+        if not self.expected_fraction_completed:
+            return self.cdf_at(elapsed_s)
+        value = 0.0
+        for t, share in zip(
+            self.grid_seconds, self.expected_fraction_completed, strict=True
+        ):
+            if t > elapsed_s:
+                break
+            value = share
+        return value
 
-        Before this point fewer than 5% of measured fills had completed, so
-        the patience test looks ahead to it in one step instead of judging
-        completion on the coarse first grid interval. When the measured CDF
-        never reaches 0.05 the floor is the last grid time (the horizon).
+    def floor_seconds(self) -> float:
+        """First grid time the priced curve reaches 0.05 (curve-derived floor).
+
+        Derived from F (mean fraction completed) when the cell carries it --
+        the quantity the marginal test prices -- else from the
+        full-completion CDF. Before the floor, fewer than 5% (fraction /
+        fills) had completed, so the test looks ahead to it in one step
+        instead of judging on the coarse first grid interval. When the
+        curve never reaches 0.05 the floor is the last grid time.
         """
-        for t, share in zip(self.grid_seconds, self.cdf, strict=True):
+        curve = self.expected_fraction_completed or self.cdf
+        for t, share in zip(self.grid_seconds, curve, strict=True):
             if share >= 0.05:
                 return float(t)
         return float(self.grid_seconds[-1]) if self.grid_seconds else 0.0
@@ -190,6 +212,8 @@ class PatienceDecision:
     """Net EV of redeployed capital, USD per USD per hour; None = not charged."""
     freed_proceeds_cents_per_share: float | None = None
     """Cross proceeds/share that waiting keeps locked, cents/share."""
+    delta_fraction: float = 0.0
+    """Mean fraction completing in the tested step (ΔF); 0 on hazard fallback."""
 _PATIENCE_LOCK = threading.Lock()
 _PATIENCE_CACHE: PatienceCurve | None = None
 _PATIENCE_CACHE_MTIME: float | None = None
@@ -245,6 +269,19 @@ def _parse_patience_cell(raw: object) -> PatienceCell | None:
         except (TypeError, ValueError):
             return None
         return parsed if math.isfinite(parsed) and parsed > 0.0 else None
+    frac_raw = raw.get("expected_fraction_completed")
+    frac: tuple[float, ...] = ()
+    if frac_raw is not None:
+        if not isinstance(frac_raw, list) or len(frac_raw) != len(grid):
+            return None
+        try:
+            frac = tuple(float(v) for v in frac_raw)
+        except (TypeError, ValueError):
+            return None
+        if any(not math.isfinite(v) or v < 0.0 or v > 1.0 for v in frac):
+            return None
+        if any(b < a - 1e-9 for a, b in itertools.pairwise(frac)):
+            return None
     return PatienceCell(
         grid_seconds=grid,
         cdf=cdf,
@@ -252,6 +289,7 @@ def _parse_patience_cell(raw: object) -> PatienceCell | None:
         median_s=_quantile("median_s"),
         p90_s=_quantile("p90_s"),
         basis=str(raw.get("basis") or ""),
+        expected_fraction_completed=frac,
     )
 
 
@@ -339,8 +377,11 @@ def patience_decision(
     ``h = (CDF(t+dt) - CDF(t)) / (1 - CDF(t))`` the hazard of passive
     completion in that step:
 
-    * ``expected_saving = h * passive_saving_cents`` -- the crossing friction
-      a completion in this step avoids, weighted by its measured probability;
+    * ``expected_saving = delta_F * passive_saving_cents`` where
+      ``delta_F = F(t+dt) - F(t)`` is the mean passive fraction completing in
+      the step (fractional legs fill part of the excess long before any fill
+      completes outright); on a cell with no fraction curve it falls back to
+      the full-completion hazard ``h * passive_saving_cents``;
     * ``expected_adverse = adverse_rate_cents_per_s * dt`` -- the adverse
       drift the step carries.
     * ``opportunity_cost = freed_proceeds_cents_per_share *
@@ -351,10 +392,12 @@ def patience_decision(
       When either input is absent the term is zero and the reason names the
       omission (``capital_marginal_rate_per_hour``) so logs show it uncharged.
 
-    HOLD while ``expected_saving > expected_adverse`` and ``elapsed`` is
-    below the cell's fitted p90 completion time (the last grid time when the
-    censored tail never reaches p90 within the horizon); otherwise the
-    patience test allows the cross. Returns ``None`` when no curve is fitted
+    HOLD while ``expected_saving > expected_adverse + opportunity_cost``:
+    the operator's model is purely marginal (ΔF shrinks as completions
+    accumulate, so the test self-terminates). The cell p90 remains only as a
+    hard outer safety bound -- past the fitted full-completion p90 the test
+    never holds, whatever ΔF remains -- because no measured curve supports
+    completion claims beyond it. Returns ``None`` when no curve is fitted
     so the caller keeps its scalar gates. Hard safety vetoes (aged
     inventory, affordability, landing-risk pricing, unmeasured-input
     refusals) live in the caller and are never overridden here.
@@ -405,7 +448,17 @@ def patience_decision(
     hazard = 0.0
     if dt_s > 0.0 and survival > 0.0:
         hazard = min(1.0, max(0.0, (cdf_next - cdf_now) / survival))
-    expected_saving = hazard * saving
+    if cell.expected_fraction_completed:
+        delta_fraction = max(
+            0.0,
+            cell.fraction_at(float(t_next)) - cell.fraction_at(elapsed),
+        )
+        expected_saving = delta_fraction * saving
+        saving_basis = f"ΔF {delta_fraction:.4f} x {saving:.3f}c/sh"
+    else:
+        delta_fraction = 0.0
+        expected_saving = hazard * saving
+        saving_basis = f"hazard {hazard:.4f} x {saving:.3f}c/sh (no fraction curve)"
     expected_adverse = rate * dt_s
     # Opportunity cost of the step, cents/share: freed proceeds (c/share)
     # redeployed at marginal_rate USD-per-USD-per-hour for dt_s/3600 hours.
@@ -434,14 +487,14 @@ def patience_decision(
     elif hold:
         verdict = (
             f"expected saving {expected_saving:.4f}c/sh "
-            f"(hazard {hazard:.4f} x {saving:.3f}c/sh) exceeds wait cost "
+            f"({saving_basis}) exceeds wait cost "
             f"{expected_wait_cost:.4f}c/sh (adverse {expected_adverse:.4f} + "
             f"{opp_basis}) over the next {dt_s:.1f}s"
         )
     else:
         verdict = (
             f"expected saving {expected_saving:.4f}c/sh "
-            f"(hazard {hazard:.4f} x {saving:.3f}c/sh) does not exceed wait "
+            f"({saving_basis}) does not exceed wait "
             f"cost {expected_wait_cost:.4f}c/sh (adverse {expected_adverse:.4f} + "
             f"{opp_basis}) over the next {dt_s:.1f}s"
         )
@@ -468,6 +521,7 @@ def patience_decision(
         opportunity_cost_cents=opportunity_cost,
         capital_marginal_rate_per_hour=marginal_rate,
         freed_proceeds_cents_per_share=freed,
+        delta_fraction=delta_fraction,
     )
 
 

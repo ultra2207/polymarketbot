@@ -78,6 +78,7 @@ REPLAY_HORIZON_S = 86_400.0
 #: 7-hour question answered with the fitted CDF, not a window assumption).
 CHECKPOINTS: tuple[tuple[str, float], ...] = (
     ("376s", 376.061),
+    ("30m", 1_800.0),
     ("1h", 3_600.0),
     ("7h", 25_200.0),
     ("24h", REPLAY_HORIZON_S),
@@ -125,19 +126,20 @@ def _grid_seconds(horizon_s: float) -> list[float]:
     return grid
 
 
-def _replay_completion_time(
+def _replay_fill(
     row: dict[str, Any],
     trades: list[tuple[int, str, float, float, str]],
     index: int,
     books: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
     horizon_ns: int,
-) -> tuple[int, float | None] | None:
-    """One fill's (fill_ts_ns, completion_offset_s|None), or None if ineligible.
+) -> tuple[int, float | None, tuple[tuple[float, float], ...]] | None:
+    """One fill's (fill_ts_ns, completion_offset_s|None, fraction events).
 
     Eligibility and passive-leg consumption mirror
-    ``fit_deskew_pathways._classify_market`` exactly; only the outcome
-    differs: the offset at which cumulative passive fraction reaches 1.0,
-    or ``None`` (censored at the horizon) when it does not.
+    ``fit_deskew_pathways._classify_market`` exactly. Events are
+    ``(offset_s, cumulative_passive_fraction_capped_at_1)`` at each passive
+    leg fill, in time order -- the fractional completion path, not only the
+    full-completion timestamp.
     """
     ts, asset_id, price, size, side = trades[index]
     if side != "SELL":
@@ -171,6 +173,7 @@ def _replay_completion_time(
         return None
     deadline = ts + horizon_ns
     remaining = held_size
+    events: list[tuple[float, float]] = []
     for ts2, asset2, price2, size2, side2 in trades[index + 1 :]:
         if ts2 > deadline or remaining <= _TOL:
             break
@@ -179,9 +182,11 @@ def _replay_completion_time(
             or asset2 == asset_id and side2 == "BUY" and price2 >= ask_held - _TOL
         ):
             remaining -= min(float(size2), remaining)
+            fraction = min(1.0, 1.0 - remaining / held_size)
+            events.append(((ts2 - ts) / 1_000_000_000.0, fraction))
         if remaining <= _TOL:
-            return ts, (ts2 - ts) / 1_000_000_000.0
-    return ts, None
+            return ts, (ts2 - ts) / 1_000_000_000.0, tuple(events)
+    return ts, None, tuple(events)
 
 
 def _empirical_cdf(
@@ -196,6 +201,25 @@ def _empirical_cdf(
         min(1.0, float(np.searchsorted(completed, t, side="right")) / n) for t in grid
     ]
     return cdf, len(completed)
+
+
+def _mean_fraction_curve(
+    event_lists: list[tuple[tuple[float, float], ...]], grid: list[float]
+) -> list[float]:
+    """F(t): mean over fills of cumulative passive fraction completed by t."""
+    n = len(event_lists)
+    if n == 0:
+        return [0.0] * len(grid)
+    totals = [0.0] * len(grid)
+    for events in event_lists:
+        pos = 0
+        fraction = 0.0
+        for gi, t in enumerate(grid):
+            while pos < len(events) and events[pos][0] <= t:
+                fraction = events[pos][1]
+                pos += 1
+            totals[gi] += fraction
+    return [min(1.0, max(0.0, total / n)) for total in totals]
 
 
 def _quantile_s(grid: list[float], cdf: list[float], q: float) -> float | None:
@@ -222,6 +246,7 @@ def _cell(
     offsets: list[float | None],
     grid: list[float],
     cdf: list[float],
+    frac_cdf: list[float],
     basis: str,
 ) -> dict[str, Any]:
     completed = sum(1 for offset in offsets if offset is not None)
@@ -232,6 +257,7 @@ def _cell(
         "completed_n": completed,
         "censored_n": len(offsets) - completed,
         "cdf": [round(float(v), 10) for v in cdf],
+        "expected_fraction_completed": [round(float(v), 10) for v in frac_cdf],
         "median_s": _quantile_s(grid, cdf, 0.5),
         "p90_s": _quantile_s(grid, cdf, 0.9),
         "basis": basis,
@@ -239,47 +265,63 @@ def _cell(
 
 
 def _fit_cells(
-    records: list[tuple[str, str, float | None]], grid: list[float]
+    records: list[
+        tuple[str, str, float | None, tuple[tuple[float, float], ...]]
+    ],
+    grid: list[float],
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Pooled, pooled|bucket and cohort|bucket cells with shrinkage."""
-    pooled_offsets = [offset for _, _, offset in records]
+    """Pooled, pooled|bucket and cohort|bucket cells with shrinkage.
+
+    Both curves (full-completion CDF and mean-fraction curve F) shrink with
+    the identical weights/rules toward their parent curve.
+    """
+    pooled_offsets = [offset for _, _, offset, _ in records]
     pooled_cdf, _ = _empirical_cdf(pooled_offsets, grid)
+    pooled_frac = _mean_fraction_curve([ev for *_, ev in records], grid)
     pooled = _cell(
         cohort="pooled",
         bucket="all",
         offsets=pooled_offsets,
         grid=grid,
         cdf=pooled_cdf,
+        frac_cdf=pooled_frac,
         basis=f"pooled empirical:n={len(pooled_offsets)}",
     )
 
     by_bucket: dict[str, list[float | None]] = defaultdict(list)
+    by_bucket_events: dict[str, list[tuple[tuple[float, float], ...]]] = defaultdict(list)
     by_cell: dict[str, list[float | None]] = defaultdict(list)
+    by_cell_events: dict[str, list[tuple[tuple[float, float], ...]]] = defaultdict(list)
     cell_cohort_bucket: dict[str, tuple[str, str]] = {}
-    for cohort, bucket, offset in records:
+    for cohort, bucket, offset, events in records:
         by_bucket[bucket].append(offset)
+        by_bucket_events[bucket].append(events)
         key = f"{cohort}|{bucket}"
         by_cell[key].append(offset)
+        by_cell_events[key].append(events)
         cell_cohort_bucket[key] = (cohort, bucket)
 
     pooled_buckets: dict[str, dict[str, Any]] = {}
     for bucket, offsets in sorted(by_bucket.items()):
         empirical, _ = _empirical_cdf(offsets, grid)
+        emp_frac = _mean_fraction_curve(by_bucket_events[bucket], grid)
         n = len(offsets)
         if n < MIN_CELL_N:
             cdf = list(pooled_cdf)
+            frac = list(pooled_frac)
             basis = (
                 f"pooled-fallback:n={n}<{MIN_CELL_N} carries pooled curve"
             )
         else:
             cdf = _shrink(empirical, pooled_cdf, n, SHRINKAGE_K)
+            frac = _shrink(emp_frac, pooled_frac, n, SHRINKAGE_K)
             basis = (
                 f"pooled|{bucket} empirical shrunk to pooled:"
                 f" w={n / (n + SHRINKAGE_K):.3f} (n={n}, k={SHRINKAGE_K:g})"
             )
         pooled_buckets[bucket] = _cell(
             cohort="pooled", bucket=bucket, offsets=offsets, grid=grid,
-            cdf=cdf, basis=basis,
+            cdf=cdf, frac_cdf=frac, basis=basis,
         )
 
     cells: dict[str, dict[str, Any]] = {
@@ -289,22 +331,26 @@ def _fit_cells(
         cohort, bucket = cell_cohort_bucket[key]
         parent = pooled_buckets[bucket]
         parent_cdf = [float(v) for v in parent["cdf"]]
+        parent_frac = [float(v) for v in parent["expected_fraction_completed"]]
         empirical, _ = _empirical_cdf(offsets, grid)
+        emp_frac = _mean_fraction_curve(by_cell_events[key], grid)
         n = len(offsets)
         if n < MIN_CELL_N:
             cdf = list(parent_cdf)
+            frac = list(parent_frac)
             basis = (
                 f"pooled-fallback:n={n}<{MIN_CELL_N} carries pooled|{bucket} curve"
             )
         else:
             cdf = _shrink(empirical, parent_cdf, n, SHRINKAGE_K)
+            frac = _shrink(emp_frac, parent_frac, n, SHRINKAGE_K)
             basis = (
                 f"{cohort}|{bucket} empirical shrunk to pooled|{bucket}:"
                 f" w={n / (n + SHRINKAGE_K):.3f} (n={n}, k={SHRINKAGE_K:g})"
             )
         cells[key] = _cell(
             cohort=cohort, bucket=bucket, offsets=offsets, grid=grid,
-            cdf=cdf, basis=basis,
+            cdf=cdf, frac_cdf=frac, basis=basis,
         )
     return pooled, pooled_buckets, cells
 
@@ -342,40 +388,70 @@ def main(argv: list[str] | None = None) -> int:
     books = _load_books(con, asset_ids)
     con.close()
 
-    records: list[tuple[str, str, float | None]] = []
+    records: list[
+        tuple[str, str, float | None, tuple[tuple[float, float], ...]]
+    ] = []
     cohort_counts: dict[str, int] = defaultdict(int)
     for cid in traded:
         row = markets[cid]
         cohort = _cohort_of(row)
         market_trades = trades[cid]
         for index in range(len(market_trades)):
-            replayed = _replay_completion_time(
-                row, market_trades, index, books, horizon_ns
-            )
+            replayed = _replay_fill(row, market_trades, index, books, horizon_ns)
             if replayed is None:
                 continue
-            fill_ts_ns, completion_s = replayed
+            fill_ts_ns, completion_s, events = replayed
             hour = datetime.fromtimestamp(fill_ts_ns / 1_000_000_000.0, UTC).hour
-            records.append((cohort, _time_bucket(hour), completion_s))
+            records.append((cohort, _time_bucket(hour), completion_s, events))
             cohort_counts[cohort] += 1
     if not records:
         raise SystemExit("no classified fill in the tape; refusing to write a curve")
 
     pooled, pooled_buckets, cells = _fit_cells(records, grid)
-    completed_total = sum(1 for _, _, offset in records if offset is not None)
+    completed_total = sum(1 for _, _, offset, _ in records if offset is not None)
 
-    def _cdf_at(t: float) -> float:
+    def _curve_at(values: list[float], t: float) -> float:
         value = 0.0
-        for gt, share in zip(grid, pooled["cdf"], strict=True):
+        for gt, share in zip(grid, values, strict=True):
             if gt > t:
                 break
             value = float(share)
         return value
 
     pooled_cdf_at = {
-        label: round(_cdf_at(t), 10) for label, t in CHECKPOINTS
+        label: round(_curve_at(pooled["cdf"], t), 10)
+        for label, t in CHECKPOINTS
+    }
+    pooled_fraction_at = {
+        label: round(_curve_at(pooled["expected_fraction_completed"], t), 10)
+        for label, t in CHECKPOINTS
     }
     log.info(f"patience pooled CDF at checkpoints: {pooled_cdf_at}")
+    log.info(f"patience pooled expected-fraction at checkpoints: {pooled_fraction_at}")
+    # ΔF>0 at 30m: step containing 1800s on the grid; share of fills with a
+    # passive-fraction increase inside that step, and its mean ΔF.
+    _next_30m = next(t for t in grid if t >= 1800.0)
+    _prev_30m = grid[grid.index(_next_30m) - 1] if grid.index(_next_30m) > 0 else 0.0
+    _delta_positive = sum(
+        1
+        for *_, events in records
+        if any(_prev_30m < off <= _next_30m for off, _ in events)
+    )
+    frac_delta_30m = {
+        "share_fills_delta_positive": round(
+            _delta_positive / len(records), 10
+        ),
+        "step_s": [round(_prev_30m, 3), round(_next_30m, 3)],
+        "mean_delta_fraction": round(
+            _curve_at(pooled["expected_fraction_completed"], _next_30m)
+            - _curve_at(pooled["expected_fraction_completed"], _prev_30m),
+            10,
+        ),
+        "pooled_F_30m": round(
+            _curve_at(pooled["expected_fraction_completed"], 1800.0), 10
+        ),
+    }
+    log.info(f"patience pooled ΔF at 30m: {frac_delta_30m}")
 
     for bucket in sorted(pooled_buckets):
         cell = pooled_buckets[bucket]
@@ -416,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
             "fill": "eligible one-sided SELL fill, same eligibility as fit_deskew_pathways",
             "completion": "first timestamp cumulative passive fraction (opposite-bid + held-ask legs) reaches 1.0 within the 24h replay window; otherwise censored at 24h",
             "cdf": "share of the cell's fills completed by each grid time (Kaplan-Meier; no fill is censored before 24h)",
+            "expected_fraction_completed": "F(t): mean over the cell's fills of cumulative passive fraction completed by each grid time (fractional opposite-bid + held-ask completions, capped at 1)",
             "cohort": "census category when carried, else infer_market_category(question), else pooled",
             "time_bucket": "UTC hour of the fill in 6h buckets 00-06/06-12/12-18/18-24",
             "median_s_p90_s": "first grid time the CDF reaches 0.5/0.9; null when the censored tail never reaches it within the horizon",
@@ -426,6 +503,8 @@ def main(argv: list[str] | None = None) -> int:
             "censored_fills": len(records) - completed_total,
         },
         "pooled_cdf_at": pooled_cdf_at,
+        "pooled_fraction_at": pooled_fraction_at,
+        "frac_delta_30m": frac_delta_30m,
         "pooled": pooled,
         "buckets": pooled_buckets,
         "cells": cells,
