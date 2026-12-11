@@ -500,12 +500,16 @@ def _rescan_with_measured_friction(
             log.debug(f"[MARKET SWITCH] Full-universe rescan supplement failed: {exc}")
             full_cands = []
         if is_plain_opp_scanner and not full_cands:
-            ranked = list(
-                switcher.scanner.scan_and_rank_markets(
-                    allocated_capital_usd=switcher.allocated_capital_usd,
-                    quote_horizon_s=switcher.quote_horizon_s,
+            try:
+                ranked = list(
+                    switcher.scanner.scan_and_rank_markets(
+                        allocated_capital_usd=switcher.allocated_capital_usd,
+                        quote_horizon_s=switcher.quote_horizon_s,
+                    )
                 )
-            )
+            except Exception as exc:  # noqa: BLE001 - a refusal must not kill the rescan
+                log.warning(f"[MARKET SWITCH] Ranked rescan refused: {exc}")
+                ranked = []
         skip_neg_risk = _skip_neg_risk_for_ctx(ctx)
         by_cid = {opp.condition_id: opp for opp in ranked}
         for c in full_cands:
@@ -1246,7 +1250,18 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
 async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
     """Re-scan the rewards universe on the market-lifecycle cadence."""
     if getattr(ctx, "portfolio", None) is not None and getattr(ctx, "slots", None):
-        await _drain_and_deploy_portfolio(ctx, now, feed_stale)
+        try:
+            await _drain_and_deploy_portfolio(ctx, now, feed_stale)
+        except Exception as exc:  # noqa: BLE001 - one refused market must not kill the rescan
+            from polymarketbot.strategy.sizing import SizingInputsUnmeasured
+
+            if isinstance(exc, SizingInputsUnmeasured):
+                log.warning(
+                    "[MARKET SWITCH] Portfolio rescan refused a candidate's "
+                    f"measurement; keeping the current portfolio: {exc}"
+                )
+            else:
+                log.error(f"[MARKET SWITCH] Portfolio rescan failed: {exc}")
         return
     # -- Rewards re-scan & opportunistic switch (every 60 s) -------------
     if ctx.switcher is not None and now - ctx.last_market_switch_scan >= MARKET_STATUS_INTERVAL:
