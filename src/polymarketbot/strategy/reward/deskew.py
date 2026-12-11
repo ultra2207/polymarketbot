@@ -10,9 +10,12 @@ Based on 2026 Quantitative Market Making Research (Jane Street, Citadel, Optiver
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
+import threading
 from dataclasses import dataclass, fields
+from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 
@@ -69,6 +72,351 @@ the window, sample size, definition and source of every field. An absent
 artifact means the fit was never produced, and
 :class:`DynamicDeSkewOptimizer` refuses to act.
 """
+
+PATIENCE_ARTIFACT = "data/derived/patience_curve.json"
+"""Where the measured passive-completion patience curve is read from.
+
+:mod:`polymarketbot.tools.fit_patience` fits, from the tape, how long the
+resting passive legs actually take to complete a one-sided fill, per market
+cohort x UTC 6h bucket, and writes this file. An absent or unusable artifact
+returns ``None`` from :func:`load_patience_curve` and the optimizer falls
+back to its scalar holding gates; no patience number is ever hand-set here.
+"""
+
+#: UTC 6-hour bucket labels, in order. Shared vocabulary with the fit.
+_PATIENCE_TIME_BUCKETS: tuple[tuple[int, str], ...] = (
+    (0, "00-06"),
+    (6, "06-12"),
+    (12, "12-18"),
+    (18, "18-24"),
+)
+
+
+def _patience_time_bucket(utc_hour: int) -> str:
+    label = _PATIENCE_TIME_BUCKETS[0][1]
+    for start, name in _PATIENCE_TIME_BUCKETS:
+        if utc_hour >= start:
+            label = name
+    return label
+
+
+@dataclass(frozen=True)
+class PatienceCell:
+    """One fitted completion curve: CDF over a log-spaced seconds grid."""
+
+    grid_seconds: tuple[float, ...]
+    cdf: tuple[float, ...]
+    n_fills: int
+    median_s: float | None = None
+    p90_s: float | None = None
+    basis: str = ""
+
+    def cdf_at(self, elapsed_s: float) -> float:
+        """Completion share by ``elapsed_s`` (step function on the grid)."""
+        value = 0.0
+        for t, share in zip(self.grid_seconds, self.cdf, strict=True):
+            if t > elapsed_s:
+                break
+            value = share
+        return value
+
+    def floor_seconds(self) -> float:
+        """First grid time at which the CDF reaches 0.05 (curve-derived floor).
+
+        Before this point fewer than 5% of measured fills had completed, so
+        the patience test looks ahead to it in one step instead of judging
+        completion on the coarse first grid interval. When the measured CDF
+        never reaches 0.05 the floor is the last grid time (the horizon).
+        """
+        for t, share in zip(self.grid_seconds, self.cdf, strict=True):
+            if share >= 0.05:
+                return float(t)
+        return float(self.grid_seconds[-1]) if self.grid_seconds else 0.0
+
+
+@dataclass(frozen=True)
+class PatienceCurve:
+    """The fitted patience artifact: per-cell curves plus the pooled curve."""
+
+    cells: dict[str, PatienceCell]
+    pooled: PatienceCell | None = None
+    horizon_s: float | None = None
+    measured_at: str | None = None
+
+    def cell_for(
+        self, cohort: str | None, utc_hour: int
+    ) -> tuple[str, PatienceCell] | None:
+        """The cell for ``cohort`` at ``utc_hour``, degrading to pooled cells."""
+        bucket = _patience_time_bucket(utc_hour)
+        candidates: list[str] = []
+        if cohort:
+            candidates.append(f"{cohort}|{bucket}")
+        candidates.append(f"pooled|{bucket}")
+        for key in candidates:
+            cell = self.cells.get(key)
+            if cell is not None:
+                return key, cell
+        if self.pooled is not None:
+            return "pooled", self.pooled
+        return None
+
+
+@dataclass(frozen=True)
+class PatienceDecision:
+    """The hazard-based hold/cross test for one held position."""
+
+    hold: bool
+    elapsed_s: float
+    dt_s: float
+    """Seconds in the tested next step (to the next grid point, or to the
+    curve-derived floor when still below it)."""
+    hazard: float
+    """P(passive completion in the next step | not completed yet)."""
+    expected_saving_cents: float
+    """``hazard * passive_saving_cents``: expected saving of waiting one step."""
+    expected_adverse_cents: float
+    """``adverse_rate_cents_per_s * dt_s``: expected adverse drift over the step."""
+    passive_saving_cents: float
+    adverse_rate_cents_per_s: float
+    cell_key: str
+    cell_basis: str
+    floor_s: float
+    p90_s: float | None
+    cdf_now: float
+    reason: str
+_PATIENCE_LOCK = threading.Lock()
+_PATIENCE_CACHE: PatienceCurve | None = None
+_PATIENCE_CACHE_MTIME: float | None = None
+_PATIENCE_CACHE_TRIED = False
+_PATIENCE_WARNED_MTIME: float | None = None
+_PATIENCE_WARNED_DONE = False
+
+
+def _warn_patience_once(mtime: float | None, reason: str) -> None:
+    global _PATIENCE_WARNED_MTIME, _PATIENCE_WARNED_DONE
+    if not _PATIENCE_WARNED_DONE or _PATIENCE_WARNED_MTIME != mtime:
+        _PATIENCE_WARNED_DONE = True
+        _PATIENCE_WARNED_MTIME = mtime
+        log.warning(
+            "patience curve %s (data/derived/patience_curve.json); "
+            "de-skew holding gates fall back to the scalar fitted bounds",
+            reason,
+        )
+
+
+def _parse_patience_cell(raw: object) -> PatienceCell | None:
+    """One artifact cell, validated monotone on a strictly rising grid."""
+    if not isinstance(raw, dict):
+        return None
+    grid_raw = raw.get("grid_seconds")
+    cdf_raw = raw.get("cdf")
+    if not isinstance(grid_raw, list) or not isinstance(cdf_raw, list):
+        return None
+    if not grid_raw or len(grid_raw) != len(cdf_raw):
+        return None
+    try:
+        grid = tuple(float(v) for v in grid_raw)
+        cdf = tuple(float(v) for v in cdf_raw)
+        n_fills = int(raw.get("n_fills") or 0)
+    except (TypeError, ValueError):
+        return None
+    if any(not math.isfinite(v) or v <= 0.0 for v in grid):
+        return None
+    if any(b <= a for a, b in itertools.pairwise(grid)):
+        return None
+    if any(not math.isfinite(v) or v < 0.0 or v > 1.0 for v in cdf):
+        return None
+    if any(b < a - 1e-9 for a, b in itertools.pairwise(cdf)):
+        return None
+    if n_fills < 0:
+        return None
+    def _quantile(name: str) -> float | None:
+        value = raw.get(name)
+        if value is None:
+            return None
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if math.isfinite(parsed) and parsed > 0.0 else None
+    return PatienceCell(
+        grid_seconds=grid,
+        cdf=cdf,
+        n_fills=n_fills,
+        median_s=_quantile("median_s"),
+        p90_s=_quantile("p90_s"),
+        basis=str(raw.get("basis") or ""),
+    )
+
+
+def load_patience_curve(
+    path: str | Path = PATIENCE_ARTIFACT,
+) -> PatienceCurve | None:
+    """The fitted patience curve, mtime-cached; ``None`` when unusable.
+
+    Mirrors ``fill_economics.load_hour_dow_profile``: cached by file mtime, a
+    missing or malformed artifact warns once per file state and returns
+    ``None`` so the caller falls back to the scalar fitted holding gates.
+    Per-cell grids fall back to the artifact's top-level ``grid_seconds``
+    when a cell does not carry its own.
+    """
+    global _PATIENCE_CACHE, _PATIENCE_CACHE_MTIME, _PATIENCE_CACHE_TRIED
+    target = Path(path)
+    try:
+        mtime = target.stat().st_mtime
+    except OSError:
+        _warn_patience_once(None, "artifact missing")
+        return None
+    with _PATIENCE_LOCK:
+        if _PATIENCE_CACHE_TRIED and _PATIENCE_CACHE_MTIME == mtime:
+            return _PATIENCE_CACHE
+    curve: PatienceCurve | None = None
+    try:
+        payload = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        payload = None
+    if isinstance(payload, dict):
+        top_grid = payload.get("grid_seconds")
+        def _with_grid(raw_cell: object) -> object:
+            if isinstance(raw_cell, dict) and isinstance(top_grid, list):
+                merged = dict(raw_cell)
+                merged.setdefault("grid_seconds", top_grid)
+                return merged
+            return raw_cell
+        cells: dict[str, PatienceCell] = {}
+        raw_cells = payload.get("cells")
+        if isinstance(raw_cells, dict):
+            for key, raw_cell in raw_cells.items():
+                parsed = _parse_patience_cell(_with_grid(raw_cell))
+                if parsed is not None:
+                    cells[str(key)] = parsed
+        pooled = _parse_patience_cell(_with_grid(payload.get("pooled")))
+        horizon_raw = payload.get("horizon_s")
+        try:
+            horizon_s = float(horizon_raw) if horizon_raw is not None else None
+        except (TypeError, ValueError):
+            horizon_s = None
+        if horizon_s is not None and not (math.isfinite(horizon_s) and horizon_s > 0.0):
+            horizon_s = None
+        if pooled is not None or cells:
+            curve = PatienceCurve(
+                cells=cells,
+                pooled=pooled,
+                horizon_s=horizon_s,
+                measured_at=str(payload.get("measured_at") or "") or None,
+            )
+    if curve is None:
+        _warn_patience_once(mtime, "artifact unusable")
+    with _PATIENCE_LOCK:
+        _PATIENCE_CACHE = curve
+        _PATIENCE_CACHE_MTIME = mtime
+        _PATIENCE_CACHE_TRIED = True
+    return curve
+
+
+def patience_decision(
+    *,
+    elapsed_s: float,
+    passive_saving_cents: float,
+    adverse_rate_cents_per_s: float,
+    cohort: str | None = None,
+    utc_hour: int | None = None,
+    curve: PatienceCurve | None = None,
+) -> PatienceDecision | None:
+    """Hold while waiting one more step pays, cross when it does not.
+
+    The step is to the next grid point of the cell's fitted completion CDF
+    (``cohort`` x UTC 6h bucket, degrading to the pooled cells), extended to
+    the cell's curve-derived floor while still below it. With
+    ``h = (CDF(t+dt) - CDF(t)) / (1 - CDF(t))`` the hazard of passive
+    completion in that step:
+
+    * ``expected_saving = h * passive_saving_cents`` -- the crossing friction
+      a completion in this step avoids, weighted by its measured probability;
+    * ``expected_adverse = adverse_rate_cents_per_s * dt`` -- the adverse
+      drift the step carries.
+
+    HOLD while ``expected_saving > expected_adverse`` and ``elapsed`` is
+    below the cell's fitted p90 completion time (the last grid time when the
+    censored tail never reaches p90 within the horizon); otherwise the
+    patience test allows the cross. Returns ``None`` when no curve is fitted
+    so the caller keeps its scalar gates. Hard safety vetoes (aged
+    inventory, affordability, landing-risk pricing, unmeasured-input
+    refusals) live in the caller and are never overridden here.
+    """
+    elapsed = float(elapsed_s)
+    saving = float(passive_saving_cents)
+    rate = max(0.0, float(adverse_rate_cents_per_s))
+    if not math.isfinite(elapsed) or elapsed < 0.0:
+        raise ValueError(f"elapsed_s must be finite and non-negative, got {elapsed_s!r}")
+    if not math.isfinite(saving) or not math.isfinite(rate):
+        raise ValueError("passive saving and adverse rate must be finite")
+    active = curve if curve is not None else load_patience_curve()
+    if active is None:
+        return None
+    hour = int(utc_hour) if utc_hour is not None else datetime.now(UTC).hour
+    if not 0 <= hour <= 23:
+        raise ValueError(f"utc_hour must be in [0, 23], got {utc_hour!r}")
+    found = active.cell_for(cohort, hour)
+    if found is None:
+        return None
+    cell_key, cell = found
+    grid = cell.grid_seconds
+    floor_s = cell.floor_seconds()
+    cdf_now = cell.cdf_at(elapsed)
+    if elapsed < floor_s:
+        t_next = floor_s
+    else:
+        t_next = next((t for t in grid if t > elapsed), grid[-1])
+    dt_s = max(0.0, float(t_next) - elapsed)
+    cdf_next = cell.cdf_at(float(t_next))
+    survival = 1.0 - cdf_now
+    hazard = 0.0
+    if dt_s > 0.0 and survival > 0.0:
+        hazard = min(1.0, max(0.0, (cdf_next - cdf_now) / survival))
+    expected_saving = hazard * saving
+    expected_adverse = rate * dt_s
+    p90_limit = float(cell.p90_s) if cell.p90_s is not None else float(grid[-1])
+    past_p90 = elapsed >= p90_limit
+    hold = bool(dt_s > 0.0 and not past_p90 and expected_saving > expected_adverse)
+    if past_p90:
+        verdict = (
+            f"elapsed {elapsed:.1f}s at/past the fitted p90 completion "
+            f"{p90_limit:.1f}s of cell {cell_key}"
+        )
+    elif hold:
+        verdict = (
+            f"expected saving {expected_saving:.4f}c/sh "
+            f"(hazard {hazard:.4f} x {saving:.3f}c/sh) exceeds expected adverse "
+            f"{expected_adverse:.4f}c/sh over the next {dt_s:.1f}s"
+        )
+    else:
+        verdict = (
+            f"expected saving {expected_saving:.4f}c/sh "
+            f"(hazard {hazard:.4f} x {saving:.3f}c/sh) does not exceed expected "
+            f"adverse {expected_adverse:.4f}c/sh over the next {dt_s:.1f}s"
+        )
+    reason = (
+        f"measured patience [{cell_key}]: {verdict}; "
+        f"CDF({elapsed:.1f}s)={cdf_now:.3f}, floor {floor_s:.1f}s, "
+        f"n={cell.n_fills} ({cell.basis})"
+    )
+    return PatienceDecision(
+        hold=hold,
+        elapsed_s=elapsed,
+        dt_s=dt_s,
+        hazard=hazard,
+        expected_saving_cents=expected_saving,
+        expected_adverse_cents=expected_adverse,
+        passive_saving_cents=saving,
+        adverse_rate_cents_per_s=rate,
+        cell_key=cell_key,
+        cell_basis=cell.basis,
+        floor_s=floor_s,
+        p90_s=cell.p90_s,
+        cdf_now=cdf_now,
+        reason=reason,
+    )
 
 
 @dataclass(frozen=True)
@@ -745,6 +1093,38 @@ class DynamicDeSkewOptimizer:
         horizons = max(1.0, float(holding_time_seconds) / horizon)
         return cost_cents * math.sqrt(horizons)
 
+    def _patience_adverse_rate_cents_per_s(
+        self,
+        micro_price_drift_cents: float,
+        holding_time_seconds: float,
+    ) -> float:
+        """Measured adverse drift rate, cents/share/second, for the patience test.
+
+        The observed micro-price drift is a cumulative move over the time the
+        position has actually been held, so its rate is ``|drift| / elapsed``.
+        That rate is floored at the fitted toxicity quantile spread over the
+        fitted holding horizon (the ``drift_toxicity_cents`` markout the
+        holding-cost path already charges, per measured horizon): a position
+        younger than any measurable drift still carries the adverse walk the
+        fit measured for a toxic print. Both terms come from the calibration
+        artifact; nothing here is a hand-set rate.
+        """
+        model = self.calibration.holding_model
+        horizon = (
+            float(model.horizon_seconds)
+            if model is not None
+            else float(self.max_holding_seconds)
+        )
+        floor_rate = 0.0
+        if math.isfinite(horizon) and horizon > 0.0:
+            floor_rate = float(self.drift_thresh_cents) / horizon
+        elapsed = float(holding_time_seconds)
+        observed_rate = 0.0
+        if math.isfinite(elapsed) and elapsed > 0.0:
+            observed_rate = abs(float(micro_price_drift_cents)) / elapsed
+        rate = max(observed_rate, floor_rate)
+        return rate if math.isfinite(rate) and rate > 0.0 else 0.0
+
     def evaluate_skew(
         self,
         shares_yes: float,
@@ -760,6 +1140,8 @@ class DynamicDeSkewOptimizer:
         time_to_resolution_days: float | None = None,
         spendable_cash_usd: float | None = None,
         force_flatten: bool = False,
+        patience_cohort: str | None = None,
+        patience_utc_hour: int | None = None,
     ) -> DeSkewDecision:
         """Evaluate inventory and return the optimal cost-minimizing de-skewing trajectory.
 
@@ -777,6 +1159,13 @@ class DynamicDeSkewOptimizer:
         already decided to leave the market (a switch migration blocked by
         inventory) must cross the residual, not price it as a passive leg that
         will complete before the decision to leave.
+
+        ``patience_cohort`` / ``patience_utc_hour`` select the fitted
+        passive-completion cell for the Tier-2 patience test. Defaults keep
+        the pooled curve: no cohort (the quoting caller does not carry the
+        market question into this method) and the current UTC hour from the
+        system clock. A fitted curve replaces the scalar holding gates
+        below; without one they stand unchanged.
         """
         net_q = shares_yes - shares_no  # q > 0: Long YES; q < 0: Long NO
         abs_q = abs(net_q)
@@ -924,40 +1313,79 @@ class DynamicDeSkewOptimizer:
 
         # 4b. HOLD / COMPLETE INSTEAD OF CROSSING
         # A Tier-2 cross pays the half-spread plus the taker fee on every share
-        # it moves. It only beats holding the position when the adverse move it
-        # avoids is larger than that friction, and it never happens before the
-        # measured round-trip holding time: a position opened fractions of a
-        # second ago has not aged, it is the pair the maker leg is still
-        # completing. Crossing it locks in the spread and the fee.
-        holding_floor_s = float(self.calibration.holding_min_seconds)
-        if holding_time_seconds < holding_floor_s:
-            return DeSkewDecision(
-                pathway=DeSkewPathway.HOLD_STABLE,
-                urgency_level="LOW",
-                target_token="NONE",
-                action_side="NONE",
-                order_type="NONE",
-                target_price=0.0,
-                target_size=0.0,
-                expected_cost_bps=0.0,
-                synthetic_savings_cents=0.0,
-                reason=(
-                    f"Tier 2 hold: position held {holding_time_seconds:.2f}s < fitted "
-                    f"minimum round-trip holding {holding_floor_s:.2f}s; letting the "
-                    "passive leg complete instead of crossing"
+        # it moves. When the fitted patience curve exists, the hold test is
+        # measured, not scalar: keep waiting while the expected saving of
+        # waiting one more grid step (completion hazard x crossing friction
+        # avoided) exceeds the expected adverse drift over that step, and
+        # while age is below the cell's fitted p90 completion time. The
+        # scalar gates below stand only when no curve is fitted. Patience
+        # never overrides the hard vetoes: aged inventory and a decided
+        # flatten skip it entirely, and the hold-vs-best-exit compare,
+        # affordability, landing-risk pricing and unmeasured-input refusals
+        # further down are untouched.
+        cross_friction_cents = (spread_yes_cents / 2.0) + (self.taker_fee * 100.0)
+        expected_adverse_cents = max(
+            abs(micro_price_drift_cents), float(self.drift_thresh_cents)
+        )
+        patience: PatienceDecision | None = None
+        if not is_aged_inventory and not force_flatten:
+            patience = patience_decision(
+                elapsed_s=float(holding_time_seconds),
+                passive_saving_cents=cross_friction_cents,
+                adverse_rate_cents_per_s=self._patience_adverse_rate_cents_per_s(
+                    micro_price_drift_cents, holding_time_seconds
                 ),
+                cohort=patience_cohort,
+                utc_hour=patience_utc_hour,
             )
+            if patience is not None and patience.hold:
+                return DeSkewDecision(
+                    pathway=DeSkewPathway.HOLD_STABLE,
+                    urgency_level="LOW",
+                    target_token="NONE",
+                    action_side="NONE",
+                    order_type="NONE",
+                    target_price=0.0,
+                    target_size=0.0,
+                    expected_cost_bps=0.0,
+                    synthetic_savings_cents=round(patience.expected_saving_cents, 3),
+                    reason=f"Tier 2 hold: {patience.reason}",
+                )
+
+        # Scalar fallback, curve absent (or a hard veto skipped it): never
+        # cross before the fitted minimum round-trip holding time -- a
+        # position opened fractions of a second ago is the pair the maker leg
+        # is still completing, and crossing it locks in spread plus fee.
+        if patience is None:
+            holding_floor_s = float(self.calibration.holding_min_seconds)
+            if holding_time_seconds < holding_floor_s:
+                return DeSkewDecision(
+                    pathway=DeSkewPathway.HOLD_STABLE,
+                    urgency_level="LOW",
+                    target_token="NONE",
+                    action_side="NONE",
+                    order_type="NONE",
+                    target_price=0.0,
+                    target_size=0.0,
+                    expected_cost_bps=0.0,
+                    synthetic_savings_cents=0.0,
+                    reason=(
+                        f"Tier 2 hold: position held {holding_time_seconds:.2f}s < fitted "
+                        f"minimum round-trip holding {holding_floor_s:.2f}s; letting the "
+                        "passive leg complete instead of crossing"
+                    ),
+                )
 
         # The adverse loss the cross avoids, in cents per share: the measured
         # micro-price drift, floored at the fitted toxicity quantile the tape
         # says a toxic print implies. Below the crossing friction, holding the
         # pair is cheaper than paying the spread plus the fee to leave it.
-        cross_friction_cents = (spread_yes_cents / 2.0) + (self.taker_fee * 100.0)
-        expected_adverse_cents = max(
-            abs(micro_price_drift_cents), float(self.drift_thresh_cents)
-        )
+        # Superseded by the patience test whenever a curve was fitted: a
+        # patience cross (past p90, or adverse drift outrunning the expected
+        # saving) must not be re-held by this scalar comparison.
         if (
-            is_toxic_flow
+            patience is None
+            and is_toxic_flow
             and expected_adverse_cents <= cross_friction_cents
             and not force_flatten
         ):
