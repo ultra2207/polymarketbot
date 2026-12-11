@@ -1477,15 +1477,19 @@ def find_optimal_lp_markets(
                         condition_id=str(cand.get("condition_id") or ""),
                         category=cand.get("category"),
                         fee_rate_bps=cand.get("fee_rate_bps"),
+                        rewards_min_size=float(cand.get("min_size") or 0.0) or None,
                     )
-            except SizingInputsUnmeasured:
-                # A candidate whose fill risk cannot be priced at its holding
-                # horizon is not quotable, but one unpriceable candidate must
-                # not abort the whole universe scan (it did, killing rescans).
-                calm_rejects["fill_risk_unmeasured"] = (
-                    calm_rejects.get("fill_risk_unmeasured", 0) + 1
+            except SizingInputsUnmeasured as exc:
+                # Unpriceable at the scanner's lot is not a screen verdict: keep
+                # the candidate flagged so the optimizer refuses it by name at
+                # its own marginal size, instead of silently erasing it here.
+                calm_rejects["fill_risk_unmeasured"] += 1
+                cand["fill_unmeasured"] = True
+                cand["fill_unmeasured_reason"] = str(exc)
+                logger.info(
+                    f"[SCANNER FILL UNMEASURED] {cid[:12]} kept for optimizer: {exc}"
                 )
-                return None
+                return cand
 
             if summary is not None:
                 effective_daily = float(summary["conservative_net_daily"])
@@ -1512,14 +1516,22 @@ def find_optimal_lp_markets(
                     cand["stay_fraction"] = max(0.0, 1.0 - p_fill_live)
                     cand["fill_horizon_s"] = horizon_s
             else:
-                # A candidate whose fill risk cannot be priced at its holding
-                # horizon is not quotable. Falling back to the gross payout is
-                # how a market whose realised adverse move was 5.5c/share
-                # ranked as profitable.
-                calm_rejects["fill_risk_unmeasured"] = (
-                    calm_rejects.get("fill_risk_unmeasured", 0) + 1
+                # No spread summary at this lot (missing book levels/maker fee,
+                # or every depth unpriceable): keep flagged for the optimizer,
+                # which refuses it by name at its own marginal size. The gross
+                # payout is NOT substituted - the candidate carries no fill
+                # pricing, so the allocator cannot rank it as profitable.
+                calm_rejects["fill_risk_unmeasured"] += 1
+                cand["fill_unmeasured"] = True
+                cand["fill_unmeasured_reason"] = (
+                    "no conservative spread summary at scanner lot "
+                    f"(maker_fee={maker_fee!r}, tick_c={tick_c:g})"
                 )
-                return None
+                logger.info(
+                    f"[SCANNER FILL UNMEASURED] {cid[:12]} kept for optimizer: "
+                    f"{cand['fill_unmeasured_reason']}"
+                )
+                return cand
 
             fee_penalty = 1.5 if float(cand.get("fee_rate_bps") or 0) > 0 else 1.0
             effective_roi_pct = (effective_daily / max(float(cand["capital_required"]), 1e-6)) * 100.0
@@ -1542,10 +1554,7 @@ def find_optimal_lp_markets(
         # the static fill table, so no market is dropped for speed.
         ranked_for_flow = sorted(
             scored,
-            key=lambda x: (
-                float(x.get("daily_roi_pct") or 0.0),
-                float(x.get("raw_daily_payout") or 0.0),
-            ),
+            key=lambda x: float(x.get("daily_pool") or 0.0),
             reverse=True,
         )
         # ``flow_candidate_limit`` is the capital curve's measured near set:
@@ -1592,7 +1601,11 @@ def find_optimal_lp_markets(
         # keeps its accrued payout and unmeasured fill fields, and the allocator
         # refuses it if it cannot be priced. Dropping it here would make the
         # universe depend on a single DataAPI hiccup.
-        scored = [c for c in checked if c is not None]
+        _checked_cids = {str(c.get("condition_id") or "") for c in checked if c is not None}
+        _unchecked = [
+            c for c in scored if str(c.get("condition_id") or "") not in _checked_cids
+        ]
+        scored = [c for c in checked if c is not None] + _unchecked
     stage_timings.append(("trades", time.monotonic() - trades_started))
 
     rank_started = time.monotonic()
@@ -1603,7 +1616,7 @@ def find_optimal_lp_markets(
     # ones after them. Both remain in the list - the tier orders, it does not cut.
     scored.sort(
         key=lambda x: (
-            0 if x.get("trades_unmeasured") else 1,
+            0 if (x.get("trades_unmeasured") or x.get("fill_unmeasured")) else 1,
             x.get("risk_adjusted_score", x["daily_roi_pct"]),
             x["daily_roi_pct"],
             x["raw_daily_payout"],
