@@ -69,6 +69,10 @@ def _resolve_log_dir(raw: str) -> Path:
 
 
 LOG_DIR = _resolve_log_dir(os.environ.get("LOG_DIR", "data/logs"))
+# A second long-lived process (the census daemon) must not write the same
+# per-source files as the trader: a rotating sink cannot rotate a file another
+# process holds open, so both would append forever. Tag the filenames instead.
+_LOG_TAG = os.environ.get("POLYMARKETBOT_LOG_TAG", "").strip()
 # Human-facing timestamps are IST. Parquet partitions and epoch fields stay UTC.
 IST = timezone(timedelta(hours=5, minutes=30), "IST")
 _FORMAT = (
@@ -361,7 +365,7 @@ def _add_app_sink() -> None:
         return
     try:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
-        sink = _RotatingFileSink(LOG_DIR / "app.log")
+        sink = _RotatingFileSink(LOG_DIR / f"app{_LOG_TAG}.log")
         sink._ensure_open()  # surface a read-only directory here, not on first log
         _APP_SINK = logger.add(
             sink,
@@ -461,7 +465,7 @@ def get_logger(
             if not _under_pytest():
                 try:
                     LOG_DIR.mkdir(parents=True, exist_ok=True)
-                    sink = _RotatingFileSink(LOG_DIR / f"{log_name}.log")
+                    sink = _RotatingFileSink(LOG_DIR / f"{log_name}{_LOG_TAG}.log")
                     sink._ensure_open()
                     file_id = logger.add(
                         sink,

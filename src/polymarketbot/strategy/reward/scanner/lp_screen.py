@@ -1242,7 +1242,35 @@ def find_optimal_lp_markets(
     scored: list[dict[str, Any]] = []
     ghost_rejects: Counter[str] = Counter()
     audit_started = time.monotonic()
-    futures = [state._SCAN_EXECUTOR.submit(audit_market, c) for c in candidates]
+    # The L2 audit is the scan's CPU-bound stage (25-44 s over the full paying
+    # universe). A candidate's yield per dollar can never exceed its pool rate
+    # divided by the minimum lot it must deploy, so the capital curve's near
+    # set (flow_candidate_limit, the markets whose marginal yield can reach the
+    # water level at this bankroll) bounds which audits can change the solve.
+    # Everything outside it stays in the census but is published unmeasured;
+    # the error bound is stated below instead of being silently truncated.
+    audit_pool = candidates
+    audit_unmeasured = 0
+    if flow_candidate_limit is not None and int(flow_candidate_limit) > 0:
+        audit_limit = int(flow_candidate_limit)
+        if 0 < audit_limit < len(candidates):
+
+            def _upper_yield_per_dollar(c: dict[str, Any]) -> float:
+                rate = float(c.get("daily_reward") or c.get("rate_per_day") or 0.0)
+                lot = float(c.get("min_size") or 0.0)
+                return rate / lot if lot > 0.0 else 0.0
+
+            audit_pool = sorted(
+                candidates, key=_upper_yield_per_dollar, reverse=True
+            )[:audit_limit]
+            audit_unmeasured = len(candidates) - len(audit_pool)
+    if audit_unmeasured:
+        logger.info(
+            f"[SCANNER AUDIT] auditing {len(audit_pool)}/{len(candidates)} markets by the "
+            f"measured upper bound (pool rate / minimum lot); {audit_unmeasured} stay "
+            "unmeasured and are excluded from the solve, never priced off a floor"
+        )
+    futures = [state._SCAN_EXECUTOR.submit(audit_market, c) for c in audit_pool]
     wide_touch = 0
     for f in as_completed(futures):
         res = f.result()

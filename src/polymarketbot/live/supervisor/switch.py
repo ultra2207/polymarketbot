@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from polymarketbot.live.runner_market import (
@@ -562,6 +563,8 @@ def _rescan_with_measured_friction(
         )
     switcher.check_opportunity_switch(ranked, exclude_condition_ids=eval_excluded)
     decision = switcher.last_decision
+    if not force_cooldown_evict:
+        decision = _apply_accrual_hurdle(decision, active, now=time.time())
     if force_cooldown_evict and (decision is None or not decision.should_switch):
         fallback = _cooldown_eviction_decision(
             ctx,
@@ -572,6 +575,49 @@ def _rescan_with_measured_friction(
         )
         if fallback is not None:
             return fallback
+    return decision
+
+
+def _next_utc_reset_ts(now: float) -> float:
+    """The venue's next daily reward boundary (00:00 UTC)."""
+    stamp = datetime.fromtimestamp(now, UTC)
+    reset = stamp.replace(hour=0, minute=0, second=0, microsecond=0)
+    if reset.timestamp() <= now:
+        reset = reset + timedelta(days=1)
+    return reset.timestamp()
+
+
+def _apply_accrual_hurdle(
+    decision: "SwitchDecision | None",
+    active: Any,
+    *,
+    now: float,
+) -> "SwitchDecision | None":
+    """Refuse a switch whose gain over the remaining day cannot pay the ramp.
+
+    Scored reward minutes are per-epoch (1440/day) and are never forfeited; a
+    switch costs about ten minutes of the current market's rate while the new
+    quotes ramp and the old ones are pulled. Staying is worth
+    ``old_rate * T``; switching is worth ``new_rate * T - old_rate * 10/1440``
+    where ``T`` is the days left before the 00:00 UTC reset. Move only when the
+    right-hand side is larger.
+    """
+    if decision is None or not decision.should_switch:
+        return decision
+    old_rate = float(getattr(active, "net_expected_yield", 0.0) or 0.0) if active is not None else 0.0
+    if old_rate <= 0.0:
+        return decision
+    t_days = max(0.0, (_next_utc_reset_ts(now) - now) / 86_400.0)
+    penalty = old_rate * (10.0 / 1_440.0)
+    gain_over_day = float(decision.expected_gain_per_day) * t_days
+    if gain_over_day <= penalty:
+        log.info(
+            f"[MARKET SWITCH] refused: expected gain ${float(decision.expected_gain_per_day):+.2f}/day "
+            f"over the remaining {t_days * 24.0 * 60.0:.0f} min = ${gain_over_day:.4f} "
+            f"does not beat the 10-minute accrual penalty ${penalty:.4f} of the "
+            f"current ${old_rate:.2f}/day market; keeping it"
+        )
+        return None
     return decision
 
 
@@ -1063,6 +1109,17 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
                     continue
         pre_event_reason = gate_exit_reason(slot, now)
         drain_why = reason or pre_event_reason
+        if drain_why == "insufficient_lot_cash":
+            # The slot cannot fund the venue's integer lot right now. Closing
+            # it forfeits the pool's day accrual and re-enters elsewhere; the
+            # KKT rescan (every scan interval) reallocates capital. Hold the
+            # slot unquoted until then instead of draining it.
+            log.warning(
+                f"[PORTFOLIO] {slot.condition_id[:12]} cannot fund the venue lot "
+                "with free cash; holding the slot unquoted for the next allocation"
+            )
+            slot.engine.halt_trading("insufficient lot cash", cancel=True)
+            drain_why = None
         if drain_why == "volatility_cooldown":
             # The breaker already cancelled the quotes and suppresses quoting
             # for its measured cooldown (234-900 s). Draining the slot instead
