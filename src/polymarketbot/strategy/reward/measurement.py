@@ -20,6 +20,7 @@ measured support returns ``None`` and the caller refuses the market.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -148,29 +149,39 @@ class MakerMarkout:
     def markout(self, horizon_s: float, tick: float) -> float | None:
         """Measured adverse drift per share, or ``None`` when unmeasured.
 
-        A horizon between two measured cells is charged the **larger** of the
-        two measured drifts: the drift is not monotone in time, so a straight
-        line would invent values, while the worse neighbour can only overstate
-        the cost the gate must clear.
+        An exact measured horizon returns its cell.  A horizon between two
+        measured same-tick cells is interpolated in log-time between the
+        bracketing cells (the measured grid is log-spaced, so the chord in
+        ``log(horizon)`` is the spacing the grid itself assumes).  Outside
+        the measured support this returns ``None``: the ``float | None``
+        signature cannot carry a ``basis`` note, so the largest measured cell
+        is never silently substituted beyond the max horizon, and cells are
+        never borrowed across ticks.  The caller refuses the market instead.
         """
         horizon = float(horizon_s)
         tick_value = float(tick)
-        measured = sorted(
-            (cell_horizon, value)
+        by_horizon = {
+            cell_horizon: value
             for cell_horizon, cell_tick, value, fills in self.cells
             if abs(cell_tick - tick_value) < 1e-12 and fills > 0
-        )
-        if not measured:
+        }
+        if not by_horizon:
             return None
-        for cell_horizon, value in measured:
+        for cell_horizon, value in by_horizon.items():
             if abs(cell_horizon - horizon) < 1e-9:
                 return value
-        if horizon < measured[0][0] or horizon > measured[-1][0]:
+        measured = sorted(by_horizon)
+        if horizon <= 0.0 or horizon < measured[0] or horizon > measured[-1]:
             return None
-        lower = max(h for h, _ in measured if h <= horizon)
-        upper = min(h for h, _ in measured if h >= horizon)
-        return max(
-            value for cell_horizon, value in measured if cell_horizon in (lower, upper)
+        lower_h = max(h for h in measured if h <= horizon)
+        upper_h = min(h for h in measured if h >= horizon)
+        if upper_h == lower_h or lower_h <= 0.0:
+            return by_horizon[lower_h]
+        fraction = (math.log(horizon) - math.log(lower_h)) / (
+            math.log(upper_h) - math.log(lower_h)
+        )
+        return by_horizon[lower_h] + fraction * (
+            by_horizon[upper_h] - by_horizon[lower_h]
         )
 
     def supported_horizons(self, tick: float) -> list[float]:

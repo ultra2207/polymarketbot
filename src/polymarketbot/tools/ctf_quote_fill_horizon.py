@@ -33,7 +33,7 @@ import argparse
 import glob
 import json
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -598,8 +598,22 @@ def _evaluate(
 # A positive markout is the per-share loss the drift inflicts on the leg.  It is
 # reported separately from the entry slip (``quote - best_bid(at fill)``) so the
 # gate's live one-tick unwind estimate can be checked against it rather than
-# assumed.  Nothing is interpolated or extrapolated: a horizon without a
-# measured cell has no markout, and the gate refuses without one.
+# assumed.  Nothing is interpolated or extrapolated into the artifact: a
+# horizon without a measured cell has no markout, and the gate refuses
+# without one (the lookup may interpolate *between* measured cells; that
+# number never travels back into this table).
+#
+# Horizons longer than one hour partition cannot exit inside the partition
+# the placement was drawn from, so they are stitched (see ``_iter_fills``
+# and ``measure_markout``): fills are collected per entry hour and their
+# entry/exit marks are resolved against the per-token best-bid series
+# concatenated across partitions (the entry book is still drawn from the
+# events tape of the placement hour; SELL prints are already global).  An
+# exit beyond the stitched series end, or stale by more than
+# ``stale_after_s``, drops the fill; a cell with no surviving fill stays
+# null.  In-between horizons are the caller's interpolation
+# (``MakerMarkout.markout``), not a number written here.
+STITCHED_MIN_HORIZON_S = 3600.0
 # ---------------------------------------------------------------------------
 def _as_of(
     stamps: np.ndarray, values: np.ndarray, targets: np.ndarray, stale_after_s: float
@@ -618,35 +632,35 @@ def _as_of(
     return out
 
 
-def _markout_evaluate(
+def _iter_fills(
     series: dict[str, tuple[np.ndarray, np.ndarray]],
     prints: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
     grid_s: float,
     horizons: Sequence[float],
     ticks: Sequence[float],
     min_flow: float,
-    stale_after_s: float,
-) -> dict[tuple[float, float], dict]:
-    """Markout, entry slip and fill delay for every (horizon, tick) fill sample.
+    stitched_horizons: Sequence[float] = (),
+) -> Iterator[tuple[str, float, float, float, np.ndarray, np.ndarray, int]]:
+    """Yield ``(asset, horizon, tick, quote, fill_ts, placement_ts, n_placements)``.
 
-    Same per-horizon denominator rule as ``_evaluate``: placements are drawn
-    from the shortest-horizon grid and each horizon only counts the prefix
-    with ``h`` seconds of tape after it, so a one-hour partition cannot zero
-    every cell via the longest horizon.
+    Placement and fill enumeration is unchanged from the per-hour markout:
+    placements are sampled every ``grid_s`` on the entry partition's best-bid
+    series and fill on the first SELL print at the quote (within half a tick)
+    whose cumulative size since the placement reaches ``min_flow`` (the
+    prints are global, so a fill may land in a later partition).
+
+    Non-stitched horizons keep the per-horizon denominator rule: only
+    placements with ``h`` seconds of tape after them in this partition enter
+    the fill test.  Stitched horizons (``h > STITCHED_MIN_HORIZON_S``) drop
+    that prefix -- placements run to the entry hour's end -- because the
+    exit mark is resolved later against the series stitched across
+    partitions; the mark stage, not the prefix, decides survivorship there.
     """
-    cells: dict[tuple[float, float], dict] = {
-        (h, t): {"n": 0.0, "sum": 0.0, "sq": 0.0, "slip": 0.0, "delay": 0.0, "drifts": []}
-        for h in horizons
-        for t in ticks
-    }
-    min_h = min(horizons)
+    stitched = set(stitched_horizons)
     for asset, (ts, bid) in series.items():
         if ts.size < 2:
             continue
-        start, stop = ts[0], ts[-1] - min_h
-        if stop <= start:
-            continue
-        grid = np.arange(start, stop, grid_s)
+        grid = np.arange(ts[0], ts[-1], grid_s)
         if grid.size == 0:
             continue
         idx = np.searchsorted(ts, grid, side="right") - 1
@@ -655,7 +669,12 @@ def _markout_evaluate(
             continue
         grid, quote_bid = grid[ok], bid[idx[ok]]
         prefix = {
-            h: int(np.searchsorted(grid, ts[-1] - h, side="left")) for h in horizons
+            h: (
+                grid.size
+                if h in stitched
+                else int(np.searchsorted(grid, ts[-1] - h, side="left"))
+            )
+            for h in horizons
         }
         empty = np.empty(0)
         sell_ts, sell_price, sell_size = prints.get(asset, (empty, empty, empty))
@@ -682,12 +701,17 @@ def _markout_evaluate(
                     keep = sel_idx < prefix[horizon]
                     if not np.any(keep):
                         continue
+                    n_placements = int(keep.sum())
                     times_h = group_times[keep]
                     lo_h = lo[keep]
                     hi = np.searchsorted(et, times_h + horizon, side="right")
                     flow = cumulative[hi] - cumulative[lo_h]
                     filled = flow >= min_flow
                     if not np.any(filled):
+                        yield (
+                            asset, horizon, tick, float(quote_value),
+                            empty, empty, n_placements,
+                        )
                         continue
                     # First print that completes the minimum order for these
                     # placements; cumulative sums are monotone, so one lookup
@@ -696,22 +720,112 @@ def _markout_evaluate(
                     completing = np.searchsorted(cumulative, target, side="left") - 1
                     completing = np.maximum(completing, lo_h[filled])
                     completing = np.minimum(completing, et.size - 1)
-                    fill_ts = et[completing]
-                    entry = _as_of(ts, bid, fill_ts, stale_after_s)
-                    exit_mark = _as_of(ts, bid, fill_ts + horizon, stale_after_s)
-                    good = np.isfinite(entry) & np.isfinite(exit_mark)
-                    if not np.any(good):
-                        continue
-                    drift = entry[good] - exit_mark[good]
-                    slip = float(quote_value) - entry[good]
-                    delay = fill_ts[good] - times_h[filled][good]
-                    cell = cells[(horizon, tick)]
-                    cell["n"] += float(good.sum())
-                    cell["sum"] += float(drift.sum())
-                    cell["sq"] += float(np.square(drift).sum())
-                    cell["slip"] += float(slip.sum())
-                    cell["delay"] += float(delay.sum())
-                    cell["drifts"].extend(drift.tolist())
+                    yield (
+                        asset, horizon, tick, float(quote_value),
+                        et[completing], times_h[filled], n_placements,
+                    )
+
+
+# One measured fill: (horizon, tick, quote, fill_ts, placement_ts).
+MarkoutEvent = tuple[float, float, float, float, float]
+
+
+def _accumulate_markout_events(
+    totals: dict[tuple[float, float], dict],
+    events: Sequence[MarkoutEvent],
+    ts: np.ndarray,
+    bid: np.ndarray,
+    stale_after_s: float,
+) -> None:
+    """Add measured markouts for ``events`` marked on the ``(ts, bid)`` series.
+
+    Entry is the best bid as of the fill, exit the best bid as of
+    ``fill + horizon``; either mark missing or stale by more than
+    ``stale_after_s`` drops the fill.  This is the same as-of rule the
+    per-hour path always used, applied here to a series that may be the
+    stitched cross-partition series.
+    """
+    grouped: dict[tuple[float, float], list[MarkoutEvent]] = {}
+    for event in events:
+        grouped.setdefault((event[0], event[1]), []).append(event)
+    for (horizon, tick), evs in grouped.items():
+        fill_ts = np.asarray([e[3] for e in evs], dtype=np.float64)
+        place_ts = np.asarray([e[4] for e in evs], dtype=np.float64)
+        quote = np.asarray([e[2] for e in evs], dtype=np.float64)
+        entry = _as_of(ts, bid, fill_ts, stale_after_s)
+        exit_mark = _as_of(ts, bid, fill_ts + horizon, stale_after_s)
+        good = np.isfinite(entry) & np.isfinite(exit_mark)
+        if not np.any(good):
+            continue
+        drift = entry[good] - exit_mark[good]
+        slip = quote[good] - entry[good]
+        delay = fill_ts[good] - place_ts[good]
+        cell = totals[(horizon, tick)]
+        cell["n"] += float(good.sum())
+        cell["sum"] += float(drift.sum())
+        cell["sq"] += float(np.square(drift).sum())
+        cell["slip"] += float(slip.sum())
+        cell["delay"] += float(delay.sum())
+        cell["drifts"].extend(drift.tolist())
+
+
+def _concat_series(
+    parts: Sequence[tuple[np.ndarray, np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Concatenate per-partition ``(ts, bid)`` slices into one sorted series.
+
+    Slices are appended in partition order; the sort is stable and duplicate
+    timestamps keep the last slice's bid (the same dedupe ``_best_bid_series``
+    applies within a partition).
+    """
+    if len(parts) == 1:
+        return parts[0]
+    ts = np.concatenate([p[0] for p in parts])
+    bid = np.concatenate([p[1] for p in parts])
+    order = np.argsort(ts, kind="stable")
+    ts, bid = ts[order], bid[order]
+    unique_ts = np.unique(ts)
+    if unique_ts.size != ts.size:
+        bid = bid[np.searchsorted(ts, unique_ts, side="right") - 1]
+        ts = unique_ts
+    return ts, bid
+
+
+def _markout_evaluate(
+    series: dict[str, tuple[np.ndarray, np.ndarray]],
+    prints: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
+    grid_s: float,
+    horizons: Sequence[float],
+    ticks: Sequence[float],
+    min_flow: float,
+    stale_after_s: float,
+) -> dict[tuple[float, float], dict]:
+    """Markout, entry slip and fill delay for every (horizon, tick) fill sample.
+
+    Per-hour path only (no stitching): entry and exit marks come from the
+    same partition series the placement was drawn from, under the
+    per-horizon denominator rule in ``_iter_fills``.
+    """
+    cells: dict[tuple[float, float], dict] = {
+        (h, t): {
+            "n": 0.0, "sum": 0.0, "sq": 0.0, "slip": 0.0, "delay": 0.0,
+            "drifts": [], "placements": 0,
+        }
+        for h in horizons
+        for t in ticks
+    }
+    for asset, horizon, tick, quote_value, fill_ts, place_ts, n_place in _iter_fills(
+        series, prints, grid_s, horizons, ticks, min_flow
+    ):
+        cells[(horizon, tick)]["placements"] += n_place
+        if fill_ts.size == 0:
+            continue
+        ts, bid = series[asset]
+        events = [
+            (horizon, tick, quote_value, float(f), float(p))
+            for f, p in zip(fill_ts, place_ts, strict=True)
+        ]
+        _accumulate_markout_events(cells, events, ts, bid, stale_after_s)
     return cells
 
 
@@ -731,6 +845,13 @@ def measure_markout(
     the default is the interval this same module measured for a market that is
     still quoting (``DECAY_MAX_QUOTE_AGE_S``), so a stale quote is dropped
     instead of carried forward.
+
+    Horizons above ``STITCHED_MIN_HORIZON_S`` are stitched across hour
+    partitions: placements/fills come from each entry hour (prints are
+    global), and entry/exit marks are read as-of from the per-token
+    best-bid series concatenated across partitions.  Exits beyond the
+    stitched tape, or stale by the same ``stale_after_s`` rule, drop the
+    fill, so a horizon the tape cannot evidence stays null.
     """
     started = time.time()
     prints = _load_sell_prints(hours)
@@ -738,28 +859,89 @@ def measure_markout(
     if not parts:
         raise FileNotFoundError(f"no clob_events partitions under {TAPE_DIR / 'clob_events'}")
     totals: dict[tuple[float, float], dict] = {
-        (h, t): {"n": 0.0, "sum": 0.0, "sq": 0.0, "slip": 0.0, "delay": 0.0, "drifts": []}
+        (h, t): {
+            "n": 0.0, "sum": 0.0, "sq": 0.0, "slip": 0.0, "delay": 0.0,
+            "drifts": [], "placements": 0,
+        }
         for h in horizons
         for t in ticks
     }
+    stitched_horizons = [h for h in horizons if h > STITCHED_MIN_HORIZON_S]
+    stitched = set(stitched_horizons)
+    # Stitched fills awaiting their exit mark, per asset, plus the per-token
+    # best-bid slices retained for exactly those assets -- from the hour of
+    # their first stitched fill onward, since entry/exit marks are never
+    # before the placement.  A fill resolves once the stitched coverage
+    # reaches its exit target; later partitions carry only later
+    # timestamps, so a resolved as-of mark cannot change afterwards.
+    pending: dict[str, list[MarkoutEvent]] = {}
+    stitched_parts: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+    coverage_end: dict[str, float] = {}
     hours_done = 0
     for part in parts:
         series = _best_bid_series(part)
         if not series:
             continue
-        hour_cells = _markout_evaluate(
-            series, prints, grid_s, horizons, ticks, min_flow, stale_after_s
-        )
-        for key, values in hour_cells.items():
-            total = totals[key]
-            for field in ("n", "sum", "sq", "slip", "delay"):
-                total[field] += values[field]
-            total["drifts"].extend(values["drifts"])
+        for asset, horizon, tick, quote_value, fill_ts, place_ts, n_place in _iter_fills(
+            series, prints, grid_s, horizons, ticks, min_flow, stitched_horizons
+        ):
+            totals[(horizon, tick)]["placements"] += n_place
+            if fill_ts.size == 0:
+                continue
+            events = [
+                (horizon, tick, quote_value, float(f), float(p))
+                for f, p in zip(fill_ts, place_ts, strict=True)
+            ]
+            if horizon in stitched:
+                pending.setdefault(asset, []).extend(events)
+                stitched_parts.setdefault(asset, [])
+            else:
+                ts, bid = series[asset]
+                _accumulate_markout_events(totals, events, ts, bid, stale_after_s)
+        if pending:
+            for asset in pending:
+                part_series = series.get(asset)
+                if part_series is not None and part_series[0].size:
+                    stitched_parts[asset].append(part_series)
+                    coverage_end[asset] = float(part_series[0][-1])
+            for asset in list(pending):
+                coverage = coverage_end.get(asset)
+                if coverage is None:
+                    continue
+                ready = [e for e in pending[asset] if e[3] + e[0] <= coverage]
+                if not ready:
+                    continue
+                pending[asset] = [e for e in pending[asset] if e[3] + e[0] > coverage]
+                ts_all, bid_all = _concat_series(stitched_parts[asset])
+                if pending[asset]:
+                    # Drop points no pending mark can reach: keep the last
+                    # point at or before the earliest pending fill (its
+                    # as-of predecessor) and everything after it.
+                    earliest = min(e[3] for e in pending[asset])
+                    idx = int(np.searchsorted(ts_all, earliest, side="left"))
+                    if idx > 1:
+                        ts_all, bid_all = ts_all[idx - 1 :], bid_all[idx - 1 :]
+                stitched_parts[asset] = [(ts_all, bid_all)]
+                _accumulate_markout_events(totals, ready, ts_all, bid_all, stale_after_s)
+                if not pending[asset]:
+                    del pending[asset]
+                    del stitched_parts[asset]
+                    del coverage_end[asset]
         hours_done += 1
         log.info(
             f"markout {Path(part).parent.name}/{Path(part).name}: {len(series):,} tokens "
             f"({hours_done}/{len(parts)} hours, {round(time.time() - started, 1)}s)"
         )
+    # Fills whose exit target never entered the stitched coverage (beyond
+    # the tape end, or an asset that stopped quoting) resolve against what
+    # coverage exists: _as_of drops them unless the last update is within
+    # stale_after_s of the exit target -- the honest stale rule, not a
+    # carried-forward mark.
+    for asset, events in pending.items():
+        if not events or not stitched_parts.get(asset):
+            continue
+        ts_all, bid_all = _concat_series(stitched_parts[asset])
+        _accumulate_markout_events(totals, events, ts_all, bid_all, stale_after_s)
 
     by_cell = []
     for (horizon, tick), total in sorted(totals.items()):
@@ -796,6 +978,8 @@ def measure_markout(
                 "horizon_s": horizon,
                 "tick": tick,
                 "fills": count,
+                "placements": int(total["placements"]),
+                "basis": "book_events_stitched" if horizon in stitched else "book_events",
                 "mean_markout_usd_per_share": mean_drift,
                 "stderr": stderr,
                 "ci_low": (mean_drift - 1.96 * stderr) if stderr is not None else None,
@@ -838,11 +1022,33 @@ def measure_markout(
             ),
             "grid_s": grid_s,
             "horizons_s": list(horizons),
+            "stitched_horizons_s": stitched_horizons,
+            "stitching": (
+                "horizons > 3600s: placements and fills are enumerated from each "
+                "entry hour's clob_events partition against the global SELL "
+                "prints; entry and exit best bids are read as-of from the "
+                "per-token best-bid series concatenated across partitions in "
+                "tape order. A fill is dropped when its exit target is beyond "
+                "the stitched series or stale by more than stale_after_s; a "
+                "cell with no surviving fill stays null. Horizons <= 3600s "
+                "keep the per-hour path."
+            ),
+            "placements": (
+                "grid points entering each cell's fill test (per tick), before "
+                "the fill and stale-mark filters"
+            ),
             "ticks": list(ticks),
             "min_flow_shares": min_flow,
         },
         "coverage": {
             "fills": int(sum(cell["fills"] for cell in by_cell)),
+            "stitched_fills": int(
+                sum(
+                    cell["fills"]
+                    for cell in by_cell
+                    if cell["horizon_s"] > STITCHED_MIN_HORIZON_S
+                )
+            ),
             "cells_with_fills": int(sum(1 for cell in by_cell if cell["fills"])),
         },
         "cells": by_cell,
@@ -1076,8 +1282,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         for cell in artifact["cells"]:
             log.info(
                 f"  horizon {cell['horizon_s']:>5.0f}s tick {cell['tick']:<6g} "
-                f"markout={cell['mean_markout_usd_per_share']} "
-                f"slip={cell['mean_entry_slip_usd_per_share']} n={cell['fills']:,}"
+                f"markout={cell.get('mean_markout_usd_per_share')} "
+                f"slip={cell.get('mean_entry_slip_usd_per_share')} n={cell['fills']:,}"
             )
         return 0
 

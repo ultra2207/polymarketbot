@@ -433,6 +433,7 @@ def spread_policy_table(
     category: str | None = None,
     fee_rate_bps: float | None = None,
     maker_rebate_usd_per_share: float = 0.0,
+    rewards_min_size: float | None = None,
 ) -> list[dict[str, Any]]:
     """Price every integer tick depth in the reward band; the optimization table.
 
@@ -524,6 +525,7 @@ def spread_policy_table(
             tick=tick,
             category=category,
             maker_rebate_usd_per_share=maker_rebate_usd_per_share,
+            rewards_min_size=rewards_min_size,
         )
         if not econ.measured:
             depth_skips.append(f"{s_cents:.1f}c: {econ.refusal}")
@@ -657,6 +659,7 @@ def conservative_spread_summary(
     category: str | None = None,
     fee_rate_bps: float | None = None,
     maker_rebate_usd_per_share: float = 0.0,
+    rewards_min_size: float | None = None,
 ) -> dict[str, float | int] | None:
     """Evaluate conservative reward EV without crediting negative fill markout.
 
@@ -682,6 +685,7 @@ def conservative_spread_summary(
             condition_id=condition_id,
             category=category,
             fee_rate_bps=fee_rate_bps,
+            rewards_min_size=rewards_min_size,
             maker_rebate_usd_per_share=maker_rebate_usd_per_share,
         )
     except SizingInputsUnmeasured:
@@ -1076,6 +1080,7 @@ def optimize_spread_offset(
     category: str | None = None,
     fee_rate_bps: float | None = None,
     maker_rebate_usd_per_share: float = 0.0,
+    rewards_min_size: float | None = None,
 ) -> tuple[float, dict[str, Any]]:
     """Pick the half-spread to rest at, in whole ticks, from measured inputs.
 
@@ -1133,6 +1138,7 @@ def optimize_spread_offset(
         condition_id=condition_id,
         category=category,
         fee_rate_bps=fee_rate_bps,
+        rewards_min_size=rewards_min_size,
         maker_rebate_usd_per_share=maker_rebate_usd_per_share,
     )
     best_k, plateau = _choose_depth(rows, min_k_ticks=min_k_ticks)

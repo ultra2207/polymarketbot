@@ -504,6 +504,7 @@ def reward_bounded_pair_size(
     category: str | None = None,
     fee_rate_bps: float | None = None,
     maker_rebate_usd_per_share: float = 0.0,
+    rewards_min_size: float | None = None,
 ) -> tuple[float, str]:
     """Largest symmetric pair the measured reward/queue economics can carry.
 
@@ -602,6 +603,7 @@ def reward_bounded_pair_size(
         tick=tick,
         category=category,
         maker_rebate_usd_per_share=maker_rebate_usd_per_share,
+        rewards_min_size=rewards_min_size,
     )
     if not econ.measured:
         return 0.0, f"fill economics unmeasured: {econ.refusal}"

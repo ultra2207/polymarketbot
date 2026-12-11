@@ -346,22 +346,42 @@ def calculate_expected_yield(
     from polymarketbot.strategy.reward.intensity_model import load_market_intensity
 
     intensity = load_market_intensity().get(str(cid))
-    if intensity is None:
-        reason = (
-            "unmeasured: no per-market fill-intensity row for "
-            f"{cid!r} (run polymarketbot.tools.fit_intensity_model)"
-        )
-        logger.warning(f"yield not estimable: {reason}")
-        return _yield_refusal(reason)
-    intensity_lambda = intensity.get("lambda_day")
-    if intensity_lambda is None or float(intensity_lambda) <= 0.0:
-        reason = (
-            "unmeasured: fill-intensity row carries no positive lambda_day "
-            f"for {cid!r}"
-        )
-        logger.warning(f"yield not estimable: {reason}")
-        return _yield_refusal(reason)
-    intensity_lambda = float(intensity_lambda)
+    intensity_lambda = (
+        float(intensity["lambda_day"])
+        if intensity is not None
+        and intensity.get("lambda_day") is not None
+        and float(intensity["lambda_day"]) > 0.0
+        else None
+    )
+    intensity_basis = "intensity"
+    if intensity_lambda is None:
+        from polymarketbot.strategy.reward.fill_economics import live_window_fills
+
+        fb = live_window_fills(str(cid), rewards_min_size=float(min_size))
+        if fb is not None and fb.n > 0 and fb.fills_per_day > 0.0:
+            intensity_lambda = fb.fills_per_day
+            intensity = {"lambda_day": intensity_lambda, "ci95_hi": intensity_lambda}
+            intensity_basis = f"live-window fallback (tape 24h, n={fb.n})"
+            logger.info(
+                f"fill-intensity fallback: {str(cid)[:12]} {intensity_basis} "
+                f"lambda={intensity_lambda:.4f}/day flow={fb.flow:g}"
+            )
+        elif fb is not None:
+            reason = (
+                "unmeasured: no per-market fill-intensity row for "
+                f"{cid!r} and live-window fallback (tape 24h, n=0) "
+                "(run polymarketbot.tools.fit_intensity_model)"
+            )
+            logger.warning(f"yield not estimable: {reason}")
+            return _yield_refusal(reason)
+        else:
+            reason = (
+                "unmeasured: no per-market fill-intensity row for "
+                f"{cid!r} and live-window tape unavailable "
+                "(run polymarketbot.tools.fit_intensity_model)"
+            )
+            logger.warning(f"yield not estimable: {reason}")
+            return _yield_refusal(reason)
     fills_per_day = min(fills_per_day_raw, intensity_lambda)
     capped = fills_per_day < fills_per_day_raw
     if capped:
@@ -471,6 +491,7 @@ def calculate_expected_yield(
         "unmeasured_reason": None,
         "p_fill": p_fill,
         "fills_per_day_raw": float(fills_per_day_raw),
+        "intensity_basis": intensity_basis,
         "intensity_lambda_day": intensity_lambda,
         "fills_capped_by_intensity": bool(capped),
         "intensity_ci95_hi": float(intensity.get("ci95_hi") or 0.0),

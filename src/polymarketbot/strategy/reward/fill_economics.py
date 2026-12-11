@@ -71,6 +71,99 @@ log = get_logger("strategy.fill_economics")
 ROOT = Path(__file__).resolve().parents[4]
 LOSS_24H_ARTIFACT = ROOT / "data" / "derived" / "market_fill_loss_24h.json"
 HOUR_DOW_ARTIFACT = ROOT / "data" / "derived" / "hour_dow_profile.json"
+TAPE_TRADES_GLOB = (ROOT / "data" / "tape" / "clob_trades").as_posix() + "/**/*.parquet"
+_LIVE_WINDOW_CACHE: dict[tuple[str, int, float], Any] = {}
+_LIVE_WINDOW_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class LiveWindowFills:
+    """Fillable prints counted on the live tape over one trailing 24 h window."""
+
+    fills_per_day: float
+    mean_size: float | None
+    n: int
+    flow: float
+
+
+def live_window_fills(
+    condition_id: str,
+    *,
+    rewards_min_size: float | None = None,
+    now_ts: float | None = None,
+) -> LiveWindowFills | None:
+    """Count fillable prints for one market on the live tape, last 24 h.
+
+    Same definition as ``fit_intensity_model`` as closely as the tape allows:
+    size >= ``max(5, rewards_min_size)`` and the print hits a touch quote
+    (SELL at/below the window median price, BUY at/above it), median taken
+    over this market's prints in the window. Tape ONLY (no backfill union,
+    which would double-count). Cached per (market, hour bucket, flow): one
+    duckdb query per scan per market, never per tick/depth. Returns ``None``
+    only when the tape itself cannot be read; a readable empty window is
+    ``n=0``, which callers refuse by name - never a fabricated rate.
+    """
+    cid = str(condition_id or "").strip().lower()
+    if not cid:
+        return None
+    end_s = time.time() if now_ts is None else float(now_ts)
+    flow = 5.0
+    if rewards_min_size is not None:
+        try:
+            flow = max(5.0, float(rewards_min_size))
+        except (TypeError, ValueError):
+            flow = 5.0
+    hour_bucket = int(end_s // 3600)
+    key = (cid, hour_bucket, flow)
+    with _LIVE_WINDOW_LOCK:
+        if key in _LIVE_WINDOW_CACHE:
+            return _LIVE_WINDOW_CACHE[key]
+    result: LiveWindowFills | None = None
+    try:
+        import duckdb
+
+        start_s = end_s - SECONDS_PER_DAY
+        start_date = datetime.fromtimestamp(start_s - 86400.0, UTC).date().isoformat()
+        end_date = datetime.fromtimestamp(end_s + 86400.0, UTC).date().isoformat()
+        con = duckdb.connect()
+        try:
+            row = con.execute(
+                f"""
+                WITH t AS (
+                    SELECT price, size, side FROM read_parquet('{TAPE_TRADES_GLOB}')
+                    WHERE condition_id = ? AND recv_ts_ns >= ? AND recv_ts_ns < ?
+                      AND date >= CAST(? AS DATE) AND date <= CAST(? AS DATE)
+                      AND price > 0 AND price < 1 AND size > 0
+                ), med AS (SELECT median(price) AS m FROM t)
+                SELECT count(*) FILTER (
+                           WHERE t.size >= ? AND (
+                               (upper(t.side) = 'SELL' AND t.price <= med.m)
+                               OR (upper(t.side) = 'BUY' AND t.price >= med.m))
+                       ) AS n,
+                       avg(t.size) FILTER (
+                           WHERE t.size >= ? AND (
+                               (upper(t.side) = 'SELL' AND t.price <= med.m)
+                               OR (upper(t.side) = 'BUY' AND t.price >= med.m))
+                       ) AS mean_size
+                FROM t CROSS JOIN med
+                """,
+                [cid, int(start_s * 1e9), int(end_s * 1e9), start_date, end_date, flow, flow],
+            ).fetchone()
+        finally:
+            con.close()
+        n = int(row[0] or 0) if row else 0
+        mean_size = float(row[1]) if row and row[1] is not None else None
+        result = LiveWindowFills(
+            fills_per_day=float(n), mean_size=mean_size, n=n, flow=flow
+        )
+    except Exception as exc:  # noqa: BLE001 - unreadable tape is a refusal, not a rate
+        log.warning(f"live-window tape query failed for {cid[:12]}: {exc}")
+        result = None
+    with _LIVE_WINDOW_LOCK:
+        if len(_LIVE_WINDOW_CACHE) > 5000:
+            _LIVE_WINDOW_CACHE.clear()
+        _LIVE_WINDOW_CACHE[key] = result
+    return result
 
 _LOCK = threading.Lock()
 _LOSS_24H: dict[str, dict[str, Any]] | None = None
@@ -266,6 +359,7 @@ class FillEconomics:
     exposure_fraction: float = 1.0
     window_start_ts: float | None = None
     refusal: str | None = None
+    mean_fill_size: float | None = None
 
     @property
     def measured(self) -> bool:
@@ -331,6 +425,7 @@ def resolve_fill_economics(
     category: str | None = None,
     maker_rebate_usd_per_share: float = 0.0,
     now_ts: float | None = None,
+    rewards_min_size: float | None = None,
 ) -> FillEconomics:
     """Resolve the measured fills/day and routed loss for one quote depth.
 
@@ -366,6 +461,11 @@ def resolve_fill_economics(
     lambda_day = intensity.get("lambda_day")
     lambda_hi = intensity.get("ci95_hi")
     fills_day = float(lambda_day) if _finite_positive(lambda_day) else None
+    mean_fill_size = (
+        float(intensity["mean_print_size"])
+        if _finite_positive(intensity.get("mean_print_size"))
+        else None
+    )
     fills_risk = (
         float(lambda_hi)
         if lambda_hi is not None and _finite_positive(lambda_hi)
@@ -380,19 +480,32 @@ def resolve_fill_economics(
             fills_risk = float(f24)
             basis = "market_fill_loss_24h"
     if fills_day is None:
-        return FillEconomics(
-            condition_id=cid,
-            fills_per_day=0.0,
-            fills_per_day_risk=0.0,
-            hold_horizon_s=hold_s,
-            loss_per_share=float("nan"),
-            routes={},
-            basis="unmeasured",
-            adverse_drift_usd=float("nan"),
-            exposure_fraction=exposure,
-            window_start_ts=window_start,
-            refusal="no measured fills/day (intensity or 24 h artifact)",
+        fb = live_window_fills(
+            cid, rewards_min_size=rewards_min_size, now_ts=window_start
         )
+        if fb is not None and fb.n > 0 and fb.fills_per_day > 0.0:
+            fills_day = fb.fills_per_day
+            fills_risk = fb.fills_per_day
+            basis = f"live-window fallback (tape 24h, n={fb.n})"
+            mean_fill_size = fb.mean_size
+        else:
+            n_evidence = fb.n if fb is not None else "tape-unavailable"
+            return FillEconomics(
+                condition_id=cid,
+                fills_per_day=0.0,
+                fills_per_day_risk=0.0,
+                hold_horizon_s=hold_s,
+                loss_per_share=float("nan"),
+                routes={},
+                basis="unmeasured",
+                adverse_drift_usd=float("nan"),
+                exposure_fraction=exposure,
+                window_start_ts=window_start,
+                refusal=(
+                    "no measured fills/day (intensity or 24 h artifact; "
+                    f"live-window fallback (tape 24h, n={n_evidence}))"
+                ),
+            )
 
     # ---- adverse drift at the hold horizon for this quote distance ----
     try:
@@ -519,4 +632,5 @@ def resolve_fill_economics(
         adverse_drift_usd=adverse_drift,
         exposure_fraction=exposure,
         window_start_ts=window_start,
+        mean_fill_size=mean_fill_size,
     )

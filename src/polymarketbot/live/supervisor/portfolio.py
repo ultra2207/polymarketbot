@@ -2252,6 +2252,7 @@ def plan_live_portfolio(
     cooldown_cids = active_cooldown_cids(ctx, now)
     base_excluded = set(getattr(ctx, "switch_excluded_conditions", set())) | cooldown_cids
     unviable_cids: set[str] = set()
+    pass_refusals: dict[str, str] = {}
     accepted_by_cid: dict[str, dict[str, Any]] = {}
     cand_by_cid = {
         str(c.get("condition_id") or ""): c
@@ -2308,6 +2309,20 @@ def plan_live_portfolio(
                 ),
             )
             if not plans:
+                if accepted_by_cid:
+                    prior_usd = sum(
+                        float(s["allocated_capital_usd"]) for s in accepted_by_cid.values()
+                    )
+                    top_reasons = "; ".join(
+                        f"{cid[:12]}: {reason}"
+                        for cid, reason in list(pass_refusals.items())[:3]
+                    ) or "none recorded this cycle (see preceding KKT gate line)"
+                    log.error(
+                        f"[PORTFOLIO PASS] pass {_pass} funded 0 while "
+                        f"{len(accepted_by_cid)} markets already funded "
+                        f"(${prior_usd:.2f}); retaining the prior funded allocation, "
+                        f"never replacing it with $0. Top refusals: {top_reasons}"
+                    )
                 break
             if not accepted_by_cid and len(plans) <= 1:
                 return []
@@ -2348,6 +2363,7 @@ def plan_live_portfolio(
                         )
                         accepted_by_cid.pop(cid, None)
                         unviable_cids.add(cid)
+                        pass_refusals[cid] = f"exit gate at size: {gate_reason}"
                         progressed = True
                         continue
                     if effective_cap > old_cap + 1e-6:
@@ -2439,6 +2455,7 @@ def plan_live_portfolio(
                         log.warning(f"[PORTFOLIO KKT] Skipping {cid[:12]}: {payload}")
                         ctx.switch_excluded_conditions.add(cid)
                         unviable_cids.add(cid)
+                        pass_refusals[cid] = f"resolve/size error: {payload}"
                         progressed = True
                         continue
                     if status == "exclude_unmeasured":
@@ -2446,11 +2463,13 @@ def plan_live_portfolio(
                             f"[PORTFOLIO KKT] Skipping {cid[:12]}: unmeasured input: {payload}"
                         )
                         unviable_cids.add(cid)
+                        pass_refusals[cid] = f"unmeasured input: {payload}"
                         progressed = True
                         continue
                     if status == "exclude_neg_risk":
                         ctx.switch_excluded_conditions.add(cid)
                         unviable_cids.add(cid)
+                        pass_refusals[cid] = "neg-risk settlement unavailable"
                         progressed = True
                         continue
                     market, sized, plan = payload
@@ -2471,6 +2490,7 @@ def plan_live_portfolio(
                             f"${plan['allocated_capital_usd']:.2f} allocation; dropping slice."
                         )
                         unviable_cids.add(cid)
+                        pass_refusals[cid] = "cannot fit matched pair inside allocation"
                         progressed = True
                         continue
                     quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
@@ -2488,6 +2508,7 @@ def plan_live_portfolio(
                             "freeing its slice to the next valid market."
                         )
                         unviable_cids.add(cid)
+                        pass_refusals[cid] = f"exit gate at size: {gate_reason}"
                         progressed = True
                         continue
                     slack_used = max(0.0, effective_cap - float(plan["allocated_capital_usd"]))
@@ -2666,6 +2687,7 @@ def plan_capital_under_caps(
     tried: set[str] = set()
     rejected: set[str] = set()
     accepted: list[tuple[dict[str, Any], float]] = []
+    best_allocation_usd = 0.0
     while remaining + 1e-9 >= float(min_step_usd):
         pool = [
             c
@@ -2675,6 +2697,7 @@ def plan_capital_under_caps(
         if not pool:
             break
         plans = solve(pool, remaining) or []
+        accepted_before = len(accepted)
         progressed = False
         for plan in plans:
             cid = str(plan.get("condition_id") or "")
@@ -2689,6 +2712,19 @@ def plan_capital_under_caps(
             cap = float(cap)
             accepted.append((plan, cap))
             remaining = max(0.0, remaining - cap)
+        if len(accepted) == accepted_before and accepted:
+            prior_usd = sum(float(cap) for _plan, cap in accepted)
+            top_refused = ", ".join(sorted(rejected)[:3]) or "none"
+            log.error(
+                "[PORTFOLIO PASS] re-solve funded 0 new markets after "
+                f"{len(accepted)} already funded (${prior_usd:.2f}); retaining the "
+                f"prior funded allocation, never replacing it with $0. "
+                f"Top refusal cids (size refused): {top_refused}"
+            )
+            break
+        best_allocation_usd = max(
+            best_allocation_usd, sum(float(cap) for _plan, cap in accepted)
+        )
         if not progressed:
             break
     return accepted, sorted(rejected)
@@ -2946,6 +2982,14 @@ def rebalance_active_portfolio(
             now=now,
         )
         plan_by_cid = {p["condition_id"]: p for p in plans}
+        if not plans and active_slots:
+            log.error(
+                "[PORTFOLIO PASS] drawdown re-solve funded 0 while "
+                f"{len(active_slots)} slots funded (${committed_cap:.2f} committed); "
+                "retaining the prior funded book, never draining it to $0 on a "
+                "zero-fund re-solve (see preceding KKT gate line for refusals)"
+            )
+            return []
         for slot in active_slots:
             plan = plan_by_cid.get(slot.condition_id)
             if plan is None:
