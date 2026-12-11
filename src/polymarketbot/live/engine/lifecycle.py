@@ -20,38 +20,17 @@ from polymarketbot.strategy.venue.clob import ClobAPIError
 logger = get_logger("real_money_engine")
 
 
-def measured_hold_horizon_s() -> float | None:
-    """Measured holding horizon of the quote inventory, in seconds.
+def measured_hold_horizon_s() -> float:
+    """Holding horizon of a filled leg: now to the venue's daily reward reset.
 
-    The de-skew fit's ``diagnostics.holding_horizon_seconds`` is the measured
-    median round-trip holding time of a filled quote - the horizon the quoting
-    decision held the inventory for. The flatten's markout bound is read at that
-    horizon (``markout_tail_cents`` selects the nearest measured cell there and
-    returns its CVaR95), because that is the loss the exit avoids by not holding.
-
-    ``None`` means the fit published no holding model; the caller then records
-    the bound as unmeasured instead of inventing one.
+    A fill is carried until 00:00 UTC (05:30 IST) when the day's pools settle.
+    The flatten's markout bound is read at that horizon, because that is the
+    drift the exit avoids by crossing now. The reset instant is a protocol
+    constant; the distance to it is computed from the clock, never fixed.
     """
-    try:
-        from polymarketbot.strategy.reward.deskew import load_deskew_calibration
+    from polymarketbot.strategy.reward.fill_measurement import hold_horizon_s
 
-        calibration = load_deskew_calibration()
-    except (ValueError, TypeError, OSError) as exc:
-        logger.warning(f"Measured holding horizon unavailable: {exc}")
-        return None
-    model = getattr(calibration, "holding_model", None)
-    horizon = getattr(model, "horizon_seconds", None)
-    if horizon is None:
-        return None
-    return float(horizon)
-
-# The supervisor sizes each engine's measured flatten budget in "attempt
-# equivalents" of the per-attempt venue-call chain (see
-# ``supervisor.loop._flatten_chain_cost_s``). This is a budget-sizing unit, not
-# an attempt cap: ``_flatten_one_sided`` keeps exiting while the residual is
-# sellable, displayed depth exists, and the measured deadline allows.
-FLATTEN_MAX_ATTEMPTS = 2
-
+    return hold_horizon_s()
 
 def venue_lot_shares(shares: float, *, round_up: bool = False) -> float:
     """``shares`` expressed on the venue's 0.01-share order grid.

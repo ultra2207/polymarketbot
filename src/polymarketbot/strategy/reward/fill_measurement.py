@@ -10,7 +10,9 @@ cache, which lives here and nowhere else.
 from __future__ import annotations
 
 import json
+import math
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -19,6 +21,24 @@ from polymarketbot.logs import get_logger
 log = get_logger("polymarketbot.strategy.reward.decision")
 
 _SECONDS_PER_DAY = 86_400.0
+
+
+def seconds_to_reward_reset(now_ts: float | None = None) -> float:
+    """Seconds from ``now_ts`` to the venue's daily reward reset (00:00 UTC).
+
+    Polymarket settles the day's reward pools at 00:00 UTC (05:30 IST). A filled
+    leg is carried until that reset: the position earns nothing further, and the
+    markout that prices the fill is the price drift across the whole hold, not
+    across the quote's resting lifetime. The reset instant is a protocol
+    constant; the distance to it is computed from the clock, never fixed.
+    """
+    now = time.time() if now_ts is None else float(now_ts)
+    return max(1.0, (math.floor(now / _SECONDS_PER_DAY) + 1) * _SECONDS_PER_DAY - now)
+
+
+def hold_horizon_s(now_ts: float | None = None) -> float:
+    """The holding horizon a filled leg is priced with: now to the day reset."""
+    return seconds_to_reward_reset(now_ts)
 
 
 @dataclass(frozen=True)
@@ -311,7 +331,11 @@ def expected_fill_yield(
     markouts = _markout_table()
     if markouts is None:
         return None
-    adverse = markouts.markout(priced_horizon, float(tick))
+    # A fill is held until the venue's day resets, so its adverse drift is the
+    # markout across that whole hold -- not across the quote's resting lifetime
+    # (a 5-minute quote was priced with a 5-minute move for a multi-hour hold).
+    hold = hold_horizon_s()
+    adverse = markouts.markout(hold, float(tick))
     if adverse is None:
         return None
     edge_per_usd = (float(leg_mid) - float(quote_price) - float(adverse)) / float(quote_price)

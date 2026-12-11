@@ -272,12 +272,18 @@ def calculate_expected_yield(
         reason = "unmeasured: single-leg markout measurement unavailable"
         logger.warning(f"yield not estimable: {reason}")
         return _yield_refusal(reason)
-    markout_usd_per_share = markout_table.markout(priced_horizon_s, float(tick_size))
+    # The fill is carried to the day reset, so the adverse move is measured over
+    # that hold, not over the quote's resting lifetime.
+    from polymarketbot.strategy.reward.fill_measurement import hold_horizon_s
+
+    hold_s = hold_horizon_s()
+    markout_usd_per_share = markout_table.markout(hold_s, float(tick_size))
     if markout_usd_per_share is None:
         reason = (
             "unmeasured: no measured markout for "
-            f"tick={float(tick_size):g} at horizon {priced_horizon_s:g}s "
-            f"(measured: {markout_table.supported_horizons(float(tick_size)) or 'none'})"
+            f"tick={float(tick_size):g} at the {hold_s:.0f}s holding horizon "
+            f"(now to the 00:00 UTC reset; measured: "
+            f"{markout_table.supported_horizons(float(tick_size)) or 'none'})"
         )
         logger.warning(f"yield not estimable: {reason}")
         return _yield_refusal(reason)
@@ -346,7 +352,7 @@ def calculate_expected_yield(
 
     logger.info(
         "measured yield inputs: capital=$%.2f quote_size=%.2f shares "
-        "tick=%g horizon=%gs flow=%g shares p_fill=%.3e fills/day=%.4f "
+        "tick=%g quote_horizon=%gs hold_horizon=%.0fs flow=%g shares p_fill=%.3e fills/day=%.4f "
         "shares/fill=%.2f markout=%.6f $/share spread=%.4fc "
         f"tape[prints={regime.trades} rate=%.3f/min mean_size=%.2f "
         "vol=%.1f bps/min jump_freq=%.4f window=%.1f h]"
@@ -355,6 +361,7 @@ def calculate_expected_yield(
             quote_size,
             float(tick_size),
             priced_horizon_s,
+            hold_s,
             float(min_size),
             p_fill,
             fills_per_day,

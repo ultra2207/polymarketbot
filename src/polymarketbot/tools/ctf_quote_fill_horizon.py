@@ -56,7 +56,12 @@ DEFAULT_MARKOUT_OUT = _REPO_ROOT / "data" / "derived" / "ctf_maker_markout.json"
 # tick, a handful of ticks, and a full rotating-slice revisit.  They are
 # measured durations (log: tick 4.4-5.1 s, full sweep every 48-52 ticks), not
 # tuning knobs.
-DEFAULT_HORIZONS_S: tuple[float, ...] = (5.0, 10.0, 30.0, 60.0, 225.0)
+DEFAULT_HORIZONS_S: tuple[float, ...] = (
+    5.0, 10.0, 30.0, 60.0, 225.0,
+    # A filled leg is held to the venue's 00:00 UTC reward reset, so the
+    # markout that prices it must be measurable across that hold.
+    600.0, 1800.0, 3600.0, 7200.0, 14400.0, 28800.0, 43200.0, 86400.0,
+)
 # Both Polymarket tick sizes are documented protocol constants; measuring the
 # fill probability at each keeps the gate exact without inferring a market's
 # tick from the tape.
