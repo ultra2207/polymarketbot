@@ -297,6 +297,8 @@ async def _run_supervision(ctx: RunContext) -> int:
             abort = await _startup.resolve_wallet(ctx)
         if abort is not None:
             return abort
+        with phase("ensure_ctf_approvals"):
+            await _startup.ensure_ctf_approvals(ctx)
         with phase("apply_sizing_cap"):
             abort = _sizing.apply_sizing_cap(ctx)
         if abort is not None:

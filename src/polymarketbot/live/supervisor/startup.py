@@ -235,6 +235,41 @@ async def stop_calibration_collection(ctx: RunContext) -> None:
             log.error(f"Rolling tape flush failed: {exc}")
 
 
+async def ensure_ctf_approvals(ctx: RunContext) -> None:
+    """Set the one-time CTF operator approvals the settlement routes need.
+
+    ``setApprovalForAll`` can only be called by the holder, so the venue never
+    does it for us and a missing approval silently blocks the first merge. Both
+    operators are checked: the legacy NegRiskAdapter (direct EOA merge) and the
+    relayer's CTF collateral adapter (gasless merge). Paper venues are skipped.
+    """
+    ctf_client = getattr(ctx, "ctf_client", None)
+    if ctf_client is None or getattr(ctf_client, "is_simulated", False):
+        return
+    creds = getattr(ctx, "creds", None)
+    holder = str(
+        getattr(creds, "wallet_address", "") or getattr(creds, "address", "") or ""
+    )
+    if not holder:
+        log.warning("[CTF APPROVAL] no holder address; approvals were not checked")
+        return
+    from polymarketbot.strategy.onchain.ctf.approvals import ensure_operator_approval
+    from polymarketbot.strategy.onchain.settlement import NEGRISK_ADAPTER
+    from polymarketbot.strategy.relayer import NEGRISK_CTF_COLLATERAL_ADAPTER
+
+    for operator in (NEGRISK_ADAPTER, NEGRISK_CTF_COLLATERAL_ADAPTER):
+        approved, note = await asyncio.to_thread(
+            ensure_operator_approval, ctf_client, holder=holder, operator=operator
+        )
+        if approved:
+            log.info(f"[CTF APPROVAL] {operator} {note}")
+        else:
+            log.warning(
+                f"[CTF APPROVAL] {operator} not approved ({note}); a settlement "
+                "through this route will be refused until it is set"
+            )
+
+
 async def prepare_venue(ctx: RunContext) -> int | None:
     """Build the clients and enforce the settlement gate before any money moves."""
     if bool(getattr(ctx.args, "fresh", False)):
