@@ -70,6 +70,45 @@ Two separate measurements, multiplied into one expected 24 h non-volatile loss.
   tens-of-dollars probe; hundreds per market requires continuous multi-week
   recording and a per-market refit.
 
+### What a 95% 24 h fill estimate requires (all 6,000 markets)
+
+The 24 h fill count is a random variable. For a Poisson-like fill process at
+rate `f` fills/day, observing `F` fills over `d` days gives a 95% half-width
+`1.96/sqrt(F)` on the count:
+
+| target half-width | fills observed | days at f=0.4/day | f=1/day | f=5/day |
+|---|---:|---:|---:|---:|
+| ±50% | 16 | 38 | 15 | 3 |
+| ±30% | 43 | 107 | 43 | 9 |
+| ±20% | 96 | 240 | 96 | 19 |
+| ±10% | 385 | 960 | 385 | 77 |
+
+The measured rate at the 5-share floor is ~0.4 fills/day, so a per-market ±20%
+claim needs ~240 days of that market's tape. Fills cluster (one event produces
+many), so the effective sample is smaller. **Per-market counting cannot deliver
+the claim; a pooled intensity model is required**, with per-market covariates
+and random effects, producing a prediction interval per market.
+
+Required data layers, per market:
+
+| layer | determines | granularity | backfillable |
+|---|---|---|---|
+| trade prints, both tokens | arrival intensity, print-size distribution, side | every print, ≥14–30 days | yes — Data API `/v2/trades` |
+| price series, both tokens | regime, variance, toxicity windows | 300 s, ≥14–30 days | yes — `/v2/prices-history` |
+| book: best bid/ask, touch depth, in-band depth | whether a print fills us; queue position; competing score | every book change, continuous | **no — live only** |
+| our order lifecycle | validates P(fill \| print) and queue assumptions | per order/fill | paper L3 replay or live |
+
+Shares, not just counts, need the fill-size variance:
+`Var(shares) = E[N]Var(S) + E[S]^2 Var(N)`. YES and NO are anti-correlated; the
+joint (paired) behaviour must be modelled, not two independent counts.
+
+Consequence for the 6,000: trades and prices are backfilled for the whole
+census; book depth covers only what the venue lets one recorder subscribe to
+(measured: 30 shards × 200 tokens held 6,000 tokens; the full census needs
+12,000). Markets without book coverage are model-extrapolated and labelled,
+never presented as measured. `tools/backfill_history.py` pulls the trade/price
+layers per market, resumable, one durable file per market.
+
 ### 3b. Deskew cost — every pathway, per market
 
 After a one-sided fill the inventory can be restored to neutral by several
