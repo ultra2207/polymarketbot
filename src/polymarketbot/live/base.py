@@ -465,9 +465,27 @@ def _tape_stamp(root: Path) -> int:
 
 
 def _risk_calibration_from_payload(payload: dict[str, Any]) -> RiskCalibration:
-    """Build the gate calibration from a measured payload (fresh or artifact)."""
+    """Build the gate calibration from a measured payload (fresh or artifact).
+
+    Accepts both producer schemas: the flat payload from
+    ``fit_risk_calibration.calibration`` and the nested CLI artifact whose
+    ``ofi`` sub-dict carries the same flat coefficients (with per-field
+    provenance under ``fields``).
+    """
+    source: dict[str, Any] = payload
+    if "c_depth" not in source:
+        for key in ("ofi", "fields"):
+            nested = payload.get(key)
+            if isinstance(nested, dict) and "c_depth" in nested:
+                source = nested
+                break
+
+    def _val(name: str) -> Any:
+        v = source.get(name, payload.get(name))
+        return v.get("value") if isinstance(v, dict) else v
+
     values = {
-        name: payload[name]
+        name: _val(name)
         for name in (
             "c_depth",
             "z_score",
@@ -488,7 +506,7 @@ def _risk_calibration_from_payload(payload: dict[str, Any]) -> RiskCalibration:
         raise RiskCalibrationUnavailable(
             f"the measured gate coefficients are unusable: {values}"
         )
-    threshold = payload["consecutive_fills_threshold"]
+    threshold = _val("consecutive_fills_threshold")
     calibration = RiskCalibration(
         c_depth=float(values["c_depth"]),
         z_score=float(values["z_score"]),
@@ -500,7 +518,22 @@ def _risk_calibration_from_payload(payload: dict[str, Any]) -> RiskCalibration:
         widen_action_enabled=float(values["widen_offset_multiplier"]) > 0.0,
         stale=False,
     )
-    basis = payload["basis"]
+    basis = payload.get("basis")
+    if not isinstance(basis, dict):
+        _window = payload.get("window") or {}
+        _ofi_model = payload.get("ofi_model") or {}
+        basis = {
+            "window": _window,
+            "hours": _window.get("partitions", []),
+            "windows": int(float(_ofi_model.get("windows") or 0)),
+            "tokens": int(float(_ofi_model.get("tokens") or 0)),
+            "standardised_events": int(
+                float(_ofi_model.get("standardised_events") or 0)
+            ),
+            "quantile": float(_ofi_model.get("quantile") or 0.0),
+            "trigger_budget": float(_ofi_model.get("trigger_budget") or 0.0),
+            "action_basis": "nested fit artifact (ofi sub-payload)",
+        }
     window = basis["window"]
     logger.info(
         "microstructure gate measured from the live tape: "
@@ -626,7 +659,7 @@ def load_measured_risk_calibration(
 
 
 def install_risk_calibration(
-    engine: "BaseMarketMakingEngine", calibration: RiskCalibration
+    engine: BaseMarketMakingEngine, calibration: RiskCalibration
 ) -> None:
     """Build the unified gate from ``calibration`` and wire the risk manager.
 
@@ -1282,7 +1315,9 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             hold_s = float(delay_s or 0.0)
         direct_s = float(rtt) + hold_s
         try:
-            from polymarketbot.strategy.onchain.ctf import load_measured_block_interval_s
+            from polymarketbot.strategy.onchain.ctf import (
+                load_measured_block_interval_s,
+            )
 
             block_s = load_measured_block_interval_s()
         except Exception:  # noqa: BLE001 - no block measurement, no synthetic price

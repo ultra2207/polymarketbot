@@ -84,13 +84,16 @@ class _MarketArrays(NamedTuple):
     fill: np.ndarray
     c_min: np.ndarray
     c_max: np.ndarray
+    pair_sum: np.ndarray
+    existing: np.ndarray
+    lot_shares: np.ndarray
 
 
 def _market_arrays(markets: list[dict[str, Any]]) -> _MarketArrays:
     n = len(markets)
     if n == 0:
         empty = np.empty(0, dtype=np.float64)
-        return _MarketArrays(empty, empty, empty, empty, empty, empty, empty)
+        return _MarketArrays(*(empty,) * 10)
     sides = [_fill_side_of(market) for market in markets]
     return _MarketArrays(
         P=np.fromiter((float(m["P"]) for m in markets), dtype=np.float64, count=n),
@@ -115,6 +118,22 @@ def _market_arrays(markets: list[dict[str, Any]]) -> _MarketArrays:
             dtype=np.float64,
             count=n,
         ),
+        pair_sum=np.fromiter(
+            (pair_capital_per_share(m) for m in markets), dtype=np.float64, count=n
+        ),
+        existing=np.fromiter(
+            (
+                max(0.0, float(m.get("existing_capital_usd") or 0.0))
+                for m in markets
+            ),
+            dtype=np.float64,
+            count=n,
+        ),
+        lot_shares=np.fromiter(
+            (float(m.get("lot_shares") or 0.0) for m in markets),
+            dtype=np.float64,
+            count=n,
+        ),
     )
 
 
@@ -127,6 +146,9 @@ def _take(a: _MarketArrays, index: np.ndarray) -> _MarketArrays:
         a.fill[index],
         a.c_min[index],
         a.c_max[index],
+        a.pair_sum[index],
+        a.existing[index],
+        a.lot_shares[index],
     )
 
 
@@ -143,7 +165,7 @@ def _caps_at(a: _MarketArrays, lam: float) -> np.ndarray:
     with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         base = p_eff * a.alpha * a.D / lam
         cap = (np.sqrt(np.maximum(base, 0.0)) - a.D) / a.alpha
-    cap = np.clip(cap, 0.0, a.c_max)
+    cap = cap.clip(0.0, a.c_max)
     return np.where(p_eff > 0.0, cap, 0.0)
 
 
@@ -202,6 +224,12 @@ def water_level_caps(
 
 _REFINE_POOL = 24
 _REFINE_MAX_EVALS = 2000
+_TRIAL_BISECTIONS = 24
+"""Bisection steps for trial scoring inside local search. Lattice flooring
+absorbs ~$0.01, so trial lambda precision beyond this cannot change an
+acceptance decision except at exact ties; the winning subset is re-topped
+at full ``_LAMBDA_BISECTIONS`` precision before it competes (see
+``_refine_funded_set``)."""
 # Proven-regret tolerance. ``gap = dual_bound - lattice_reward(chosen)``
 # bounds the reward this solve provably leaves on the table ($/day):
 # weak duality makes the bound valid for ANY feasible allocation, and it
@@ -244,7 +272,7 @@ def _dual_bound(a: _MarketArrays, budget: float) -> float:
     p_eff = a.P * a.stay + a.fill
 
     def semi_caps(lam: float) -> tuple[np.ndarray, float]:
-        caps = np.clip(_caps_at(a, lam), a.c_min, a.c_max)
+        caps = _caps_at(a, lam).clip(a.c_min, a.c_max)
         gains = p_eff * a.alpha * caps / (a.D + a.alpha * caps) - lam * caps
         chosen = np.where(gains > 0.0, caps, 0.0)
         return chosen, float(lam * budget + np.maximum(gains, 0.0).sum())
@@ -263,6 +291,66 @@ def _dual_bound(a: _MarketArrays, budget: float) -> float:
             break
     return best
 
+
+def _topped_scored(
+    subset: list[dict[str, Any]], budget: float
+) -> tuple[list[tuple[dict[str, Any], float]], float] | None:
+    """Topped-up pairs for a subset plus their exact lattice reward.
+
+    One ``_market_arrays`` build serves both the top-up bisection and the
+    vectorized lattice scoring (the hot path's per-trial cost).
+    """
+    if sum(float(m["c_min"]) for m in subset) > budget + 1e-9:
+        return None
+    arrays = _market_arrays(subset)
+    lots = [(m, float(m["c_min"])) for m in subset]
+    pairs = _top_up_funded(lots, float(budget), arrays)
+    return pairs, _lattice_reward(pairs, float(budget), arrays)
+
+
+def _topped_scored_idx(
+    full: _MarketArrays,
+    index: np.ndarray,
+    subset: list[dict[str, Any]],
+    budget: float,
+) -> tuple[list[tuple[dict[str, Any], float]], float] | None:
+    """Trial scoring via index-taken arrays (no per-trial dict rebuild)."""
+    if float(full.c_min[index].sum()) > budget + 1e-9:
+        return None
+    arrays = _take(full, index)
+    lots = [(m, float(m["c_min"])) for m in subset]
+    pairs = _top_up_funded(lots, float(budget), arrays, _TRIAL_BISECTIONS)
+    return pairs, _lattice_reward(pairs, float(budget), arrays)
+
+
+def _trial_subsets(
+    subset: list[dict[str, Any]], pool: list[dict[str, Any]], deep: bool
+) -> Any:
+    """Yield swap-neighbourhood subsets lazily, in first-improvement order.
+
+    Drop-one/add-one and 1-for-1 swaps first; when ``deep`` (the proven
+    dual gap exceeds tolerance), drop-two, 2-for-1 and 1-for-2 moves.
+    Laziness matters: first-improvement search usually stops after a
+    handful of trials, so the full neighbourhood — tens of thousands of
+    subset copies at scale — is never materialized.
+    """
+    for index in range(len(subset)):
+        rest = [m for j, m in enumerate(subset) if j != index]
+        yield rest
+        for cand in pool:
+            yield [*rest, cand]
+    for cand in pool:
+        yield [*subset, cand]
+    if deep:
+        for i, j in itertools.combinations(range(len(subset)), 2):
+            rest = [m for k, m in enumerate(subset) if k not in (i, j)]
+            yield rest
+            for cand in pool:
+                yield [*rest, cand]
+        for index in range(len(subset)):
+            rest = [m for j, m in enumerate(subset) if j != index]
+            for a, b in itertools.combinations(pool, 2):
+                yield [*rest, a, b]
 
 def _local_search_subset(
     markets: list[dict[str, Any]],
@@ -289,6 +377,8 @@ def _local_search_subset(
     """
     funded = seed
     best = _lattice_reward(funded, budget)
+    full_arrays = _market_arrays(markets)
+    index_of = {id(m): i for i, m in enumerate(markets)}
     while evals[0] < _REFINE_MAX_EVALS:
         subset = [m for m, _cap in funded]
         if not funded:
@@ -316,32 +406,21 @@ def _local_search_subset(
         )[:_REFINE_POOL]
         if not pool:
             break
-        moves: list[list[dict[str, Any]]] = []
-        for index in range(len(subset)):
-            rest = [m for j, m in enumerate(subset) if j != index]
-            moves.append(rest)
-            moves.extend([*rest, cand] for cand in pool)
-        moves.extend([*subset, cand] for cand in pool)
-        if relaxed_value - best > _gap_tol(relaxed_value):
-            indices = range(len(subset))
-            for i, j in itertools.combinations(indices, 2):
-                rest = [m for k, m in enumerate(subset) if k not in (i, j)]
-                moves.append(rest)
-                moves.extend([*rest, cand] for cand in pool)
-            for index in range(len(subset)):
-                rest = [m for j, m in enumerate(subset) if j != index]
-                moves.extend(
-                    [*rest, a, b] for a, b in itertools.combinations(pool, 2)
-                )
+        deep = relaxed_value - best > _gap_tol(relaxed_value)
         improved = False
-        for trial_subset in moves:
+        for trial_subset in _trial_subsets(subset, pool, deep):
             if evals[0] >= _REFINE_MAX_EVALS:
                 break
-            trial = _topped_pairs(trial_subset, budget)
-            if trial is None:
+            idx = np.fromiter(
+                (index_of[id(m)] for m in trial_subset),
+                dtype=np.int64,
+                count=len(trial_subset),
+            )
+            scored = _topped_scored_idx(full_arrays, idx, trial_subset, budget)
+            if scored is None:
                 continue
             evals[0] += 1
-            reward = _lattice_reward(trial, budget)
+            trial, reward = scored
             if reward > best + 1e-9:
                 funded = trial
                 best = reward
@@ -428,6 +507,14 @@ def _refine_funded_set(
         if reward > best_reward:
             best_reward = reward
             best_pairs = refined
+    if best_pairs:
+        # Trial scoring used coarse bisection; re-top the winning subset at
+        # full precision and keep whichever scores better exactly.
+        exact = _top_up_funded(
+            [(m, float(m["c_min"])) for m, _cap in best_pairs], float(budget)
+        )
+        if _lattice_reward(exact, budget) >= best_reward:
+            best_pairs = exact
     return best_pairs if best_pairs is not None else (seeds[0] if seeds else [])
 
 
@@ -483,7 +570,10 @@ def _active_set_at(
 
 
 def _top_up_funded(
-    funded: list[tuple[dict[str, Any], float]], budget: float
+    funded: list[tuple[dict[str, Any], float]],
+    budget: float,
+    arrays: _MarketArrays | None = None,
+    bisections: int = _LAMBDA_BISECTIONS,
 ) -> list[tuple[dict[str, Any], float]]:
     """Water-fill the post-lot residual over already-funded markets.
 
@@ -491,25 +581,25 @@ def _top_up_funded(
     ``c_max``. The same closed-form ``c_i(lambda)`` as the continuous solve,
     bisected so total deployed equals ``budget`` unless every funded market
     is exhausted (at ``c_max`` or non-positive marginal), in which case the
-    unplaceable remainder stays idle by construction.
+    unplaceable remainder stays idle by construction. ``arrays`` (aligned
+    with ``funded``) may be supplied by callers that already built them;
+    ``bisections`` may be lowered for trial scoring (the winner is
+    re-topped at full precision by the caller).
     """
     markets = [m for m, _cap in funded]
-    floors = np.fromiter(
-        (float(m["c_min"]) for m in markets), dtype=np.float64, count=len(markets)
-    )
-    arrays = _market_arrays(markets)
+    if arrays is None:
+        arrays = _market_arrays(markets)
+    floors = arrays.c_min
 
     def caps_at(lam: float) -> np.ndarray:
-        return np.clip(
-            np.maximum(_caps_at(arrays, lam), floors), floors, arrays.c_max
-        )
+        return np.maximum(_caps_at(arrays, lam), floors).clip(floors, arrays.c_max)
 
     total = float(budget)
     if float(caps_at(0.0).sum()) <= total + 1e-9:
         caps = caps_at(0.0)
     else:
         lam_lo, lam_hi = 0.0, _lambda_ceiling_at(arrays)
-        for _ in range(_LAMBDA_BISECTIONS):
+        for _ in range(bisections):
             mid = 0.5 * (lam_lo + lam_hi)
             if float(caps_at(mid).sum()) > total:
                 lam_lo = mid
@@ -562,24 +652,42 @@ def _total_reward(pairs: list[tuple[dict[str, Any], float]]) -> float:
 
 
 def _lattice_reward(
-    pairs: list[tuple[dict[str, Any], float]], budget: float
+    pairs: list[tuple[dict[str, Any], float]],
+    budget: float,
+    arrays: _MarketArrays | None = None,
 ) -> float:
     """Reward of the 0.01-share slices these caps actually buy.
 
     A tiny continuous cap still locks a whole lot, so an allocation whose
     quantized capital exceeds the budget is infeasible; return ``-inf``.
+    Vectorized form of the per-market ``integer_slice_capital`` semantics:
+    shares floored on the 0.01 grid (existing capital counted), raised to
+    the measured lot, capital = shares x pair_sum - existing.
     """
-    total = 0.0
-    spent = 0.0
-    for market, cap in pairs:
-        value, shares = integer_slice_capital(market, cap)
-        if value <= 0.0 or shares <= 0.0:
-            continue
-        spent += value
-        total += _reward_at(market, value)
-    if spent > budget + 1e-6:
+    if not pairs:
+        return 0.0
+    if arrays is None:
+        arrays = _market_arrays([m for m, _cap in pairs])
+    caps = np.fromiter(
+        (float(c) for _m, c in pairs), dtype=np.float64, count=len(pairs)
+    )
+    pair = arrays.pair_sum
+    usable = pair > 0.0
+    safe_pair = np.where(usable, pair, 1.0)
+    shares = np.maximum(
+        np.floor(
+            (np.maximum(caps, 0.0) + arrays.existing) / safe_pair * 100.0 + 1e-6
+        )
+        / 100.0,
+        arrays.lot_shares,
+    )
+    value = np.maximum(shares * pair - arrays.existing, 0.0)
+    valid = usable & (shares > 0.0) & (value > 0.0)
+    if float(value[valid].sum()) > budget + 1e-6:
         return float("-inf")
-    return total
+    p_eff = arrays.P * arrays.stay + arrays.fill
+    reward = p_eff * arrays.alpha * value / (arrays.D + arrays.alpha * value)
+    return float(reward[valid].sum())
 
 
 def _spend_lattice_residual(
