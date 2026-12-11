@@ -78,7 +78,7 @@ _STOP = False
 
 #: Fitters run hourly; each is (module, extra args, timeout s).
 REFITS = (
-    ("polymarketbot.tools.fit_deskew_pathways", [], 300),
+    ("polymarketbot.tools.fit_deskew_pathways", ["--force"], 300),
     ("polymarketbot.tools.fit_intensity_model", [], 900),
     ("polymarketbot.tools.markout_from_prints", [], 1800),
 )
@@ -154,13 +154,13 @@ def _child_command(args: argparse.Namespace) -> list[str]:
         "polymarketbot.tools.reward_tape",
         "--duration", "0",
         "--flush", str(args.child_flush),
-        "--rediscover", "300",
+        "--rediscover", str(args.rediscover),
         "--min-rate", "0",
         "--max-markets", str(args.max_markets),
-        "--max-pages", "60",
+        "--max-pages", str(args.max_pages),
         "--max-shards", str(args.shards),
         "--tokens-per-shard", str(args.tokens_per_shard),
-        "--shard-stagger", "2.0",
+        "--shard-stagger", str(args.shard_stagger),
         "--poll-interval", "2.0",
         "--with-events",
     ]
@@ -277,13 +277,19 @@ def main() -> int:
                     help="seconds to run (0 = forever)")
     ap.add_argument("--max-markets", type=int, default=20000,
                     help="reward universe size to record (default: all discovered)")
-    ap.add_argument("--shards", type=int, default=140,
+    ap.add_argument("--shards", type=int, default=160,
                     help="book WebSocket shards (tokens_per_shard * shards must cover 2x markets)")
     ap.add_argument("--tokens-per-shard", type=int, default=120,
                     help="book tokens per socket; 2 tokens per market, so "
                          "shards*tokens_per_shard must exceed 2*markets")
     ap.add_argument("--child-flush", type=float, default=60.0,
                     help="seconds between minute-part flushes")
+    ap.add_argument("--rediscover", type=int, default=900,
+                    help="seconds between discovery walks")
+    ap.add_argument("--max-pages", type=int, default=200,
+                    help="page cap for one walk; 200 covers the ~13k reward markets")
+    ap.add_argument("--shard-stagger", type=float, default=1.0,
+                    help="seconds between shard connections")
     ap.add_argument("--refit-interval", type=float, default=3600.0,
                     help="seconds between artifact refits")
     ap.add_argument("--retain-days", type=int, default=60,

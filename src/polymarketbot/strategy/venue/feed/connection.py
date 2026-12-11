@@ -47,6 +47,11 @@ class _ConnectionMixin:
         payload = {
             "assets_ids": token_ids,
             "type": "market",
+            # Documented market-channel flag, and the only observed switch that
+            # delivers `last_trade_price`: with it absent the socket receives
+            # books and price changes but ~4 prints/hour instead of ~1,000.
+            # It is not the source of the 1008s (they persist without it).
+            "custom_feature_enabled": True,
         }
         try:
             await self._active_ws.send(json.dumps(payload))

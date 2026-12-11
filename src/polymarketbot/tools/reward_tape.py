@@ -152,6 +152,9 @@ class RewardUniverse:
             end = row.get("window_end_ms")
             if end is not None and end < (now - 120) * 1000:
                 continue  # expired between cycles; nothing left to subscribe to
+            seen = row.get("seen_at")
+            if seen is not None and float(seen) < now - 6 * 3600:
+                continue  # not re-found by any walk in six hours: stale
             markets.append(row)
         return {
             "cursor": state.get("cursor"),
@@ -237,6 +240,8 @@ class RewardUniverse:
             merged = {row["condition_id"]: row for row in state["markets"]}
             merged.update(found)
             next_cursor = cursor
+        for row in found.values():
+            row["seen_at"] = now
         markets = sorted(merged.values(), key=lambda r: r["reward_rate"], reverse=True)
         self._save_state(next_cursor, markets)
         log.info(
@@ -474,7 +479,20 @@ async def run(args: argparse.Namespace) -> int:
                         )
                         chunks = chunks[: args.max_shards]
                     while len(shards) < len(chunks):
-                        await add_shard(stack)
+                        if await add_shard(stack) is None:
+                            break
+                        # The ramp is the longest block in the loop; keep the
+                        # liveness file moving or the supervisor kills it.
+                        _write_heartbeat(
+                            started=started, duration=args.duration,
+                            written=buf.written,
+                            events=ev_buf.written if ev_buf is not None else None,
+                            shards_connected=sum(1 for s in shards if s["feed"].is_ws_connected),
+                            shards=len(shards),
+                            tokens=sum(len(s["tokens"]) for s in shards),
+                            dropped=sum(s["feed"].event_dropped_count for s in shards),
+                            markets=len(buf.meta) if hasattr(buf, "meta") else None,
+                        )
                     assigned = set()
                     for i, chunk in enumerate(chunks):
                         shard = shards[i]
@@ -577,7 +595,7 @@ def main() -> int:
                     help="one WS connection cannot hold the universe; 336 tokens "
                          "silently fall back to REST and deliver no trades")
     ap.add_argument("--max-shards", type=int, default=10)
-    ap.add_argument("--shard-stagger", type=float, default=2.0,
+    ap.add_argument("--shard-stagger", type=float, default=1.0,
                     help="seconds between connections; the venue resets bursts")
     ap.add_argument("--poll-interval", type=float, default=2.0)
     ap.add_argument("--with-events", dest="with_events", action="store_true", default=True,

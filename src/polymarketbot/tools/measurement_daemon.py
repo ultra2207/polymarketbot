@@ -66,7 +66,11 @@ class Job:
 
 JOBS: tuple[Job, ...] = (
     Job("fill_intensity", "polymarketbot.tools.fit_intensity_model", 1800, 280),
-    Job("deskew_pathways", "polymarketbot.tools.fit_deskew_pathways", 3600, 280),
+    # --force: without it every run reports "markets already present; skipped"
+    # and the artifact freezes at the first fit, so new tape never enters
+    # the route counts.
+    Job("deskew_pathways", "polymarketbot.tools.fit_deskew_pathways", 3600, 280,
+        ("--force",)),
     Job(
         "fill_table",
         "polymarketbot.tools.ctf_quote_fill_horizon",
