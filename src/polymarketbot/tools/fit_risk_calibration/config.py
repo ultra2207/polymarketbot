@@ -8,6 +8,7 @@ themselves are never defaults: they are measured from the tape by
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -100,3 +101,14 @@ PULL_MULTIPLIER_GRID = tuple(float(value) for value in np.geomspace(0.1, 100.0, 
 # Widening cannot be negative (a quote at or above the touch is the touch), so
 # 0.0 is the physical "never widen" boundary rather than a grid edge.
 WIDEN_MULTIPLIER_GRID = (0.0, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 5.0)
+
+
+def _parse_hours(values: Sequence[str]) -> list[tuple[str, str]]:
+    """``("YYYY-MM-DDTHH", ...)`` as ``(date, hour)`` partition pairs."""
+    out = []
+    for value in values:
+        if "T" not in value:
+            raise ValueError(f"hour must be YYYY-MM-DDTHH, got {value!r}")
+        date, hour = value.split("T")
+        out.append((date, hour))
+    return out

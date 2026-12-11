@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import time
 from collections import Counter
+from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
 import requests
 
+from polymarketbot.fees import FeeSchedule, era_schedule, maker_fee_rebate
 from polymarketbot.logs import get_logger
 from polymarketbot.market import TokenConfig
 from polymarketbot.net import install_doh_fallback, invalidate_host
+from polymarketbot.strategy.reward.market_end import resolve_market_end
 from polymarketbot.strategy.reward.regime import MarketRegime, measure_regimes_cached
 
 from . import state
@@ -257,6 +260,29 @@ class OpportunityScanner:
             )
             return None
 
+        # Inputs the de-skew loss model prices: the venue's declared fee, the
+        # maker rebate per share it pays, the market's own resolution boundary
+        # and its measured mean print. A missing fee or boundary is passed as
+        # missing so the pricer refuses by name instead of inventing one.
+        category = infer_market_category(q)
+        fee_bps = _coerce_float(raw_mkt.get("fee_rate_bps"))
+        if fee_bps is None:
+            fee_bps = _coerce_float(raw_mkt.get("taker_base_fee"))
+        fee_payload = raw_mkt.get("feeSchedule") or raw_mkt.get("fee_schedule")
+        fee_schedule = (
+            FeeSchedule.from_gamma(fee_payload)
+            if isinstance(fee_payload, dict)
+            else era_schedule(category, datetime.now(UTC))
+        )
+        maker_rebate_per_share = maker_fee_rebate(float(mid), 1.0, fee_schedule)
+        now_ts = time.time()
+        boundary = resolve_market_end(q, raw_mkt, now_ts)
+        tau_hours = (
+            max(0.0, (float(boundary.ts) - now_ts) / 3600.0)
+            if boundary.ts is not None
+            else None
+        )
+
         est_quote_size = max(min_size, float(allocated_capital_usd) / (2.0 * float(mid)))
         q_ratio, lvl_size = estimate_pair_bid_queue_exposure(
             yes_token=yes_token,
@@ -279,6 +305,16 @@ class OpportunityScanner:
             regime=regime,
             queue_ratio=q_ratio,
             level_size_shares=lvl_size,
+            condition_id=cid,
+            fee_rate_bps=fee_bps,
+            maker_rebate_usd_per_share=maker_rebate_per_share,
+            tau_hours=tau_hours,
+            category=category,
+            mean_print_size=(
+                float(regime.mean_trade_size_shares)
+                if regime is not None and regime.mean_trade_size_shares is not None
+                else None
+            ),
         )
         if yield_metrics["daily_reward_payout"] is None:
             logger.warning(
@@ -294,7 +330,7 @@ class OpportunityScanner:
             rewards_min_size=min_size,
             rewards_max_spread=max_spread,
             mid_price=mid,
-            category=infer_market_category(q),
+            category=category,
             competing_depth=measured_competing,
             competing_score=measured_competing,
             tokens=tokens,
@@ -314,7 +350,8 @@ class OpportunityScanner:
                 "p_fill": yield_metrics["p_fill"],
                 "priced_horizon_s": yield_metrics["priced_horizon_s"],
                 "required_flow_shares": float(min_size),
-                "markout_usd_per_share": yield_metrics["markout_usd_per_share"],
+                "deskew_loss_per_share": yield_metrics["deskew_loss_per_share"],
+                "deskew_hold_cost_usd_per_share": yield_metrics["deskew_hold_cost_usd_per_share"],
                 "quote_size_shares": yield_metrics["quote_size_shares"],
                 "expected_fills_per_day": yield_metrics["expected_fills_per_day"],
                 "regime": regime.to_dict() if regime is not None else None,

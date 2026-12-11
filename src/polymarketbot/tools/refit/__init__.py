@@ -51,6 +51,7 @@ __all__ = [
     "POOLING_STATS_VERSION",
     "STATE_PATH",
     "TAPE_ROOT",
+    "FitOutput",
     "Partition",
     "atomic_write_json",
     "combine_artifact",

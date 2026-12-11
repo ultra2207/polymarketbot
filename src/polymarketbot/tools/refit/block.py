@@ -10,6 +10,8 @@ from typing import Any
 
 from polymarketbot.tools.refit.combine import combine_artifact
 from polymarketbot.tools.refit.config import (
+    _QUEUE_FAMILY,
+    _REPO_ROOT,
     ARTIFACTS,
     DEFAULT_FIRST_RUN_TIMEOUT_S,
     DEFAULT_INVOCATION_BUDGET_S,

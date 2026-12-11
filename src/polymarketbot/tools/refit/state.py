@@ -12,6 +12,7 @@ from typing import Any
 
 from polymarketbot.tools.pooling_stats import is_histogram
 from polymarketbot.tools.refit.config import (
+    _STATE_VERSION,
     ARTIFACTS,
     PARTIALS_ROOT,
     POOLING_STATS_VERSION,

@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import math
+import re
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, datetime
 from functools import lru_cache
-import json
-import math
 from pathlib import Path
-import re
 from typing import Any
 
 import requests
@@ -299,7 +299,7 @@ def _read_universe_disk() -> dict[str, Any] | None:
         if not path.exists():
             return None
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:  # noqa: BLE001 - a bad cache is a cache miss
+    except (OSError, ValueError) as exc:
         logger.warning(f"unreadable reward-universe cache ({exc}); refetching")
         return None
     if not isinstance(payload, dict):

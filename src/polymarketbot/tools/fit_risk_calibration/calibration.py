@@ -11,7 +11,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-import numpy as np
 import pandas as pd
 
 from polymarketbot.strategy.reward.measurement import (
@@ -246,7 +245,7 @@ def measure_calibration(
             "hours": [f"{date}T{hour}" for date, hour in selected],
             "windows": int(panel.shape[0]),
             "tokens": int(panel["asset"].nunique()),
-            "standardised_events": int(len(standardised)),
+            "standardised_events": len(standardised),
             "trigger_budget": TRIGGER_BUDGET,
             "quantile": 1.0 - TRIGGER_BUDGET,
             "volume_windows": ofi_fit.get("volume_windows"),

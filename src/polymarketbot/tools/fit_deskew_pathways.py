@@ -183,8 +183,12 @@ def _classify_market(
     except (TypeError, ValueError):
         end_ts = None
     end_ns = None if end_ts is None else int(end_ts * 1_000_000_000)
+    try:
+        quote_size = float(row.get("quote_size") or row.get("min_size") or 0.0)
+    except (TypeError, ValueError):
+        quote_size = 0.0
     classified = 0
-    for index, (ts, asset_id, price, _size, side) in enumerate(trades):
+    for index, (ts, asset_id, price, size, side) in enumerate(trades):
         if side != "SELL":
             continue
         if asset_id == yes:
@@ -198,27 +202,29 @@ def _classify_market(
         if held is None or opp is None:
             continue
         bid_held, ask_held = held
-        bid_opp, ask_opp = opp
+        bid_opp, _ask_opp = opp
         if not (0.0 < bid_held < 1.0 and 0.0 < ask_held < 1.0):
             continue
         if price > bid_held + _TOL:
             continue
         deadline = ts + horizon_ns
-        outcome: str | None = None
-        for ts2, asset2, price2, _size2, side2 in trades[index + 1 :]:
+        held_size = min(float(size), quote_size) if quote_size > 0.0 else float(size)
+        opposite_filled = 0.0
+        held_ask_filled = False
+        for ts2, asset2, price2, size2, side2 in trades[index + 1 :]:
             if ts2 > deadline:
                 break
             if asset2 == opposite and side2 == "SELL" and price2 <= bid_opp + _TOL:
-                outcome = "merge"
-                break
-        if outcome is None:
-            for ts2, asset2, price2, _size2, side2 in trades[index + 1 :]:
-                if ts2 > deadline:
-                    break
-                if asset2 == asset_id and side2 == "BUY" and price2 >= ask_held - _TOL:
-                    outcome = "maker_pair"
-                    break
-        if outcome is None:
+                opposite_filled += float(size2)
+            elif asset2 == asset_id and side2 == "BUY" and price2 >= ask_held - _TOL:
+                held_ask_filled = True
+        if opposite_filled + _TOL >= held_size:
+            # Both legs are held at equal size: the complete set merges at par.
+            outcome = "merge"
+        elif opposite_filled > 0.0 or held_ask_filled:
+            # The pair completed partially, or the held leg was sold passively.
+            outcome = "maker_pair"
+        else:
             if end_ns is not None and end_ns - ts <= horizon_ns:
                 outcome = "hold_to_resolution"
             else:
@@ -285,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
             "deskew calibration diagnostics absent: the measured holding horizon "
             "is required to classify a fill's pathway"
         )
-    horizon_ns = int(round(diagnostics.holding_horizon_s * 1_000_000_000))
+    horizon_ns = round(diagnostics.holding_horizon_s * 1_000_000_000)
     log.info(
         f"measured holding horizon {diagnostics.holding_horizon_s:.3f}s "
         f"({horizon_ns} ns)"
@@ -415,11 +421,12 @@ def main(argv: list[str] | None = None) -> int:
             "holding_horizon_s": diagnostics.holding_horizon_s,
             "markets_with_prints": len(traded),
             "book_assets": len(books),
+            "classified_fills": sum(int(row["sample"]) for row in combined.values()),
         },
         "definition": {
             "fill": "a SELL print at or below the prevailing held-leg best bid",
-            "merge": "an opposite-leg SELL print at or below the resting opposite bid within the horizon",
-            "maker_pair": "a same-leg BUY print at or above the resting held-leg ask within the horizon",
+            "merge": "opposite-leg SELL prints at or below the resting opposite bid that reach the held size within the horizon (both legs equal, merge the complete set)",
+            "maker_pair": "a partial opposite-leg fill, or a same-leg BUY print at or above the resting held-leg ask, within the horizon",
             "taker_pair": "no passive completion, a crossable book still exists at the horizon",
             "hold_to_resolution": "no passive completion and either resolution lands inside the horizon or no crossable book is left",
             "cohort": "census question category (polymarketbot.strategy.reward.scanner.candidates.infer_market_category)",
@@ -443,7 +450,8 @@ def main(argv: list[str] | None = None) -> int:
         f"minimum {MIN_MATCHED_ROUND_TRIPS} matched round trips, "
         f"{written} buckets written / {skipped} skipped, "
         f"{classified_total} classified fills this run, "
-        f"{unclassifiable_total} unclassifiable prints, {elapsed:.1f}s"
+        f"{unclassifiable_total} prints not classified as one-sided fills, "
+        f"{elapsed:.1f}s"
     )
     return 0
 

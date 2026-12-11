@@ -18,7 +18,19 @@ measures that crossing from public market history:
    Reruns skip a category whose partial is newer than every raw file.
 4. **build** - merge the category partials into
    ``data/derived/exit_calibration.json`` (cutoff per category plus the pooled
-   curve the loader evaluates).
+   curve the loader evaluates) and emit one labelled row per condition_id in
+   the reward census (``data/derived/reward_market_measurements.json``).
+
+The reward census is open markets, so the fitter also pulls each measurable
+census unit's 7-day price/trade history against its parsed event boundary
+(``census`` phase).  Only markets whose boundary is close enough for that
+window to reach the earliest bucket are fetched; the rest are covered by the
+measured cohort rows.  A census run is bounded by ``--seconds`` and skips raw
+files that already exist, so repeated runs cover the census without redoing a
+unit.  Per-market rows carry ``basis`` (``measured`` for the market's own
+category/bucket/price-band cell, ``pooled:<level>`` for the next wider measured
+cohort, ``refused:<reason>`` when no measured term exists) and the cell's
+sample ``n``.
 
 No bucket is filled with a guess.  A category whose measured loss never
 crosses the reward yield is persisted with ``cutoff_hours: null`` and
@@ -27,10 +39,14 @@ granularity is marked in ``granularity`` and its rows are omitted.
 
 Usage::
 
+    uv run python -m polymarketbot.tools.exit_calibration census --seconds 240
+    uv run python -m polymarketbot.tools.exit_calibration build
     uv run python -m polymarketbot.tools.exit_calibration all --pages 12 --per-category 12 --days 45
     uv run python -m polymarketbot.tools.exit_calibration pull --categories earnings,other --limit 24
     uv run python -m polymarketbot.tools.exit_calibration analyze
 """
+
+# ruff: noqa: PLE1205 (loguru formats with {} braces, not stdlib %-style)
 
 from __future__ import annotations
 
@@ -52,9 +68,9 @@ _ROOT = Path(__file__).resolve().parents[3]
 if str(_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(_ROOT / "src"))
 
-from polymarketbot.dataapi import DataAPIClient  # noqa: E402
-from polymarketbot.gamma import GammaClient  # noqa: E402
-from polymarketbot.logs import get_logger  # noqa: E402
+from polymarketbot.dataapi import DataAPIClient
+from polymarketbot.gamma import GammaClient
+from polymarketbot.logs import get_logger
 
 log = get_logger("exit_calibration")
 
@@ -105,7 +121,9 @@ MAX_HISTORY_DAYS = 120
 PRICE_FLOOR = 0.05
 PRICE_CEIL = 0.95
 # A bucket's rate is a cohort median; with fewer than three measured markets it
-# is one market's print, not a category property, so it cannot set a cutoff.
+# is one market's print, not a cohort property, so it cannot set a cutoff.
+# The same minimum gates every per-market cohort level: the (category, bucket,
+# price band) cell first, then the category bucket, then the pooled bucket.
 MIN_RATES_PER_BUCKET = 3
 #: Price bands of the per-cell fit, ``[low, high)`` (the last band includes the
 #: ceiling).  The Bernoulli variance ``4 P (1 - P)`` changes by ~4x across
@@ -135,7 +153,9 @@ CENSUS_PULL_WORKERS = 4
 #: Documented Data API limit for /v2/prices-history (200 req / 10 s).  Each
 #: worker is throttled to ``workers / rate`` so the pool stays inside it.
 DATA_API_MAX_REQ_PER_S = 20.0
-CENSUS_PULL_DEFAULT_SECONDS = 300.0
+#: Default pull budget leaves room for the census analysis and artifact build
+#: inside a 300 s bounded run.
+CENSUS_PULL_DEFAULT_SECONDS = 240.0
 # Bumped whenever the classifier or measurement changes; a cached partial from
 # an older build would otherwise keep a market in the wrong category.  v3 added
 # the per-bucket ``thin`` marker; v4 caps each market's hourly loss at the
@@ -937,7 +957,7 @@ def pull_census(
     if limit is not None:
         todo = todo[:limit]
     log.info(
-        "census: markets=%d measurable=%d already_done=%d todo=%d seconds=%.0f workers=%d",
+        "census: markets={} measurable={} already_done={} todo={} seconds={} workers={}",
         len(census),
         len(measurable),
         len(measurable) - len(todo),
@@ -975,13 +995,13 @@ def pull_census(
             with lock:
                 failed += 1
                 remaining -= 1
-                log.warning("census: %s failed: %s", cid[:12], exc)
+                log.warning("census: {} failed: {}", cid[:12], exc)
             return
         with lock:
             done += 1
             remaining -= 1
             log.info(
-                "census: %s done=%d failed=%d remaining=%d elapsed=%.1fs",
+                "census: {} done={} failed={} remaining={} elapsed={:.1f}s",
                 cid[:12],
                 done,
                 failed,
@@ -999,7 +1019,7 @@ def pull_census(
             for future in as_completed(futures):
                 future.result()
     log.info(
-        "census: run done=%d failed=%d skipped_by_budget=%d in %.1fs",
+        "census: run done={} failed={} skipped_by_budget={} in {:.1f}s",
         done,
         failed,
         remaining,
@@ -1347,7 +1367,7 @@ def _measure_raws(
             market = analyze_one(raw)
         except (KeyError, TypeError, ValueError) as exc:
             log.info(
-                "analyze: skip %s %s: %s",
+                "analyze: skip {} {}: {}",
                 source,
                 str(raw.get("condition_id") or "?")[:12],
                 exc,
@@ -1398,7 +1418,7 @@ def _analyze_set(
             category = str(raw.get("category") or "other")
         by_category[category].append(raw)
     log.info(
-        "analyze: %s raw markets=%d categories=%s",
+        "analyze: {} raw markets={} categories={}",
         source,
         sum(len(rows) for rows in by_category.values()),
         {category: len(rows) for category, rows in by_category.items()},
@@ -1424,7 +1444,7 @@ def _analyze_set(
             and cached.get("version") == ANALYSIS_VERSION
         ):
             partial = cached
-            log.info("analyze: %s %s cached n_markets=%s", source, category, partial.get("n_markets"))
+            log.info("analyze: {} {} cached n_markets={}", source, category, partial.get("n_markets"))
         else:
             measured = _measure_raws(raws, source=source)
             rows = _bucket_rows(measured, source=source)
@@ -1489,7 +1509,7 @@ def _analyze_set(
             }
             _write_json(partial_path, partial)
             log.info(
-                "analyze: %s %s measured=%d months=%s buckets=%s",
+                "analyze: {} {} measured={} months={} buckets={}",
                 source,
                 category,
                 len(measured),
@@ -1504,7 +1524,7 @@ def _analyze_set(
                 },
             )
         partials[category] = partial
-    log.info("analyze: %s %d categories in %.1fs", source, len(partials), time.time() - t0)
+    log.info("analyze: {} {} categories in {:.1f}s", source, len(partials), time.time() - t0)
     return partials
 
 
@@ -1527,7 +1547,7 @@ def analyze_census(*, refresh: bool = False) -> dict[str, Any]:
     bucketed by its remaining hours to that boundary.
     """
     if not CENSUS_RAW_DIR.exists():
-        log.info("analyze: census raw dir %s is empty", CENSUS_RAW_DIR)
+        log.info("analyze: census raw dir {} is empty", CENSUS_RAW_DIR)
         return {}
     try:
         return _analyze_set(
@@ -1538,7 +1558,7 @@ def analyze_census(*, refresh: bool = False) -> dict[str, Any]:
             recent_only=False,
         )
     except SystemExit:
-        log.info("analyze: no census raws under %s", CENSUS_RAW_DIR)
+        log.info("analyze: no census raws under {}", CENSUS_RAW_DIR)
         return {}
 
 
@@ -1698,6 +1718,7 @@ def _per_market_rows(
     """
     now = _now_ts()
     rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
     for market in census:
         category = classify_category(str(market.get("question") or ""))
         block = categories.get(category) or {}
@@ -1705,6 +1726,11 @@ def _per_market_rows(
             "condition_id": str(market.get("condition_id") or ""),
             "category": category,
         }
+        if row["condition_id"] in seen:
+            # The census can list one condition twice (a duplicated scoring
+            # line); one measured market gets one row.
+            continue
+        seen.add(row["condition_id"])
         try:
             boundary = float(market["explicit_event_ts"])
             price = float(market["mid_yes"])
@@ -1816,7 +1842,7 @@ def _log_build_report(artifact: dict[str, Any]) -> None:
     summary = artifact["per_market_summary"]
     status = summary["by_status"]
     log.info(
-        "build: artifact=%s rows=%d measured=%d pooled=%d refused=%d",
+        "build: artifact={} rows={} measured={} pooled={} refused={}",
         ARTIFACT,
         summary["n_rows"],
         int(status.get("measured", 0)),
@@ -1826,18 +1852,19 @@ def _log_build_report(artifact: dict[str, Any]) -> None:
     for category in CATEGORIES:
         block = artifact["categories"][category]
         log.info(
-            "build: %s n_markets=%d cutoff=%s bucket_n=%s",
+            "build: {} n_markets={} cutoff={} bucket_n={} rows={}",
             category,
             block["n_markets"],
             block["cutoff_hours"],
             {row["label"]: row["n_rates"] for row in block["buckets"]},
+            summary["status_by_category"].get(category, {}),
         )
     for row in artifact["per_market_rows"][:10]:
         tau = row["tau_hours"]
         price = row["price"]
         cutoff = row["cutoff_hours"]
         log.info(
-            "sample: %s category=%s tau=%s bucket=%s P=%s band=%s cutoff=%s basis=%s n=%d",
+            "sample: {} category={} tau={} bucket={} P={} band={} cutoff={} basis={} n={}",
             row["condition_id"][:12],
             row["category"],
             f"{tau:.2f}" if tau is not None else "none",
@@ -1946,6 +1973,14 @@ def build(
         "by_category": dict(Counter(row["category"] for row in market_rows)),
         "by_tau_bucket": dict(Counter(str(row["tau_bucket"]) for row in market_rows)),
         "by_price_band": dict(Counter(str(row["price_band"]) for row in market_rows)),
+        "status_by_category": {
+            category: dict(
+                Counter(
+                    row["status"] for row in market_rows if row["category"] == category
+                )
+            )
+            for category in CATEGORIES
+        },
         "cohort_n": {
             category: {
                 row["label"]: row["n_rates"] for row in categories[category]["buckets"]
@@ -1957,8 +1992,9 @@ def build(
         "schema_version": 1,
         "refit_version": ANALYSIS_VERSION,
         "measured_ts": _iso(_now_ts()),
-        "n_markets": len(census),
-        "n_census_markets": len(census),
+        "n_markets": len(market_rows),
+        "n_census_rows": len(census),
+        "n_census_markets": len(market_rows),
         "n_measured_markets": len(all_ids),
         "n_raw_markets": raw_count,
         "months_covered": sorted(all_months),
@@ -2054,8 +2090,10 @@ def build(
                 "log-interpolates the measured edges rather than forcing a shape"
             ),
             "price_bands": (
-                "the cohort is fitted per (category, tau bucket, price band); the "
-                "band bounds the Bernoulli variance 4*P*(1-P) of the included markets"
+                "the cohort is fitted per (category, tau bucket, price band); each "
+                "market bucket row is assigned the band of its mean bucket price, "
+                "and the band bounds the Bernoulli variance 4*P*(1-P) of the "
+                "included markets"
             ),
             "per_market_row": (
                 "one row per reward-census condition_id with its category, its "
@@ -2092,11 +2130,13 @@ def build(
             )
         },
         "census": {
-            "n_markets": len(census),
-            "n_measurable": sum(1 for row in census if _census_measurable(row)),
-            "n_measured_units": len(
-                {row["condition_id"] for row in market_rows if row["status"] != "refused"}
-            ),
+            "n_markets": len(market_rows),
+            "n_unique_markets": len({str(row.get("condition_id") or "") for row in census}),
+            "n_census_rows": len(census),
+            "n_measurable_rows": sum(1 for row in census if _census_measurable(row)),
+            "n_rows_measured": int(summary["by_status"].get("measured", 0)),
+            "n_rows_pooled": int(summary["by_status"].get("pooled", 0)),
+            "n_rows_refused": int(summary["by_status"].get("refused", 0)),
         },
         "per_market_rows": market_rows,
         "per_market_summary": summary,

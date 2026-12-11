@@ -20,6 +20,8 @@ from polymarketbot.strategy.reward.deskew_cost import (
     DeskewMarket,
     expected_nonvol_loss_24h,
     price_market,
+)
+from polymarketbot.strategy.reward.deskew_cost import (
     reset_caches as reset_deskew_cost_caches,
 )
 from polymarketbot.strategy.reward.regime import MarketRegime
@@ -49,7 +51,8 @@ def _yield_refusal(reason: str) -> dict[str, Any]:
         "unmeasured_reason": reason,
         "p_fill": None,
         "priced_horizon_s": None,
-        "markout_usd_per_share": None,
+        "deskew_loss_per_share": None,
+        "deskew_hold_cost_usd_per_share": None,
         "quote_size_shares": None,
         "expected_fills_per_day": None,
         "shares_per_fill": None,
@@ -182,15 +185,21 @@ def calculate_expected_yield(
     ``trade_rate_per_min`` with no source and no window. A market whose prints
     cannot identify its mean size is refused (the regime is ``None``).
 
-    Per day: ``fills = p_fill * 86400 / priced_horizon``, and each fill takes
-    ``min(quote_size, regime.mean_trade_size_shares)`` - the model never claims
+    Per day: ``N = p_fill * 86400 / priced_horizon * queue_multiplier``, and each
+    fill takes ``s = min(quote_size, mean_print_size)`` - the model never claims
     to sweep more shares in one fill than the market's measured average print.
-    Spread capture is those shares times the measured quote distance ``s``.
-    Adverse selection is those shares times the **measured** markout
-    (``data/derived/ctf_maker_markout.json``, 44,068 measured fills, per-share
-    best-bid drift over the same ``(horizon, tick)``) - replacing the invented
-    ``jump_prob_1h * jump_mean_cents * decay_300s_ratio`` triple, which priced a
-    jump loss from a table with no measurement behind it.
+    Spread capture is ``N * s * s_spread``. Adverse selection is the expected
+    non-volatile loss ``N * s * L`` with
+    ``L = sum_p w[p] * c[p]`` from
+    :mod:`polymarketbot.strategy.reward.deskew_cost`: the market's measured
+    pathway mix times the per-share cost of each de-skew pathway, priced from
+    this market's own book and the measured holding horizon, merge gas and exit
+    calibration. A missing pathway row or pathway cost refuses the market.
+
+    ``condition_id``, ``fee_rate_bps``, ``maker_rebate_usd_per_share``,
+    ``tau_hours``, ``category`` and ``mean_print_size`` are the measured inputs
+    the deskew model consumes. ``condition_id`` falls back to the regime's own
+    condition when omitted; every other missing term is refused by name.
 
     Unchanged measured inputs
     -------------------------
@@ -380,53 +389,37 @@ def calculate_expected_yield(
         logger.warning(f"yield not estimable: {reason}")
         return _yield_refusal(reason)
     adverse_selection = float(nonvol["E"])
-    markout_usd_per_share = deskew.costs.get("hold_to_resolution")
 
-    regime_note = (
-        "tape[none]"
-        if regime is None
-        else "tape[prints=%d rate=%.3f/min mean_size=%.2f vol=%.1f bps/min "
-        "jump_freq=%.4f window=%.1f h]"
-        % (
-            regime.trades,
-            regime.trades_per_min,
-            regime.mean_trade_size_shares,
+    if regime is None:
+        regime_note = "tape[none]"
+    else:
+        vol = (
             regime.realised_vol_bps_per_min
             if regime.realised_vol_bps_per_min is not None
-            else float("nan"),
-            regime.jump_freq,
-            regime.window_hours,
+            else float("nan")
         )
-    )
+        regime_note = (
+            f"tape[prints={regime.trades} rate={regime.trades_per_min:.3f}/min "
+            f"mean_size={regime.mean_trade_size_shares:.2f} vol={vol:.1f} bps/min "
+            f"jump_freq={regime.jump_freq:.4f} window={regime.window_hours:.1f} h]"
+        )
+    deskew_costs_log = {
+        pathway: (None if cost is None else round(float(cost), 9))
+        for pathway, cost in deskew.costs.items()
+    }
+    deskew_weights_log = {
+        pathway: round(float(weight), 6)
+        for pathway, weight in (deskew.weights or {}).items()
+    }
     logger.info(
-        "measured yield inputs: capital=$%.2f quote_size=%.2f shares "
-        "tick=%g quote_horizon=%gs flow=%g shares p_fill=%.3e fills/day=%.4f "
-        "shares/fill=%.2f spread=%.4fc deskew_basis=%s "
-        "deskew_costs=%s deskew_weights=%s L=%.6f $/share "
-        "E[nonvol_loss_24h]=%.6f $/day %s"
-        % (
-            allocated_capital,
-            quote_size,
-            float(tick_size),
-            priced_horizon_s,
-            float(min_size),
-            p_fill,
-            fills_per_day,
-            shares_per_fill,
-            s,
-            deskew.basis,
-            {
-                pathway: (None if cost is None else round(float(cost), 9))
-                for pathway, cost in deskew.costs.items()
-            },
-            {
-                pathway: round(float(weight), 6)
-                for pathway, weight in (deskew.weights or {}).items()
-            },
-            loss_per_share,
-            adverse_selection,
-            regime_note,
-        )
+        f"measured yield inputs: capital=${allocated_capital:.2f} "
+        f"quote_size={quote_size:.2f} shares tick={float(tick_size):g} "
+        f"quote_horizon={priced_horizon_s:g}s flow={float(min_size):g} shares "
+        f"p_fill={p_fill:.3e} fills/day={fills_per_day:.4f} "
+        f"shares/fill={shares_per_fill:.2f} spread={s:.4f}c "
+        f"deskew_basis={deskew.basis} deskew_costs={deskew_costs_log} "
+        f"deskew_weights={deskew_weights_log} L={loss_per_share:.6f} $/share "
+        f"E[nonvol_loss_24h]={adverse_selection:.6f} $/day {regime_note}"
     )
 
     # Net Yield
@@ -445,7 +438,8 @@ def calculate_expected_yield(
         "unmeasured_reason": None,
         "p_fill": p_fill,
         "priced_horizon_s": priced_horizon_s,
-        "markout_usd_per_share": markout_usd_per_share,
+        "deskew_loss_per_share": loss_per_share,
+        "deskew_hold_cost_usd_per_share": deskew.costs.get("hold_to_resolution"),
         "quote_size_shares": quote_size,
         "expected_fills_per_day": float(nonvol["N"]),
         "shares_per_fill": float(nonvol["s"]),

@@ -28,9 +28,10 @@ from __future__ import annotations
 import json
 import math
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.exit_model.schedule import (
@@ -327,7 +328,7 @@ _MARKOUT_TRIED = False
 
 def _parse_weights(raw: Any, context: str) -> dict[str, float]:
     if not isinstance(raw, dict):
-        raise ValueError(f"{context} pathway fractions must be a JSON object")
+        raise TypeError(f"{context} pathway fractions must be a JSON object")
     weights: dict[str, float] = {}
     for pathway in PATHWAYS:
         if pathway not in raw:
@@ -361,7 +362,7 @@ def load_pathway_artifact(
                     raise TypeError(f"deskew pathway artifact {target} is not an object")
                 raw_markets = payload.get("markets")
                 if not isinstance(raw_markets, dict):
-                    raise ValueError(f"deskew pathway artifact {target} has no markets")
+                    raise TypeError(f"deskew pathway artifact {target} has no markets")
                 markets: dict[str, PathwayMix] = {}
                 for cid, row in raw_markets.items():
                     if not isinstance(row, dict):
@@ -376,7 +377,7 @@ def load_pathway_artifact(
                     )
                 raw_cohorts = payload.get("cohorts") or {}
                 if not isinstance(raw_cohorts, dict):
-                    raise ValueError(f"deskew pathway artifact {target} cohorts not object")
+                    raise TypeError(f"deskew pathway artifact {target} cohorts not object")
                 cohorts = {
                     str(name): _parse_weights(fractions, f"cohort {name}")
                     for name, fractions in raw_cohorts.items()
@@ -412,7 +413,7 @@ def load_deskew_diagnostics(
                     raise TypeError(f"deskew calibration {target} is not an object")
                 diagnostics = payload.get("diagnostics")
                 if not isinstance(diagnostics, dict):
-                    raise ValueError(
+                    raise TypeError(
                         f"deskew calibration {target} carries no diagnostics"
                     )
                 horizon = diagnostics.get("holding_horizon_seconds")

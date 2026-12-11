@@ -71,6 +71,7 @@ from .models import LiveMeasurement, MonitorState, OfiVerdict
 from .monitor import LOG_THROTTLE_S, CalibrationMonitor
 from .ofi import STANDARD_95_Z, _overlap_note, _ratio_note, live_ofi_consistency
 from .publication import (
+    _REPO_ROOT,
     REFIT_MAX_SECONDS,
     REFIT_RETRY_S,
     REFIT_STREAK_HORIZON_S,
@@ -94,6 +95,10 @@ __all__ = [
     "STANDARD_95_Z",
     "STRUCTURAL_FEATURES",
     "_REPO_ROOT",
+    "CalibrationMonitor",
+    "LiveMeasurement",
+    "MonitorState",
+    "OfiVerdict",
     "_artifact_hours",
     "_degenerate_interval",
     "_discover_partitions",

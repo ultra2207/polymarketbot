@@ -11,6 +11,7 @@ from polymarketbot.tools.pooling_stats import quantile_summary
 from polymarketbot.tools.refit.pool_common import (
     _mark_unpooled_quantile,
     _merged_or_none,
+    _missing_note,
     _write_pooled_quantile,
 )
 from polymarketbot.tools.refit.values import _numeric, _path_get, _path_set

@@ -23,12 +23,12 @@ from polymarketbot.strategy.reward.risk_calibration_sketch import (
 from polymarketbot.tools.tape_reader import read_tape
 
 from .config import (
+    _WINDOW_COLUMNS,
     DEFAULT_HORIZON_S,
     EVENTS_ROOT,
     OFI_WINDOW_EVENTS,
     PANEL_CACHE,
     TRADES_ROOT,
-    _WINDOW_COLUMNS,
     log,
 )
 from .tape import _discover_hours, _event_parts, _ofi_events, _tob_states

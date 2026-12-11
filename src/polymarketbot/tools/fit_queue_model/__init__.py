@@ -61,7 +61,6 @@ set and the stages that completed.
 
 from __future__ import annotations
 
-
 from polymarketbot.tools.fit_queue_model.cli import _parse_args
 from polymarketbot.tools.fit_queue_model.config import (
     BUCKET_SECONDS,
