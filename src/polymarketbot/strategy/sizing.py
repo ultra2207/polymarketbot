@@ -428,25 +428,31 @@ def spread_policy_table(
     capital_usd: float,
     maker_fee_usd_per_share: float,
     trades_per_min: float,
-    fill_rows: FillPolicyTable,
+    fill_rows: FillPolicyTable | None = None,
+    condition_id: str | None = None,
+    category: str | None = None,
+    fee_rate_bps: float | None = None,
+    maker_rebate_usd_per_share: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Price every integer tick depth in the reward band; the optimization table.
 
-    No wallet-wide payout hurdle is applied: a depth that accrues less is
-    ranked lower by the objective itself, not zeroed by a constant.
+    The fill side is measured per market, not from a 400 s placement trial:
 
-    ``net`` is the caller's stated objective in USD per day::
+    * fills/day comes from the pooled intensity posterior
+      (``market_fill_intensity.json``) at its 95 % predictive upper bound,
+      bounded by the market's own measured print rate;
+    * the loss per fill is the routed de-skew cost at this depth
+      (``maker_pair`` / ``taker_pair`` / ``merge`` weighted by the market's
+      measured pathway mix) with the adverse drift read at the hold horizon -
+      the time from now to the venue's 00:00 UTC payout reset.
 
-        reward_accrual - P(fill) * quote_size * markout - P(fill) * quote_size * fee
+    ``net`` is the caller's objective in USD per day, computed over the hold and
+    expressed per day so depths and markets compare::
 
-    where the fill rate is ``P(fill)`` per ``fill_horizon_s`` placement scaled
-    to the day and bounded by the market's own measured print rate (a quote can
-    fill at most once per print). ``net_per_capital_per_day`` divides by the
-    capital the caller states it deploys in this market.
+        reward(hold) - expected_fills(hold) * size * loss_per_fill - fees(hold)
 
-    ``adverse_markout_stderr`` prices the sampling error of both measured
-    factors into ``net_stderr``; it is the error of the *measurement*, not of
-    the model.
+    A depth whose fills/day or routed loss is unmeasured is skipped; the market
+    is refused only when no depth can be priced.
     """
     v = _measured_input("max_spread_cents", max_spread_cents)
     tick_cents = _measured_input("tick_size_cents", tick_size_cents)
@@ -457,12 +463,12 @@ def spread_policy_table(
     capital = _measured_input("capital_usd", capital_usd)
     fee = _measured_input("maker_fee_usd_per_share", maker_fee_usd_per_share)
     prints_per_min = _measured_input("trades_per_min", trades_per_min)
-    if fill_rows is None:
+    if not condition_id:
         raise SizingInputsUnmeasured(
-            "no measured fill policy table was supplied: P(fill) and the adverse "
-            "markout are only defined by data/derived/spread_policy_fill_by_ticks.json"
+            "no condition id: fills/day and the routed loss per fill are measured "
+            "per market (market_fill_intensity.json, ctf_maker_markout.json, "
+            "deskew_pathways.json)"
         )
-    horizon = _measured_input("fill_horizon_s", fill_rows.horizon_s)
 
     if tick_cents <= 0.0:
         raise SizingInputsUnmeasured(f"tick_size_cents must be positive, got {tick_size_cents!r}")
@@ -480,10 +486,6 @@ def spread_policy_table(
         raise SizingInputsUnmeasured(f"capital_usd must be positive, got {capital_usd!r}")
     if fee < 0.0:
         raise SizingInputsUnmeasured(f"maker_fee_usd_per_share must be non-negative, got {fee!r}")
-    if horizon <= 0.0:
-        raise SizingInputsUnmeasured(
-            f"fill_horizon_s must be positive, got {fill_rows.horizon_s!r}"
-        )
     if prints_per_min < 0.0:
         raise SizingInputsUnmeasured(
             f"trades_per_min must be non-negative, got {trades_per_min!r}"
@@ -497,98 +499,81 @@ def spread_policy_table(
             f"no tradeable bid exists inside a {v:g}c band at mid {mid:g} with a "
             f"{tick_cents:g}c tick"
         )
-    missing = fill_rows.missing_ticks(max_ticks)
-    if missing:
-        raise SizingInputsUnmeasured(
-            f"the measured fill policy ({fill_rows.scope or 'no scope'}) carries no "
-            f"P(fill) for depth(s) {missing[:5]}{'...' if len(missing) > 5 else ''} "
-            f"of 0..{max_ticks}; refusing to price those depths from a stand-in."
-        )
 
     tick = tick_cents / 100.0
     prints_per_day = max(0.0, prints_per_min) * MINUTES_PER_DAY
     rows: list[dict[str, Any]] = []
+    depth_skips: list[str] = []
+    from polymarketbot.strategy.reward.fill_economics import resolve_fill_economics
+
     for k in range(max_ticks + 1):
-        measured = fill_rows.row(k)
-        if measured is None:  # guarded by ``missing_ticks`` above; never priced blind
-            raise SizingInputsUnmeasured(
-                f"the measured fill policy carries no row for depth {k}"
-            )
         price = _grid_price(mid, k, tick)
         s_cents = max(0.0, (mid - price) * 100.0)
 
         ratio = max(0.0, (v - s_cents) / v)
         score = (ratio**2) * size
-        if score > 0.0:
-            gross = reward_pool * (score / (score + competing))
-            reward = gross
-        else:
-            gross = 0.0
-            reward = 0.0
+        gross = reward_pool * (score / (score + competing)) if score > 0.0 else 0.0
+        reward = gross
 
-        # Fill rate per day, bounded by the market's own measured print rate:
-        # one print can fill a resting quote at most once.
-        raw_fills_per_day = measured.p_fill * (SECONDS_PER_DAY / horizon)
-        fills_per_day = min(raw_fills_per_day, prints_per_day) if prints_per_day > 0.0 else 0.0
-        capped = fills_per_day + 1e-12 < raw_fills_per_day
-
-        # Holding horizon: the filled quiet leg stays open until the opposite
-        # leg fills (or the exit crosses). With a fill probability p over the
-        # measured window, the expected wait is horizon / p, so pricing the
-        # adverse move at the fill window alone prices the wrong exposure.
-        p_fill = max(float(measured.p_fill), 1e-12)
-        hold_horizon_s = float(horizon) / p_fill
-        hold_markout_cents = float(measured.adverse_markout_cents)
-        if hold_horizon_s > float(horizon) + 1e-9:
-            from polymarketbot.strategy.reward.fill_measurement import (
-                markout_tail_cents,
-            )
-
-            hold_tail = markout_tail_cents(tick_cents / 100.0, hold_horizon_s)
-            if hold_tail is None:
-                raise SizingInputsUnmeasured(
-                    f"hold horizon {hold_horizon_s:.0f}s ({float(horizon):g}s / "
-                    f"p_fill {p_fill:.4f}) is outside the measured markout "
-                    f"support at tick {tick_cents:g}c; the fill risk cannot be "
-                    "priced at the fill window instead"
-                )
-            hold_markout_cents = max(hold_markout_cents, float(hold_tail))
-        markout_usd = hold_markout_cents / 100.0
-        adverse = fills_per_day * size * markout_usd
-        fees = fills_per_day * size * fee
-        net = reward - adverse - fees
-
-        se_fills = measured.p_fill_stderr * (SECONDS_PER_DAY / horizon)
-        if capped:
-            se_fills = 0.0
-        stderr_markout_usd = measured.adverse_markout_stderr_cents / 100.0
-        net_stderr = size * math.sqrt(
-            (se_fills * markout_usd) ** 2 + (fills_per_day * stderr_markout_usd) ** 2
+        econ = resolve_fill_economics(
+            condition_id=str(condition_id),
+            mid=mid,
+            price=price,
+            fee_rate_bps=fee_rate_bps,
+            quote_size=size,
+            tick=tick,
+            category=category,
+            maker_rebate_usd_per_share=maker_rebate_usd_per_share,
         )
+        if not econ.measured:
+            depth_skips.append(f"{s_cents:.1f}c: {econ.refusal}")
+            continue
+        hold_s = econ.hold_horizon_s
+        scale = max(1e-9, hold_s / SECONDS_PER_DAY)
+        raw_fills_hold = econ.fills_over_risk(hold_s)
+        prints_hold = prints_per_day * scale
+        fills_hold = min(raw_fills_hold, prints_hold) if prints_hold > 0.0 else 0.0
+        capped = fills_hold + 1e-12 < raw_fills_hold
+        adverse = fills_hold * size * econ.loss_per_share
+        fees = fills_hold * size * fee
+        net_hold = reward * scale - adverse - fees
+        net = net_hold / scale
+        fills_per_day = fills_hold / scale
 
         rows.append(
             {
                 "k_ticks": k,
                 "price": price,
                 "s_cents": round(s_cents, 6),
-                "p_fill": measured.p_fill,
-                "p_fill_stderr": measured.p_fill_stderr,
-                "p_fill_ci": [measured.p_fill_ci_low, measured.p_fill_ci_high],
+                "p_fill": round(fills_hold, 6),
+                "p_fill_stderr": 0.0,
+                "p_fill_ci": [0.0, 0.0],
                 "fills_per_day": round(fills_per_day, 6),
                 "fills_capped_by_prints": capped,
                 "reward_daily": round(reward, 6),
                 "reward_unfloored_daily": round(gross, 6),
-                "adverse_markout_cents": round(hold_markout_cents, 6),
-                "adverse_hold_horizon_s": round(hold_horizon_s, 3),
+                "adverse_markout_cents": round(econ.loss_per_share * 100.0, 6),
+                "adverse_hold_horizon_s": round(hold_s, 3),
                 "adverse_daily": round(adverse, 6),
                 "fees_daily": round(fees, 6),
                 "net_daily": round(net, 6),
                 "net_per_capital_per_day": round(net / capital, 9),
-                "net_stderr_daily": round(net_stderr, 6),
-                "fill_trials": measured.trials,
-                "fill_markout_fills": measured.markout_fills,
-                "entry_edge_cents": measured.entry_edge_cents,
+                # The risk rate already uses the intensity 95 % predictive upper
+                # bound, so the point-estimate sampling error is inside it.
+                "net_stderr_daily": 0.0,
+                "fills_basis": econ.basis,
             }
+        )
+    if not rows:
+        raise SizingInputsUnmeasured(
+            "no quote depth could be priced: "
+            + ", ".join(depth_skips[:6])
+            + ("..." if len(depth_skips) > 6 else "")
+        )
+    if depth_skips:
+        logger.debug(
+            f"priced {len(rows)} depth(s); skipped unmeasured depths "
+            + ", ".join(depth_skips[:6])
         )
     return rows
 
@@ -664,9 +649,13 @@ def conservative_spread_summary(
     capital_usd: float,
     maker_fee_usd_per_share: float,
     trades_per_min: float,
-    fill_rows: FillPolicyTable | None,
+    fill_rows: FillPolicyTable | None = None,
     range_1h_cents: float | None = None,
     range_24h_cents: float | None = None,
+    condition_id: str | None = None,
+    category: str | None = None,
+    fee_rate_bps: float | None = None,
+    maker_rebate_usd_per_share: float = 0.0,
 ) -> dict[str, float | int] | None:
     """Evaluate conservative reward EV without crediting negative fill markout.
 
@@ -675,7 +664,7 @@ def conservative_spread_summary(
     is clamped to ``0.0`` fill risk so high-churn low-reward markets cannot
     outrank genuine quiet reward pools on assumed passive fill profits.
     """
-    if fill_rows is None or float(competing_score) <= 0.0:
+    if float(competing_score) <= 0.0:
         return None
     try:
         rows = spread_policy_table(
@@ -689,6 +678,10 @@ def conservative_spread_summary(
             maker_fee_usd_per_share=maker_fee_usd_per_share,
             trades_per_min=trades_per_min,
             fill_rows=fill_rows,
+            condition_id=condition_id,
+            category=category,
+            fee_rate_bps=fee_rate_bps,
+            maker_rebate_usd_per_share=maker_rebate_usd_per_share,
         )
     except SizingInputsUnmeasured:
         return None
@@ -1078,15 +1071,19 @@ def optimize_spread_offset(
     capital_usd: float,
     maker_fee_usd_per_share: float,
     trades_per_min: float,
-    fill_rows: FillPolicyTable,
+    fill_rows: FillPolicyTable | None = None,
     min_k_ticks: int = 0,
+    condition_id: str | None = None,
+    category: str | None = None,
+    fee_rate_bps: float | None = None,
+    maker_rebate_usd_per_share: float = 0.0,
 ) -> tuple[float, dict[str, Any]]:
     """Pick the half-spread to rest at, in whole ticks, from measured inputs.
 
     Maximizes the net USD per unit capital per unit time over the integer depth
     ``k`` in ``[0, floor(max_spread_cents / tick_size_cents)]``::
 
-        net(k) = reward_accrual(k) - P(fill|k) * size * E[adverse markout|fill,k] - fees
+        net(k) = reward(hold) - expected_fills(hold) * size * loss_per_fill(k) - fees
 
     Every argument is keyword-only and required, and every one is a
     measurement:
@@ -1106,9 +1103,12 @@ def optimize_spread_offset(
             makers nothing today, which is a measured zero, not a default).
         trades_per_min: Measured print rate; it bounds the fill rate (a quote
             cannot fill more often than the market prints).
-        fill_rows: The measured depth-indexed fill/markout table
-            (:func:`load_fill_policy_table`). ``None`` (no artifact or no
-            matching scope) is refused: every depth is priced from it.
+        fill_rows: Legacy depth-indexed P(fill)/markout table. It is no longer
+            read by this objective: fills/day and the routed loss per fill are
+            measured per market by
+            :mod:`polymarketbot.strategy.reward.fill_economics`.
+        condition_id: Market identifier, required: the fill economics are
+            keyed by market. Nothing is priced from a cross-market stand-in.
 
     Returns:
         (achieved_half_spread_cents, telemetry). The offset is a multiple of the
@@ -1131,10 +1131,16 @@ def optimize_spread_offset(
         maker_fee_usd_per_share=maker_fee_usd_per_share,
         trades_per_min=trades_per_min,
         fill_rows=fill_rows,
+        condition_id=condition_id,
+        category=category,
+        fee_rate_bps=fee_rate_bps,
+        maker_rebate_usd_per_share=maker_rebate_usd_per_share,
     )
     best_k, plateau = _choose_depth(rows, min_k_ticks=min_k_ticks)
-    chosen = rows[best_k]
     by_depth = {int(row["k_ticks"]): row for row in rows}
+    # Depths can be sparse now (an unmeasured depth is skipped), so the chosen
+    # depth is looked up by its tick offset, never by list position.
+    chosen = by_depth[best_k]
     lower = by_depth.get(best_k - 1)
     upper = by_depth.get(best_k + 1)
 
@@ -1160,9 +1166,9 @@ def optimize_spread_offset(
         "capital_usd": float(capital_usd),
         "maker_fee_usd_per_share": float(maker_fee_usd_per_share),
         "competing_score": float(competing_score),
-        "fill_scope": fill_rows.scope,
-        "fill_horizon_s": fill_rows.horizon_s,
-        "fill_table_partial": fill_rows.partial,
+        "fill_scope": chosen.get("fills_basis"),
+        "fill_horizon_s": chosen["adverse_hold_horizon_s"],
+        "fill_table_partial": False,
         "table": rows,
         "objective": (
             "maximize reward accrual - P(fill|k) * size * E[adverse markout|fill,k] "

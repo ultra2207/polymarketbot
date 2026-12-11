@@ -24,7 +24,6 @@ from polymarketbot.strategy.sizing import (
     DEFAULT_MAX_BUDGET_PCT,
     MINUTES_PER_DAY,
     SECONDS_PER_DAY,
-    load_fill_policy_table,
     minimum_pair_shares,
     resolve_sizing_cap,
 )
@@ -76,6 +75,9 @@ def measure_spread_inputs(
     competing_score: float | None,
     capital_usd: float,
     http_session: requests.Session | None,
+    category: str | None = None,
+    fee_rate_bps: float | None = None,
+    maker_rebate_usd_per_share: float = 0.0,
 ) -> dict[str, Any] | None:
     """Measure every input the spread optimizer prices with, or return ``None``.
 
@@ -163,24 +165,10 @@ def measure_spread_inputs(
                 return None
             trades_per_min = float(regime.trades_per_min)
 
-        fill_rows = load_fill_policy_table(
-            tick_size_cents=float(tick_size_cents),
-            max_spread_cents=float(max_spread_cents),
-        )
-        if fill_rows is None:
-            log.warning(
-                f"[SIZING] No measured fill policy for tick {float(tick_size_cents):g}c "
-                f"and band {float(max_spread_cents):g}c; refusing to derive a quote distance."
-            )
-            return None
-        max_ticks = math.floor(float(max_spread_cents) / float(tick_size_cents) + 1e-9)
-        missing = fill_rows.missing_ticks(max_ticks)
-        if missing:
-            log.warning(
-                f"[SIZING] The measured fill policy ({fill_rows.scope}) has no P(fill) "
-                f"for depth(s) {missing[:5]} of 0..{max_ticks}; refusing to derive a quote distance."
-            )
-            return None
+        # The 400 s depth table is no longer part of the EV: fills/day and the
+        # routed loss are measured per market (intensity + markout + pathway
+        # mix), so this path does not read it at all.
+        fill_rows = None
 
         maker_fee = measured_maker_fee_usd_per_share()
         if maker_fee is None:
@@ -196,6 +184,10 @@ def measure_spread_inputs(
         "capital_usd": float(capital),
         "maker_fee_usd_per_share": float(maker_fee),
         "fill_rows": fill_rows,
+        "condition_id": cid,
+        "category": category,
+        "fee_rate_bps": fee_rate_bps,
+        "maker_rebate_usd_per_share": float(maker_rebate_usd_per_share),
     }
 
 
@@ -508,6 +500,10 @@ def reward_bounded_pair_size(
     queue_level_size_shares: float | None = None,
     quote_size_shares: float | None = None,
     tail_markout_cents: float | None = None,
+    condition_id: str | None = None,
+    category: str | None = None,
+    fee_rate_bps: float | None = None,
+    maker_rebate_usd_per_share: float = 0.0,
 ) -> tuple[float, str]:
     """Largest symmetric pair the measured reward/queue economics can carry.
 
@@ -577,14 +573,7 @@ def reward_bounded_pair_size(
         candidates.append((kk, max(0.0, distance_c)))
     if not candidates:
         return 0.0, f"no quotable depth inside the {band:g}c reward band"
-    k, s_cents = min(candidates, key=lambda item: abs(item[1] - target_cents))
-    row = fill_rows.row(k) if fill_rows is not None else None
-    if row is None:
-        return 0.0, f"the measured fill policy has no P(fill) row for depth {k}"
-    horizon = float(getattr(fill_rows, "horizon_s", 0.0) or 0.0)
-    if horizon <= 0.0:
-        return 0.0, "the measured fill policy carries no positive horizon"
-
+    _k, s_cents = min(candidates, key=lambda item: abs(item[1] - target_cents))
     ratio = (band - s_cents) / band
     a = ratio * ratio
     if a <= 0.0:
@@ -593,55 +582,46 @@ def reward_bounded_pair_size(
             f"(max spread {band:g}c)"
         )
     prints_per_day = max(0.0, float(trades_per_min)) * MINUTES_PER_DAY
-    # Price the fill incidence at the artifact's 95% Wilson upper bound, not
-    # its point estimate: with only a handful of fills the point estimate can
-    # be several times below the rate the same evidence still admits, and the
-    # 2026-12-10 01:54:53 run rested 1220 shares on a 2-fill row (p=4.26%,
-    # upper bound 14.25%) whose NO then moved 43c within the measured 30m
-    # holding window. The reward side keeps the point estimate; the risk side
-    # must not.
-    p_fill_point = max(0.0, float(row.p_fill))
-    p_fill_risk = max(
-        p_fill_point, float(getattr(row, "p_fill_ci_high", p_fill_point) or p_fill_point)
+    # Measured fill economics: the long-window fills/day posterior and the
+    # routed loss per fill at the hold from now to the payout reset. No 400 s
+    # trial probability, no markout at a trial window.
+    from polymarketbot.strategy.reward.fill_economics import resolve_fill_economics
+
+    if not condition_id:
+        return 0.0, (
+            "no condition id: fills/day and the routed loss per fill are "
+            "measured per market"
+        )
+    price = round(math.floor((mid - s_cents / 100.0) / tick + 1e-6) * tick, 6)
+    econ = resolve_fill_economics(
+        condition_id=str(condition_id),
+        mid=mid,
+        price=price,
+        fee_rate_bps=fee_rate_bps,
+        quote_size=float(quote_size_shares or min_floor_size or 1.0),
+        tick=tick,
+        category=category,
+        maker_rebate_usd_per_share=maker_rebate_usd_per_share,
     )
-    raw_fills = p_fill_risk * (SECONDS_PER_DAY / horizon)
-    fills_per_day = min(raw_fills, prints_per_day) if prints_per_day > 0.0 else 0.0
+    if not econ.measured:
+        return 0.0, f"fill economics unmeasured: {econ.refusal}"
+    hold_s = econ.hold_horizon_s
+    scale = max(1e-9, hold_s / SECONDS_PER_DAY)
+    raw_fills_hold = econ.fills_over_risk(hold_s)
+    prints_hold = prints_per_day * scale
+    fills_hold = min(raw_fills_hold, prints_hold) if prints_hold > 0.0 else 0.0
     queue_multiplier = queue_fill_multiplier(
         queue_ratio, queue_level_size_shares, quote_size_shares
     )
-    fills_per_day *= queue_multiplier
+    fills_hold *= queue_multiplier
     queue_note = (
         f"queue x{queue_multiplier:.3g} (ratio {queue_ratio:.3g})"
         if queue_ratio is not None
         else "queue unmeasured (depth table only)"
     )
-    markout_cents = float(row.adverse_markout_cents)
-    markout_stderr_cents = max(
-        0.0, float(getattr(row, "adverse_markout_stderr_cents", 0.0) or 0.0)
-    )
-    # The mean is floored at zero (a favourite markout is not a cost), but the
-    # *uncertainty* is added afterwards. Flooring the whole ``point + z*se``
-    # let a mean only 1.8 standard errors below zero become a zero-cost fill:
-    # the 2026-12-10 Nvidia row (-0.253c +/- 0.138c, 95% UCB -0.026c) returned
-    # an infinite reward bound and the allocator's $6,205.79 slice rested 6,224
-    # shares against a $64/day pool. Measured dispersion is risk even when the
-    # point estimate is favourable; it must not be cancelled by the floor.
-    markout_ucb_cents = max(0.0, markout_cents) + (
-        FILL_RISK_Z * markout_stderr_cents
-    )
-    if tail_markout_cents is not None:
-        # The measured worst-case per-fill drift, not just the mean's upper
-        # confidence bound. A single 23c reprice on a 232-share resting bid
-        # (2026-12-10 17:08) is the risk this term exists to price.
-        markout_ucb_cents = max(markout_ucb_cents, max(0.0, float(tail_markout_cents)))
-    tail_note = (
-        f" tail={float(tail_markout_cents):.2f}c"
-        if tail_markout_cents is not None
-        else ""
-    )
-    markout_usd = markout_ucb_cents / 100.0
+    fills_per_day = fills_hold / scale
     per_share_daily_cost = fills_per_day * (
-        markout_usd + max(0.0, float(maker_fee_usd_per_share))
+        econ.loss_per_share + max(0.0, float(maker_fee_usd_per_share))
     )
     if per_share_daily_cost <= 0.0:
         return float("inf"), (
@@ -653,8 +633,9 @@ def reward_bounded_pair_size(
     if break_even <= 0.0:
         return 0.0, (
             f"expected marginal fill cost ${per_share_daily_cost:.6g}/share/day "
-            f"(P(fill)<={p_fill_risk:.4g} at 95%, {queue_note}, "
-            f"markout<={markout_ucb_cents:.2f}c{tail_note}) "
+            f"(fills/day {fills_per_day:.2f} at the 95% bound, {queue_note}, "
+            f"routed loss/fill {econ.loss_per_share * 100:.2f}c "
+            f"= drift {econ.adverse_drift_usd * 100:.2f}c + exit, basis {econ.basis}) "
             f"exceeds the ${pool:g}/day pool against score {competing:g}; no size pays"
         )
     shares = math.floor(break_even * 100.0 + 1e-6) / 100.0
@@ -692,10 +673,9 @@ def reward_bounded_pair_size(
         f"net-max {shares:.2f}sh at {s_cents:g}c{lot_note}: pool ${pool:g}/day x score "
         f"{a * shares:.2f}/{a * shares + competing:.2f} -> ${gross:.2f}/day against "
         f"${per_share_daily_cost * shares:.2f}/day fill risk "
-        f"(P(fill)={p_fill_point:.4g} point / {p_fill_risk:.4g} 95% UCB, "
-        f"{queue_note}, "
-        f"markout={markout_cents:.2f}c point / {markout_ucb_cents:.2f}c 95% UCB{tail_note}, "
-        f"{fills_per_day:.2f} fills/day)"
+        f"({fills_per_day:.2f} fills/day, {queue_note}, "
+        f"routed loss/fill {econ.loss_per_share * 100:.2f}c "
+        f"= drift {econ.adverse_drift_usd * 100:.2f}c + exit, basis {econ.basis})"
     )
 
 
@@ -775,6 +755,8 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
                 competing_score=ctx.comp_score,
                 capital_usd=ctx.trading_bankroll,
                 http_session=ctx.l2_session,
+                category=ctx.market.get("category"),
+                fee_rate_bps=ctx.market.get("fee_rate_bps"),
             )
             if measured is None:
                 log.critical(
@@ -850,6 +832,9 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
             queue_level_size_shares=q_level,
             quote_size_shares=float(ctx.quote_sz),
             tail_markout_cents=tail_cents,
+            condition_id=str(ctx.market["condition_id"]),
+            category=ctx.market.get("category"),
+            fee_rate_bps=ctx.market.get("fee_rate_bps"),
         )
         if reward_cap <= 0.0:
             log.critical(

@@ -1474,6 +1474,9 @@ def find_optimal_lp_markets(
                         fill_rows=fill_rows,
                         range_1h_cents=rng_1h,
                         range_24h_cents=rng_24h,
+                        condition_id=str(cand.get("condition_id") or ""),
+                        category=cand.get("category"),
+                        fee_rate_bps=cand.get("fee_rate_bps"),
                     )
             except SizingInputsUnmeasured:
                 # A candidate whose fill risk cannot be priced at its holding

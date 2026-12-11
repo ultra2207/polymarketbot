@@ -265,11 +265,16 @@ def expected_loss_per_share(
     """
     if weights is None:
         return None, "unmeasured: de-skew pathway mix"
-    missing = [pathway for pathway in PATHWAYS if costs.get(pathway) is None]
+    missing = [
+        pathway
+        for pathway in PATHWAYS
+        if float(weights.get(pathway, 0.0)) > 0.0 and costs.get(pathway) is None
+    ]
     if missing:
         return None, "unmeasured: pathway cost(s) " + ", ".join(missing)
+    taken = [pathway for pathway in PATHWAYS if float(weights.get(pathway, 0.0)) > 0.0]
     return (
-        sum(float(weights.get(pathway, 0.0)) * float(costs[pathway]) for pathway in PATHWAYS),
+        sum(float(weights.get(pathway, 0.0)) * float(costs[pathway]) for pathway in taken),
         None,
     )
 

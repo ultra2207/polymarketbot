@@ -2008,6 +2008,8 @@ def size_market_for_allocation(
             competing_score=comp_score,
             capital_usd=float(allocation_usd),
             http_session=http_session,
+            category=market.get("category"),
+            fee_rate_bps=market.get("fee_rate_bps"),
         )
         if measured_inputs is None:
             return None
@@ -2143,6 +2145,9 @@ def size_market_for_allocation(
             queue_level_size_shares=q_level,
             quote_size_shares=float(raw_size),
             tail_markout_cents=tail_cents,
+            condition_id=str(market["condition_id"]),
+            category=market.get("category"),
+            fee_rate_bps=market.get("fee_rate_bps"),
         )
         if reward_cap <= 0.0:
             log.warning(
