@@ -1771,9 +1771,14 @@ def _log_kkt_gate_and_idle(
         )
     else:
         best_basis = "best unfunded none (no gate-valid fundable lot)"
+    water_text = (
+        f"${float(lam):.6f}/$ /day"
+        if lam is not None
+        else "n/a (nothing funded, no water level)"
+    )
     log.info(
         f"[PORTFOLIO KKT] Net-max stopped with ${idle:.2f} idle "
-        f"(marginal water level ${float(lam or 0.0):.6f}/$ /day <= 0): "
+        f"(marginal water level {water_text}): "
         f"{last_basis}; {best_basis}."
     )
 
