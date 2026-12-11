@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+
 def _load_json(path: Path) -> dict[str, Any] | None:
     try:
         return json.loads(path.read_text(encoding="utf-8"))

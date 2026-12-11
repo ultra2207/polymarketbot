@@ -7,7 +7,8 @@ import math
 from typing import Any
 
 from .config import BUCKET_SECONDS, YEAR_SECONDS
-from .numeric import _ewma
+from .numeric import _ewma, _last_at_or_before
+
 
 def measure_volatility(series: dict[str, list[tuple[float, float]]]) -> dict[str, Any]:
     """Pooled realised variance of mid log returns per second, annualised 24/7."""
@@ -102,16 +103,7 @@ def measure_touch_rate(
         if not quotes:
             continue
         for ts, price, size, _side in rows_:
-            quote = None
-            lo, hi = 0, len(quotes)
-            while lo < hi:
-                middle = (lo + hi) // 2
-                if quotes[middle][0] <= ts:
-                    lo = middle + 1
-                else:
-                    hi = middle
-            if lo:
-                quote = quotes[lo - 1]
+            quote = _last_at_or_before(quotes, ts)
             if quote is None:
                 continue
             used_prints += 1

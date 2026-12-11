@@ -12,9 +12,10 @@ from polymarketbot.logs import get_logger
 from polymarketbot.tools.tape_reader import read_tape
 
 from .config import CENSUS
-from .numeric import _levels
+from .numeric import _last_at_or_before, _levels
 
 log = get_logger("fit_queue_model")
+
 
 def load_universe() -> dict[str, dict[str, Any]]:
     """Rewarded, active markets from the census snapshot, keyed by condition."""
@@ -191,16 +192,8 @@ def mid_series(books: dict[str, Any]) -> dict[str, list[tuple[float, float]]]:
 
 def _mid_at(series: list[tuple[float, float]] | None, ts: float) -> float | None:
     """Last mid at or before ``ts`` (``None`` when the series has no such point)."""
-    if not series:
-        return None
-    lo, hi = 0, len(series)
-    while lo < hi:
-        middle = (lo + hi) // 2
-        if series[middle][0] <= ts:
-            lo = middle + 1
-        else:
-            hi = middle
-    return series[lo - 1][1] if lo else None
+    point = _last_at_or_before(series, ts) if series else None
+    return point[1] if point is not None else None
 
 
 def _latest_partition(files: list[Path]) -> str:

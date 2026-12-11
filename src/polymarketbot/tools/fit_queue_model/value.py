@@ -11,6 +11,7 @@ from polymarketbot.strategy.reward.accrual import measured_accrual
 from .numeric import _as_book, _quantiles, _with_own_order
 from .tape import _mid_at
 
+
 def replay_queue_value(
     universe: dict[str, dict[str, Any]],
     books: dict[str, Any],

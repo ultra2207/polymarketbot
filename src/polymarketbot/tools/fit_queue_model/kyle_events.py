@@ -38,6 +38,16 @@ def _kyle_part_cache_path(date: str, hour: str, part: Path) -> Path:
     return KYLE_CACHE / "parts" / f"date={date}" / f"hour={hour}" / f"{part.stem}.parquet"
 
 
+def _write_table_atomic(path: Path, table: Any) -> None:
+    """Replace ``path`` in one rename: a resumed read never sees half a part."""
+    import pyarrow.parquet as pq
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp.parquet")
+    pq.write_table(table, temporary)
+    temporary.replace(path)
+
+
 def _kyle_part_states(path: Path, index: dict[str, int]) -> dict[str, np.ndarray]:
     """One part's top-of-book states of the tokens that printed in the hour.
 
@@ -149,13 +159,10 @@ def _kyle_hour_events(
             )
             return None
         piece = _kyle_part_states(path, index)
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        temporary = cache.with_suffix(".tmp.parquet")
-        pq.write_table(
+        _write_table_atomic(
+            cache,
             pa.table({name: pa.array(piece[name]) for name in _KYLE_STATE_COLUMNS}),
-            temporary,
         )
-        temporary.replace(cache)
         pieces.append(piece)
 
     pieces = [piece for piece in pieces if piece["ts_ns"].size]
@@ -270,18 +277,13 @@ def _kyle_hour_job(
     part rows stay cached, so the hour is resumed, not published half-read.
     """
     import pyarrow as pa
-    import pyarrow.parquet as pq
 
     date, hour, deadline, rebuild = job
     events = _kyle_hour_events(date, hour, deadline=deadline, rebuild=rebuild)
     if events is None:
         return date, hour, None
-    path = _kyle_cache_path(date, hour)
-    path.parent.mkdir(parents=True, exist_ok=True)
     table = pa.table({name: pa.array(events[name]) for name in _KYLE_COLUMNS + ("asset",)})
-    temporary = path.with_suffix(".tmp.parquet")
-    pq.write_table(table, temporary)
-    temporary.replace(path)
+    _write_table_atomic(_kyle_cache_path(date, hour), table)
     return date, hour, int(table.num_rows)
 
 

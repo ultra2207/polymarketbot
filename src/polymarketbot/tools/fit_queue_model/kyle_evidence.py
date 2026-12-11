@@ -9,17 +9,24 @@ import numpy as np
 
 from .config import KYLE_BOOTSTRAP_DRAWS, KYLE_HORIZONS, KYLE_MIN_EVENTS
 
+
+def _group_order(groups: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Indices sorting ``groups`` and the start/stop of each group in that order."""
+    order = np.argsort(groups, kind="stable")
+    sorted_groups = groups[order]
+    starts = np.flatnonzero(np.r_[True, sorted_groups[1:] != sorted_groups[:-1]])
+    return order, starts, np.r_[starts[1:], sorted_groups.size]
+
+
 def _centered(x: np.ndarray, y: np.ndarray, groups: np.ndarray | None) -> tuple[np.ndarray, np.ndarray]:
     """Within-market deviations when ``groups`` is given, else the raw pair."""
     if groups is None:
         return x - x.mean(), y - y.mean()
-    order = np.argsort(groups, kind="stable")
-    sorted_groups = groups[order]
-    starts = np.flatnonzero(np.r_[True, sorted_groups[1:] != sorted_groups[:-1]])
+    order, starts, stops = _group_order(groups)
     dx = np.empty_like(x)
     dy = np.empty_like(y)
     xs, ys = x[order], y[order]
-    for lo, hi in zip(starts, np.r_[starts[1:], sorted_groups.size], strict=True):
+    for lo, hi in zip(starts, stops, strict=True):
         dx[order[lo:hi]] = xs[lo:hi] - xs[lo:hi].mean()
         dy[order[lo:hi]] = ys[lo:hi] - ys[lo:hi].mean()
     return dx, dy
@@ -51,9 +58,7 @@ def _ols_evidence(
         se = math.sqrt(meat / sxx**2 * n / max(n - 2, 1))
         clusters = n
     else:
-        order = np.argsort(groups, kind="stable")
-        sorted_groups = groups[order]
-        starts = np.flatnonzero(np.r_[True, sorted_groups[1:] != sorted_groups[:-1]])
+        order, starts, _stops = _group_order(groups)
         scores = resid[order] * dx[order]
         sums = np.add.reduceat(scores, starts)
         clusters = int(starts.size)
@@ -149,10 +154,7 @@ def _lad_evidence(
     slope = _lad_slope(x, y)
     if slope is None:
         return {"n": n, "coefficient": None, "ci95": None}
-    order = np.argsort(groups, kind="stable")
-    sorted_groups = groups[order]
-    starts = np.flatnonzero(np.r_[True, sorted_groups[1:] != sorted_groups[:-1]])
-    stops = np.r_[starts[1:], sorted_groups.size]
+    order, starts, stops = _group_order(groups)
     blocks = list(zip(starts.tolist(), stops.tolist(), strict=True))
     rng = np.random.default_rng(11)
     estimates = []

@@ -6,6 +6,7 @@ import argparse
 
 from .config import KYLE_WORKERS, QUEUE_FIT, QUEUE_VALUE
 
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Fit the FIFO queue model from tape")
     parser.add_argument("--date", default=None, help="date=YYYY-MM-DD partition (default: latest)")

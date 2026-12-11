@@ -5,6 +5,19 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Any
 
+
+def _last_at_or_before(rows: list[Any], ts: float) -> Any | None:
+    """The last row whose timestamp is at or before ``ts`` (``None`` if none)."""
+    lo, hi = 0, len(rows)
+    while lo < hi:
+        middle = (lo + hi) // 2
+        if rows[middle][0] <= ts:
+            lo = middle + 1
+        else:
+            hi = middle
+    return rows[lo - 1] if lo else None
+
+
 def _quantiles(values: list[float], qs: tuple[float, ...]) -> dict[str, float]:
     if not values:
         return {}

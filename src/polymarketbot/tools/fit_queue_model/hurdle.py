@@ -11,6 +11,7 @@ from .artifacts import _load_json
 from .config import FILL_HORIZON, MARKOUT
 from .numeric import _as_book, _quantiles
 
+
 def _nearest_cell(cells: list[dict], tick: float, horizon: float, min_flow: float | None = None) -> dict | None:
     candidates = [
         cell
