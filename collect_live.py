@@ -277,9 +277,11 @@ def main() -> int:
                     help="seconds to run (0 = forever)")
     ap.add_argument("--max-markets", type=int, default=20000,
                     help="reward universe size to record (default: all discovered)")
-    ap.add_argument("--shards", type=int, default=100,
+    ap.add_argument("--shards", type=int, default=140,
                     help="book WebSocket shards (tokens_per_shard * shards must cover 2x markets)")
-    ap.add_argument("--tokens-per-shard", type=int, default=120)
+    ap.add_argument("--tokens-per-shard", type=int, default=120,
+                    help="book tokens per socket; 2 tokens per market, so "
+                         "shards*tokens_per_shard must exceed 2*markets")
     ap.add_argument("--child-flush", type=float, default=60.0,
                     help="seconds between minute-part flushes")
     ap.add_argument("--refit-interval", type=float, default=3600.0,
@@ -297,11 +299,20 @@ def main() -> int:
         return 2
     TAPE.mkdir(parents=True, exist_ok=True)
     (ROOT / "data" / "logs").mkdir(parents=True, exist_ok=True)
+    covered_tokens = int(args.shards) * int(args.tokens_per_shard)
+    needed_tokens = 2 * int(args.max_markets)
     log.info(
-        f"[COLLECT] start: markets<={args.max_markets}, "
-        f"{args.shards}x{args.tokens_per_shard} book tokens, "
+        f"[COLLECT] start: up to {args.max_markets} markets, "
+        f"{args.shards}x{args.tokens_per_shard}={covered_tokens} book tokens "
+        f"(covers {covered_tokens // 2} markets; {needed_tokens // 2} at the cap), "
         f"refit every {args.refit_interval:.0f}s, retention {args.retain_days}d"
     )
+    if covered_tokens < needed_tokens:
+        log.warning(
+            f"[COLLECT] book coverage {covered_tokens} tokens < {needed_tokens} "
+            "needed for the market cap; markets beyond it will have trades but no "
+            "book, so their route split cannot be classified"
+        )
 
     started_at = time.time()
     child: subprocess.Popen[bytes] | None = None

@@ -17,7 +17,7 @@ Environment=PYTHONUNBUFFERED=1
 # The supervisor starts `python -m polymarketbot.tools.reward_tape --duration 0`
 # and restarts it on exit or on a stale heartbeat. One instance only: two
 # collectors append to the same minute parts.
-ExecStart=/opt/polymarketbot/.venv/bin/python -m polymarketbot.tools.tape_daemon --min-rate 0 --max-markets 250
+ExecStart=/opt/polymarketbot/.venv/bin/python -m polymarketbot.tools.tape_daemon --min-rate 0 --max-markets 20000 --max-shards 140 --tokens-per-shard 120
 
 # Always restart: the tape is the measurement input; a gap is lost data, not a
 # clean completion. The supervisor's own backoff prevents a hot restart loop.
