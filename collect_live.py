@@ -79,6 +79,7 @@ _STOP = False
 #: Fitters run hourly; each is (module, extra args, timeout s).
 REFITS = (
     ("polymarketbot.tools.fit_deskew_pathways", ["--force"], 300),
+    ("polymarketbot.tools.fit_patience", [], 300),
     ("polymarketbot.tools.fit_intensity_model", [], 900),
     ("polymarketbot.tools.markout_from_prints", [], 1800),
 )

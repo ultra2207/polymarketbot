@@ -71,6 +71,7 @@ JOBS: tuple[Job, ...] = (
     # the route counts.
     Job("deskew_pathways", "polymarketbot.tools.fit_deskew_pathways", 3600, 280,
         ("--force",)),
+    Job("fit_patience", "polymarketbot.tools.fit_patience", 3600, 280),
     Job(
         "fill_table",
         "polymarketbot.tools.ctf_quote_fill_horizon",
@@ -133,6 +134,7 @@ def _save_state(state: dict[str, Any]) -> None:
 OUTPUTS = {
     "fill_intensity": ROOT / "data" / "derived" / "market_fill_intensity.json",
     "deskew_pathways": ROOT / "data" / "derived" / "deskew_pathways.json",
+    "fit_patience": ROOT / "data" / "derived" / "patience_curve.json",
     "fill_table": ROOT / "data" / "derived" / "ctf_quote_fill_horizon.json",
     "maker_markout": ROOT / "data" / "derived" / "ctf_maker_markout.json",
     "markout_prints": ROOT / "data" / "derived" / "ctf_maker_markout.json",
