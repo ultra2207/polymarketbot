@@ -367,6 +367,16 @@ def _resolution_ts(
     if estimate is not None and estimate.ts is not None and float(estimate.ts) > 0.0:
         ts = float(estimate.ts)
         _log_resolution(condition_id, question, ts, estimate.source, float(estimate.confidence))
+        if str(estimate.source).endswith("unanchored"):
+            # The question names a resolution event (a nomination decided at a
+            # convention) that precedes the venue's padded date, and the class
+            # cohort is too small to apply a measured lag. An unanchored
+            # boundary understates hazard; return missing so the kernel exits.
+            log.info(
+                f"[EXIT GATE] {condition_id[:12]}: resolution boundary unanchored "
+                "for this question class; treating time-to-resolution as missing"
+            )
+            return _NAN
         return ts
     return _NAN
 

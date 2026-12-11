@@ -26,10 +26,12 @@ Semantics
 from __future__ import annotations
 
 import calendar
+import json
 import math
 import re
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 __all__ = ["EndEstimate", "resolve_market_end"]
@@ -45,6 +47,13 @@ SRC_QUESTION_RELATIVE = "question_relative"
 #: ``question_hint_ts`` and is capped by Gamma like every other question date.
 SRC_QUESTION_EXPLICIT = "question_explicit_window"
 SRC_GAMMA = "gamma_end_date"
+#: Gamma date corrected by the measured resolution lag of the question class
+#: (the venue closes nomination markets at the convention, not at its padded
+#: election-day ``endDate``). Applied only when the class cohort is large enough.
+SRC_GAMMA_MEASURED_LAG = "gamma_end_date_measured_lag"
+#: Gamma date for a question whose resolution anchor is a class we cannot
+#: measure yet. The boundary is not invented; callers refuse the market.
+SRC_GAMMA_UNANCHORED = "gamma_end_date_unanchored"
 SRC_GAMMA_QUESTION_LATER = "gamma_end_date_question_later"
 SRC_GAMMA_QUESTION_STALE = "gamma_end_date_question_stale"
 SRC_NONE = "none"
@@ -186,7 +195,14 @@ def resolve_market_end(
             return EndEstimate(q.ts, q.source, q.confidence)
         if q.ts > g_ts + _HOUR_S:
             # Gamma is the outer bound; when it is earlier, trust it even by a
-            # day ("at the April meeting" parses to month-end).
+            # day ("at the April meeting" parses to month-end). A nomination
+            # is the exception: its question date is the election (or year
+            # end), while the venue closes it at the convention, which the
+            # measured class lag captures when the cohort is large enough.
+            if _resolution_class(question or "") == "nomination":
+                anchored = _anchor_gamma(question or "", g_ts, now_ts, "nomination")
+                if anchored is not None:
+                    return anchored
             material = q.ts - g_ts > _MATERIAL_DISAGREEMENT.total_seconds()
             return EndEstimate(
                 g_ts,
@@ -203,6 +219,10 @@ def resolve_market_end(
         return EndEstimate(q.ts, q.source, min(1.0, q.confidence + 0.03))
 
     if g_ts is not None:
+        if _resolution_class(question or "") == "nomination":
+            anchored = _anchor_gamma(question or "", g_ts, now_ts, "nomination")
+            if anchored is not None:
+                return anchored
         return EndEstimate(
             g_ts,
             SRC_GAMMA_QUESTION_STALE if q is not None else SRC_GAMMA,
@@ -213,6 +233,56 @@ def resolve_market_end(
         # not a usable future estimate.
         return EndEstimate(q.ts, f"{q.source}_stale", min(q.confidence, 0.30))
     return EndEstimate(None, SRC_NONE, 0.0)
+
+
+# ------------------------------------------------- measured resolution anchor
+_RESOLUTION_CLASSES = (
+    ("nomination", re.compile(r"\b(nomination|nominee|nominate|primary|caucus|convention)\b", re.IGNORECASE)),
+    ("election", re.compile(r"\b(election|electoral|runoff|ballot)\b", re.IGNORECASE)),
+    ("meeting", re.compile(r"\b(meeting|fomc|decision|announcement|press conference)\b", re.IGNORECASE)),
+    ("earnings", re.compile(r"\b(earnings|revenue|quarterly results|eps)\b", re.IGNORECASE)),
+)
+_RESOLUTION_LAG_PATH = Path(__file__).resolve().parents[3] / "data" / "derived" / "resolution_lag.json"
+_RESOLUTION_LAG_CACHE: dict[str, Any] | None = None
+
+
+def _resolution_class(question: str) -> str | None:
+    for name, pattern in _RESOLUTION_CLASSES:
+        if pattern.search(question or ""):
+            return name
+    return None
+
+
+def _anchor_gamma(
+    question: str, g_ts: float, now_ts: float, cls: str
+) -> EndEstimate | None:
+    """Gamma date corrected by the measured class lag, else marked unanchored.
+
+    Returns ``None`` only when the class carries no measurement and the market
+    is not the measured-lag kind (callers then keep the plain Gamma answer).
+    """
+    lag = _measured_lag(cls)
+    if lag is not None and lag.get("applied") and lag.get("p50_days"):
+        corrected = g_ts - float(lag["p50_days"]) * _DAY_S
+        if corrected > now_ts:
+            return EndEstimate(corrected, f"{SRC_GAMMA_MEASURED_LAG}_{cls}", 0.75)
+    # The class's resolution event is known to precede the venue's padded date
+    # but the cohort is too small to apply a number. Do not invent the date.
+    return EndEstimate(ts=g_ts, source=SRC_GAMMA_UNANCHORED, confidence=0.40)
+
+
+def _measured_lag(cls: str) -> dict[str, Any] | None:
+    """Measured lag record for ``cls``, or ``None`` when the artifact is absent."""
+    global _RESOLUTION_LAG_CACHE
+    if _RESOLUTION_LAG_CACHE is None:
+        try:
+            _RESOLUTION_LAG_CACHE = json.loads(
+                _RESOLUTION_LAG_PATH.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            _RESOLUTION_LAG_CACHE = {}
+    row = (_RESOLUTION_LAG_CACHE.get("categories") or {}).get(cls)
+    return row if isinstance(row, dict) else None
 
 
 # --------------------------------------------------------------------- Gamma
