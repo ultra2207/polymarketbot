@@ -18,6 +18,19 @@ import pandas as pd
 def _ols(x: np.ndarray, y: np.ndarray) -> dict[str, float]:
     """Slope, intercept, R² and HC1 standard errors for a single regressor."""
     n = int(x.size)
+    if n < 3:
+        # No measured windows: the regression is not identified. Returning the
+        # refusal here keeps numpy from warning on an empty mean/divide and the
+        # caller from publishing a slope fitted to nothing.
+        nan = float("nan")
+        return {
+            "intercept": nan,
+            "slope": nan,
+            "se_intercept": nan,
+            "se_slope": nan,
+            "r2": nan,
+            "n": float(n),
+        }
     design = np.column_stack([np.ones(n), x])
     beta, *_ = np.linalg.lstsq(design, y, rcond=None)
     fit = design @ beta
@@ -125,6 +138,22 @@ def fit_ofi(panel: pd.DataFrame) -> dict[str, Any]:
     )
     frame = frame[frame["x"] > 0.0].copy()
 
+    if frame.shape[0] < 3:
+        # A fresh window can carry no measurable rows yet; the fit must refuse
+        # with counts instead of averaging an empty slice.
+        return {
+            "windows": int(frame.shape[0]),
+            "tokens": int(frame["asset"].nunique()) if "asset" in frame else 0,
+            "hit_rate": float("nan"),
+            "moving_windows": 0,
+            "sign_agreement_moving": None,
+            "directional_one_tick_share_moving": None,
+            "impulse_exponent": float("nan"),
+            "impulse_exponent_ci": None,
+            "impulse_r2": float("nan"),
+            "impulse_n": 0,
+            "identified": False,
+        }
     moving_windows = frame[frame["dmid"] != 0.0]
     result: dict[str, Any] = {
         "windows": int(frame.shape[0]),
