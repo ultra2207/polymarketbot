@@ -132,11 +132,41 @@ def _candidate_to_opportunity(c: dict[str, Any]) -> Any:
         "net_yield_per_dollar",
         "conservative_net_daily",
         "allocated_capital_usd",
+        "spread_offset_cents",
         "raw_market",
     ):
         if c.get(key) is not None:
             setattr(opp, key, c.get(key))
     return opp
+
+
+def _scanner_spread_fallback(candidate: Any, new_details: Any) -> float | None:
+    """Scanner-measured spread offset for a cold switch candidate, or None.
+
+    The single-market migration re-optimizes spread from live tape
+    (``optimize_spread_offset``), which refuses every candidate without
+    live fills history — while the scanner already priced that candidate
+    from the measured static fill table and the portfolio deploy path
+    sizes cold candidates on exactly that basis. The fallback is only
+    ever that measured scanner offset (candidate first, resolved details
+    second), validated inside the venue band; never a guessed default.
+    """
+    raw = getattr(candidate, "spread_offset_cents", None)
+    if raw is None and isinstance(new_details, dict):
+        raw = new_details.get("spread_offset_cents")
+    try:
+        off = float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+    if off is None or not (0.0 < off):
+        return None
+    if not isinstance(new_details, dict):
+        return None
+    try:
+        max_spr = float(new_details.get("max_spread") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    return off if max_spr > 0.0 and off <= max_spr else None
 
 
 def _skip_neg_risk_for_ctx(ctx: RunContext) -> bool:
@@ -1506,8 +1536,9 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                 else:
                     ctx.switch_excluded_conditions.add(cid_now)
                 log.info(
-                    f"[SWITCH PLANNED] rotate {ctx.market['condition_id'][:12]} "
-                    f"({evict_why})"
+                    "[SWITCH PLANNED] rotate "
+                    f"'{str(ctx.market.get('question') or ctx.market['condition_id'][:12])[:40]}' "
+                    f"(evict: {evict_why})"
                 )
             try:
                 live_yield = (
@@ -1592,8 +1623,8 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                         if defer_key != getattr(ctx, "_last_switch_defer_key", None):
                             ctx._last_switch_defer_key = defer_key
                             log.info(
-                                f"[SWITCH PLANNED] deferred -> "
-                                f"{candidate.condition_id[:12]}"
+                                "[SWITCH PLANNED] deferred -> "
+                                f"'{decision.to_question[:40]}'"
                             )
                 if (
                     _sw_allowed
@@ -1621,9 +1652,12 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                         )
                     except Exception as exc:  # noqa: BLE001 - keep the current market
                         new_details = None
+                        ctx.switch_excluded_conditions.add(candidate.condition_id)
                         log.error(
-                            f"[MARKET SWITCH] Candidate resolution failed; keeping "
-                            f"the current market: {exc}"
+                            "[MARKET SWITCH] Candidate "
+                            f"'{decision.to_question[:40]}' "
+                            f"({candidate.condition_id[:12]}) resolution failed; "
+                            f"keeping the current market: {exc}"
                         )
                     if (
                         new_details is not None
@@ -1632,7 +1666,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                     ):
                         log.warning(
                             "[MARKET SWITCH] Candidate "
-                            f"{new_details['condition_id'][:12]} is neg-risk and no "
+                            f"'{decision.to_question[:40]}' ({new_details['condition_id'][:12]}) is neg-risk and no "
                             "settlement path is available; keeping the current market."
                         )
                         ctx.switch_excluded_conditions.add(candidate.condition_id)
@@ -1663,14 +1697,16 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                         except Exception as exc:  # noqa: BLE001 - keep current market if measurement errors
                             log.warning(
                                 "[MARKET SWITCH] Candidate "
-                                f"{candidate.condition_id[:12]} spread measurement failed: {exc}"
+                                f"'{decision.to_question[:40]}' "
+                                f"({candidate.condition_id[:12]}) spread measurement failed: {exc}"
                             )
                             measured_inputs = None
                         if measured_inputs is None:
                             ctx.switch_excluded_conditions.add(candidate.condition_id)
                             log.warning(
                                 "[MARKET SWITCH] Candidate "
-                                f"{candidate.condition_id[:12]} has no measured spread "
+                                f"'{decision.to_question[:40]}' "
+                                f"({candidate.condition_id[:12]}) has no measured spread "
                                 "inputs; keeping the current market."
                             )
                             new_details = None
@@ -1688,7 +1724,9 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                         if new_quote_size <= 0.0:
                             ctx.switch_excluded_conditions.add(candidate.condition_id)
                             log.warning(
-                                "[MARKET SWITCH] Candidate quote size resolved to "
+                                "[MARKET SWITCH] Candidate "
+                                f"'{decision.to_question[:40]}' "
+                                f"({candidate.condition_id[:12]}) quote size resolved to "
                                 f"{new_quote_size}; keeping the current market."
                             )
                         else:
@@ -1714,16 +1752,46 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                         **measured_inputs,
                                     )
                                 except Exception as exc:  # noqa: BLE001 - refuse candidate safely
-                                    ctx.switch_excluded_conditions.add(candidate.condition_id)
-                                    # Scan pacing stands: the next pass runs one
-                                    # interval after this one completed, and the
-                                    # attempt gate bounds switch frequency.
-                                    log.warning(
-                                        "[MARKET SWITCH] Candidate "
-                                        f"{candidate.condition_id[:12]} spread optimization refused: {exc}; "
-                                        "keeping the current market."
+                                    from polymarketbot.strategy.sizing import (
+                                        SizingInputsUnmeasured,
                                     )
-                                    return
+
+                                    _fallback_off = (
+                                        _scanner_spread_fallback(candidate, new_details)
+                                        if isinstance(exc, SizingInputsUnmeasured)
+                                        else None
+                                    )
+                                    if _fallback_off is not None:
+                                        # Scanner-measured offset (static fill
+                                        # table grid — the same basis the
+                                        # portfolio deploy path sizes cold
+                                        # candidates with) instead of refusing
+                                        # every cold candidate for lacking
+                                        # live tape (2026-12-12 live: planned
+                                        # every scan, executed never). Only a
+                                        # measured candidate offset inside the
+                                        # venue band qualifies; never a guess.
+                                        new_spread_offset = _fallback_off
+                                        new_spread_policy = None
+                                        log.info(
+                                            "[SWITCH PLANNED] "
+                                            f"'{decision.from_question[:40]}' -> "
+                                            f"'{decision.to_question[:40]}' "
+                                            f"(scanner spread {_fallback_off:.2f}c; "
+                                            "live-tape optimization unmeasured)"
+                                        )
+                                    else:
+                                        ctx.switch_excluded_conditions.add(candidate.condition_id)
+                                        # Scan pacing stands: the next pass runs one
+                                        # interval after this one completed, and the
+                                        # attempt gate bounds switch frequency.
+                                        log.warning(
+                                            "[MARKET SWITCH] Candidate "
+                                            f"'{decision.to_question[:40]}' "
+                                            f"({candidate.condition_id[:12]}) spread optimization refused: {exc}; "
+                                            "keeping the current market."
+                                        )
+                                        return
                             # The candidate's venue minimum is a notional too:
                             # raise both legs to one notional-clearing count,
                             # and keep the current market if the pair cannot be
@@ -1764,7 +1832,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                     )
                                     log.warning(
                                         "[MARKET SWITCH] Candidate "
-                                        f"{candidate.condition_id[:12]} cannot fund one "
+                                        f"'{decision.to_question[:40]}' ({candidate.condition_id[:12]}) cannot fund one "
                                         f"quotable matched pair ({min_floor_size:.0f} shares "
                                         f"minimum) inside the ${ctx.trading_bankroll:.2f} "
                                         "sizing cap; keeping the current market."
@@ -1960,3 +2028,46 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                     # request 2026-12-12): the EXECUTED line
                                     # above is the switch; size/offset/unlocked
                                     # cash stay on the journaled SwitchEvent.
+            # Forced eviction that could not redeploy this pass (every
+            # candidate refused/unpriceable, or none ranked): stop requoting
+            # the market the exit gate says must be left NOW instead of
+            # quoting it for another scan cycle (2026-12-12 live: planned
+            # every scan, executed never, must-exit market kept quoting).
+            # Flat engine cancels immediately; a filled engine keeps the
+            # graceful drain so its inventory exit stays reachable. A
+            # flatten-required residual belongs to the deskew path, not
+            # this halt. Next pass retries redeploy from the halted state;
+            # a successful execution above has already changed market.
+            if (
+                cooldown_evict
+                and bool(getattr(ctx.engine, "trading_enabled", False))
+                and not bool(getattr(ctx.engine, "_switch_flatten_required", False))
+                and not (
+                    decision is not None
+                    and decision.candidate is not None
+                    and str(ctx.market.get("condition_id") or "")
+                    == str(decision.candidate.condition_id or "")
+                )
+            ):
+                _cid_now = str(ctx.market.get("condition_id") or "")
+                _flat = True
+                if _cid_now and hasattr(ctx.engine, "get_position"):
+                    try:
+                        _pos = ctx.engine.get_position(_cid_now)
+                    except Exception:  # noqa: BLE001 - unreadable position reads as filled
+                        _pos = "unreadable"
+                    _flat = _pos is None or (
+                        isinstance(_pos, object)
+                        and not isinstance(_pos, str)
+                        and abs(float(getattr(_pos, "shares_yes", 0.0) or 0.0)) <= 1e-6
+                        and abs(float(getattr(_pos, "shares_no", 0.0) or 0.0)) <= 1e-6
+                    )
+                ctx.engine.halt_trading(
+                    f"forced eviction unredeployed: {evict_why}", cancel=_flat
+                )
+                log.warning(
+                    "[MARKET SWITCH] Forced eviction "
+                    f"'{str(ctx.market.get('question') or _cid_now[:12])[:40]}' "
+                    f"({evict_why}) could not redeploy this pass; quoting "
+                    "halted until a candidate prices."
+                )
