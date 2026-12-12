@@ -11,13 +11,7 @@ from contextlib import nullcontext, suppress
 from typing import TYPE_CHECKING, Any
 
 from polymarketbot import profiling as _profiling
-from polymarketbot.live.base import (
-    PullAllMicrostructureGate,
-    RiskCalibrationStaleError,
-    install_risk_calibration,
-    load_risk_calibration,
-    reload_fit_artifacts,
-)
+from polymarketbot.live.base import reload_fit_artifacts
 from polymarketbot.live.runner_ui import render_dashboard, write_final_summary
 from polymarketbot.live.store import database_write_lock, resolve_catalyst_db_path
 from polymarketbot.live.supervisor import feed, lifecycle, refit, switch
@@ -129,120 +123,6 @@ def _current_engines(ctx: RunContext) -> list[Any]:
         return [slot.engine for slot in slots]
     engine = getattr(ctx, "engine", None)
     return [engine] if engine is not None else []
-
-
-def _apply_pull_all_gate(ctx: RunContext, engines: list[Any], reason: str) -> None:
-    """Refuse every quote and cancel the resting ones, once per engine."""
-    was_pulled = bool(getattr(ctx, "_micro_pulled", False))
-    cancelled = 0
-    for engine in engines:
-        if isinstance(getattr(engine, "micro_risk", None), PullAllMicrostructureGate):
-            continue
-        engine.micro_risk = PullAllMicrostructureGate(reason)
-        engine.micro_gate_active = False
-        engine.micro_gate_provisional = False
-        risk_manager = getattr(engine, "risk_manager", None)
-        if risk_manager is not None:
-            risk_manager.set_micro_risk(engine.micro_risk)
-        cancel = getattr(engine, "cancel_all_quotes", None)
-        if callable(cancel):
-            try:
-                cancel()
-            except Exception as exc:  # noqa: BLE001 - a cancel failure must not stop the tick
-                log.error(f"[CALIBRATION] cancel-all failed on {engine}: {exc}")
-        cancelled += 1
-    ctx._micro_pulled = True
-    if not was_pulled:
-        log.error(
-            "[CALIBRATION] PULL ALL: the live monitor could not validate the risk "
-            f"calibration and the rolling refit failed; cancelling {cancelled} "
-            f"engine(s) ({reason})"
-        )
-
-
-def _restore_calibration_gate(ctx: RunContext, engines: list[Any]) -> None:
-    """Rebuild the measured gate, but only from a fresh (non-stale) artifact.
-
-    The monitor's own inspection path loads the artifact with
-    ``allow_stale=True`` so it can validate or refit the coefficients; that
-    provisional copy must never be *installed*.  Installing it would re-enable
-    quoting on an old fit after the engine's construction already refused it as
-    stale, so this path asks for a strict load and stays pulled on refusal.
-    """
-    try:
-        calibration = load_risk_calibration(strict=True)
-    except RiskCalibrationStaleError as exc:
-        log.error(
-            "[CALIBRATION] the monitor validated the coefficients but the "
-            f"artifact is stale and will not be installed; staying pulled ({exc})"
-        )
-        return
-    if calibration is None:
-        log.error(
-            "[CALIBRATION] the monitor validated the coefficients but "
-            "risk_calibration.json cannot be loaded; staying pulled"
-        )
-        return
-    for engine in engines:
-        install_risk_calibration(engine, calibration)
-    ctx._micro_pulled = False
-    log.info(
-        "[CALIBRATION] gate restored from a fresh artifact "
-        f"(age-measured stale={bool(calibration.stale)}, engines={len(engines)})"
-    )
-
-
-def apply_calibration_monitor(ctx: RunContext, *, reloaded_risk: bool = False) -> None:
-    """Apply the monitor's verdict at a tick boundary, before quotes are priced.
-
-    ``pull`` is the only state that changes quote behaviour immediately: the
-    PullAll gate refuses every quote in ``RiskManager.validate_quote`` and the
-    resting quotes are cancelled through the engine's own cancel path.  A
-    validated state after a pull rebuilds the measured gate from the artifact.
-    A freshly reloaded artifact is authoritative for this tick, so its reload
-    clears the pull flag without racing the monitor's next poll.
-    """
-    monitor = getattr(ctx, "calibration_monitor", None)
-    if monitor is None:
-        return
-    engines = _current_engines(ctx)
-    if not engines:
-        return
-    try:
-        state = monitor.snapshot()
-    except Exception as exc:  # noqa: BLE001 - telemetry must not stop trading
-        log.warning(f"[CALIBRATION] monitor snapshot unavailable: {exc}")
-        return
-
-    if reloaded_risk and bool(getattr(ctx, "_micro_pulled", False)):
-        ctx._micro_pulled = False
-        log.info(
-            "[CALIBRATION] a refitted risk calibration was reloaded; the "
-            "PullAll gate is cleared"
-        )
-
-    if bool(getattr(state, "pull", False)):
-        if reloaded_risk:
-            # The artifact on disk was just refit and loaded; its reload decided
-            # this tick.  The next poll either confirms it or pulls again.
-            return
-        _apply_pull_all_gate(
-            ctx,
-            engines,
-            str(getattr(state, "last_error", None) or "calibration not validated"),
-        )
-        return
-
-    # Any non-pull verdict means the loaded gate quotes: a partial or quiet
-    # window, an inconclusive fit and a validated fit all keep (or restore)
-    # it.  Only the explicit pull state above may cancel resting quotes.
-    if bool(getattr(ctx, "_micro_pulled", False)):
-        _restore_calibration_gate(ctx, engines)
-    if bool(getattr(state, "validated", False)):
-        # Validated against the live tape: age alone no longer leaves the gate
-        # provisional, even when the artifact's measured window is old.
-        for engine in engines:
-            engine.micro_gate_provisional = False
 
 
 async def sync_orders(ctx: RunContext, now: float) -> None:
@@ -1855,15 +1735,10 @@ async def run_loop(ctx: RunContext) -> int:
                 while ctx.running:
                     now = time.time()
 
-                    reloaded_risk = False
                     for eng in ([s.engine for s in ctx.slots] if getattr(ctx, "slots", None) else [ctx.engine]):
                         reloaded = reload_fit_artifacts(eng)
                         if reloaded:
                             log.info(f"[REFIT] live components reloaded: {', '.join(reloaded)}")
-                            if "risk_calibration" in reloaded:
-                                reloaded_risk = True
-                    with _profiling.phase("tick/calibration_gate", log_each=False):
-                        apply_calibration_monitor(ctx, reloaded_risk=reloaded_risk)
                     if refit_started:
                         await refit.supervise(ctx, now)
 

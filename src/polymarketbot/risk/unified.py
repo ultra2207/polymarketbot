@@ -73,9 +73,14 @@ _VOL_MIN_SAMPLES = 8
 
 @dataclass
 class _TokenState:
-    """Per-token flow engine, realised-volatility history and fill streaks."""
+    """Per-token flow engine, realised-volatility history and fill streaks.
 
-    flow: MicrostructureEngine
+    ``flow`` is ``None`` when no flow factory is configured (risk
+    calibration removed): volatility history and queue tracking still run,
+    toxicity decisions MAINTAIN unmeasured.
+    """
+
+    flow: MicrostructureEngine | None
     mids: deque[tuple[float, float]] = field(default_factory=deque)
     streaks: dict[str, int] = field(default_factory=dict)
     last_fill_side: str = ""
@@ -121,7 +126,7 @@ class UnifiedRiskEngine:
         self,
         *,
         tick_size: float,
-        flow_factory: Callable[[], MicrostructureEngine],
+        flow_factory: Callable[[], MicrostructureEngine] | None,
         horizon_seconds: float,
         consecutive_fills_threshold: int | None,
         config: RiskConfig | None = None,
@@ -132,7 +137,10 @@ class UnifiedRiskEngine:
 
         ``flow_factory`` must build a fully fitted
         :class:`MicrostructureEngine`; this class never constructs one with
-        unmeasured coefficients.
+        unmeasured coefficients. ``None`` disables the OFI flow component
+        entirely (risk calibration removed 2026-12-12): queue tracking and
+        fill/markout pricing still run, and :meth:`evaluate` MAINTAINs
+        unmeasured instead of acting on an invented threshold.
 
         ``horizon_seconds`` is the quote lifetime the decision prices: the
         reprice cadence of the caller, not a fixed 60 s. P(fill) and markout
@@ -184,7 +192,9 @@ class UnifiedRiskEngine:
     def _state(self, token_id: str) -> _TokenState:
         state = self._tokens.get(token_id)
         if state is None:
-            state = _TokenState(flow=self._flow_factory())
+            state = _TokenState(
+                flow=self._flow_factory() if self._flow_factory is not None else None
+            )
             self._tokens[token_id] = state
         return state
 
@@ -204,14 +214,15 @@ class UnifiedRiskEngine:
             if not (0.0 < best_bid < 1.0) or not (0.0 < best_ask < 1.0):
                 return
             state.observe_mid((best_bid + best_ask) / 2.0, float(ts))
-            state.flow.update(
-                best_bid_price=best_bid,
-                best_bid_size=bid_size,
-                best_ask_price=best_ask,
-                best_ask_size=ask_size,
-                timestamp=float(ts),
-                realized_volatility=state.realized_volatility(),
-            )
+            if state.flow is not None:
+                state.flow.update(
+                    best_bid_price=best_bid,
+                    best_bid_size=bid_size,
+                    best_ask_price=best_ask,
+                    best_ask_size=ask_size,
+                    timestamp=float(ts),
+                    realized_volatility=state.realized_volatility(),
+                )
             self._queue.on_book(token_id, list(bids), list(asks), float(ts))
             self._bump_version()
 
@@ -428,7 +439,9 @@ class UnifiedRiskEngine:
                     ts=float(ts),
                 )
 
-            flow_state: MicrostructureState | None = state.flow.latest_state
+            flow_state: MicrostructureState | None = (
+                state.flow.latest_state if state.flow is not None else None
+            )
             if flow_state is None or not getattr(flow_state, "measured", True):
                 return RiskDecision(
                     action=RiskAction.MAINTAIN,
@@ -658,7 +671,9 @@ class UnifiedRiskEngine:
         """Latest flow snapshot for a token, or None before the first book."""
         with self._lock:
             state = self._tokens.get(token_id)
-            return None if state is None else state.flow.latest_state
+            if state is None or state.flow is None:
+                return None
+            return state.flow.latest_state
 
     def queue_progress(self, order_id: str) -> QueueProgress | None:
         """Latest reconstructed L3 queue progress for ``order_id``, if tracked."""
@@ -681,7 +696,7 @@ class UnifiedRiskEngine:
         with self._lock:
             tokens = {}
             for token_id, state in self._tokens.items():
-                flow = state.flow.latest_state
+                flow = state.flow.latest_state if state.flow is not None else None
                 tokens[token_id] = {
                     "measured": None if flow is None else bool(getattr(flow, "measured", True)),
                     "is_toxic": None if flow is None else bool(flow.is_toxic),

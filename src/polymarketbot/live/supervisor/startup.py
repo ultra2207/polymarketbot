@@ -37,9 +37,6 @@ log = get_logger("real_money_trader")
 #: rolling window would otherwise mix into historical fit partitions.
 TAPE_ROOT: Path | None = None
 LIVE_TAPE_DIRNAME = "tape_live"
-CALIBRATION_WINDOW_HOURS = 1.0
-CALIBRATION_REFIT_HOURS = 12.0
-CALIBRATION_POLL_INTERVAL_S = 60.0
 
 
 def _tape_root() -> Any:
@@ -51,22 +48,10 @@ def _tape_root() -> Any:
     return DEFAULT_ROOT.with_name(LIVE_TAPE_DIRNAME)
 
 
-def _risk_calibration_path() -> Any:
-    from polymarketbot.live.base import RISK_CALIBRATION_PATH
-
-    return RISK_CALIBRATION_PATH
-
-
 def _rolling_tape_classes() -> tuple[Any, Any]:
     from polymarketbot.live.rolling_tape import RollingTapeWriter, attach
 
     return RollingTapeWriter, attach
-
-
-def _calibration_monitor_cls() -> Any:
-    from polymarketbot.live.calibration_monitor import CalibrationMonitor
-
-    return CalibrationMonitor
 
 
 def _asset_condition_ids(ctx: RunContext) -> dict[str, str]:
@@ -128,28 +113,13 @@ class _GuardedTapeWriter:
                 )
 
 
-def _monitor_state_text(monitor: Any) -> str:
-    try:
-        state = monitor.snapshot()
-    except Exception as exc:  # noqa: BLE001 - a log field must not stop startup
-        return f"state unavailable ({exc})"
-    fields = (
-        ("pull", getattr(state, "pull", None)),
-        ("validated", getattr(state, "validated", None)),
-        ("n", getattr(state, "live_n", None)),
-        ("statistic", getattr(state, "statistic", None)),
-        ("threshold", getattr(state, "threshold", None)),
-        ("error", getattr(state, "last_error", None)),
-    )
-    return " ".join(f"{name}={value}" for name, value in fields)
-
-
 async def start_calibration_collection(ctx: RunContext) -> None:
-    """Attach the rolling tape and start the calibration monitor.
+    """Attach the rolling tape (evidence collection, not trading).
 
-    Both are evidence collection, not trading: any failure is logged and the
-    run continues. The monitor is the only component that decides whether the
-    loaded coefficients still match the live regime.
+    Risk calibration was removed entirely (operator decision 2026-12-12):
+    no OFI gate artifact, no live monitor, no freshness refusal. The
+    rolling tape this attaches remains the evidence the measurement
+    daemon's fitters measure from.
     """
     root = None
     ctx.rolling_tape = None
@@ -179,31 +149,8 @@ async def start_calibration_collection(ctx: RunContext) -> None:
             f"collector: {exc}"
         )
 
+    # No calibration monitor any more: risk calibration is gone.
     ctx.calibration_monitor = None
-    try:
-        monitor_cls = _calibration_monitor_cls()
-        monitor = monitor_cls(
-            artifact_path=str(_risk_calibration_path()),
-            tape_root=str(root),
-            window_hours=CALIBRATION_WINDOW_HOURS,
-            refit_hours=CALIBRATION_REFIT_HOURS,
-            poll_interval_s=CALIBRATION_POLL_INTERVAL_S,
-        )
-        started = monitor.start()
-        if inspect.isawaitable(started):
-            await started
-        ctx.calibration_monitor = monitor
-        log.info(
-            "[CALIBRATION] Monitor started: validates the fitted gate against the "
-            f"last {CALIBRATION_WINDOW_HOURS:g}h of live tape and refits at most every "
-            f"{CALIBRATION_REFIT_HOURS:g}h ({_monitor_state_text(monitor)})."
-        )
-    except Exception as exc:  # noqa: BLE001 - the bot must run without its monitor
-        ctx.calibration_monitor = None
-        log.error(
-            "Calibration monitor failed to start; the loaded gate stays as-is and no "
-            f"live refit will be attempted: {exc}"
-        )
 
 
 async def stop_calibration_collection(ctx: RunContext) -> None:
@@ -766,57 +713,42 @@ def _market_fee_schedule(ctx: RunContext) -> FeeSchedule:
 
 
 def build_engine(ctx: RunContext) -> None:
-    """Construct the single-market engine seeded with the sizing cap.
-
-    The engine measures the microstructure gate from the live tape at
-    construction; a tape that cannot support the fit refuses to start rather
-    than running with the flow gate off.
-    """
-    from polymarketbot.live.base import RiskCalibrationUnavailable
-
+    """Construct the single-market engine seeded with the sizing cap."""
     fee_schedule = _market_fee_schedule(ctx)
-    try:
-        ctx.engine = ctx.deps.engine_cls(
-            condition_id=ctx.market["condition_id"],
-            asset_id_yes=ctx.market["token_yes"],
-            asset_id_no=ctx.market["token_no"],
-            clob_client=ctx.clob_client,
-            ctf_client=ctx.ctf_client,
-            # Sizing seed for RiskConfig / quote sizing only. reconcile_startup()
-            # replaces cash and the equity baseline with the venue's figures in live.
-            initial_cash=ctx.trading_bankroll,
-            total_wallet_balance=ctx.total_wallet,
-            budget_pct=ctx.budget_pct,
-            max_budget=ctx.max_budget,
-            quote_size=ctx.quote_sz,
-            spread_offset_cents=ctx.spread_off,
-            daily_reward_rate=ctx.daily_rew,
-            rewards_max_spread_cents=ctx.max_spr,
-            rewards_min_size=ctx.min_sz,
-            auto_merge_threshold=ctx.args.auto_merge_threshold,
-            db_path=ctx.args.db_path,
-            ledger_path=ctx.args.ledger_path,
-            institutional_mode=not ctx.args.legacy_mode,
-            competing_score_override=ctx.comp_score,
-            tick_size=ctx.market["tick_size"],
-            neg_risk=ctx.market["neg_risk"],
-            event_id=ctx.market.get("event_id"),
-            market_question=ctx.market.get("question"),
-            market_category=ctx.market.get("category"),
-            fee_rate_bps=ctx.market["fee_rate_bps"],
-            min_order_usd=ctx.market["order_min_usd"],
-            fee_schedule=fee_schedule,
-            days_to_resolution=ctx.market["days_to_resolution"],
-            book_stale_seconds=ctx.args.max_feed_staleness,
-            dry_run=ctx.dry_run,
-        )
-    except RiskCalibrationUnavailable as exc:
-        log.critical(
-            "Refusing to start: the microstructure gate could not be measured "
-            f"from the live tape ({exc}). The gate is never run degraded; "
-            "record more tape under data/tape_live and retry."
-        )
-        raise SystemExit(1) from exc
+    ctx.engine = ctx.deps.engine_cls(
+        condition_id=ctx.market["condition_id"],
+        asset_id_yes=ctx.market["token_yes"],
+        asset_id_no=ctx.market["token_no"],
+        clob_client=ctx.clob_client,
+        ctf_client=ctx.ctf_client,
+        # Sizing seed for RiskConfig / quote sizing only. reconcile_startup()
+        # replaces cash and the equity baseline with the venue's figures in live.
+        initial_cash=ctx.trading_bankroll,
+        total_wallet_balance=ctx.total_wallet,
+        budget_pct=ctx.budget_pct,
+        max_budget=ctx.max_budget,
+        quote_size=ctx.quote_sz,
+        spread_offset_cents=ctx.spread_off,
+        daily_reward_rate=ctx.daily_rew,
+        rewards_max_spread_cents=ctx.max_spr,
+        rewards_min_size=ctx.min_sz,
+        auto_merge_threshold=ctx.args.auto_merge_threshold,
+        db_path=ctx.args.db_path,
+        ledger_path=ctx.args.ledger_path,
+        institutional_mode=not ctx.args.legacy_mode,
+        competing_score_override=ctx.comp_score,
+        tick_size=ctx.market["tick_size"],
+        neg_risk=ctx.market["neg_risk"],
+        event_id=ctx.market.get("event_id"),
+        market_question=ctx.market.get("question"),
+        market_category=ctx.market.get("category"),
+        fee_rate_bps=ctx.market["fee_rate_bps"],
+        min_order_usd=ctx.market["order_min_usd"],
+        fee_schedule=fee_schedule,
+        days_to_resolution=ctx.market["days_to_resolution"],
+        book_stale_seconds=ctx.args.max_feed_staleness,
+        dry_run=ctx.dry_run,
+    )
     log.info(
         f"Fee schedule: rate={fee_schedule.rate} exponent={fee_schedule.exponent} "
         f"rebate_rate={fee_schedule.rebate_rate} source={fee_schedule.source}"
@@ -831,40 +763,9 @@ async def run_startup_check(ctx: RunContext) -> int | None:
         for eng in engines:
             await _close_engine_quietly(eng)
 
-    paper_mode = bool(getattr(ctx.args, "paper", False))
-    # The gate's coefficients are measured from the live tape inside the engine
-    # constructor, which refuses to start when the fit is not identified. There
-    # is no artifact age check here any more: an artifact is not the gate's
-    # source, and a "disabled gate" state no longer exists.
-    provisional = [
-        eng
-        for eng in engines
-        if bool(getattr(eng, "micro_gate_active", False))
-        and bool(getattr(eng, "micro_gate_provisional", False))
-    ]
-    if provisional:
-        if ctx.dry_run or paper_mode:
-            # Simulated trading validates the exit system, not the venue price
-            # of the gate's coefficients; the drift is logged, not hidden.
-            log.warning(
-                f"{'PAPER' if paper_mode else 'DRY-RUN'}: microstructure gate is PROVISIONAL "
-                f"on {len(provisional)} slot(s): the live monitor reloaded a "
-                "calibration older than its measured window; refit it before live."
-            )
-        else:
-            # A provisional fit is one whose age is unproven: the coefficients
-            # were measured, but on a window that may already be a different
-            # regime. Real money cannot start on it - the gate's coefficients
-            # are the only measured defence against adverse selection.
-            log.critical(
-                f"Microstructure risk calibration is PROVISIONAL on {len(provisional)} "
-                f"slot(s): {_risk_calibration_path()} is older than its measured window. "
-                "Refusing to trade live until it is refit from fresh tape: "
-                "python -m polymarketbot.tools.refit --artifact risk_calibration "
-                "--max-partitions 0 --retry-failed."
-            )
-            await _abort_all()
-            return 1
+    # No risk-calibration gate any more (removed 2026-12-12): nothing
+    # provisional to check. The unified risk engine runs without OFI
+    # flow coefficients; see _install_risk_gate in live/base.py.
 
     # -- Startup reconciliation (venue truth) -------------------------------
     reconcile_sem = asyncio.Semaphore(16)
