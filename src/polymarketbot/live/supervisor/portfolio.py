@@ -3121,10 +3121,10 @@ def rebalance_active_portfolio(
         ctx, now
     )
 
-    # Allocations are cent-rounded per slot; the cap is exact. A
-    # sub-cent-per-slot rounding excess must not enter the drawdown
-    # branch at startup (tolerance = half a cent per active slot).
-    if committed_cap > target_budget + 0.005 * max(1, len(active_slots)) and active_slots:
+    # Operator tolerance: up to $0.50 either way around the cap is
+    # treated as on-target (allocations are cent/lot-rounded; a few
+    # cents of excess must not enter the drawdown branch at startup).
+    if committed_cap > target_budget + 0.50 and active_slots:
         active_cands = [
             cand
             for s in active_slots
@@ -3170,7 +3170,8 @@ def rebalance_active_portfolio(
 
     free_cap = round(max(0.0, target_budget - committed_total), 2)
     min_pair_step = _sizing_mod._smallest_pair_unit_cost(ctx)
-    if free_cap + 1e-9 < min_pair_step:
+    # Operator tolerance: under-deploy by up to $0.50 is on-target.
+    if free_cap <= 0.50 or free_cap + 1e-9 < min_pair_step:
         return []
 
     joint_cands: list[dict[str, Any]] = [
