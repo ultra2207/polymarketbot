@@ -911,6 +911,16 @@ def price_market(market: DeskewMarket) -> MarketDeskew:
             category=market.category,
         ),
     }
+    cost_tags: list[str] = []
+    if costs["hold_to_resolution"] is None and _finite_positive(market.mid_held):
+        # No measured hold cell (unresolved tau or calibration gap): price
+        # the route at its theoretical worst case instead of vetoing the
+        # market — a held leg carried to settlement loses at most its
+        # purchase price if it expires worthless. Conservative by
+        # construction (never understates), tagged in the basis; the exit
+        # gate prices deadline risk independently.
+        costs["hold_to_resolution"] = float(market.mid_held)
+        cost_tags.append("hold=worstcase-bound")
     # Realized-feedback overlay: a route whose own round trips clear
     # MIN_REALIZED_N prices from cash actually paid, not the modeled
     # algebra above; every other route keeps its modeled cell. The
@@ -928,6 +938,10 @@ def price_market(market: DeskewMarket) -> MarketDeskew:
     cost_basis = (
         "realized:" + ",".join(realized_used) if realized_used else None
     )
+    if cost_tags:
+        cost_basis = (
+            f"{cost_basis}; {','.join(cost_tags)}" if cost_basis else ",".join(cost_tags)
+        )
     priced_basis = (
         f"{eff_basis}; {cost_basis}" if cost_basis else eff_basis
     )

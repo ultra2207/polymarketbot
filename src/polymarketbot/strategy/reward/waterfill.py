@@ -705,6 +705,13 @@ def _spend_lattice_residual(
     remaining = budget - sum(float(entry[1]) for entry in slices)
     if remaining <= 0.0 or not slices:
         return slices, max(0.0, remaining)
+    # Invariant: total absorption is at most one notch per slice (the most
+    # flooring can free). A larger leftover is solver-intentional idle
+    # (caps exhausted), never something to absorb notch-by-notch.
+    absorb_cap = sum(
+        SHARE_GRID * pair_capital_per_share(entry[0]) for entry in slices
+    )
+    absorbed = 0.0
     order = sorted(
         range(len(slices)),
         key=lambda index: marginal_total_yield_concave(
@@ -746,6 +753,9 @@ def _spend_lattice_residual(
             spent = value - capital
             if spent <= 0.0:
                 break
+            if absorbed + spent > absorb_cap + 1e-9:
+                break
+            absorbed += spent
             slices[index] = [market, value, shares]
             remaining -= spent
             if remaining <= 1e-9:

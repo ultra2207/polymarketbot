@@ -28,8 +28,10 @@ The per-fill loss is the *routed* de-skew cost, not a bare markout:
 * ``maker_pair``  - rest the completing leg: measured drift + half-spread - rebate
 * ``taker_pair``  - cross both legs: (mid-bid) + (opp ask - opp mid) + fee
 * ``merge``       - measured gas per merge / shares in the batch
-* ``hold_to_resolution`` - only priced when the market's pathway mix says it is
-  taken (the pooled mixes carry zero weight for it).
+* ``hold_to_resolution`` - measured exit-calibration markout when the caller
+  supplies ``tau_hours``; otherwise the theoretical worst case (the quote
+  price per share, tagged ``hold=worstcase-bound`` in the basis). Never a
+  silent ``None`` vetoing every market whose mix carries hold weight.
 
 The route mix is the market's own fitted mix when it has matched round trips;
 otherwise the measured cohort mix is used and the basis says so. Nothing here
@@ -54,12 +56,14 @@ from polymarketbot.strategy.reward.depth_economics import resolve_depth_economic
 from polymarketbot.strategy.reward.deskew_cost import (
     PATHWAYS,
     expected_loss_per_share,
+    hold_to_resolution_cost_per_share,
     load_deskew_diagnostics,
     load_pathway_artifact,
     maker_pair_cost_per_share,
     merge_cost_per_share,
     taker_pair_cost_per_share,
 )
+from polymarketbot.strategy.reward.exit_model.schedule import load_exit_calibration
 from polymarketbot.strategy.reward.fill_measurement import seconds_to_reward_reset
 from polymarketbot.strategy.reward.intensity_model import (
     ZERO_VOLUME_MIN_EXPOSURE_DAYS,
@@ -535,6 +539,7 @@ def resolve_fill_economics(
     maker_rebate_usd_per_share: float = 0.0,
     now_ts: float | None = None,
     rewards_min_size: float | None = None,
+    tau_hours: float | None = None,
 ) -> FillEconomics:
     """Resolve the measured fills/day and routed loss for one quote depth.
 
@@ -786,11 +791,29 @@ def resolve_fill_economics(
         ),
         merge_shares=max(float(quote_size), 1e-9),
     )
+    hold_cost: float | None = None
+    hold_tag = "+hold=worstcase-bound"
+    if tau_hours is not None:
+        try:
+            hold_cost = hold_to_resolution_cost_per_share(
+                calibration=load_exit_calibration(),
+                mid_held=mid,
+                tau_hours=tau_hours,
+                category=category,
+            )
+        except Exception as exc:  # noqa: BLE001 - bound below; logged
+            log.warning(f"hold cost unmeasured for {cid[:12]}: {exc}")
+        if hold_cost is not None:
+            hold_tag = ""
+    if hold_cost is None:
+        # Worst case: a leg carried to settlement loses at most its quote
+        # price per share. Conservative by construction, tagged in basis.
+        hold_cost = float(price)
     costs: dict[str, float | None] = {
         "maker_pair": maker,
         "taker_pair": taker,
         "merge": merge,
-        "hold_to_resolution": None,
+        "hold_to_resolution": hold_cost,
     }
     loss, reason = expected_loss_per_share(weights, costs)
     if loss is None or not math.isfinite(float(loss)):
@@ -801,7 +824,7 @@ def resolve_fill_economics(
             hold_horizon_s=hold_s,
             loss_per_share=float("nan"),
             routes={p: float(costs[p]) if costs.get(p) is not None else float("nan") for p in PATHWAYS},
-            basis=f"{basis}+{mix_basis}+{season_tag}",
+            basis=f"{basis}+{mix_basis}+{season_tag}{hold_tag}",
             adverse_drift_usd=adverse_drift,
             exposure_fraction=exposure,
             window_start_ts=window_start,
@@ -831,7 +854,7 @@ def resolve_fill_economics(
         hold_horizon_s=hold_s,
         loss_per_share=max(0.0, float(loss)),
         routes={p: float(weights.get(p, 0.0)) for p in PATHWAYS},
-        basis=f"{basis}+{mix_basis}+{season_tag}{depth_tag}",
+        basis=f"{basis}+{mix_basis}+{season_tag}{hold_tag}{depth_tag}",
         adverse_drift_usd=adverse_drift,
         exposure_fraction=exposure,
         window_start_ts=window_start,

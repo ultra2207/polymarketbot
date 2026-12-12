@@ -262,8 +262,9 @@ class OpportunityScanner:
 
         # Inputs the de-skew loss model prices: the venue's declared fee, the
         # maker rebate per share it pays, the market's own resolution boundary
-        # and its measured mean print. A missing fee or boundary is passed as
-        # missing so the pricer refuses by name instead of inventing one.
+        # and its measured mean print. A missing gamma fee is bounded from
+        # the schedule below (worst-case taker fee); an unresolved boundary
+        # stays missing (tau=None) and the hold pathway prices worst-case.
         category = infer_market_category(q)
         fee_bps = _coerce_float(raw_mkt.get("fee_rate_bps"))
         if fee_bps is None:
@@ -274,6 +275,13 @@ class OpportunityScanner:
             if isinstance(fee_payload, dict)
             else era_schedule(category, datetime.now(UTC))
         )
+        if fee_bps is None:
+            # Gamma omitted the taker base fee: bound it at the schedule's
+            # worst-case per-share fee (rate x [p(1-p)]^exponent maximised
+            # at p=0.5), expressed in the bps algebra the deskew taker
+            # pathway consumes. Conservative by construction; a genuinely
+            # zero-rate schedule prices at 0.0 bps.
+            fee_bps = fee_schedule.rate * (0.25 ** fee_schedule.exponent) * 10000.0
         maker_rebate_per_share = maker_fee_rebate(float(mid), 1.0, fee_schedule)
         now_ts = time.time()
         boundary = resolve_market_end(q, raw_mkt, now_ts)
