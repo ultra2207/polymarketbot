@@ -142,7 +142,6 @@ class RealMoneyTradingEngine(
             if total_wallet_balance is not None and float(total_wallet_balance) > 0.0
             else init_cash
         )
-        account_policy = RiskConfig(total_bankroll_usd=account_wallet)
         # The account's deployable book: a standalone engine quotes its whole
         # budget, so its portfolio ceiling is that budget, not a smaller
         # concentration fraction of the wallet it was given.
@@ -166,8 +165,15 @@ class RealMoneyTradingEngine(
                 max_quote_size_shares=quote_share_cap,
                 max_position_cost_per_market=init_cash,
                 max_portfolio_inventory_usd=max(init_cash, account_budget),
-                max_event_inventory_usd=account_policy.max_event_inventory_usd,
-                max_event_position_cost_usd=account_policy.max_event_position_cost_usd,
+                # Event ceilings for a standalone engine are its deployable
+                # book, same basis as the portfolio ceiling above: seeding
+                # them from the 50%-of-wallet concentration policy made the
+                # expensive leg of a matched pair clamp at half the wallet
+                # (2026-12-12 live: NO leg 24.73sh @ $0.877 against a 43.34sh
+                # YES leg, $18.70 stranded). The coordinator re-points both
+                # ceilings to the account policy on attach in portfolio mode.
+                max_event_inventory_usd=max(init_cash, account_budget),
+                max_event_position_cost_usd=max(init_cash, account_budget),
                 max_position_shares_per_token=share_cap,
             )
         )

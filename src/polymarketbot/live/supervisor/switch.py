@@ -1526,15 +1526,25 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                     _last_sw = float(
                         getattr(ctx, "_last_switch_attempt_ts", 0.0) or 0.0
                     )
-                    if now - _last_sw < SWITCH_MIN_INTERVAL_S:
+                    # Forced evictions (hostile/exit-gate/cooldown on the
+                    # current market) rotate immediately — the operator rule
+                    # is switch on exiting for any reason; the minimum
+                    # interval only throttles opportunistic switches. The
+                    # attempt stamp is taken at committed execution (halt
+                    # below), not here: stamping a pricing-refused attempt
+                    # burned the whole interval and silently deferred the
+                    # next candidates (2026-12-12 live run).
+                    if now - _last_sw < SWITCH_MIN_INTERVAL_S and not cooldown_evict:
                         _sw_allowed = False
-                        log.debug(
-                            "[MARKET SWITCH] switch attempt deferred: "
-                            f"{now - _last_sw:.0f}s since the last attempt "
-                            f"< {SWITCH_MIN_INTERVAL_S:.0f}s minimum interval"
-                        )
-                    else:
-                        ctx._last_switch_attempt_ts = now
+                        defer_key = (str(candidate.condition_id), str(decision.reason or ""))
+                        if defer_key != getattr(ctx, "_last_switch_defer_key", None):
+                            ctx._last_switch_defer_key = defer_key
+                            log.info(
+                                "[MARKET SWITCH] switch attempt deferred: "
+                                f"{now - _last_sw:.0f}s since the last executed "
+                                f"switch < {SWITCH_MIN_INTERVAL_S:.0f}s minimum "
+                                f"interval; target {candidate.condition_id[:12]}"
+                            )
                 if (
                     _sw_allowed
                     and decision.should_switch
@@ -1591,6 +1601,14 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                 competing_score=new_details.get("competing_score_override"),
                                 capital_usd=ctx.trading_bankroll,
                                 http_session=ctx.l2_session,
+                                # Same measured inputs the startup/portfolio
+                                # sizing passes: without the venue fee the
+                                # taker_pair pathway can never price and every
+                                # single-market switch is refused at every
+                                # offset (2026-12-12 live run: $43.30 wallet,
+                                # candidate excluded, migration aborted).
+                                fee_rate_bps=new_details.get("fee_rate_bps"),
+                                category=new_details.get("category"),
                             )
                         except Exception as exc:  # noqa: BLE001 - keep current market if measurement errors
                             log.warning(
@@ -1711,6 +1729,10 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                 ctx.engine, "actual_market_reward_usd", None
                             )
                             was_trading = bool(ctx.engine.trading_enabled)
+                            # Committed execution point: from here the switch
+                            # is genuinely attempted (cancel/rebind), so the
+                            # minimum-interval stamp belongs here.
+                            ctx._last_switch_attempt_ts = time.time()
                             ctx.engine.halt_trading("market switch", cancel=False)
                             try:
                                 cancelled = bool(
