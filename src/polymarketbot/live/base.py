@@ -509,6 +509,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         # exit gate's ``kyle_lambda_spike`` breaker reads it through
         # ``kyle_lambda_reading``; a market with too little tape has none.
         self.kyle_tape = KyleLambdaTracker()
+        self._kyle_seeded: set[str] = set()
 
         # Quote Registry: quote_id -> dict
         self.active_quotes: dict[str, dict[str, Any]] = {}
@@ -946,6 +947,78 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             return round(1.0 - a_comp, 4), round(1.0 - b_comp, 4)
         return None, None
 
+    def _seed_kyle_from_tape(self, token_id: object) -> None:
+        """Replay recorded public tape into the Kyle tracker (once per token).
+
+        The live trader output tape (``data/live_tape`` market_trades +
+        book_top from prior sessions) completes the two 5-minute windows
+        the baseline needs, so the breaker is armed at deploy instead of
+        ~10 minutes in. Best-effort: any failure leaves live accumulation.
+        """
+        key = str(token_id)
+        self._kyle_seeded.add(key)
+        try:
+            import pyarrow.parquet as pq
+
+            from polymarketbot.live.recorder import REPO_ROOT
+
+            root = REPO_ROOT / "data" / "live_tape"
+            if not root.exists():
+                return
+            sessions = sorted(
+                (p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True
+            )[:4]
+            events: list[tuple[float, int, tuple[Any, ...]]] = []
+            for sess in sessions:
+                for table, kind in (("book_top", 0), ("market_trades", 1)):
+                    tdir = sess / table
+                    if not tdir.exists():
+                        continue
+                    for part in sorted(tdir.glob("*.parquet")):
+                        try:
+                            tbl = pq.read_table(part)
+                        except Exception:  # noqa: BLE001 - partial part while writing
+                            continue
+                        cols = {n: tbl.column(n).to_pylist() for n in tbl.column_names}
+                        toks = cols.get("token_id") or []
+                        tss = cols.get("ts") or []
+                        for i, tok in enumerate(toks):
+                            if str(tok) != key or i >= len(tss) or tss[i] is None:
+                                continue
+                            if kind == 0:
+                                events.append(
+                                    (float(tss[i]), 0, (cols["best_bid"][i], cols["best_ask"][i]))
+                                )
+                            else:
+                                events.append(
+                                    (
+                                        float(tss[i]),
+                                        1,
+                                        (cols["price"][i], cols["size"][i], cols["side"][i]),
+                                    )
+                                )
+            if not events:
+                return
+            events.sort(key=lambda e: (e[0], e[1]))
+            horizon = events[-1][0] - 7200.0
+            n = 0
+            for ts, kind, vals in events:
+                if ts < horizon:
+                    continue
+                if kind == 0:
+                    self.kyle_tape.on_book(token_id, vals[0], vals[1], ts)
+                else:
+                    self.kyle_tape.on_trade(token_id, vals[0], vals[1], vals[2], ts)
+                n += 1
+            if n:
+                seeded = self.kyle_tape.reading(token_id)
+                logger.info(
+                    f"Kyle tape seeded {key[:12]}: replayed {n} recorded events "
+                    f"from live_tape (windows={seeded.windows if seeded else 0})"
+                )
+        except Exception as exc:  # noqa: BLE001 - seeding must never block the gate
+            logger.debug(f"Kyle tape seed unavailable for {key[:12]}: {exc}")
+
     def kyle_lambda_reading(
         self, token_side: str = "YES", now: float | None = None
     ) -> dict[str, float | int | None] | None:
@@ -962,6 +1035,8 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         """
         tok = str(token_side).upper()
         token_id = self.asset_id_yes if tok == "YES" else self.asset_id_no
+        if str(token_id) not in self._kyle_seeded:
+            self._seed_kyle_from_tape(token_id)
         reading = self.kyle_tape.reading(token_id, now=now)
         if reading is None:
             return None

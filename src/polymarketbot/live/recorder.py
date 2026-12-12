@@ -380,11 +380,14 @@ class LiveSessionRecorder:
 
     def record_event(self, kind: str, payload: dict[str, Any]) -> None:
         """In-process hook: quote intent, risk blocks, cancels. Never blocks."""
-        table = (
-            "risk_events"
-            if kind in {"risk_blocked", "circuit_breaker", "micro_risk_decision"}
-            else "quotes"
-        )
+        if kind in {"risk_blocked", "circuit_breaker", "micro_risk_decision"}:
+            table = "risk_events"
+        elif kind == "market_trade":
+            table = "market_trades"
+        elif kind == "book_top":
+            table = "book_top"
+        else:
+            table = "quotes"
         self._emit(table, {"kind": kind, **payload}, critical=False)
         for field, label in (("place_rtt_ms", "place"), ("cancel_rtt_ms", "cancel")):
             value = payload.get(field)

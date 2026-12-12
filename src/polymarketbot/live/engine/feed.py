@@ -83,6 +83,24 @@ class FeedMixin:
                 self._best_asks.get(tok),
                 float(ts),
             )
+        # Output tape for Kyle seeding: top-of-book on touch change only
+        # (recorder queue never blocks; drops are counted there).
+        _touch = (self._best_bids.get(tok), self._best_asks.get(tok))
+        _tape_touch = getattr(self, "_tape_touch", None)
+        if _tape_touch is None:
+            self._tape_touch = _tape_touch = {}
+        if _tape_touch.get(tok) != _touch:
+            _tape_touch[tok] = _touch
+            self._emit_event(
+                "book_top",
+                {
+                    "token_id": str(token_id),
+                    "condition_id": str(self.condition_id or ""),
+                    "best_bid": _touch[0],
+                    "best_ask": _touch[1],
+                    "ts": float(ts),
+                },
+            )
         try:
             self.micro_risk.on_book(token_id, bids_depth, asks_depth, float(ts))
             self._risk_book_blind = False
@@ -235,6 +253,18 @@ class FeedMixin:
             # Signed notional of the public print: ``trade_side`` is the taker's
             # side, so BUY lifts the offer (+) and SELL hits the bid (-).
             tape.on_trade(token_id, trade_price, trade_size, trade_side, float(ts))
+        # Output tape: every public print, for Kyle seeding at next deploy.
+        self._emit_event(
+            "market_trade",
+            {
+                "token_id": str(token_id),
+                "condition_id": str(self.condition_id or ""),
+                "price": float(trade_price),
+                "size": float(trade_size),
+                "side": str(trade_side).upper(),
+                "ts": float(ts),
+            },
+        )
         try:
             self.micro_risk.on_trade(
                 token_id,

@@ -520,6 +520,8 @@ def rebind_engine_to_market(
     if tape is not None:
         # The old market's prints and mid path must not price the new one.
         tape.reset()
+        if hasattr(engine, "_kyle_seeded"):
+            engine._kyle_seeded.clear()
     engine._book_ts = {"YES": 0.0, "NO": 0.0}
     engine._rolling_price_ticks.clear()
     engine._volatility_cooldown_until = 0.0
