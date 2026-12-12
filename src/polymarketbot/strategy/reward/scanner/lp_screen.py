@@ -887,7 +887,7 @@ def find_optimal_lp_markets(
             # Only an unbounded caller (fetch_budget_s is None) resumes
             # the walk inline below.
             if disk_universe.get("truncation") is not None:
-                logger.info(
+                logger.log("NOTIFY", 
                     f"[SCANNER UNIVERSE PARTIAL] using truncated disk census "
                     f"({len(disk_universe['markets'])} pools, truncation="
                     f"{disk_universe.get('truncation')!r}) for this bounded live "
@@ -946,7 +946,7 @@ def find_optimal_lp_markets(
                     break
                 except (OSError, ValueError, TypeError):
                     continue
-            logger.info(
+            logger.log("NOTIFY", 
                 f"[SCANNER UNIVERSE PARTIAL] using daemon partial census "
                 f"({len(seed_markets_b)} pools, cursor={seed_cursor_b!r}) for "
                 "this bounded live scan; completion stays with the daemon"

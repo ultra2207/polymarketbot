@@ -239,7 +239,16 @@ def solve_milp_joint(
         best_bound = None
     tier_bound, lam = tier_dual_bound_parsed(parsed_candidates, usable_capital)
     tier_gap = max(0.0, tier_bound - tier_chosen)
-    log.info(
+    # Console (NOTIFY) only when the solve did NOT prove optimality: SCIP
+    # stopped feasible (time limit) or the dual bound does not meet the
+    # objective. Proven-optimal solves stay INFO (file detail).
+    _optimal = (
+        status == pywraplp.Solver.OPTIMAL
+        and best_bound is not None
+        and abs(best_bound - pwl_objective) <= 1e-6 * max(1.0, abs(pwl_objective))
+    )
+    log.log(
+        "INFO" if _optimal else "NOTIFY",
         f"[MILP CERT] dual_bound=${best_bound if best_bound is None else round(best_bound, 2)}/day "
         f"objective=${pwl_objective:,.2f}/day tier_dual=${tier_bound:,.2f}/day "
         f"tier_chosen=${tier_chosen:,.2f}/day tier_gap=${tier_gap:.4f}/day "

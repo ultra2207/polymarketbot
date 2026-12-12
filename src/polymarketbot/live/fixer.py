@@ -311,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
         verdict = "FLAT" if not open_rows and not resting else "NOT FLAT"
     else:
         verdict = "INSPECT ONLY"
-    log.info(
+    log.log("NOTIFY", 
         f"[FIXER] verdict={verdict} open_positions={len(open_rows)} "
         f"redeemable={len(redeemable)} sold={len(sold)} carried={len(carried)}"
     )

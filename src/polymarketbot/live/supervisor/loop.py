@@ -1601,7 +1601,7 @@ async def shutdown_trading_and_flatten(
     _shutdown_phase_begin("redeem")
     try:
         if not getattr(ctx, "settlement_available", False):
-            log.info(
+            log.log("NOTIFY", 
                 "[SHUTDOWN] phase=redeem skipped: on-chain settlement is "
                 "unavailable for this account; residual stays on chain."
             )

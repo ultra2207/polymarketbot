@@ -3174,7 +3174,7 @@ def apply_slot_capital_allocation(
         and callable(getattr(eng, "resume_trading", None))
     ):
         if eng.resume_trading():
-            log.info(
+            log.log("NOTIFY", 
                 f"[PORTFOLIO] {slot.condition_id[:12]} lot funded again at "
                 f"${effective_cap:.2f}; insufficient-lot-cash halt cleared, "
                 "quoting resumes."

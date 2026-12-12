@@ -213,7 +213,7 @@ class LiquidityRewardsAllocator:
         parsed_candidates, unmeasured = parse_candidates(candidates, usable_capital)
 
         if not parsed_candidates:
-            log.info(
+            log.log("NOTIFY", 
                 f"allocator: no viable candidate inside ${usable_capital:.2f} usable capital "
                 f"({len(candidates)} candidates, {unmeasured} refused with an unmeasured pool or competing score)"
             )
@@ -314,7 +314,11 @@ class LiquidityRewardsAllocator:
             total_payout += payout
         idle = float(usable_capital) - total_allocated
         if idle > SHARE_GRID:
-            log.info(
+            # NOTIFY only when nothing deployed despite parsed candidates
+            # (the error case); a stranded remainder after a real
+            # deployment is routine file detail.
+            log.log(
+                "INFO" if allocations else "NOTIFY",
                 f"allocator: MILP left ${idle:.2f} of the ${usable_capital:.2f} budget "
                 "undeployed: no activation lot or share notch fits the remainder"
             )

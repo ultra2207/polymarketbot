@@ -323,7 +323,7 @@ def _run(job: Job) -> dict[str, Any]:
                 "the job does not refresh this artifact"
             )
     _tail_suffix = f" {tail}" if tail else ""
-    log.info(f"{job.name}: ok in {time.time() - started:.1f}s{_tail_suffix}")
+    log.log("NOTIFY", f"{job.name}: ok in {time.time() - started:.1f}s{_tail_suffix}")
     return {
         "started": started, "duration_s": time.time() - started, "ok": True,
         "tail": tail,

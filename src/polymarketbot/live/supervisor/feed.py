@@ -285,7 +285,7 @@ async def check_liveness(ctx: RunContext, now: float) -> bool:
                 resume = getattr(eng, "resume_trading", None)
                 if callable(resume):
                     if resume():
-                        log.info("[FEED RECOVERED] Quoting resumed.")
+                        log.log("NOTIFY", "[FEED RECOVERED] Quoting resumed.")
                     else:
                         log.warning(
                             "[FEED RECOVERED] The engine refused to resume; a risk "
@@ -293,7 +293,7 @@ async def check_liveness(ctx: RunContext, now: float) -> bool:
                         )
                 else:
                     eng.trading_enabled = True
-                    log.info("[FEED RECOVERED] Quoting resumed.")
+                    log.log("NOTIFY", "[FEED RECOVERED] Quoting resumed.")
             else:
                 log.warning(f"[FEED RECOVERED] Quoting stays halted for another reason: {halt_reason}")
         ctx.feed_halt_active = False

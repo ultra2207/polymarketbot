@@ -1140,7 +1140,7 @@ class RiskManager:
         for state in self.market_states.values():
             if state.status == RiskStatus.COOLDOWN:
                 state.status = RiskStatus.HEALTHY
-        logger.info("[RISK RESUME] Risk manager resumed quoting status: HEALTHY.")
+        logger.log("NOTIFY", "[RISK RESUME] Risk manager resumed quoting status: HEALTHY.")
 
     def get_risk_summary(self) -> dict[str, Any]:
         """Return full risk dashboard metrics."""

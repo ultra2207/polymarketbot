@@ -563,7 +563,7 @@ def _rescan_with_measured_friction(
             )
             full_cands = lp_fn(**lp_kwargs) or []
         except Exception as exc:  # noqa: BLE001 - keep fallback results if universe scan errors
-            log.debug(f"[MARKET SWITCH] Full-universe rescan supplement failed: {exc}")
+            log.log("NOTIFY", f"[MARKET SWITCH] Full-universe rescan supplement failed: {exc}")
             full_cands = []
         if is_plain_opp_scanner and not full_cands:
             try:

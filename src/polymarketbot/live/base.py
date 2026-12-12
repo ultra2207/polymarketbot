@@ -781,7 +781,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
 
         if trades_per_min is None:
             if not self._deskew_disabled_logged:
-                logger.info(
+                logger.log("NOTIFY", 
                     f"de-skew disabled for {self.condition_id[:12]}: {reason}"
                 )
                 self._deskew_disabled_logged = True
@@ -1360,19 +1360,19 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             try:
                 tracker.stop()
             except Exception as e:  # noqa: BLE001 - shutdown cleanup must continue
-                logger.debug(f"Markout tracker stop failed during close: {e}")
+                logger.log("NOTIFY", f"Markout tracker stop failed during close: {e}")
             self._markout_tracker = None
         try:
             self.cancel_all_quotes()
         except Exception as e:  # noqa: BLE001 - shutdown cleanup must continue
-            logger.debug(f"Quote cancellation failed during close: {e}")
+            logger.log("NOTIFY", f"Quote cancellation failed during close: {e}")
         try:
             self.flush_wal()
         except sqlite3.Error as e:
-            logger.debug(f"WAL checkpoint failed during close: {e}")
+            logger.log("NOTIFY", f"WAL checkpoint failed during close: {e}")
         if self._conn is not None:
             try:
                 self._conn.close()
             except sqlite3.Error as e:
-                logger.debug(f"SQLite close failed: {e}")
+                logger.log("NOTIFY", f"SQLite close failed: {e}")
             self._conn = None

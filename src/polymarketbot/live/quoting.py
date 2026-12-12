@@ -495,7 +495,7 @@ class QuotingMixin:
             and _decision_sig != _prev_decision_sig
             and abs(net_q) > 1e-12
         ):
-            logger.info(
+            logger.log("NOTIFY", 
                 f"[DESKEW] {self.condition_id[:12]} pathway "
                 f"{_prev_decision_sig[0]}/{_prev_decision_sig[1]} -> "
                 f"{_decision_sig[0]}/{_decision_sig[1]} "
@@ -516,7 +516,7 @@ class QuotingMixin:
             # Every pathway below this point places a resting quote; the
             # breaker already cancelled ours and holds them suppressed until
             # the measured cooldown expires. The de-skew above still ran.
-            logger.debug(
+            logger.log("NOTIFY", 
                 f"[ASYMMETRIC TOXICITY DEFENSE] {self.condition_id}: volatility "
                 f"cooldown active; no new quotes ({decision.reason})"
             )

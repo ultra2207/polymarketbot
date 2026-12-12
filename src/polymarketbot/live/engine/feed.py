@@ -85,8 +85,15 @@ class FeedMixin:
             )
         try:
             self.micro_risk.on_book(token_id, bids_depth, asks_depth, float(ts))
+            self._risk_book_blind = False
         except Exception as e:  # noqa: BLE001 - risk telemetry must never block the book
-            logger.debug(f"Unified risk engine book update: {e}")
+            # First failure per outage at NOTIFY (console); repeats stay
+            # DEBUG so a blind risk engine cannot flood the terminal.
+            if not getattr(self, "_risk_book_blind", False):
+                self._risk_book_blind = True
+                logger.log("NOTIFY", f"Unified risk engine book update: {e}")
+            else:
+                logger.debug(f"Unified risk engine book update: {e}")
 
         # Price-jump detection uses external book mids (excluding our own
         # resting quotes so tightening a thin spread does not trip a cooldown).
@@ -236,8 +243,15 @@ class FeedMixin:
                 str(trade_side).upper(),
                 float(ts),
             )
+            self._risk_trade_blind = False
         except Exception as e:  # noqa: BLE001 - risk telemetry must never block trades
-            logger.debug(f"Unified risk engine trade update: {e}")
+            # First failure per outage at NOTIFY (console); repeats stay
+            # DEBUG so a blind risk engine cannot flood the terminal.
+            if not getattr(self, "_risk_trade_blind", False):
+                self._risk_trade_blind = True
+                logger.log("NOTIFY", f"Unified risk engine trade update: {e}")
+            else:
+                logger.debug(f"Unified risk engine trade update: {e}")
 
         if not self.dry_run:
             # Public prints between third parties do not fill our resting orders.

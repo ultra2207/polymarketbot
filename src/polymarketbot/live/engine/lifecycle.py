@@ -1224,5 +1224,5 @@ class LifecycleMixin:
             try:
                 self._conn.close()
             except sqlite3.Error as e:
-                logger.debug(f"Shutdown: SQLite close failed: {e}")
+                logger.log("NOTIFY", f"Shutdown: SQLite close failed: {e}")
             self._conn = None
