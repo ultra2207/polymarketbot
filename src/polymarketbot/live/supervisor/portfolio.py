@@ -1960,6 +1960,54 @@ def solve_portfolio_kkt(
     return plans
 
 
+_GAMMA_URL_CLIENT: Any = None
+_MARKET_URL_CACHE: dict[str, str] = {}
+
+
+def market_url(market: Mapping[str, Any]) -> str:
+    """Polymarket event URL for a deployed market, best effort.
+
+    Event slug wins (canonical route); falls back to the market slug,
+    then one Gamma lookup by condition id. Empty when no slug is
+    measured anywhere — callers print the URL only when non-empty
+    rather than fabricating one. Cached per condition id.
+    """
+    cid = str(market.get("condition_id") or "")
+    if cid and cid in _MARKET_URL_CACHE:
+        return _MARKET_URL_CACHE[cid]
+    slug = ""
+    raw = market.get("raw_market") if isinstance(market.get("raw_market"), dict) else {}
+    for src in (market, raw):
+        events = src.get("events") if isinstance(src, dict) else None
+        if isinstance(events, list) and events and isinstance(events[0], dict) and events[0].get("slug"):
+            slug = str(events[0]["slug"])
+            break
+    if not slug and isinstance(raw, dict) and raw.get("slug"):
+        slug = str(raw["slug"])
+    if not slug and market.get("slug"):
+        slug = str(market["slug"])
+    if not slug and cid:
+        try:
+            global _GAMMA_URL_CLIENT
+            if _GAMMA_URL_CLIENT is None:
+                from polymarketbot.gamma import GammaClient
+
+                _GAMMA_URL_CLIENT = GammaClient()
+            row = _GAMMA_URL_CLIENT.market(cid)
+            if row:
+                evs = row.get("events") or []
+                if evs and isinstance(evs[0], dict) and evs[0].get("slug"):
+                    slug = str(evs[0]["slug"])
+                elif row.get("slug"):
+                    slug = str(row["slug"])
+        except Exception:  # noqa: BLE001 - URL is operator convenience, never fatal
+            slug = ""
+    url = f"https://polymarket.com/event/{slug}" if slug else ""
+    if cid:
+        _MARKET_URL_CACHE[cid] = url
+    return url
+
+
 _FILL_RISK_WARNED_CIDS: set[str] = set()
 
 
@@ -2722,7 +2770,7 @@ def plan_live_portfolio(
         f"across {len(resolved_slots)} markets (cap ${ctx.trading_bankroll:.2f}): "
         + ", ".join(
             f"{str(s['market'].get('question', ''))[:24]} (${s['allocated_capital_usd']:.2f}, "
-            f"{s['quote_sz']:.0f}sh @ {s['spread_off']:.2f}c)"
+            f"{s['quote_sz']:.0f}sh @ {s['spread_off']:.2f}c) {market_url(s['market'])}"
             for s in resolved_slots
         )
     )

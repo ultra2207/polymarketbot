@@ -43,6 +43,7 @@ from polymarketbot.live.supervisor.portfolio import (
     apply_candidate_metadata_to_market,
     extract_engine_cooldown_window,
     live_lp_scan_kwargs,
+    market_url,
     record_condition_cooldown,
     solve_portfolio_kkt,
 )
@@ -1091,7 +1092,7 @@ async def _deploy_replacement_plan(
         eng.trading_enabled = not feed_stale and bool(ctx.feed.is_ws_connected)
         log.info(
             f"[PORTFOLIO] Deployed freed ${effective_cap:.2f} into '{mkt['question'][:40]}' "
-            f"({quote_sz:.0f}sh @ {spread_off:.2f}c)"
+            f"({quote_sz:.0f}sh @ {spread_off:.2f}c) {market_url(mkt)}"
         )
         return float(effective_cap)
 
@@ -1974,7 +1975,8 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                     log.info(
                                         "[SWITCH EXECUTED] "
                                         f"'{old_question[:40]}' -> "
-                                        f"'{str(new_details['question'])[:40]}'"
+                                        f"'{str(new_details['question'])[:40]}' "
+                                        f"{market_url(new_details)}"
                                     )
                                     if hasattr(ctx.engine, "close_reward_market_session"):
                                         await asyncio.to_thread(

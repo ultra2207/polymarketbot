@@ -626,6 +626,7 @@ async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
         MarketSlot,
         PortfolioCoordinator,
         build_engine_for_market,
+        market_url,
         plan_live_portfolio,
         size_market_for_allocation,
     )
@@ -751,7 +752,8 @@ async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
         log.info(
             f"[DEPLOY] explicit single market built as one slot: "
             f"{str(market.get('question') or '')[:48]!r} "
-            f"(${float(effective):.2f}, {float(quote_sz):.0f}sh @ {float(spread_off):.2f}c)"
+            f"(${float(effective):.2f}, {float(quote_sz):.0f}sh @ {float(spread_off):.2f}c) "
+            f"{market_url(market)}"
         )
         return _finish([slot])
 
@@ -927,11 +929,14 @@ async def resolve_order_version(ctx: RunContext) -> None:
 def write_run_banner(ctx: RunContext) -> None:
     """Print the operator banner that states what this run may actually do."""
     slots = getattr(ctx, "slots", None) or []
-    cid_label = (
-        f"{len(slots)} markets (KKT water-filling)"
-        if len(slots) > 1
-        else str(ctx.market["condition_id"])
-    )
+    if len(slots) > 1:
+        cid_label = f"{len(slots)} markets (KKT water-filling)"
+    else:
+        from polymarketbot.live.supervisor.portfolio import market_url
+
+        cid_label = market_url(ctx.market) or (
+            str(ctx.market["condition_id"])[:18] + "..."
+        )
     write_banner(
         dry_run=ctx.dry_run,
         order_version=ctx.order_version,
