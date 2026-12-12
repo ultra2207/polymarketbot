@@ -1455,8 +1455,8 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                 else:
                     ctx.switch_excluded_conditions.add(cid_now)
                 log.info(
-                    f"[MARKET SWITCH] {evict_why} active on "
-                    f"{ctx.market['condition_id'][:12]}; rotating to next market."
+                    f"[MARKET SWITCH] rotate {ctx.market['condition_id'][:12]} "
+                    f"({evict_why})"
                 )
             try:
                 live_yield = (
@@ -1494,14 +1494,13 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                 ctx._pending_catalyst_enqueue = []
                 _enqueue_missing_catalysts(ctx, pending, now)
             if decision is not None:
+                # Console shows only the switch itself (operator request
+                # 2026-12-12); gain/forfeit/hurdle/reason stay on the
+                # journaled SwitchEvent below, not in the print.
                 _sw_msg = (
                     f"[MARKET SWITCH] {'SWITCH' if decision.should_switch else 'HOLD'} "
                     f"'{decision.from_question[:40]}' -> "
-                    f"'{decision.to_question[:40]}' | "
-                    f"gain ${decision.expected_gain_per_day:+.2f}/day | "
-                    f"forfeit ${decision.switching_cost_usd:.4f} "
-                    f"(${decision.amortized_cost_per_day:.2f}/day over the hold) | "
-                    f"{decision.reason}"
+                    f"'{decision.to_question[:40]}'"
                 )
                 # One scan per minute repeats the identical verdict while the
                 # migration is blocked; log a state change at INFO, not every
@@ -1540,10 +1539,8 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                         if defer_key != getattr(ctx, "_last_switch_defer_key", None):
                             ctx._last_switch_defer_key = defer_key
                             log.info(
-                                "[MARKET SWITCH] switch attempt deferred: "
-                                f"{now - _last_sw:.0f}s since the last executed "
-                                f"switch < {SWITCH_MIN_INTERVAL_S:.0f}s minimum "
-                                f"interval; target {candidate.condition_id[:12]}"
+                                f"[MARKET SWITCH] deferred -> "
+                                f"{candidate.condition_id[:12]}"
                             )
                 if (
                     _sw_allowed
@@ -1845,11 +1842,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                     log.info(
                                         "[MARKET SWITCH] EXECUTED "
                                         f"'{old_question[:40]}' -> "
-                                        f"'{str(new_details['question'])[:40]}' | "
-                                        f"now quoting "
-                                        f"{str(new_details['condition_id'])[:12]} "
-                                        f"@ {new_quote_size:.2f}sh offset "
-                                        f"{new_spread_offset:.2f}c"
+                                        f"'{str(new_details['question'])[:40]}'"
                                     )
                                     if hasattr(ctx.engine, "close_reward_market_session"):
                                         await asyncio.to_thread(
@@ -1910,9 +1903,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                         ctx.engine.halt_reason = "feed stale"
                                     else:
                                         ctx.engine.halt_reason = None
-                                    log.info(
-                                        f"[MARKET SWITCH] Quoting {ctx.market['question'][:40]} "
-                                        f"({ctx.market['condition_id'][:12]}) with quote size "
-                                        f"{new_quote_size:.2f} @ offset {new_spread_offset:.2f}c. "
-                                        f"Unlocked ${unlocked_cash:.2f} USDC from {old_cid[:12]}."
-                                    )
+                                    # No post-switch detail print (operator
+                                    # request 2026-12-12): the EXECUTED line
+                                    # above is the switch; size/offset/unlocked
+                                    # cash stay on the journaled SwitchEvent.
