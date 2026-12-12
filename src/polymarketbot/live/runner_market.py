@@ -671,6 +671,12 @@ def resolve_market_details(
     selected_range_24h: float | None = None
     selected_fill_unmeasured: bool | None = None
     selected_trades_unmeasured: bool | None = None
+    selected_p_fill: float | None = None
+    selected_stay_fraction: float | None = None
+    selected_fill_horizon_s: float | None = None
+    selected_level_size_shares: float | None = None
+    selected_intensity_lambda_day: float | None = None
+    selected_fill_basis: str | None = None
     selected_spread_policy: dict[str, Any] | None = None
     selected_expected_payout: float | None = None
 
@@ -762,6 +768,12 @@ def resolve_market_details(
                 selected_range_24h = _coerce_float(best.get("range_24h_cents"))
                 selected_fill_unmeasured = bool(best.get("fill_unmeasured"))
                 selected_trades_unmeasured = bool(best.get("trades_unmeasured"))
+                selected_p_fill = _coerce_float(best.get("p_fill"))
+                selected_stay_fraction = _coerce_float(best.get("stay_fraction"))
+                selected_fill_horizon_s = _coerce_float(best.get("fill_horizon_s"))
+                selected_level_size_shares = _coerce_float(best.get("level_size_shares"))
+                selected_intensity_lambda_day = _coerce_float(best.get("intensity_lambda_day"))
+                selected_fill_basis = best.get("fill_basis")
                 live_pol = best.get("live_spread_policy")
                 if isinstance(live_pol, dict):
                     selected_spread_policy = dict(live_pol)
@@ -1112,6 +1124,12 @@ def resolve_market_details(
         "expected_payout_usd": selected_expected_payout,
         "fill_unmeasured": selected_fill_unmeasured,
         "trades_unmeasured": selected_trades_unmeasured,
+        "p_fill": selected_p_fill,
+        "stay_fraction": selected_stay_fraction,
+        "fill_horizon_s": selected_fill_horizon_s,
+        "level_size_shares": selected_level_size_shares,
+        "intensity_lambda_day": selected_intensity_lambda_day,
+        "fill_basis": selected_fill_basis,
         "settlement_meta": raw_market.pop("_settlement_meta", None),
         "raw_market": validated_payload,
     }

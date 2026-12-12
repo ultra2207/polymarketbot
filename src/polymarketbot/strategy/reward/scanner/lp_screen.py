@@ -179,16 +179,23 @@ def _apply_intensity_fill_side(
 ) -> bool:
     """Replace cohort-table fill probability with this market's posterior.
 
-    ``fills/day`` at the posterior 95% upper bound (the bound sizing
-    prices depth at) converts to a horizon fill probability; the
-    per-fill yield scales by the same ratio so markout-per-fill (the
-    cohort cell) is unchanged. A market with its own observed fills is
-    marked ``fill_basis="per_market_intensity"`` and no longer counts
-    as fill-unmeasured; a zero-history row changes nothing.
+    ``fills/day`` at the posterior **mean** converts to a horizon fill
+    probability for EV pricing; the per-fill yield scales by the same
+    ratio so markout-per-fill (the cohort cell) is unchanged. (The
+    95% upper bound is sizing's conservative depth input, not an EV
+    input — pricing EV at the upper bound made every candidate's fill
+    side so negative the solve funded nothing, 2026-12-12 live.)
+    A market with its own observed fills is marked
+    ``fill_basis="per_market_intensity"`` and no longer counts as
+    fill-unmeasured; a zero-history row changes nothing.
     """
     if not intensity_row or intensity_row.get("insufficient_data"):
         return False
-    fills_day = float(intensity_row.get("ci95_hi") or 0.0)
+    fills_day = float(
+        intensity_row.get("lambda_day")
+        if intensity_row.get("lambda_day") is not None
+        else (intensity_row.get("ci95_hi") or 0.0)
+    )
     if fills_day <= 0.0 or horizon_s <= 0.0:
         return False
     p_new = 1.0 - math.exp(-fills_day * (float(horizon_s) / 86_400.0))
@@ -199,6 +206,7 @@ def _apply_intensity_fill_side(
         )
     cand["p_fill"] = p_new
     cand["stay_fraction"] = max(0.0, 1.0 - p_new)
+    cand["intensity_lambda_day"] = fills_day
     # The row's presence is the per-market basis: its posterior already
     # prices this market's own exposure (a zero-fill market's upper
     # bound is wide precisely because its fills are unobserved).
@@ -1423,6 +1431,21 @@ def find_optimal_lp_markets(
         cand["competing_score"] = comp_score
         cand["conservative_competing_score"] = dedup_comp_score
         cand["qualifying_shares"] = qual_shares
+        # Touch depth for the exit gate's taker-flatten route: the
+        # smaller best-bid level across both legs (a taker flight that
+        # covers the position at the touch flattens in one RTT instead
+        # of waiting on passive fills).
+        _touch_sizes: list[float] = []
+        for _tok in (yes_tok, no_tok):
+            if not _tok:
+                continue
+            _levels = prefetched_levels.get(_tok) or state._cache_get_stale(
+                state._BOOK_LEVELS_CACHE, str(_tok)
+            )
+            if _levels and _levels[0]:
+                _touch_sizes.append(float(_levels[0][0][1]))
+        if _touch_sizes:
+            cand["level_size_shares"] = min(_touch_sizes)
         cand["real_mid"] = real_mid_yes
         cand["touch_spread_cents"] = prefetched_spreads.get(yes_tok)
         if cand["touch_spread_cents"] is None:

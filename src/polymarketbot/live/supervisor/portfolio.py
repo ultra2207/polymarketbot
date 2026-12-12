@@ -1392,6 +1392,8 @@ def apply_candidate_metadata_to_market(
         "trades_unmeasured",
         "fill_unmeasured",
         "fill_basis",
+        "intensity_lambda_day",
+        "level_size_shares",
         "fees_daily",
         "explicit_event_ts",
         "explicit_event_utc",

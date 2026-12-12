@@ -559,6 +559,11 @@ def _measured_fill_rate(
     bound = table.horizon_bound(tick, flow)
     if bound is None:
         return None
+    lam = _first_num(market, ("intensity_lambda_day",))
+    if lam is not None and lam > 0.0:
+        # Per-market posterior mean fills/day at the table horizon:
+        # the market's own measured pace, not the cohort cell.
+        return 1.0 - math.exp(-lam * float(bound) / 86_400.0), bound
     measured = table.p_fill(bound, tick, flow)
     if measured is None:
         return None
