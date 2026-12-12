@@ -967,7 +967,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
                 return
             sessions = sorted(
                 (p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True
-            )[:4]
+            )[:12]
             events: list[tuple[float, int, tuple[Any, ...]]] = []
             for sess in sessions:
                 for table, kind in (("book_top", 0), ("market_trades", 1)):
