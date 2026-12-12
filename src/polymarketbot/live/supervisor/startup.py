@@ -439,6 +439,10 @@ async def _attempt_startup_merges(ctx: RunContext) -> None:
             if not row:
                 log.warning(f"[STARTUP MERGE] {cid[:12]} skipped: Gamma market unavailable")
                 continue
+            # Gamma rows are camelCase; the resolver's prefetched validation
+            # reads snake_case condition_id (scanner rows already carry it).
+            row = dict(row)
+            row.setdefault("condition_id", row.get("conditionId") or cid)
             candidate = {"raw_market": row}
             market = await asyncio.to_thread(
                 resolve_candidate_market_details,
