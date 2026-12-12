@@ -32,6 +32,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 
 from polymarketbot.logs import get_logger
+from polymarketbot.strategy.reward.marginal import VENUE_MIN_DAILY_PAYOUT_USD
 
 log = get_logger(__name__)
 
@@ -106,30 +107,40 @@ def _artifact(
     global_ratio = (
         total_venue / total_modelled if total_modelled > 0.0 else None
     )
-    # Per-market ratios shrink toward the global ratio by measured
-    # modelled mass: prior mass = the median cid's modelled total (a
-    # measured quantity, not a constant). Thin markets therefore sit
-    # near the global ratio instead of swinging on a handful of epoch
-    # rows (one such cid priced a $530/day phantom pool on 2026-12-12),
-    # while markets with real mass keep their own measured ratio —
-    # proven payers outrank fictional pools in the solve.
+    # A per-market ratio is published only with material support: at
+    # least one venue payout-floor unit ($1) of matched modelled mass.
+    # Below that the ratio is a near-zero-denominator artifact — Le Pen
+    # published 4.09 on ~$0.0004 modelled (2026-12-13), pricing its
+    # $6/day pool as $24.6/day and dominating the solve with a phantom.
+    # Unpublished cids price at the global ratio in the loader.
+    # Published ratios still shrink toward the global ratio by measured
+    # modelled mass: prior mass = the median published cid's modelled
+    # total (a measured quantity, not a constant), so thin-but-published
+    # markets sit near global while proven payers keep their own ratio.
+    published = {
+        cid: mass
+        for cid, mass in per_cid_modelled.items()
+        if mass >= VENUE_MIN_DAILY_PAYOUT_USD
+    }
     per_cid_ratio: dict[str, float] = {}
-    if global_ratio is not None and per_cid_modelled:
-        masses = sorted(per_cid_modelled.values())
+    if global_ratio is not None and published:
+        masses = sorted(published.values())
         prior_mass = float(masses[len(masses) // 2])
         per_cid_ratio = {
             cid: (per_cid_venue[cid] + global_ratio * prior_mass)
-            / (per_cid_modelled[cid] + prior_mass)
-            for cid in sorted(per_cid_venue)
+            / (published[cid] + prior_mass)
+            for cid in sorted(published)
         }
     return {
         "generated_ts": time.time(),
         "global_ratio": global_ratio,
         "per_cid_ratio": per_cid_ratio,
         "per_cid_matched_days": dict(sorted(per_cid_days.items())),
+        "per_cid_modelled_usd": dict(sorted(per_cid_modelled.items())),
         "matched_days": matched_days,
         "venue_total_usd": total_venue,
         "modelled_total_usd": total_modelled,
+        "thin_cid_count": len(per_cid_modelled) - len(published),
     }
 
 
