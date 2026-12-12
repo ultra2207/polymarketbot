@@ -1985,11 +1985,12 @@ def warn_if_fill_risk_unmeasured(market: Mapping[str, Any]) -> None:
     if key in _FILL_RISK_WARNED_CIDS:
         return
     _FILL_RISK_WARNED_CIDS.add(key)
-    log.warning(
-        f"[FILL RISK UNMEASURED] {str(market.get('question') or '')[:48]!r} "
-        f"({cid[:12]}) deployed with assumed-zero fill risk: fill risk "
-        "priced from the cohort static fill table, 0 measured fills for "
-        "THIS market; real fill risk is UNKNOWN"
+    log.critical(
+        f"[FILL RISK CRITICAL] {str(market.get('question') or '')[:48]!r} "
+        f"({cid[:12]}) deployed on COHORT fill-table fallback: no "
+        "per-market fill measurement exists for this market (absent "
+        "from the intensity artifact or insufficient data); assumed "
+        "fill risk is UNKNOWN"
     )
 
 

@@ -69,6 +69,7 @@ log = get_logger("tools.fit_intensity_model")
 
 ROOT = Path(__file__).resolve().parents[3]
 CENSUS = ROOT / "data" / "derived" / "reward_market_measurements.json"
+UNIVERSE_CENSUS = ROOT / "data" / "derived" / "reward_universe_cache.json"
 PRINTS = ROOT / "data" / "raw" / "polymarket_history" / "backfill" / "*.parquet"
 OUT = ROOT / "data" / "derived" / "market_fill_intensity.json"
 PROFILE_OUT = ROOT / "data" / "derived" / "hour_dow_profile.json"
@@ -150,13 +151,32 @@ def _category(question: str) -> str:
 
 
 def _census_rows() -> dict[str, dict[str, Any]]:
-    payload = json.loads(CENSUS.read_text(encoding="utf-8"))
+    """Every reward-positive market, from both census artifacts.
+
+    The measurements file (screened candidates, richer fields) wins
+    per market; the universe census (``rows``) fills in every
+    reward-positive market the screen never measured, so the fitted
+    artifact carries a per-market posterior row for the whole
+    reward universe instead of only the screened subset.
+    """
     rows: dict[str, dict[str, Any]] = {}
-    for row in payload.get("candidates") or []:
-        cid = str(row.get("condition_id") or "").lower()
-        if not cid or cid in rows:
+    for path, key, reward_positive_only in (
+        (UNIVERSE_CENSUS, "rows", True),
+        (CENSUS, "candidates", False),
+    ):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             continue
-        rows[cid] = row
+        for row in payload.get(key) or []:
+            if not isinstance(row, dict):
+                continue
+            if reward_positive_only and not float(row.get("rate_per_day") or 0.0) > 0.0:
+                continue
+            cid = str(row.get("condition_id") or "").lower()
+            if not cid:
+                continue
+            rows[cid] = row
     return rows
 
 
@@ -638,6 +658,14 @@ def main(argv: list[str] | None = None) -> int:
         is_zero_measured = zero_class == "zero_volume_measured"
         is_insufficient = zero_class == "insufficient_data"
         exp_days = float(exposure[i])
+        if exp_days <= 0.0 and cid not in aggregates:
+            # Never observed in the tape window (outside coverage or
+            # listed after it): the posterior is the prior predictive
+            # from this market's own covariates — a per-market row with
+            # an honest wide bound, not a refusal. Downstream pricing
+            # uses ci95_hi, so the uncertainty is priced, not hidden.
+            zero_class = "zero_exposure_prior"
+            is_insufficient = False
         rule3 = rule_of_three_upper(exp_days) if is_zero_measured else None
         if is_zero_measured:
             # Measured zero: the rule-of-three bound IS the ci95_hi (Poisson
@@ -658,6 +686,12 @@ def main(argv: list[str] | None = None) -> int:
                 else f"exposure {exp_days:.1f}d ({exposure_basis[cid]})"
             )
         )
+        if zero_class == "zero_exposure_prior":
+            basis_suffix = (
+                "zero_exposure_prior: no tape observation in window; "
+                "posterior is the prior predictive from this market's "
+                "covariates, ci95_hi is the prior 95% upper bound"
+            )
         fillable_total = float(y[i])
         bid_share = (
             float(agg["bid_fillable"]) / fillable_total

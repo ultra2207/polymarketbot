@@ -199,9 +199,12 @@ def _apply_intensity_fill_side(
         )
     cand["p_fill"] = p_new
     cand["stay_fraction"] = max(0.0, 1.0 - p_new)
-    if float(intensity_row.get("observed_fillable") or 0.0) > 0.0:
-        cand["fill_basis"] = "per_market_intensity"
-        cand["fill_unmeasured"] = False
+    # The row's presence is the per-market basis: its posterior already
+    # prices this market's own exposure (a zero-fill market's upper
+    # bound is wide precisely because its fills are unobserved).
+    # Cohort fallback applies only when no row exists at all.
+    cand["fill_basis"] = "per_market_intensity"
+    cand["fill_unmeasured"] = False
     return True
 
 
