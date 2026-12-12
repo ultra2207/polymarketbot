@@ -1588,8 +1588,8 @@ def find_optimal_lp_markets(
         from polymarketbot.strategy.reward.allocator_candidates import (
             parse_candidates as _parse_for_cold_rank,
         )
-        from polymarketbot.strategy.reward.waterfill import (
-            _marginal_at_lot as _cold_marginal_at_lot,
+        from polymarketbot.strategy.reward.marginal import (
+            marginal_at_lot as _cold_marginal_at_lot,
         )
 
         _parsed_cold, _ = _parse_for_cold_rank(

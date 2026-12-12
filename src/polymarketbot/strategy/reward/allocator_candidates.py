@@ -22,7 +22,6 @@ from polymarketbot.strategy.reward.marginal import (
     VENUE_MIN_DAILY_PAYOUT_USD,
     _fill_side_of,
     calculate_alpha,
-    evaluate_market_total_yield_concave,
     fill_flow_usd_per_day,
     fill_side,
     marginal_total_yield,
@@ -700,100 +699,3 @@ def parse_candidates(
     return parsed_candidates, unmeasured
 
 
-def prune_dominated(
-    parsed_candidates: list[dict[str, Any]], usable_capital: float
-) -> tuple[list[dict[str, Any]], float | None]:
-    """Drop candidates that cannot be active, with the shadow-price bound logged.
-
-    Returns the surviving candidates ranked by marginal yield, and the shadow
-    yield floor used to prune them (``None`` when nothing was dropped).
-    """
-    # Sound dominance prune, with a logged bound. For a separable concave
-    # payout the optimum's shadow price is at least the marginal yield of
-    # the k_max-th ranked market, where k_max bounds the number of markets
-    # whose activation lot can fit in the budget. Anything ranked below that
-    # has a marginal yield under the shadow price and cannot be active, so
-    # dropping it loses exactly nothing while shrinking the MILP.
-    for m in parsed_candidates:
-        stay, fill = _fill_side_of(m)
-        m["marginal_at_floor"] = marginal_total_yield(
-            m["c_min"], m["P"], m["D"], m["alpha"], stay, fill
-        )
-        # Average yield at the lot (gains-per-dollar): the activation-
-        # relevant quantity for semicontinuous lots. A saturated market
-        # (D -> 0) has marginal-at-lot -> fill yield ~ 0 while its
-        # gains at lot are enormous (diag 2026-12-13: EV $18.35/day at
-        # lot, marginal 0.0000) — ranking by derivative alone prunes
-        # exactly the markets whose lot is worth funding.
-        _lot = float(m["c_min"])
-        _tot = (
-            evaluate_market_total_yield_concave(
-                _lot, m["P"], m["D"], m["alpha"], stay, float(m.get("fill_flow") or 0.0)
-            )
-            if _lot > 0.0
-            else 0.0
-        )
-        m["avg_at_floor"] = _tot / _lot if _lot > 0.0 else 0.0
-    # Venue $1/day floor BEFORE the dominance prune: a tiny-pool market
-    # against near-zero competing depth has a huge marginal-at-lot yet
-    # its total calibrated payout cannot clear the floor — pruning to
-    # it first wastes the whole solve on candidates the floor then
-    # refuses (2026-12-12: prune kept 2, floor refused both, funded $0).
-    def _clears_payout_floor(m: dict[str, Any]) -> bool:
-        # Reward payout only: the venue floor applies to rewards paid.
-        # Fill PnL must not carry a sub-floor pool over the line.
-        stay, _fill = _fill_side_of(m)
-        reward_pool = float(m["P"]) * stay
-        if reward_pool <= 0.0:
-            return False
-        cap = float(m["c_max"]) if m.get("c_max") is not None else float(usable_capital)
-        budget_at_cap = min(float(usable_capital), cap)
-        denom = float(m["D"]) + float(m["alpha"]) * budget_at_cap
-        return denom > 0.0 and (
-            reward_pool * float(m["alpha"]) * budget_at_cap / denom
-            >= VENUE_MIN_DAILY_PAYOUT_USD
-        )
-
-    survivors = [m for m in parsed_candidates if _clears_payout_floor(m)]
-    floor_dropped = len(parsed_candidates) - len(survivors)
-    if floor_dropped:
-        log.info(
-            f"allocator prune: dropped {floor_dropped} candidate(s) whose "
-            f"calibrated payout at full budget cannot clear the venue "
-            f"${VENUE_MIN_DAILY_PAYOUT_USD:.2f}/day minimum (pre-prune floor)"
-        )
-    if not survivors:
-        return [], None
-    shadow_floor: float | None = None
-    k_max = 0
-    spent = 0.0
-    for m in sorted(survivors, key=lambda item: item["c_min"]):
-        if spent + m["c_min"] > usable_capital:
-            break
-        spent += m["c_min"]
-        k_max += 1
-    ranked = sorted(survivors, key=lambda item: item["marginal_at_floor"], reverse=True)
-    if 0 < k_max < len(ranked):
-        shadow_floor = ranked[k_max - 1]["marginal_at_floor"]
-        # Union criterion: keep a candidate clearing EITHER floor. An
-        # active market at an interior allocation clears the marginal
-        # floor (f'(lot) >= lambda); one active exactly at its lot
-        # clears the average floor (gains-at-lot >= lambda). Ranking by
-        # derivative alone drops saturated markets (D -> 0: marginal
-        # -> 0, gains-at-lot maximal) that the optimum activates.
-        avg_floor = sorted(survivors, key=lambda item: item["avg_at_floor"], reverse=True)[
-            k_max - 1
-        ]["avg_at_floor"]
-        kept = [
-            m
-            for m in ranked
-            if m["marginal_at_floor"] >= shadow_floor or m["avg_at_floor"] >= avg_floor
-        ]
-        log.info(
-            f"allocator prune: {len(ranked)} -> {len(kept)} candidates "
-            f"(k_max={k_max} lots of >= ${min(m['c_min'] for m in kept):.2f}, "
-            f"shadow yield floor {shadow_floor:.8f}/USD/day marginal / "
-            f"{avg_floor:.8f}/USD/day avg-at-lot, dropped below both floors)"
-        )
-        return kept, shadow_floor
-    return ranked, shadow_floor

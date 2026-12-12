@@ -10,12 +10,11 @@ subject to::
     2. Activation lot:     c_i >= c_min_i (the quotable 0.01-share lot)
     3. Max active markets: sum_i [c_i > 0] <= K_max (only when a caller sets one)
 
-The solve is the exact KKT water-fill in
-:mod:`polymarketbot.strategy.reward.waterfill`: the marginal condition is
-inverted in closed form and solved by bisection, so the budget is placed where
-its marginal yield is highest, in quotable lots. The linearised MILP is kept
-only as an opt-in cross-check (``cross_check_milp``) and never produces the
-answer the live path uses.
+The solve is the joint (market x tightness x activation) MILP in
+:mod:`polymarketbot.strategy.reward.milp` (OR-Tools SCIP): binaries choose
+activation and quote-distance tier, log-spaced secant segments price the
+concave curves, the $1/day reward floor is a per-tier constraint, and the
+tier Lagrangian dual bound certifies the result every solve.
 """
 
 from __future__ import annotations
@@ -25,8 +24,9 @@ from typing import Any
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.allocator_candidates import (
+    SHARE_GRID,
+    integer_slice_capital,
     parse_candidates,
-    prune_dominated,
 )
 from polymarketbot.strategy.reward.governor import (
     ContinuousOptimizationGovernor,
@@ -34,6 +34,7 @@ from polymarketbot.strategy.reward.governor import (
 )
 from polymarketbot.strategy.reward.marginal import (
     _fill_side_of,
+    allocation_for_capital,
     calculate_alpha,
     evaluate_market_payout,
     evaluate_market_total_yield,
@@ -41,7 +42,7 @@ from polymarketbot.strategy.reward.marginal import (
     marginal_payout,
     marginal_total_yield,
 )
-from polymarketbot.strategy.reward.milp import solve_milp
+from polymarketbot.strategy.reward.milp import solve_milp_joint
 from polymarketbot.strategy.reward.models import (
     MarketAllocation,
     PortfolioAllocationResult,
@@ -50,7 +51,6 @@ from polymarketbot.strategy.reward.reserve import (
     ReserveCalibration,
     calculate_endogenous_reserve,
 )
-from polymarketbot.strategy.reward.waterfill import solve_water_filling
 
 log = get_logger("rewards_allocator")
 
@@ -75,9 +75,7 @@ class LiquidityRewardsAllocator:
     def __init__(
         self,
         reserve_pct: float | None = None,
-        num_linear_segments: int = 10,
-        *,
-        cross_check_milp: bool = False,
+        num_linear_segments: int = 20,
     ) -> None:
         # ``reserve_pct`` is only consulted when a caller explicitly disables
         # the endogenous reserve; it has no default because a reserve fraction
@@ -86,10 +84,8 @@ class LiquidityRewardsAllocator:
         # its own default rather than an invented number from here.
         if reserve_pct is not None:
             self.reserve_pct = float(reserve_pct)
-        # ``num_linear_segments`` only sizes the optional cross-check; the live
-        # solve is exact and has no segments.
+        # ``num_linear_segments`` sizes the secant PWL per tier curve.
         self.num_segments = int(num_linear_segments)
-        self.cross_check_milp = bool(cross_check_milp)
 
     def calculate_alpha(self, max_spread_cents: float, spread_offset_cents: float) -> float:
         """Delegate to the module-level marginal maths."""
@@ -160,8 +156,9 @@ class LiquidityRewardsAllocator:
         max_active_markets: int | None = None,
         use_endogenous_reserve: bool = True,
         exact_reserve_override: float | None = None,
+        time_limit_ms: int = 60_000,
     ) -> PortfolioAllocationResult:
-        """Solve the capital allocation with the exact KKT water-fill.
+        """Solve the joint allocation/tightness/activation MILP (OR-Tools SCIP).
 
         ``bankroll_usd`` is required. There is no default: a bankroll is a
         measured account value, and every allocation this returns is a fraction
@@ -210,7 +207,7 @@ class LiquidityRewardsAllocator:
                 portfolio_monthly_roi_pct=0.0,
                 active_markets_count=0,
                 allocations=[],
-                solver_name="KKT_WATER_FILLING",
+                solver_name="MILP_SCIP",
             )
 
         parsed_candidates, unmeasured = parse_candidates(candidates, usable_capital)
@@ -233,84 +230,23 @@ class LiquidityRewardsAllocator:
                 allocations=[],
                 solver_name="NO_VIABLE_MARKETS",
             )
-        parsed_candidates, _shadow_floor = prune_dominated(
-            parsed_candidates, usable_capital
-        )
-
-        # The exact KKT water-fill is the solve. It inverts the marginal
-        # condition in closed form, so a dollar lands where its marginal yield
-        # is highest instead of in a linearisation block, and every slice is a
-        # quotable 0.01-share lot inside the budget.
-        result = self._solve_water_filling(
+        # The joint MILP is the solve: activation, capital, and tightness
+        # tier are decided together against the exact concave tier curves
+        # (secant-PWL), with the $1 reward floor as a per-tier constraint.
+        # No dominance prune: SCIP handles the full parsed set, and the
+        # tier dual bound certifies the result every solve.
+        result = self._solve_milp_primary(
             parsed_candidates,
             bankroll_usd,
             usable_capital,
             cash_reserve,
             max_active_markets=max_active_markets,
+            time_limit_ms=time_limit_ms,
         )
-        if self.cross_check_milp:
-            self._cross_check_milp(
-                parsed_candidates,
-                usable_capital,
-                max_active_markets,
-                result,
-            )
         return result
 
-    def _cross_check_milp(
-        self,
-        parsed_candidates: list[dict[str, Any]],
-        usable_capital: float,
-        max_active_markets: int | None,
-        result: PortfolioAllocationResult,
-    ) -> None:
-        """Compare the exact solve with the optional linearised MILP.
 
-        The linearisation is a cross-check, never the answer: a coarse secant
-        grid prices every dollar in a block at the block's average marginal.
-        The comparison is logged with both books' total expected yield so a
-        divergence is visible instead of silent.
-        """
-        try:
-            funded = solve_milp(
-                parsed_candidates,
-                usable_capital,
-                self.num_segments,
-                max_active_markets,
-            )
-        except Exception as exc:  # noqa: BLE001 - a cross-check cannot fail the solve
-            log.warning(f"allocator: MILP cross-check unavailable ({exc})")
-            return
-        if funded is None:
-            return
-
-        def book_yield(pairs: list[tuple[dict[str, Any], float]]) -> float:
-            total = 0.0
-            for market, cap in pairs:
-                yield_usd = evaluate_market_total_yield(
-                    cap,
-                    market["P"],
-                    market["D"],
-                    market["alpha"],
-                    *_fill_side_of(market),
-                    reward_floor_capital=float(market.get("c_reward") or 0.0),
-                )
-                total += float(yield_usd or 0.0)
-            return total
-
-        kkt_yield = sum(
-            allocation.expected_total_yield_usd_per_day
-            for allocation in result.allocations
-        )
-        milp_total = sum(cap for _m, cap in funded)
-        log.info(
-            "allocator: MILP cross-check: KKT "
-            f"${result.total_allocated:.2f}/{result.active_markets_count} markets "
-            f"-> ${kkt_yield:.4f}/day vs MILP "
-            f"${milp_total:.2f}/{len(funded)} markets -> ${book_yield(funded):.4f}/day"
-        )
-
-    def _solve_water_filling(
+    def _solve_milp_primary(
         self,
         parsed_candidates: list[dict[str, Any]],
         bankroll_usd: float,
@@ -318,14 +254,85 @@ class LiquidityRewardsAllocator:
         cash_reserve: float,
         *,
         max_active_markets: int | None = None,
+        time_limit_ms: int = 60_000,
     ) -> PortfolioAllocationResult:
-        """Delegate to the exact KKT water-filling solver."""
-        return solve_water_filling(
+        """Delegate to the joint OR-Tools MILP solve and build the statement."""
+        sol = solve_milp_joint(
             parsed_candidates,
-            bankroll_usd,
             usable_capital,
-            cash_reserve,
-            max_active_markets=max_active_markets,
+            max_active_markets,
+            num_segments=self.num_segments,
+            time_limit_ms=time_limit_ms,
+        )
+        if sol is None:
+            log.error("allocator: MILP solve returned no solution; funding nothing this solve")
+            return PortfolioAllocationResult(
+                bankroll_usd=bankroll_usd,
+                usable_capital=usable_capital,
+                cash_reserve=cash_reserve,
+                total_allocated=0.0,
+                total_daily_payout=0.0,
+                total_monthly_payout=0.0,
+                portfolio_daily_roi_pct=0.0,
+                portfolio_monthly_roi_pct=0.0,
+                active_markets_count=0,
+                allocations=[],
+                solver_name="MILP_FAILED",
+            )
+        allocations: list[MarketAllocation] = []
+        total_allocated = 0.0
+        total_payout = 0.0
+        for market, cap_x, tier in sol.pairs:
+            m2 = dict(market)
+            if tier is not None:
+                lot_t = float(tier["lot_capital_usd"])
+                m2["alpha"] = float(tier["alpha"])
+                m2["fill_flow"] = float(tier["fill_flow_usd_per_day"])
+                m2["fill_side"] = (
+                    float(tier["stay_fraction"]),
+                    float(tier["fill_flow_usd_per_day"]) / lot_t if lot_t > 0.0 else 0.0,
+                )
+                m2["capital_per_share"] = float(tier["pair_cost"])
+                cand = market.get("cand")
+                if isinstance(cand, dict):
+                    cand["tightness_k_ticks"] = int(tier["k_ticks"])
+                    cand["tightness_spread_offset_cents"] = float(tier["spread_offset_cents"])
+                    cand["spread_offset_cents"] = float(tier["spread_offset_cents"])
+            value, shares = integer_slice_capital(m2, float(cap_x))
+            if shares <= 0.0 or value <= 0.0:
+                continue
+            cap = round(float(value), 2)
+            if cap <= 0.0:
+                continue
+            priced = allocation_for_capital(m2, cap)
+            if priced is None:
+                continue
+            allocation, payout = priced
+            allocation.quote_size = float(shares)
+            allocations.append(allocation)
+            total_allocated += cap
+            total_payout += payout
+        idle = float(usable_capital) - total_allocated
+        if idle > SHARE_GRID:
+            log.info(
+                f"allocator: MILP left ${idle:.2f} of the ${usable_capital:.2f} budget "
+                "undeployed: no activation lot or share notch fits the remainder"
+            )
+        allocations.sort(key=lambda a: a.expected_total_yield_usd_per_day, reverse=True)
+        daily_roi = (total_payout / total_allocated) * 100.0 if total_allocated > 0 else 0.0
+        return PortfolioAllocationResult(
+            bankroll_usd=round(bankroll_usd, 2),
+            usable_capital=round(usable_capital, 2),
+            cash_reserve=round(cash_reserve, 2),
+            total_allocated=round(total_allocated, 2),
+            total_daily_payout=round(total_payout, 2),
+            total_monthly_payout=round(total_payout * 30.0, 2),
+            portfolio_daily_roi_pct=round(daily_roi, 2),
+            portfolio_monthly_roi_pct=round(daily_roi * 30.0, 2),
+            active_markets_count=len(allocations),
+            allocations=allocations,
+            solver_name="MILP_SCIP",
+            shadow_yield_floor_usd_per_usd_per_day=sol.lam if sol.lam > 0.0 else None,
         )
 
     def calculate_endogenous_reserve(

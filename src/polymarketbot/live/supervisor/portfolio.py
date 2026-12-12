@@ -42,7 +42,10 @@ from polymarketbot.risk.models import RiskConfig, RiskStatus
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
 from polymarketbot.strategy.reward.allocator_candidates import parse_candidates
-from polymarketbot.strategy.reward.capital_curve import dynamic_near_set
+from polymarketbot.strategy.reward.capital_curve import (
+    dynamic_near_set,
+    dynamic_scan_interval,
+)
 from polymarketbot.strategy.reward.fill_measurement import (
     markout_tail_cents,
     markout_worst_case_cents,
@@ -1654,46 +1657,8 @@ def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
         or min_sz <= 0.0
     ):
         return None
-    _tier = None
-    if not cand.get("already_active"):
-        _tiers = cand.get("tightness_tiers")
-        if _tiers:
-            _force = cand.get("_force_tightness_k")
-            if _force is not None:
-                _tier = next(
-                    (t for t in _tiers if int(t.get("k_ticks", -1)) == int(_force)), None
-                )
-            if _tier is None:
-                from polymarketbot.strategy.reward.realized_calibration import (
-                    realized_ratio_for,
-                )
-                from polymarketbot.strategy.reward.tightness import (
-                    best_tier_at_capital,
-                )
-
-                _pool = _coerce_float(cand.get("daily_pool"))
-                _comp = _coerce_float(
-                    cand.get("conservative_competing_score") or cand.get("competing_score")
-                )
-                _ratio = realized_ratio_for(str(cand.get("condition_id") or ""))
-                if (
-                    _pool is not None
-                    and _pool > 0.0
-                    and _ratio is not None
-                    and _comp is not None
-                    and _comp > 0.0
-                ):
-                    _tier = best_tier_at_capital(
-                        _tiers,
-                        calibrated_pool_usd=_pool * _ratio,
-                        competing_score=_comp,
-                        reference_offset_cents=_coerce_float(cand.get("spread_offset_cents")),
-                        tick_size=float(tick),
-                    )
     k_ticks = cand.get("opt_k_ticks")
-    if _tier is not None:
-        spread_offset_c = float(_tier["spread_offset_cents"])
-    elif k_ticks is not None and int(k_ticks) >= 1:
+    if k_ticks is not None and int(k_ticks) >= 1:
         spread_offset_c = int(k_ticks) * tick * 100.0
     else:
         spread_offset_c = _coerce_float(cand.get("spread_offset_cents")) or (tick * 100.0)
@@ -1717,17 +1682,6 @@ def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
     enriched["capital_per_share"] = pair_cost
     enriched["tick_size"] = float(tick)
     enriched["score_per_usd"] = 1.0 / pair_cost
-    if _tier is not None:
-        enriched["tightness_k_ticks"] = int(_tier["k_ticks"])
-        enriched["tightness_spread_offset_cents"] = float(_tier["spread_offset_cents"])
-        enriched["p_fill"] = float(_tier["p_fill"])
-        enriched["stay_fraction"] = float(_tier["stay_fraction"])
-        _tier_lot = float(_tier["lot_capital_usd"])
-        enriched["capital_required"] = _tier_lot
-        if _tier_lot > 0.0:
-            enriched["fill_yield_usd_per_usd_per_day"] = (
-                float(_tier["fill_flow_usd_per_day"]) / _tier_lot
-            )
     if order_min is not None and order_min > 0.0:
         enriched["order_min_usd"] = order_min
     # The measured queue shield and tail are priced from the cap's own measured
@@ -1809,7 +1763,7 @@ def _net_basis_at_lot(market: dict[str, Any]) -> tuple[float, float, float, floa
     return capital, reward, fill_usd, reward + fill_usd, marginal
 
 
-def _log_kkt_gate_and_idle(
+def _log_gate_and_idle(
     *,
     total_candidates: int,
     valid: list[dict[str, Any]],
@@ -1895,99 +1849,7 @@ def _log_kkt_gate_and_idle(
     )
 
 
-def _recollapse_tiers_at_water(
-    active: list[dict[str, Any]],
-    result: Any,
-    orig_by_cid: Mapping[str, Any],
-    budget_usd: float,
-    now: float,
-    attempted: set[tuple[str, int]],
-) -> bool:
-    """Re-choose tightness tiers by gains at the solved water level.
-
-    The enrich collapse picks each tier by EV at lot capital (before
-    any solve, no water level known). After a solve the exact joint
-    criterion is gains at lambda per market: argmax over tiers of
-    ``f_k(x*_k) - lambda*x*_k`` with ``x*_k`` the tier's clipped
-    water-level cap. Where that argmax differs from the resting tier
-    by more than the proven-regret tolerance, rebuild the enriched
-    candidate at the forced tier (gate re-checked) so the next solve
-    prices it there. Caller bounds rounds; ``attempted`` prevents
-    flip-flopping between tiers.
-    """
-    lam = (
-        _coerce_float(getattr(result, "shadow_yield_floor_usd_per_usd_per_day", None))
-        if result is not None
-        else None
-    )
-    if lam is None or lam <= 0.0:
-        return False
-    from polymarketbot.strategy.reward.realized_calibration import realized_ratio_for
-    from polymarketbot.strategy.reward.waterfill import _gap_tol
-
-    changed = False
-    for idx, item in enumerate(active):
-        if item.get("already_active"):
-            continue
-        tiers = item.get("tightness_tiers")
-        if not tiers:
-            continue
-        cid = str(item.get("condition_id") or "")
-        pool = _coerce_float(item.get("daily_pool"))
-        comp = _coerce_float(item.get("competing_score"))
-        ratio = realized_ratio_for(cid)
-        if pool is None or comp is None or ratio is None or pool <= 0.0 or comp <= 0.0:
-            continue
-        pool_cal = pool * ratio
-
-        def _gain(t: Mapping[str, Any]) -> float:
-            a_k = pool_cal * float(t.get("stay_fraction") or 0.0) + float(
-                t.get("fill_flow_usd_per_day") or 0.0
-            )
-            alpha_k = float(t.get("alpha") or 0.0)
-            lot_k = float(t.get("lot_capital_usd") or 0.0)
-            if a_k <= 0.0 or alpha_k <= 0.0 or lot_k <= 0.0 or lot_k > budget_usd:
-                return float("-inf")
-            x = (math.sqrt(a_k * alpha_k * comp / lam) - comp) / alpha_k
-            x = min(max(x, lot_k), budget_usd)
-            return a_k * alpha_k * x / (comp + alpha_k * x) - lam * x
-
-        gains = {int(t.get("k_ticks", -1)): _gain(t) for t in tiers}
-        if not gains:
-            continue
-        best_k = max(gains, key=lambda kk: gains[kk])
-        cur_k = item.get("tightness_k_ticks")
-        if cur_k is None:
-            tick_v = _coerce_float(item.get("tick_size"))
-            off_v = _coerce_float(item.get("spread_offset_cents"))
-            cur_k = (
-                int(round(off_v / (tick_v * 100.0) - 0.5))
-                if tick_v and off_v is not None
-                else best_k
-            )
-        cur_gain = gains.get(int(cur_k), float("-inf"))
-        if best_k == int(cur_k) or (cid, best_k) in attempted:
-            continue
-        if gains[best_k] - cur_gain <= _gap_tol(max(gains[best_k], 0.0)):
-            continue
-        attempted.add((cid, best_k))
-        orig = orig_by_cid.get(cid)
-        if orig is None:
-            continue
-        rebuilt = _enrich_candidate_for_kkt({**dict(orig), "_force_tightness_k": best_k})
-        if rebuilt is None or gate_exit_reason(rebuilt, now) is not None:
-            continue
-        active[idx] = rebuilt
-        changed = True
-        log.info(
-            f"[PORTFOLIO KKT] tightness recollapse {cid[:12]} k={int(cur_k)} -> k={best_k} "
-            f"at lambda={lam:.5f}/$/day (gains advantage "
-            f"${gains[best_k] - cur_gain:.4f}/day over resting tier)"
-        )
-    return changed
-
-
-def solve_portfolio_kkt(
+def solve_portfolio_milp(
     *,
     candidates: list[dict[str, Any]],
     budget_usd: float,
@@ -2028,7 +1890,7 @@ def solve_portfolio_kkt(
         base.append(item)
     total_candidates = len(base) + len(rejected)
     if not base or budget_usd <= 0.0:
-        _log_kkt_gate_and_idle(
+        _log_gate_and_idle(
             total_candidates=total_candidates,
             valid=base,
             rejected=rejected,
@@ -2040,13 +1902,12 @@ def solve_portfolio_kkt(
 
     allocator = LiquidityRewardsAllocator(reserve_pct=0.0)
     active = list(base)
-    _orig_by_cid = {
-        str(c.get("condition_id") or ""): c
-        for c in candidates
-        if str(c.get("condition_id") or "")
-    }
-    _tier_rounds = 0
-    _tier_attempted: set[tuple[str, int]] = set()
+    _interval_s = dynamic_scan_interval(float(budget_usd))
+    _milp_time_limit_ms = (
+        60_000
+        if not math.isfinite(_interval_s)
+        else max(30_000, min(240_000, int(_interval_s * 1000 * 0.8)))
+    )
     result = None
     plans: list[dict[str, Any]] = []
     while active:
@@ -2054,6 +1915,7 @@ def solve_portfolio_kkt(
             active,
             bankroll_usd=float(budget_usd),
             use_endogenous_reserve=False,
+            time_limit_ms=_milp_time_limit_ms,
         )
         by_cid = {str(item.get("condition_id") or ""): item for item in active}
         plans = []
@@ -2082,11 +1944,6 @@ def solve_portfolio_kkt(
                 rejected[cid] = reason
                 failed = True
         if not failed:
-            if _tier_rounds < 2 and _recollapse_tiers_at_water(
-                active, result, _orig_by_cid, float(budget_usd), solve_now, _tier_attempted
-            ):
-                _tier_rounds += 1
-                continue
             break
         active = [item for item in active if str(item.get("condition_id") or "") not in rejected]
         if not active:
@@ -2095,7 +1952,7 @@ def solve_portfolio_kkt(
             result = None
             plans = []
 
-    _log_kkt_gate_and_idle(
+    _log_gate_and_idle(
         total_candidates=total_candidates,
         valid=active,
         rejected=rejected,
@@ -2676,7 +2533,7 @@ def plan_live_portfolio(
 
             plans = _profiling.timed(
                 f"plan_portfolio/kkt_solve_pass{_pass}",
-                lambda: solve_portfolio_kkt(
+                lambda: solve_portfolio_milp(
                     candidates=solve_pool,
                     budget_usd=remaining_budget,
                     skip_neg_risk=skip_neg_risk,
@@ -2946,7 +2803,7 @@ def plan_live_portfolio(
     )
 
     log.info(
-        f"[PORTFOLIO KKT] Allocating ${sum(s['allocated_capital_usd'] for s in resolved_slots):.2f} "
+        f"[PORTFOLIO MILP] Allocating ${sum(s['allocated_capital_usd'] for s in resolved_slots):.2f} "
         f"across {len(resolved_slots)} markets (cap ${ctx.trading_bankroll:.2f}): "
         + ", ".join(
             f"{str(s['market'].get('question', ''))[:24]} (${s['allocated_capital_usd']:.2f}, "
@@ -3378,7 +3235,7 @@ def rebalance_active_portfolio(
         ]
         if not active_cands:
             return []
-        plans = solve_portfolio_kkt(
+        plans = solve_portfolio_milp(
             candidates=active_cands,
             budget_usd=target_budget,
             skip_neg_risk=False,
@@ -3451,7 +3308,7 @@ def rebalance_active_portfolio(
         return []
 
     def _solve_growth(pool: list[dict[str, Any]], budget: float) -> list[dict[str, Any]]:
-        return solve_portfolio_kkt(
+        return solve_portfolio_milp(
             candidates=pool,
             budget_usd=float(budget),
             skip_neg_risk=skip_neg_risk,
@@ -3506,7 +3363,7 @@ def _slot_live_daily_yield(
         # cap prices, or the rotation comparison prices a different market than
         # the one being resized.
         _apply_measured_fill_side(cand)
-        plans = solve_portfolio_kkt(
+        plans = solve_portfolio_milp(
             candidates=[cand],
             budget_usd=cap,
             skip_neg_risk=False,
@@ -3924,7 +3781,7 @@ def rotate_crowded_slots(
         float(getattr(ctx, "trading_bankroll", 0.0) or 0.0),
     )
     water: list[float] = []
-    plans = solve_portfolio_kkt(
+    plans = solve_portfolio_milp(
         candidates=combined,
         budget_usd=total_capital,
         skip_neg_risk=skip_neg_risk,

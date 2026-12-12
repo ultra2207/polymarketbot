@@ -230,6 +230,19 @@ def evaluate_market_total_yield_concave(
     )
 
 
+def marginal_at_lot(market: dict[str, Any]) -> float:
+    """Concave marginal yield at the activation lot (cold-rank pricing)."""
+    stay, _fill_yield = _fill_side_of(market)
+    return marginal_total_yield_concave(
+        float(market["c_min"]),
+        market["P"],
+        market["D"],
+        market["alpha"],
+        stay,
+        float(market.get("fill_flow") or 0.0),
+    )
+
+
 def fill_side(cand: dict[str, Any]) -> tuple[float, float] | None:
     """``(stay_fraction, fill_yield)`` for a candidate, or ``None`` when unpriced.
 

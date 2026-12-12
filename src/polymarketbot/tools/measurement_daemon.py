@@ -97,16 +97,6 @@ JOBS: tuple[Job, ...] = (
         ("--scan",),
         failure_retry_s=1800.0,
     ),
-    # Measured 2026-12-12: a full 160-level sweep over ~6k candidates took
-    # 170 s; 280 s leaves headroom and the fingerprint resume covers a kill.
-    Job(
-        "capital_curve",
-        "polymarketbot.strategy.reward.capital_curve",
-        86400,
-        280,
-        ("--curve", "--reset"),
-        failure_retry_s=300.0,
-    ),
     Job("fill_intensity", "polymarketbot.tools.fit_intensity_model", 1800, 280),
     # incremental by default (watermarked partials); --force resets accumulation
     # and the artifact freezes at the first fit, so new tape never enters
@@ -207,7 +197,6 @@ def _save_state(state: dict[str, Any]) -> None:
 OUTPUTS = {
     "reward_universe_census": ROOT / "data" / "derived" / "reward_universe_cache.json",
     "capital_curve_scan": ROOT / "data" / "derived" / "reward_market_measurements.json",
-    "capital_curve": ROOT / "data" / "derived" / "kkt_capital_curve.json",
     "fill_intensity": ROOT / "data" / "derived" / "market_fill_intensity.json",
     "deskew_pathways": ROOT / "data" / "derived" / "deskew_pathways.json",
     "fit_patience": ROOT / "data" / "derived" / "patience_curve.json",

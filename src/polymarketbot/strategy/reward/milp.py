@@ -1,147 +1,256 @@
-"""The OR-Tools MILP cross-check for the reward allocator.
+"""Joint (market x tightness x activation) MILP — the production allocator solve.
 
-The production solve is :func:`polymarketbot.strategy.reward.waterfill.solve_water_filling`,
-which inverts the marginal condition exactly. This linearisation is kept only as
-an optional cross-check on that result (:class:`LiquidityRewardsAllocator`
-``cross_check_milp``): the payout is concave, so each market's curve is
-approximated by ``num_segments`` secant segments above its activation lot, the
-binary activates the market and the budget is the single coupling constraint.
+Each market's concave tier curves are secant-linearised over
+log-spaced segments (dense near the lot, where marginal yield moves
+fastest); binaries choose activation and tightness tier jointly, so
+market count, capital, and quote distance are decided in one solve
+against the same objective the venue pays: per-book calibrated pool,
+per-book competing denominator, quadratic score in distance, and the
+measured fill side per tier (cohort distance response x intensity
+posterior, see :mod:`polymarketbot.strategy.reward.tightness`).
 
-Each market's segment width is derived from **its own** economic range - the
-capital at which its marginal yield has decayed to
-``_ECONOMIC_RANGE_DECAY`` of its value at the activation lot - never from a
-shared ``usable_capital / num_segments`` grid. A coarse shared grid prices every
-dollar in a block at the block's *average* marginal, which is what made an
-$85k solve return ~$8.5k allocations.
+Certificate, logged every solve: SCIP's best bound on the PWL model
+plus the tier Lagrangian dual bound on the exact concave model
+(``g(lambda) = lambda*B + sum_i max(0, max_k gains_ik(lambda))``,
+minimized over lambda by golden-section search — weak duality makes
+it valid for every feasible joint allocation, lots and tier choice
+included). ``tier_gap`` is that bound minus the chosen allocation
+valued under the same tier model: the proven regret of the returned
+book against the joint optimum of the modeled problem.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, NamedTuple
 
 from ortools.linear_solver import pywraplp
 
 from polymarketbot.logs import get_logger
-from polymarketbot.strategy.reward.marginal import _fill_side_of
+from polymarketbot.strategy.reward.marginal import (
+    VENUE_MIN_DAILY_PAYOUT_USD,
+    _fill_side_of,
+)
 
 log = get_logger("rewards_allocator")
 
-_ECONOMIC_RANGE_DECAY = 1e-4
-"""Share of a market's activation-lot marginal yield at which its economic
-range ends. ``dR/dc`` falls like ``(D + alpha c)**-2``, so this caps how far
-the top segment can reach into the flat tail; it is a property of the
-linearisation, not a capital policy, and it only bounds the cross-check."""
+
+class MilpSolution(NamedTuple):
+    pairs: list[tuple[dict[str, Any], float, dict[str, Any] | None]]
+    pwl_objective: float
+    best_bound: float | None
+    lam: float
+    tier_bound: float
+    tier_chosen: float
 
 
-def economic_capital_range(market: dict[str, Any], c_upper: float) -> float:
-    """Capital at which this market's marginal yield has decayed to the tail.
+def _market_options(market: dict[str, Any], usable: float) -> list[dict[str, Any]]:
+    """Per-market MILP options: measured tiers, else the parsed point as one option."""
+    pool = float(market["P"])
+    denom = float(market["D"])
+    cmax = min(float(usable), float(market.get("c_max") or usable))
+    cand = market.get("cand") if isinstance(market.get("cand"), dict) else {}
+    tiers = cand.get("tightness_tiers") if float(market.get("existing_capital_usd") or 0.0) <= 0.0 else None
+    opts: list[dict[str, Any]] = []
+    if tiers:
+        lot_shares = float(market.get("lot_shares") or 0.0)
+        for t in tiers:
+            pair_cost = float(t.get("pair_cost") or 0.0)
+            lot = max(float(t.get("lot_capital_usd") or 0.0), lot_shares * pair_cost)
+            stay = float(t.get("stay_fraction") or 0.0)
+            a_k = pool * stay + float(t.get("fill_flow_usd_per_day") or 0.0)
+            alpha_k = float(t.get("alpha") or 0.0)
+            if a_k <= 0.0 or alpha_k <= 0.0 or lot <= 0.0 or lot > cmax:
+                continue
+            opts.append(
+                {"A": a_k, "alpha": alpha_k, "lot": lot, "cmax": cmax, "D": denom,
+                 "P": pool, "stay": stay, "tier": t}
+            )
+    if not opts:
+        stay, _fy = _fill_side_of(market)
+        a_fixed = pool * float(stay) + float(market.get("fill_flow") or 0.0)
+        lot = float(market["c_min"])
+        alpha = float(market["alpha"])
+        if a_fixed > 0.0 and alpha > 0.0 and 0.0 < lot <= cmax:
+            opts.append(
+                {"A": a_fixed, "alpha": alpha, "lot": lot, "cmax": cmax, "D": denom,
+                 "P": pool, "stay": float(stay), "tier": None}
+            )
+    return opts
 
-    ``D_eff + alpha c`` grows to ``(D_eff + alpha c_min) / sqrt(DECAY)``, which
-    is where ``dR/dc`` keeps ``DECAY`` of its activation-lot value. The result
-    is clamped to the activation lot and to ``c_upper``.
-    """
-    d_eff = float(market["D"])
-    alpha = float(market["alpha"])
-    c_min = float(market["c_min"])
-    if alpha <= 0.0 or d_eff <= 0.0:
-        return c_upper
-    horizon = (d_eff + alpha * c_min) / math.sqrt(_ECONOMIC_RANGE_DECAY)
-    return max(c_min, min(c_upper, (horizon - d_eff) / alpha))
+
+def _opt_value(opt: dict[str, Any], x: float) -> float:
+    denom = opt["D"] + opt["alpha"] * x
+    return opt["A"] * opt["alpha"] * x / denom if denom > 0.0 and x > 0.0 else 0.0
 
 
-def solve_milp(
+def _opt_reward(opt: dict[str, Any], x: float) -> float:
+    denom = opt["D"] + opt["alpha"] * x
+    return opt["P"] * opt["stay"] * opt["alpha"] * x / denom if denom > 0.0 and x > 0.0 else 0.0
+
+
+def tier_dual_bound_parsed(
+    parsed: list[dict[str, Any]], usable: float
+) -> tuple[float, float]:
+    """(exact-concave dual bound, argmin lambda) over the joint tier/lot set."""
+    per_market = [_market_options(m, usable) for m in parsed]
+    options = [o for opts in per_market for o in opts]
+    if not options:
+        return 0.0, 0.0
+
+    def _g(lam: float) -> float:
+        total = lam * usable
+        for opts in per_market:
+            best_gain = 0.0
+            for o in opts:
+                if lam <= 0.0:
+                    x = o["cmax"]
+                else:
+                    x = (math.sqrt(max(o["A"] * o["alpha"] * o["D"] / lam, 0.0)) - o["D"]) / o["alpha"]
+                    x = min(max(x, o["lot"]), o["cmax"])
+                gain = _opt_value(o, x) - lam * x
+                if gain > best_gain:
+                    best_gain = gain
+            total += best_gain
+        return total
+
+    ceilings = [o["A"] * o["alpha"] / o["D"] for o in options if o["D"] > 1e-12]
+    if not ceilings:
+        return _g(0.0), 0.0
+    lo, hi = 0.0, max(max(ceilings), 1e-300)
+    best = min(_g(lo), _g(hi))
+    inv_phi = (math.sqrt(5.0) - 1.0) / 2.0
+    c_pt = hi - inv_phi * (hi - lo)
+    d_pt = lo + inv_phi * (hi - lo)
+    f_c, f_d = _g(c_pt), _g(d_pt)
+    for _ in range(80):
+        best = min(best, f_c, f_d)
+        if f_c < f_d:
+            hi, d_pt, f_d = d_pt, c_pt, f_c
+            c_pt = hi - inv_phi * (hi - lo)
+            f_c = _g(c_pt)
+        else:
+            lo, c_pt, f_c = c_pt, d_pt, f_d
+            d_pt = lo + inv_phi * (hi - lo)
+            f_d = _g(d_pt)
+        if hi - lo <= 1e-12 * max(hi, 1e-18):
+            break
+    return best, 0.5 * (lo + hi)
+
+
+def solve_milp_joint(
     parsed_candidates: list[dict[str, Any]],
     usable_capital: float,
-    num_segments: int,
-    max_active_markets: int | None,
-) -> list[tuple[dict[str, Any], float]] | None:
-    """Solve the allocation MILP; ``None`` when no solver answered.
-
-    Only used as a cross-check of the exact KKT solve, so a failure is a
-    missing comparison, never a missing allocation.
-    """
+    max_active_markets: int | None = None,
+    *,
+    num_segments: int = 10,
+    time_limit_ms: int = 60_000,
+) -> MilpSolution | None:
+    """Solve the joint allocation MILP; ``None`` when no solver answered."""
     solver = pywraplp.Solver.CreateSolver("SCIP")
     if not solver:
         log.warning("SCIP solver unavailable, falling back to CBC.")
         solver = pywraplp.Solver.CreateSolver("CBC")
     if not solver:
+        log.error("allocator: no MILP solver available (SCIP/CBC missing)")
         return None
 
-    n = len(parsed_candidates)
-    x_vars = {}  # Binary: market active
-    c_vars = {}  # Continuous: total capital
-    seg_vars = {}  # Continuous: capital in piecewise segment k
-    segment_steps: dict[int, float] = {}
+    per_market = [_market_options(m, usable_capital) for m in parsed_candidates]
+    entry_costs = [float(m.get("amortized_entry_cost_usd") or 0.0) for m in parsed_candidates]
+    y_vars: dict[tuple[int, int], Any] = {}
+    w_vars: dict[tuple[int, int, int], Any] = {}
+    seg_points: dict[tuple[int, int], list[float]] = {}
+    for ri, opts in enumerate(per_market):
+        for oi, o in enumerate(opts):
+            y_vars[(ri, oi)] = solver.IntVar(0, 1, f"y_{ri}_{oi}")
+            lot, cmax = o["lot"], o["cmax"]
+            if cmax > lot:
+                ratio = cmax / lot
+                xs = [lot * ratio ** (j / num_segments) for j in range(num_segments + 1)]
+                xs[0], xs[-1] = lot, cmax
+                xs = sorted(set(xs))
+            else:
+                xs = [lot, cmax]
+            seg_points[(ri, oi)] = xs
+            for j in range(len(xs) - 1):
+                if xs[j + 1] - xs[j] > 0.0:
+                    w_vars[(ri, oi, j)] = solver.NumVar(0.0, xs[j + 1] - xs[j], f"w_{ri}_{oi}_{j}")
 
-    for i, m in enumerate(parsed_candidates):
-        c_upper = min(usable_capital, float(m.get("c_max") or usable_capital))
-        x_vars[i] = solver.BoolVar(f"x_{i}")
-        c_vars[i] = solver.NumVar(0.0, c_upper, f"c_{i}")
-
-        # Link capital to binary activation
-        solver.Add(c_vars[i] >= m["c_min"] * x_vars[i])
-        solver.Add(c_vars[i] <= c_upper * x_vars[i])
-
-        # Piecewise linear discretisation of this market's own economic range:
-        # R(c) = P * (alpha * c) / (D + alpha * c), which is flat well before
-        # the whole budget, so the segments belong over [c_min, econ] only.
-        economic = economic_capital_range(m, c_upper)
-        c_step = max(0.0, economic - float(m["c_min"])) / max(1, num_segments)
-        segment_steps[i] = c_step
-
-        seg_vars[i] = []
-        for k in range(num_segments):
-            seg_vars[i].append(solver.NumVar(0.0, c_step, f"seg_{i}_{k}"))
-
-        # Sum of segment capitals plus base must equal c_vars[i] when active
-        solver.Add(c_vars[i] == m["c_min"] * x_vars[i] + sum(seg_vars[i]))
-
-    # Budget constraint
-    solver.Add(sum(c_vars[i] for i in range(n)) <= usable_capital)
-
-    # Cardinality constraint
-    if max_active_markets is not None and max_active_markets > 0:
-        solver.Add(sum(x_vars[i] for i in range(n)) <= max_active_markets)
-
-    # Objective Function: Maximize sum of piecewise linear payouts
     objective = solver.Objective()
+    for (ri, oi), yv in y_vars.items():
+        o = per_market[ri][oi]
+        objective.SetCoefficient(yv, _opt_value(o, o["lot"]) - entry_costs[ri])
+        xs = seg_points[(ri, oi)]
+        for j in range(len(xs) - 1):
+            w = w_vars.get((ri, oi, j))
+            if w is not None:
+                objective.SetCoefficient(
+                    w, (_opt_value(o, xs[j + 1]) - _opt_value(o, xs[j])) / (xs[j + 1] - xs[j])
+                )
     objective.SetMaximization()
 
-    for i, m in enumerate(parsed_candidates):
-        P = m["P"]
-        D = m["D"]
-        alpha = m["alpha"]
-        # Expected total yield: the pool share is earned only while the bid
-        # rests in-band and unfilled, so it is discounted by the measured
-        # ``stay_fraction``; the filled part earns the measured fill yield,
-        # which is linear in capital and enters the base and every slope.
-        stay, fill = _fill_side_of(m)
-
-        # Base payout at c_min minus any fixed amortized entry friction
-        base_payout = P * (alpha * m["c_min"]) / (D + alpha * m["c_min"])
-        entry_cost = float(m.get("amortized_entry_cost_usd") or 0.0)
-        objective.SetCoefficient(
-            x_vars[i], base_payout * stay + fill * m["c_min"] - entry_cost
-        )
-
-        c_step = segment_steps[i]
-        for k in range(num_segments):
-            c_start = m["c_min"] + k * c_step
-            c_end = c_start + c_step
-            r_start = P * (alpha * c_start) / (D + alpha * c_start)
-            r_end = P * (alpha * c_end) / (D + alpha * c_end)
-            slope = (r_end - r_start) / c_step if c_step > 0.0 else 0.0
-            objective.SetCoefficient(seg_vars[i][k], slope * stay + fill)
+    for ri, opts in enumerate(per_market):
+        terms = [y_vars[(ri, oi)] for oi in range(len(opts)) if (ri, oi) in y_vars]
+        if terms:
+            solver.Add(sum(terms) <= 1)
+    if max_active_markets is not None and max_active_markets > 0:
+        solver.Add(sum(y_vars.values()) <= int(max_active_markets))
+    budget_terms: list[Any] = []
+    for (ri, oi), yv in y_vars.items():
+        o = per_market[ri][oi]
+        xs = seg_points[(ri, oi)]
+        budget_terms.append(o["lot"] * yv)
+        floor_expr = (_opt_reward(o, o["lot"]) - VENUE_MIN_DAILY_PAYOUT_USD) * yv
+        for j in range(len(xs) - 1):
+            w = w_vars.get((ri, oi, j))
+            if w is None:
+                continue
+            budget_terms.append(w)
+            solver.Add(w <= (xs[j + 1] - xs[j]) * yv)
+            rslope = (_opt_reward(o, xs[j + 1]) - _opt_reward(o, xs[j])) / (xs[j + 1] - xs[j])
+            floor_expr = floor_expr + rslope * w
+        solver.Add(floor_expr >= 0)
+    solver.Add(sum(budget_terms) <= usable_capital)
+    solver.SetTimeLimit(int(time_limit_ms))
 
     status = solver.Solve()
-
     if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
-        log.warning("MILP cross-check did not converge; the exact KKT solve stands.")
+        log.warning(f"allocator: MILP solve did not converge (status={status}); no allocation")
         return None
 
-    return [
-        (m, c_vars[i].solution_value())
-        for i, m in enumerate(parsed_candidates)
-        if x_vars[i].solution_value() > 0.5
-    ]
+    pairs: list[tuple[dict[str, Any], float, dict[str, Any] | None]] = []
+    tier_chosen = 0.0
+    for (ri, oi), yv in y_vars.items():
+        if yv.solution_value() <= 0.5:
+            continue
+        o = per_market[ri][oi]
+        xs = seg_points[(ri, oi)]
+        x = o["lot"] + sum(
+            wv.solution_value()
+            for (r2, o2, _j), wv in w_vars.items()
+            if r2 == ri and o2 == oi
+        )
+        tier_chosen += _opt_value(o, x) - entry_costs[ri]
+        pairs.append((parsed_candidates[ri], x, o.get("tier")))
+    pwl_objective = float(solver.Objective().Value())
+    try:
+        best_bound = float(solver.Objective().BestBound())
+    except Exception:  # noqa: BLE001 - bound reporting must never fail a solve
+        best_bound = None
+    tier_bound, lam = tier_dual_bound_parsed(parsed_candidates, usable_capital)
+    tier_gap = max(0.0, tier_bound - tier_chosen)
+    log.info(
+        f"[MILP CERT] dual_bound=${best_bound if best_bound is None else round(best_bound, 2)}/day "
+        f"objective=${pwl_objective:,.2f}/day tier_dual=${tier_bound:,.2f}/day "
+        f"tier_chosen=${tier_chosen:,.2f}/day tier_gap=${tier_gap:.4f}/day "
+        f"({100.0 * tier_gap / tier_bound if tier_bound > 0 else 0.0:.3f}% of tier bound) "
+        f"funded={len(pairs)} lambda={lam:.6f}/$/day"
+    )
+    return MilpSolution(
+        pairs=pairs,
+        pwl_objective=pwl_objective,
+        best_bound=best_bound,
+        lam=lam,
+        tier_bound=tier_bound,
+        tier_chosen=tier_chosen,
+    )

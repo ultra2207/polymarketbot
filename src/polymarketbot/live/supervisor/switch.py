@@ -45,7 +45,7 @@ from polymarketbot.live.supervisor.portfolio import (
     live_lp_scan_kwargs,
     market_url,
     record_condition_cooldown,
-    solve_portfolio_kkt,
+    solve_portfolio_milp,
 )
 from polymarketbot.live.supervisor.sizing import (
     _smallest_pair_unit_cost,
@@ -835,7 +835,7 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
             if item is not None:
                 enriched_pool.append(item)
         water: list[float] = []
-        plans = solve_portfolio_kkt(
+        plans = solve_portfolio_milp(
             candidates=enriched_pool,
             budget_usd=float(ctx.trading_bankroll or 0.0),
             skip_neg_risk=skip_neg_risk,

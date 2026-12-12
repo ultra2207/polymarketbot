@@ -1,27 +1,11 @@
-"""Measured reward universe -> KKT capital curve, persisted for steady state.
+"""Measured reward universe snapshot + steady-state scan policy helpers.
 
-Two jobs, kept separate because one is network I/O and the other is compute:
-
-1. ``--scan`` runs the production reward scan (``find_optimal_lp_markets``)
-   with ``limit_output=None`` so every measured paying market is returned, and
-   writes the per-market measurements to
-   ``data/derived/reward_market_measurements.json``.  The scan is the only
-   place the competing score, real mid, touch spread and measured fill side
-   come from; the KKT never invents them.
-
-2. ``--curve`` feeds those measured markets to the production KKT
-   (``parse_candidates`` + ``solve_water_filling``) across a log-spaced capital
-   sweep from ``--from`` (default $40) to ``--to`` (default $100M), recording
-   the funded count, water level, gross/net annual return and the best markets
-   at every level.  Each level is appended to
-   ``data/derived/kkt_capital_curve.jsonl`` before the next solve, so a killed
-   run resumes by skipping the levels already written.  The final aggregate is
-   ``data/derived/kkt_capital_curve.json``.
-
-The sweep is the reference the steady state reads instead of a hand-set scan
-size: ``dynamic_scan_size`` interpolates the measured funded count (plus the
-near-set margin) at the current capital.  A scan whose candidate set is smaller
-than that would be truncating the optimum; larger only spends API budget.
+``--scan`` runs the production reward scan (``find_optimal_lp_markets``)
+with ``limit_output=None`` and writes per-market measurements to
+``data/derived/reward_market_measurements.json``. The capital-curve sweep
+(KKT waterfill measurements) was retired with the waterfill solver; the
+dynamic near-set/scan-interval helpers below remain for steady state and
+fall back to their funded-count floor on a stale curve artifact.
 """
 from __future__ import annotations
 
@@ -34,10 +18,6 @@ from typing import Any
 
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.allocator_candidates import parse_candidates
-from polymarketbot.strategy.reward.waterfill import (
-    _marginal_at_lot,
-    solve_water_filling,
-)
 
 log = get_logger(__name__)
 
@@ -100,190 +80,6 @@ def scan_universe(bankroll_usd: float, out: Path = SCAN_OUT) -> dict[str, Any]:
         f"in {time.time() - started:.1f}s"
     )
     return payload
-
-
-def load_measurements(path: Path = SCAN_OUT) -> dict[str, Any]:
-    if not path.exists():
-        raise SystemExit(
-            f"{path} does not exist; run --scan first so the curve is built on "
-            "measured books rather than census assumptions"
-        )
-    return json.loads(path.read_text())
-
-
-def _read_done(path: Path) -> set[float]:
-    done: set[float] = set()
-    if not path.exists():
-        return done
-    for line in path.read_text(errors="ignore").splitlines():
-        try:
-            done.add(round(float(json.loads(line)["capital"]), 6))
-        except (ValueError, KeyError, TypeError):
-            continue
-    return done
-
-
-def _best_markets(allocations: list[Any], limit: int = 5) -> list[dict[str, Any]]:
-    ranked = sorted(
-        allocations,
-        key=lambda a: float(a.expected_total_yield_usd_per_day),
-        reverse=True,
-    )
-    return [
-        {
-            "condition_id": a.condition_id,
-            "question": (a.question or "")[:120],
-            "allocated": float(a.allocated_capital),
-            "gross_day": float(a.daily_reward_payout),
-            "net_day": float(a.expected_total_yield_usd_per_day),
-            "mid": float(a.mid_price),
-            "competing": float(a.competing_depth),
-            "pool": float(a.daily_pool),
-        }
-        for a in ranked[:limit]
-    ]
-
-
-def sweep(
-    candidates: list[dict[str, Any]],
-    levels: list[float],
-    *,
-    jsonl_path: Path = CURVE_JSONL,
-    progress_every: int = 10,
-    measurements_fetched_at: float | None = None,
-) -> list[dict[str, Any]]:
-    """Solve the KKT at every level, persisting each row before the next."""
-    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
-    done = _read_done(jsonl_path)
-    rows: list[dict[str, Any]] = []
-    started = time.time()
-    # The lot/alpha/c_min screen is capital-independent except for the budget
-    # filter the solver applies per level, so parse once at the largest level:
-    # the per-level ``_viable_markets`` mask is what drops lots above a smaller
-    # budget. Re-parsing 8k markets at every one of 160 levels was the bulk of
-    # the sweep's cost.
-    parsed_all, unmeasured = parse_candidates(
-        candidates, max(levels), log_summary=False
-    )
-    with jsonl_path.open("a", encoding="utf-8") as handle:
-        for index, capital in enumerate(levels, start=1):
-            key = round(float(capital), 6)
-            if key in done:
-                continue
-            trace: list[dict[str, Any]] = []
-            result = solve_water_filling(
-                parsed_all,
-                float(capital),
-                float(capital),
-                0.0,
-                trace=trace,
-            )
-            gross = sum(
-                float(a.daily_reward_payout) for a in result.allocations
-            )
-            fill = sum(
-                float(a.expected_fill_yield_usd_per_day) for a in result.allocations
-            )
-            net = sum(
-                float(a.expected_total_yield_usd_per_day) for a in result.allocations
-            )
-            water = result.shadow_yield_floor_usd_per_usd_per_day
-            near = (
-                sum(1 for m in parsed_all if _marginal_at_lot(m) >= water)
-                if water is not None
-                else 0
-            )
-            row = {
-                "measurements_fetched_at": measurements_fetched_at,
-                "capital": round(float(capital), 6),
-                "parsed": len(parsed_all),
-                "unmeasured": int(unmeasured),
-                "funded": result.active_markets_count,
-                "allocated": float(result.total_allocated),
-                "idle": round(float(capital) - float(result.total_allocated), 6),
-                "water_usd_per_usd_per_day": water,
-                "near": int(near),
-                "gross_day": round(gross, 6),
-                "fill_day": round(fill, 6),
-                "net_day": round(net, 6),
-                "gross_yr": round(gross * 365.0, 2),
-                "net_yr": round(net * 365.0, 2),
-                "gross_roi_pct_yr": round(gross * 365.0 / float(capital) * 100.0, 4)
-                if capital > 0
-                else 0.0,
-                "net_roi_pct_yr": round(net * 365.0 / float(capital) * 100.0, 4)
-                if capital > 0
-                else 0.0,
-                "best": _best_markets(result.allocations),
-                "trace": trace,
-            }
-            handle.write(json.dumps(row) + "\n")
-            handle.flush()
-            rows.append(row)
-            if index % progress_every == 0 or index == len(levels):
-                log.info(
-                    f"[CAPITAL CURVE] {index}/{len(levels)} "
-                    f"capital=${capital:,.0f} funded={row['funded']} "
-                    f"allocated=${row['allocated']:,.0f} "
-                    f"net_yr=${row['net_yr']:,.0f} "
-                    f"roi={row['net_roi_pct_yr']:.1f}%/yr "
-                    f"elapsed={time.time() - started:.0f}s"
-                )
-    return rows
-
-
-def aggregate(
-    jsonl_path: Path = CURVE_JSONL,
-    out: Path = CURVE_OUT,
-    *,
-    expected_points: int | None = None,
-) -> dict[str, Any]:
-    """Read the persisted rows back into one curve document.
-
-    The JSONL is the sweep's sidecar (one row per level, written as it
-    solves). Only a COMPLETE sweep — ``expected_points`` rows known to the
-    caller — is promoted to the main curve file live readers size from;
-    a partial aggregate goes to the ``.partial`` sidecar next to it and
-    the previous complete curve stays in place (daemon writes full
-    artifacts only). The publish itself is atomic (tmp + replace).
-    """
-    rows: list[dict[str, Any]] = []
-    if jsonl_path.exists():
-        for line in jsonl_path.read_text(errors="ignore").splitlines():
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-    rows = [r for r in rows if isinstance(r, dict) and r.get("capital") is not None]
-    rows.sort(key=lambda r: float(r["capital"]))
-    document = {
-        "generated_at": time.time(),
-        "points": len(rows),
-        "capital_min": rows[0]["capital"] if rows else None,
-        "capital_max": rows[-1]["capital"] if rows else None,
-        "rows": rows,
-    }
-    complete = expected_points is not None and len(rows) >= int(expected_points)
-    target = out if complete else out.with_name(f"{out.stem}.partial{out.suffix}")
-    target.parent.mkdir(parents=True, exist_ok=True)
-    _tmp = target.with_name(f".{target.name}.tmp")
-    _tmp.write_text(json.dumps(document, default=str))
-    _tmp.replace(target)
-    if complete:
-        log.info(f"[CAPITAL CURVE] aggregate {len(rows)} levels -> {target}")
-    else:
-        log.warning(
-            f"[CAPITAL CURVE] partial aggregate ({len(rows)} of "
-            f"{expected_points} levels) -> {target}; previous complete "
-            f"curve at {out} retained"
-        )
-    return document
-
-
-# The curve is rebuilt by the measurement daemon daily. Age never refuses
-# (operator rule 2026-12-12): past 7 days the reader warns and uses the
-# curve anyway; only a missing/empty curve is unmeasured.
-CURVE_REFRESH_INTERVAL_S: float = 86_400.0
 
 
 def dynamic_near_set(
@@ -395,46 +191,15 @@ def dynamic_scan_interval(
     return float("inf")
 
 
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scan", action="store_true", help="run the universe scan")
-    parser.add_argument("--curve", action="store_true", help="build the capital curve")
     parser.add_argument("--bankroll", type=float, default=3000.0)
-    parser.add_argument("--from", dest="lo", type=float, default=40.0)
-    parser.add_argument("--to", dest="hi", type=float, default=100_000_000.0)
-    parser.add_argument("--points", type=int, default=160)
-    parser.add_argument("--reset", action="store_true", help="ignore prior JSONL rows")
     args = parser.parse_args(argv)
-
     if args.scan:
         scan_universe(args.bankroll)
-    if args.curve:
-        measurements = load_measurements()
-        candidates = measurements.get("candidates") or []
-        if not candidates:
-            raise SystemExit("measurements file has no candidates; rerun --scan")
-        fetched_at = measurements.get("fetched_at")
-        if args.reset and CURVE_JSONL.exists():
-            # Reset only across a measurements change: rows stamped with the
-            # current scan are a resumable partial sweep (a killed daemon
-            # job continues them), rows from an older scan are stale.
-            stamped: Any = None
-            try:
-                first = CURVE_JSONL.read_text(errors="ignore").splitlines()[:1]
-                stamped = json.loads(first[0]).get("measurements_fetched_at") if first else None
-            except (OSError, ValueError, IndexError):
-                stamped = None
-            if stamped != fetched_at:
-                CURVE_JSONL.unlink()
-        levels = log_spaced(args.lo, args.hi, args.points)
-        log.info(
-            f"[CAPITAL CURVE] sweeping {len(levels)} levels "
-            f"${args.lo:,.0f}..${args.hi:,.0f} over {len(candidates)} measured "
-            f"markets (scan fetched {fetched_at})"
-        )
-        sweep(candidates, levels, measurements_fetched_at=fetched_at)
-        aggregate(expected_points=len(levels))
-    if not (args.scan or args.curve):
+    else:
         parser.print_help()
     return 0
 
