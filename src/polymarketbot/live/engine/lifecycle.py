@@ -1218,11 +1218,18 @@ class LifecycleMixin:
             logger.error(f"Shutdown: quote cancellation failed: {e}")
         try:
             self.flush_wal()
-        except sqlite3.Error as e:
+        except Exception as e:  # noqa: BLE001 - shutdown must still close persistence
             logger.warning(f"Shutdown: WAL checkpoint failed: {e}")
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except sqlite3.Error as e:
-                logger.log("NOTIFY", f"Shutdown: SQLite close failed: {e}")
-            self._conn = None
+        # Serialize connection teardown on the writer lock: closing while an
+        # epoch/snapshot writer holds a cursor on this connection is a
+        # use-after-close race in CPython sqlite3 (measured process death
+        # 2026-12-13 04:11 during a rotation drain, right after the venue
+        # cancel confirmations). Swap _conn to None under the lock so late
+        # writers fail cleanly via _write_transaction's closed guard.
+        try:
+            with self._db_write_lock():
+                conn, self._conn = self._conn, None
+                if conn is not None:
+                    conn.close()
+        except Exception as e:  # noqa: BLE001 - shutdown must not mask the drain
+            logger.log("NOTIFY", f"Shutdown: SQLite close failed: {e}")

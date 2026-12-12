@@ -198,7 +198,13 @@ class StoreMixin:
         Serialising every writer on the same lock removes the other half
         (``database is locked``) between the epoch, snapshot and fill writers.
         """
-        with write_transaction(self._conn, self._db_write_lock()) as cur:
+        conn = self._conn
+        if conn is None:
+            # Engine teardown closed the connection; late writers (feed/recorder
+            # threads finishing a departing slot) must fail cleanly here, not
+            # with an AttributeError on None deep inside write_transaction.
+            raise sqlite3.ProgrammingError("engine connection is closed")
+        with write_transaction(conn, self._db_write_lock()) as cur:
             yield cur
 
     @contextmanager

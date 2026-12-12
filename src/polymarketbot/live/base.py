@@ -1632,11 +1632,14 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             logger.log("NOTIFY", f"Quote cancellation failed during close: {e}")
         try:
             self.flush_wal()
-        except sqlite3.Error as e:
+        except Exception as e:  # noqa: BLE001 - close must continue to teardown
             logger.log("NOTIFY", f"WAL checkpoint failed during close: {e}")
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except sqlite3.Error as e:
-                logger.log("NOTIFY", f"SQLite close failed: {e}")
-            self._conn = None
+        # Same serialized teardown as the live engine close: never close the
+        # connection while another thread's writer holds a cursor on it.
+        try:
+            with self._db_write_lock():
+                conn, self._conn = self._conn, None
+                if conn is not None:
+                    conn.close()
+        except Exception as e:  # noqa: BLE001 - close must not mask the caller
+            logger.log("NOTIFY", f"SQLite close failed during close: {e}")
