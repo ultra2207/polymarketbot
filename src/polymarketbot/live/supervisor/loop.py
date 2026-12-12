@@ -627,9 +627,10 @@ def _build_rich_status(
     body.append(f"| Owned Shares Y={pos_y:.1f} N={pos_n:.1f} ", style="yellow")
     body.append(f"| OpenOrders={q_count} ", style="magenta")
     if rew_day > 0.0 or not is_dry:
-        rew_settled = float(telemetry.get("actual_rewards_usd") or 0.0)
-        settled_tag = f" (Tot ${rew_day + rew_settled:.4f})" if rew_settled > 0.0 else ""
-        body.append(f"| LR Mkt ${rew_mkt:.4f} Day ${rew_day:.4f}{settled_tag} ", style="bold cyan")
+        # No "Tot" figure: Day already falls back to actual_rewards_usd when
+        # the daily field is absent, so Day+settled double-counted the same
+        # money (printed exactly 2x Day on 2026-12-12 live runs).
+        body.append(f"| LR Mkt ${rew_mkt:.4f} Day ${rew_day:.4f} ", style="bold cyan")
         session_trading_net = float(telemetry.get("total_pnl") or 0.0)
         if is_dry:
             session_trading_net -= float(telemetry.get("total_rewards") or 0.0)
