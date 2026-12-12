@@ -306,9 +306,9 @@ def _log_resolution(
     _RESOLUTION_LOGGED.add(key)
     if source.endswith("_conflict") or source.endswith("_later") or confidence <= 0.80:
         # Routine Gamma padding on most markets makes this fire once per
-        # market at startup (3,140x on 2026-12-12); INFO keeps the
-        # once-per-market record in files without labelling it a warning.
-        log.log("NOTIFY", 
+        # market at startup (3,140x on 2026-12-12); WARNING per operator
+        # decision 2026-12-13 keeps it console-visible despite the volume.
+        log.warning(
             f"[EXIT GATE] resolution for {key[:12]} from {source} "
             f"(confidence={confidence:.2f}, ts={ts:.0f}): question and venue date "
             "disagree or the venue bound is late; using the earlier deterministic date."
@@ -822,7 +822,9 @@ def _live_kyle_lambda(
     if reason:
         if _KYLE_LOGGED.get(condition_id) != reason:
             _KYLE_LOGGED[condition_id] = reason
-            log.log("NOTIFY", 
+            # WARNING per operator decision 2026-12-13: fires per candidate
+            # evaluated at startup (~90 markets); console-visible by design.
+            log.warning(
                 f"[EXIT GATE] {condition_id[:12] or 'market'} Kyle breaker "
                 f"disabled: {reason}"
             )
