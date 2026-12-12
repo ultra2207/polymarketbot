@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import sys
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -368,6 +369,105 @@ async def resolve_wallet(ctx: RunContext) -> int | None:
         )
 
     return None
+
+
+def _open_order_ids(listed: Any) -> list[str]:
+    ids: list[str] = []
+    for info in listed or []:
+        if not isinstance(info, dict):
+            continue
+        oid = str(info.get("id") or info.get("orderID") or info.get("order_id") or "")
+        if oid:
+            ids.append(oid)
+    return ids
+
+
+def _cancel_preexisting_open_orders_sync(ctx: RunContext) -> int | None:
+    """Cancel every pre-existing open order on the wallet (thread worker).
+
+    Per-engine startup reconciliation only sees its own market; orders a
+    prior (possibly hard-killed) session left in markets this run did not
+    select would otherwise stay live and fillable, untracked, forever.
+    This sweep runs once after slots are built and before quoting starts:
+    list ALL open orders, cancel each by id behind one measured flight,
+    re-read, bounded by the shutdown cancel-attempt config. An unreadable
+    listing or survivors after the attempts abort startup (fail closed,
+    same posture as per-engine reconciliation) — trading with unmanaged
+    live orders on the wallet is not an option.
+    """
+    client = ctx.clob_client
+    eng = getattr(ctx, "engine", None)
+    rtt_fn = getattr(eng, "_venue_rtt_s", None) if eng is not None else None
+    rtt_s = rtt_fn() if callable(rtt_fn) else None
+    if rtt_s is None:
+        log.critical(
+            "[STARTUP] Pre-existing order sweep refused: the CLOB round trip "
+            "is unmeasured, so a cancel's landing cannot be timed."
+        )
+        return 1
+    attempts = max(1, int(getattr(ctx.deps, "cancel_attempts", 3) or 3))
+    canceled_ids: list[str] = []
+    ids: list[str] = []
+    for attempt in range(1, attempts + 1):
+        try:
+            listed = client.get_open_orders()
+        except ClobAPIError as exc:
+            log.critical(
+                "[STARTUP] Pre-existing order sweep cannot read the open-order "
+                f"listing: {exc}; refusing to trade with unmanaged orders "
+                "possibly live."
+            )
+            return 1
+        ids = _open_order_ids(listed)
+        if not ids:
+            if canceled_ids:
+                log.info(
+                    f"[STARTUP] Cancelled {len(canceled_ids)} pre-existing open "
+                    "order(s) from a prior session; venue listing confirmed "
+                    f"empty: {', '.join(canceled_ids[:8])}"
+                    + (
+                        f" (+{len(canceled_ids) - 8} more)"
+                        if len(canceled_ids) > 8
+                        else ""
+                    )
+                )
+            else:
+                log.info("[STARTUP] No pre-existing open orders on the venue.")
+            return None
+        started = time.perf_counter()
+        unacked = 0
+        for oid in ids:
+            try:
+                acked = bool(client.cancel_order(oid))
+            except Exception:  # noqa: BLE001 - the re-read below decides
+                acked = False
+            if acked:
+                canceled_ids.append(oid)
+            else:
+                unacked += 1
+        if unacked:
+            log.warning(
+                f"[STARTUP] Pre-existing sweep attempt {attempt}/{attempts}: "
+                f"{unacked}/{len(ids)} cancel(s) unacknowledged; "
+                "verifying by re-read."
+            )
+        remaining_s = float(rtt_s) - (time.perf_counter() - started)
+        if remaining_s > 0:
+            time.sleep(remaining_s)
+    log.critical(
+        "[STARTUP] Pre-existing open orders still live after "
+        f"{attempts} sweep attempt(s): {', '.join(ids[:8])}; refusing to "
+        "trade. Verify and cancel manually, then restart."
+    )
+    return 1
+
+
+async def cancel_preexisting_open_orders(ctx: RunContext) -> int | None:
+    """Wallet-wide pre-existing-order sweep; see the sync worker above."""
+    if getattr(ctx, "dry_run", False):
+        log.debug("[STARTUP] Pre-existing order sweep skipped (dry-run venue).")
+        return None
+    return await asyncio.to_thread(_cancel_preexisting_open_orders_sync, ctx)
 
 
 async def _build_pinned_basket(ctx: RunContext, pins: list[dict[str, Any]]) -> bool:

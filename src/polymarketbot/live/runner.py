@@ -326,6 +326,10 @@ async def _run_supervision(ctx: RunContext) -> int:
                 if abort is not None:
                     return abort
                 _startup.build_engine(ctx)
+        with phase("cancel_preexisting_orders"):
+            abort = await _startup.cancel_preexisting_open_orders(ctx)
+        if abort is not None:
+            return abort
         with phase("run_startup_check"):
             abort = await _startup.run_startup_check(ctx)
         if abort is not None:
