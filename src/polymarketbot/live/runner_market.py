@@ -1066,10 +1066,9 @@ def resolve_candidate_market_details(
 
     if isinstance(candidate, Mapping):
         raw_m = candidate.get("raw_market")
-        if (
-            isinstance(raw_m, Mapping)
-            and str(raw_m.get("condition_id", "")).strip().lower() == cid_lower
-        ):
+        if isinstance(raw_m, Mapping) and str(
+            raw_m.get("condition_id") or raw_m.get("conditionId") or ""
+        ).strip().lower() == cid_lower:
             prefetched_market = dict(raw_m)
     elif candidate is not None:
         for tok in getattr(candidate, "tokens", None) or ():
