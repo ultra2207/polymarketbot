@@ -10,11 +10,13 @@ Tracks real-time order book microstructure signals:
 
 from __future__ import annotations
 
+import json
 import math
 import statistics
 import time
 from collections import deque
 from dataclasses import dataclass
+from pathlib import Path
 
 
 def compute_dynamic_ofi_threshold(
@@ -154,6 +156,47 @@ def compute_dynamic_cooldown_duration(
     effective_min = min(min_cooldown_seconds, effective_max * 0.50)
 
     return max(effective_min, min(effective_max, target_cooldown))
+
+
+_COOLDOWN_ARTIFACT = (
+    Path(__file__).resolve().parents[4] / "data" / "derived" / "volatility_cooldown.json"
+)
+_COOLDOWN_CACHE_MTIME: float | None = None
+_COOLDOWN_CACHE_PARAMS: tuple[float, float] | None = None
+
+
+def load_cooldown_params() -> tuple[float, float] | None:
+    """``(base_cooldown_s, severity_exponent)`` from the daemon fit, or None.
+
+    Fitted by ``polymarketbot.tools.fit_volatility_cooldown`` from measured
+    post-jump recovery times on tape (log-log fit of recovery vs severity).
+    Age warns past 7 days and loads anyway (operator rule 2026-12-12);
+    missing/malformed returns ``None`` and the caller uses the structural
+    prior in :func:`compute_dynamic_cooldown_duration` until the daemon's
+    first fit lands. Cached by file mtime.
+    """
+    global _COOLDOWN_CACHE_MTIME, _COOLDOWN_CACHE_PARAMS
+    try:
+        mtime = _COOLDOWN_ARTIFACT.stat().st_mtime
+    except OSError:
+        return None
+    if _COOLDOWN_CACHE_MTIME == mtime:
+        return _COOLDOWN_CACHE_PARAMS
+    from polymarketbot.strategy.reward.artifact_freshness import warn_if_stale
+
+    warn_if_stale(_COOLDOWN_ARTIFACT, "volatility cooldown fit")
+    params: tuple[float, float] | None = None
+    try:
+        payload = json.loads(_COOLDOWN_ARTIFACT.read_text(encoding="utf-8"))
+        base = float(payload["base_cooldown_s"])
+        exponent = float(payload["severity_exponent"])
+        if base > 0.0 and math.isfinite(base) and exponent > 0.0 and math.isfinite(exponent):
+            params = (base, exponent)
+    except (OSError, ValueError, KeyError, TypeError):
+        params = None
+    _COOLDOWN_CACHE_MTIME = mtime
+    _COOLDOWN_CACHE_PARAMS = params
+    return params
 
 
 @dataclass(frozen=True)

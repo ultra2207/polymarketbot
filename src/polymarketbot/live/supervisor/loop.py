@@ -912,6 +912,14 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
         )
     )
     rebalance_due = bool(getattr(ctx, "budget_rebalance_needed", False))
+    # Volatility-breaker trips set an instant-scan trigger on the engine:
+    # a cancelled slot must face its rotate check now, not at the next
+    # 60s cadence tick (operator rule 2026-12-12). Popping consumes it.
+    instant_trigger = False
+    for _eng in [s.engine for s in slots or ()] + [getattr(ctx, "engine", None)]:
+        pop = getattr(_eng, "pop_instant_scan_trigger", None)
+        if callable(pop) and bool(pop()):
+            instant_trigger = True
     # Floor interval only: `last_market_switch_scan` is stamped when a scan
     # *finishes* (switch.py), so the effective cadence is interval + duration.
     due = (now - ctx.last_market_switch_scan) >= switch.MARKET_STATUS_INTERVAL
@@ -929,9 +937,11 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
         trigger_ok = last_finished is None or (
             now - float(last_finished) >= switch.MARKET_STATUS_INTERVAL
         )
-        should_run = due or (triggered and trigger_ok)
+        # Instant (breaker) triggers bypass the cadence gate once: the
+        # flag is consumed by popping above, so this cannot spin.
+        should_run = due or instant_trigger or (triggered and trigger_ok)
     else:
-        should_run = ctx.switcher is not None and (due or rebalance_due)
+        should_run = ctx.switcher is not None and (due or rebalance_due or instant_trigger)
     if should_run and ctx.running:
         ctx.rescan_plan_budget_usd = float(ctx.trading_bankroll)
         ctx._rescan_started_ts = now

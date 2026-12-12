@@ -61,6 +61,7 @@ from polymarketbot.strategy.reward.microstructure import (
     MicrostructureEngine,
     compute_dynamic_cooldown_duration,
     compute_dynamic_volatility_breaker_threshold,
+    load_cooldown_params,
 )
 from polymarketbot.strategy.reward.queue import (
     CapitalMigrationEngine,
@@ -1071,10 +1072,22 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             if self.cooldown_duration_seconds is not None:
                 cooldown_dur = self.cooldown_duration_seconds
             else:
-                cooldown_dur = compute_dynamic_cooldown_duration(
-                    jump_cents_observed=jump_cents,
-                    breaker_threshold_cents=dyn_thresh,
-                )
+                # Daemon-fitted recovery law when published (measured from
+                # tape post-jump recovery times); structural prior until
+                # the first daemon fit lands.
+                fitted = load_cooldown_params()
+                if fitted is not None:
+                    cooldown_dur = compute_dynamic_cooldown_duration(
+                        jump_cents_observed=jump_cents,
+                        breaker_threshold_cents=dyn_thresh,
+                        base_cooldown_seconds=fitted[0],
+                        severity_exponent=fitted[1],
+                    )
+                else:
+                    cooldown_dur = compute_dynamic_cooldown_duration(
+                        jump_cents_observed=jump_cents,
+                        breaker_threshold_cents=dyn_thresh,
+                    )
             self._volatility_cooldown_started_ts = now
             self._volatility_cooldown_until = now + cooldown_dur
             self._trigger_instant_scan = True

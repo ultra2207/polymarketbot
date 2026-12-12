@@ -146,6 +146,16 @@ JOBS: tuple[Job, ...] = (
         validates_cells=True,
     ),
     Job("exit_calibration", "polymarketbot.tools.exit_calibration", 86400, 280, ("census", "--seconds", "240")),
+    # Volatility-breaker hold fitted from measured post-jump recovery times
+    # on tape (was a structural prior: base 120s x severity**1.25).
+    Job(
+        "volatility_cooldown",
+        "polymarketbot.tools.fit_volatility_cooldown",
+        21600,
+        280,
+        ("--seconds", "240"),
+        failure_retry_s=21600.0,
+    ),
     # Refit-block production (queue_fit / deskew_calibration /
     # reserve_calibration / risk partials -> combined live artifacts).
     # This ran inside the live supervisor until 2026-12-12; live/paper
@@ -195,6 +205,7 @@ OUTPUTS = {
     "maker_markout": ROOT / "data" / "derived" / "ctf_maker_markout.json",
     "markout_prints": ROOT / "data" / "derived" / "ctf_maker_markout.json",
     "exit_calibration": ROOT / "data" / "derived" / "exit_calibration.json",
+    "volatility_cooldown": ROOT / "data" / "derived" / "volatility_cooldown.json",
 }
 
 
