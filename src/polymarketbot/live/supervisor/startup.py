@@ -449,9 +449,18 @@ async def _attempt_startup_merges(ctx: RunContext) -> None:
             if not row.get("rewards_min_size"):
                 row["rewards_min_size"] = GammaClient.min_order_size(row)
             if not row.get("rewards_max_spread"):
-                row["rewards_max_spread"] = (
-                    row.get("spread") or row.get("maxSpread") or row.get("rewards_max_spread_cents")
+                _spr = (
+                    row.get("spread")
+                    or row.get("maxSpread")
+                    or row.get("rewards_max_spread_cents")
                 )
+                try:
+                    # Gamma publishes spread as a decimal fraction; the
+                    # resolver validates cents in [0.1, 10.0].
+                    _spr_f = float(_spr)  # type: ignore[arg-type]
+                    row["rewards_max_spread"] = _spr_f * 100.0 if _spr_f < 1.0 else _spr_f
+                except (TypeError, ValueError):
+                    pass
             candidate = {"raw_market": row}
             market = await asyncio.to_thread(
                 resolve_candidate_market_details,
