@@ -1374,8 +1374,16 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
             else:
                 log.error(f"[MARKET SWITCH] Portfolio rescan failed: {exc}")
         return
-    # -- Rewards re-scan & opportunistic switch (every 60 s) -------------
-    if ctx.switcher is not None and now - ctx.last_market_switch_scan >= MARKET_STATUS_INTERVAL:
+    # -- Rewards re-scan & opportunistic switch --------------------------
+    # Cadence is the switch-attempt floor (600s), not the 60s lifecycle
+    # poll: execution attempts are gated to one per SWITCH_MIN_INTERVAL_S,
+    # so scanning faster only re-decides the same verdict while burning a
+    # full-universe pass (measured 9-46s) every minute. Eviction checks
+    # (hostile/cooldown) ride this cadence; sub-10-minute cooldowns simply
+    # expire and quoting resumes on the current market.
+    if ctx.switcher is not None and now - ctx.last_market_switch_scan >= max(
+        MARKET_STATUS_INTERVAL, SWITCH_MIN_INTERVAL_S
+    ):
         ctx.last_market_switch_scan = now
         hostile_reason = _hostile_market_reason_for_engine(ctx.engine, ctx.market, now)
         pre_event_reason = _active_catalyst_exit_reason(
