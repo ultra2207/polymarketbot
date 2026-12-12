@@ -667,6 +667,17 @@ def _hostile_market_reason_for_engine(
     if float(getattr(engine, "_volatility_cooldown_until", 0.0) or 0.0) > now:
         return "volatility_cooldown"
 
+    if bool(getattr(engine, "_no_quotable_legs", False)):
+        # Both legs refused a band-scoring price (queue-aware veto on a
+        # book whose touch sits outside the reward band): the slot earns
+        # $0 live at ANY cash level, so the insufficient-lot rescue below
+        # (top-up / hold unquoted for the next allocation) can only loop
+        # — the allocator re-funds the same cold-priced market forever
+        # while its capital sits free (2026-12-12: 7 slots, ~$440 idle).
+        # Drain the flat slot and exclude the condition from re-picks
+        # until a later universe scan re-prices it from a fresh book.
+        return "no_quotable_leg"
+
     if bool(getattr(engine, "_min_size_suppressed", False)) or bool(
         getattr(engine, "_min_size_rotation_pending", False)
     ):

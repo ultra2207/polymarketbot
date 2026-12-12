@@ -1011,6 +1011,11 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         self._rotation_pending = False
         self._quote_floor_unfunded = False
         self._quote_floor_unfunded_key: tuple[float, float] | None = None
+        # Both legs refused a band-scoring price this tick (queue-aware
+        # veto): live yield is $0 at any cash level, unlike a cash order
+        # floor. The supervisor drains flat slots in this state instead
+        # of trying to top them up (quoting.py floor block).
+        self._no_quotable_legs = False
         self._min_size_refusal_logged = False
         self.price_jump_threshold_cents = (
             float(price_jump_threshold_cents) if price_jump_threshold_cents is not None else None

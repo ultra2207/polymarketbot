@@ -200,6 +200,12 @@ def _read_back_universe_census(
         return None
 
 
+def _universe_partial_path() -> Path:
+    """Sidecar holding an in-progress/truncated walk (never the live census)."""
+    path = Path(state.UNIVERSE_CACHE_PATH)
+    return path.with_name(f"{path.stem}.partial{path.suffix}")
+
+
 def _write_universe_disk(
     *,
     fetched_at: float,
@@ -209,6 +215,15 @@ def _write_universe_disk(
     markets: list[dict[str, Any]],
 ) -> bool:
     """Persist the fetched universe and verify it landed; ``True`` only if it did.
+
+    Routing: a COMPLETE census (``truncation is None``) replaces the shared
+    cache file; every truncated write — budget stops and the every-20-pages
+    progress callbacks — goes to the ``.partial`` sidecar instead. The
+    previous complete census therefore survives any interrupted walk
+    (measured 2026-12-12: progress writes to the main path overwrote a
+    complete 124k census with a 60k prefix the moment a fresh walk started,
+    and a kill left only the truncation). A successful complete write
+    removes the now-superseded sidecar.
 
     A census write can fail silently after a ten-minute fetch (measured
     2026-12-10: a 124,500-pool fetch was never persisted and the next run paid
@@ -228,7 +243,8 @@ def _write_universe_disk(
         "truncation": list(truncation) if truncation is not None else None,
         "rows": rows,
     }
-    path = Path(state.UNIVERSE_CACHE_PATH).resolve()
+    main_path = Path(state.UNIVERSE_CACHE_PATH).resolve()
+    path = main_path if truncation is None else _universe_partial_path().resolve()
     temp = path.with_suffix(path.suffix + ".tmp")
     text = ""
     size = 0
@@ -273,6 +289,13 @@ def _write_universe_disk(
         f"[SCANNER UNIVERSE PERSISTED] path={path} pools={len(markets)} "
         f"bytes={size} fetched_at={fetched_at:.0f}"
     )
+    if truncation is None:
+        # A complete census supersedes any in-progress sidecar: drop it so
+        # the next walk cannot resume from a stale prefix.
+        try:
+            _universe_partial_path().resolve().unlink(missing_ok=True)
+        except OSError:
+            pass
     return True
 
 
@@ -280,28 +303,32 @@ def _read_partial_universe() -> tuple[list[dict[str, Any]], str] | None:
     """A truncated census and its resume cursor, regardless of TTL.
 
     A fetch that hits its time budget persists the pages it collected and the
-    cursor it stopped at. The next fetch resumes from that cursor instead of
-    re-reading the pages already on disk, so a universe larger than one budget
-    completes across consecutive scans instead of truncating forever.
+    cursor it stopped at in the ``.partial`` sidecar (see
+    ``_write_universe_disk`` routing). The next fetch resumes from that cursor
+    instead of re-reading the pages already on disk, so a universe larger
+    than one budget completes across consecutive walks instead of truncating
+    forever. A legacy truncated main cache (written before the sidecar
+    routing) is still honoured as a fallback seed.
     """
-    try:
-        path = Path(state.UNIVERSE_CACHE_PATH)
-        if not path.exists():
-            return None
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    truncation = payload.get("truncation")
-    cursor = payload.get("cursor")
-    if not truncation or not cursor:
-        return None
-    rows = payload.get("rows")
-    if not isinstance(rows, list):
-        return None
-    markets = [m for m in (_market_from_universe_row(r) for r in rows) if m]
-    return markets, str(cursor)
+    for path in (_universe_partial_path(), Path(state.UNIVERSE_CACHE_PATH)):
+        try:
+            if not path.exists():
+                continue
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        truncation = payload.get("truncation")
+        cursor = payload.get("cursor")
+        if not truncation or not cursor:
+            continue
+        rows = payload.get("rows")
+        if not isinstance(rows, list):
+            continue
+        markets = [m for m in (_market_from_universe_row(r) for r in rows) if m]
+        return markets, str(cursor)
+    return None
 
 
 def _read_universe_disk() -> dict[str, Any] | None:
@@ -783,7 +810,26 @@ def find_optimal_lp_markets(
         # in-process cache with the fetch time it actually came from, so the
         # age a scan reports is the age of the measurement, not of the load.
         disk_universe = _read_universe_disk()
-        if disk_universe is not None and disk_universe.get("truncation") is None:
+        if disk_universe is not None and (
+            disk_universe.get("truncation") is None or fetch_budget_s is not None
+        ):
+            # A truncated disk census is still a complete cold universe for
+            # a BOUNDED live scan: trading startup must not synchronously
+            # walk the remaining tens of thousands of pools (measured
+            # 2026-12-12: paper startup blocked >600s in the resume walk
+            # while the daemon's hourly census owned the same cursor).
+            # Completion is the daemon census's job (unlimited walk,
+            #``refresh_universe_census``); a bounded scan prices from the
+            # pools on disk and keeps the truncation visible downstream.
+            # Only an unbounded caller (fetch_budget_s is None) resumes
+            # the walk inline below.
+            if disk_universe.get("truncation") is not None:
+                logger.info(
+                    f"[SCANNER UNIVERSE PARTIAL] using truncated disk census "
+                    f"({len(disk_universe['markets'])} pools, truncation="
+                    f"{disk_universe.get('truncation')!r}) for this bounded live "
+                    "scan; completion deferred to the daemon census"
+                )
             universe_source = "disk"
             raw_markets = disk_universe["markets"]
             pages = int(disk_universe["pages"])

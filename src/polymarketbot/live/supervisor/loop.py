@@ -1032,7 +1032,20 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
     # *finishes* (switch.py), so the effective cadence is interval + duration.
     due = (now - ctx.last_market_switch_scan) >= switch.MARKET_STATUS_INTERVAL
     if is_portfolio:
-        should_run = has_draining_slot or has_unfundable_slot or rebalance_due or due
+        # Triggered rescans (draining / unfundable slot, budget rebalance)
+        # react immediately ONCE, then follow the measured scan cadence:
+        # an unfundable slot that a rescan could not rescue (e.g. both
+        # legs band-refused) otherwise relaunches a full rescan every
+        # loop tick — measured 0.2s scan/supervise spin with log spam
+        # (2026-12-12 paper run tail). Decisions still price on the 60s
+        # scan the operator endorsed; the trigger only removes the
+        # first-reaction latency, not the cadence.
+        triggered = has_draining_slot or has_unfundable_slot or rebalance_due
+        last_finished = getattr(ctx, "_last_rescan_finished_ts", None)
+        trigger_ok = last_finished is None or (
+            now - float(last_finished) >= switch.MARKET_STATUS_INTERVAL
+        )
+        should_run = due or (triggered and trigger_ok)
     else:
         should_run = ctx.switcher is not None and (due or rebalance_due)
     if should_run and ctx.running:

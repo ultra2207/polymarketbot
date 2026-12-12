@@ -531,6 +531,7 @@ def rebind_engine_to_market(
     # fresh lot, so its refusal latch and rotation request start clear.
     engine._min_size_suppressed = False
     engine._quote_floor_unfunded = False
+    engine._no_quotable_legs = False
     engine._min_size_rotation_pending = False
     engine._min_size_refusal_logged = False
     engine._market_entry_ts = time.time()

@@ -1086,10 +1086,59 @@ class QuotingMixin:
         )
         if side_u == "BUY":
             if rounded <= float(best_bid) + 1e-12:
+                # Behind the touch is not exempt from the reward band: a
+                # quote resting >= max_spread from the mid scores exactly
+                # zero yet still locks collateral and can fill. Refuse it
+                # on the same measured rule as the join-the-touch path
+                # below (2026-12-12: zero-score epochs with capital locked).
+                try:
+                    behind_max_spread = float(getattr(self, "rewards_max_spread", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    behind_max_spread = 0.0
+                if behind_max_spread > 0.0:
+                    behind_distance_c = float(order_spread_cents(rounded, mid_value, side_u))
+                    if behind_distance_c >= behind_max_spread - 1e-9:
+                        key = (
+                            str(getattr(self, "condition_id", "") or ""),
+                            tok_u,
+                            side_u,
+                            "no-band-behind",
+                        )
+                        if key not in _FRONT_QUEUE_LOGGED:
+                            _FRONT_QUEUE_LOGGED.add(key)
+                            logger.warning(
+                                f"[QUEUE FRONT] {tok_u} {side_u}: behind-touch quote "
+                                f"{rounded:.4f} is {behind_distance_c:.2f}c from the mid "
+                                f"{mid_value:.4f}, outside the {behind_max_spread:.2f}c "
+                                "reward band; refusing instead of resting out of band at $0 score"
+                            )
+                        return None
                 return rounded
             join = float(best_bid)
         elif side_u == "SELL":
             if rounded >= float(best_ask) - 1e-12:
+                try:
+                    behind_max_spread_s = float(getattr(self, "rewards_max_spread", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    behind_max_spread_s = 0.0
+                if behind_max_spread_s > 0.0:
+                    behind_distance_c_s = float(order_spread_cents(rounded, mid_value, side_u))
+                    if behind_distance_c_s >= behind_max_spread_s - 1e-9:
+                        key = (
+                            str(getattr(self, "condition_id", "") or ""),
+                            tok_u,
+                            side_u,
+                            "no-band-behind",
+                        )
+                        if key not in _FRONT_QUEUE_LOGGED:
+                            _FRONT_QUEUE_LOGGED.add(key)
+                            logger.warning(
+                                f"[QUEUE FRONT] {tok_u} {side_u}: behind-touch quote "
+                                f"{rounded:.4f} is {behind_distance_c_s:.2f}c from the mid "
+                                f"{mid_value:.4f}, outside the {behind_max_spread_s:.2f}c "
+                                "reward band; refusing instead of resting out of band at $0 score"
+                            )
+                        return None
                 return rounded
             join = float(best_ask)
         else:
@@ -1372,8 +1421,17 @@ class QuotingMixin:
                 else 0.0
             )
             configured = max(0.0, math.floor(float(self.quote_size) * 100.0 + 1e-6) / 100.0)
+            # A zero active price sum means BOTH legs were refused a
+            # band-scoring price (queue-aware veto), not that cash is
+            # short: no top-up can fix it, and the slot earns $0 live
+            # while the allocator still counts it funded — capital sits
+            # free (2026-12-12 paper run: $440 across 7 slots, $791 total
+            # idle vs cap). Keep it distinct from the cash order floor so
+            # the supervisor drains + excludes the slot instead of the
+            # rescue/hold loop.
+            no_quotable_legs = active_price_sum <= 0.0
             unfunded = (
-                active_price_sum <= 0.0
+                no_quotable_legs
                 or affordable_shares + 1e-9 < floor_shares
                 or (floor_shares <= 0 and min_order_usd > 0.0)
             )
@@ -1381,6 +1439,7 @@ class QuotingMixin:
             if unfunded:
                 self._min_size_suppressed = True
                 self._quote_floor_unfunded = True
+                self._no_quotable_legs = bool(no_quotable_legs)
                 # One detection per market: the supervisor tops the slice up to
                 # the measured lot or rotates the slot, and no further quote
                 # attempt happens until it does.
@@ -1406,13 +1465,21 @@ class QuotingMixin:
                 last_warn = float(getattr(self, "_last_min_size_warn_ts", 0.0) or 0.0)
                 if ts - last_warn >= 30.0:
                     self._last_min_size_warn_ts = float(ts)
-                    logger.warning(
-                        f"[ORDER FLOOR] Cash ${cash_balance:.2f} funds {affordable_shares:.2f} "
-                        f"share(s) at combined price {active_price_sum:.3f}, below the CLOB floor "
-                        f"{floor_shares:.2f} (5 shares and $1/leg; "
-                        f"min_order_size={min_order_usd:.0f} shares) for {self.condition_id}; "
-                        "marking the slot unfunded and cancelling quotes."
-                    )
+                    if no_quotable_legs:
+                        logger.warning(
+                            f"[NO QUOTABLE LEG] Both legs refused a band-scoring price "
+                            f"(queue-aware veto) for {self.condition_id}; live yield is $0 "
+                            "at any cash level — marking the slot for drain and "
+                            "reallocation, cancelling quotes."
+                        )
+                    else:
+                        logger.warning(
+                            f"[ORDER FLOOR] Cash ${cash_balance:.2f} funds {affordable_shares:.2f} "
+                            f"share(s) at combined price {active_price_sum:.3f}, below the CLOB floor "
+                            f"{floor_shares:.2f} (5 shares and $1/leg; "
+                            f"min_order_size={min_order_usd:.0f} shares) for {self.condition_id}; "
+                            "marking the slot unfunded and cancelling quotes."
+                        )
                 self._cancel_quote("BUY_YES")
                 self._cancel_quote("BUY_NO")
                 self._cancel_quote("SELL_YES")
@@ -1421,6 +1488,7 @@ class QuotingMixin:
             self._min_size_suppressed = False
             self._quote_floor_unfunded = False
             self._quote_floor_unfunded_key = None
+            self._no_quotable_legs = False
             clear_unfunded_latch(str(getattr(self, "condition_id", "") or ""))
             # Never floor below the lot: an affordable count at or above the
             # floor quotes the configured size clamped to [floor, affordable].
