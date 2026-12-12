@@ -1659,6 +1659,7 @@ def set_run_db_path(path: str | Path | None) -> None:
     global _RUN_DB_PATH
     _RUN_DB_PATH = Path(str(path)) if path else None
     _EPOCH_INPUTS_CACHE["mtime"] = None
+    log.info(f"[PORTFOLIO MILP] venue-epoch pricing DB: {_RUN_DB_PATH}")
 
 
 def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float]]:
