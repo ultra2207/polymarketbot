@@ -1036,8 +1036,8 @@ async def _deploy_replacement_plan(
         ctx.slots.append(slot)
         eng.trading_enabled = not feed_stale and bool(ctx.feed.is_ws_connected)
         log.info(
-            f"[PORTFOLIO] Deployed freed ${effective_cap:.2f} into {mkt['question'][:32]} "
-            f"({quote_sz:.0f}sh @ {spread_off:.2f}c)."
+            f"[PORTFOLIO] Deployed freed ${effective_cap:.2f} into '{mkt['question'][:40]}' "
+            f"({quote_sz:.0f}sh @ {spread_off:.2f}c)"
         )
         return float(effective_cap)
 
@@ -1179,10 +1179,15 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
             # with a fresh epoch. A 60 s jump is a pause signal, not a
             # permanent exit; the exit kernel's own variance cutoff still
             # drains the market when it is structurally too dangerous.
-            log.warning(
-                f"[PORTFOLIO] {slot.condition_id[:12]} is in a volatility "
-                "cooldown; pausing quotes and keeping the slot"
-            )
+            # Warn once per cooldown episode, not every scan pass while the
+            # hold runs (2026-12-12 live: identical WARNING each minute).
+            _cd_until = float(getattr(slot.engine, "_volatility_cooldown_until", 0.0) or 0.0)
+            if float(getattr(slot, "_cd_warned_until", 0.0) or 0.0) != _cd_until:
+                slot._cd_warned_until = _cd_until  # type: ignore[attr-defined]
+                log.warning(
+                    f"[PORTFOLIO] '{str(slot.market.get('question') or slot.condition_id[:12])[:40]}' "
+                    "volatility cooldown; pausing quotes and keeping the slot"
+                )
             drain_why = None
         if drain_why == "missing_hourly_lr_yield":
             # A missing yield measurement is not an exit: the slot was funded

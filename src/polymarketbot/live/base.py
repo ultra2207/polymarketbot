@@ -1034,8 +1034,8 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             if now - self._last_cooldown_log_time >= 60.0:
                 self._last_cooldown_log_time = now
                 logger.warning(
-                    f"[ASYMMETRIC TOXICITY DEFENSE] Volatility cooldown active for condition {self.condition_id} "
-                    f"({self._volatility_cooldown_until - now:.1f}s remaining). Quotes cancelled/suppressed."
+                    f"[VOLATILITY] cooldown {self._volatility_cooldown_until - now:.0f}s "
+                    f"remaining {str(self.condition_id)[:12]}"
                 )
             return True
 
@@ -1051,6 +1051,17 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         max_px = max(prices)
         min_px = min(prices)
         jump_cents = (max_px - min_px) * 100.0
+        # The breaker arms only after the configured number of distinct mid
+        # prints (RiskConfig.price_jump_min_samples): a max-min over the
+        # first handful of ticks after deploy — initial book-sync snapshots
+        # included — trips on seeding artifacts, not measured volatility
+        # (2026-12-12 live: tripped 5s after deploy on a fresh slot).
+        min_samples = 20
+        cfg = getattr(getattr(self, "risk_manager", None), "config", None)
+        if cfg is not None:
+            min_samples = max(2, int(getattr(cfg, "price_jump_min_samples", 20) or 20))
+        if len(set(prices)) < min_samples:
+            return False
 
         if self.price_jump_threshold_cents is not None:
             dyn_thresh = self.price_jump_threshold_cents
@@ -1106,9 +1117,8 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
                 timestamp=now,
             )
             logger.warning(
-                f"[ASYMMETRIC TOXICITY DEFENSE] Dynamic price jump volatility breaker triggered: {msg} "
-                f"Active quotes cancelled; entering {cooldown_dur:.0f}s cooldown until ts={self._volatility_cooldown_until:.1f}. "
-                f"Triggering instant opportunity scanner for market rotation."
+                f"[VOLATILITY] jump {jump_cents:.2f}c > {dyn_thresh:.2f}c; "
+                f"cooldown {cooldown_dur:.0f}s {str(self.condition_id)[:12]}"
             )
             return True
 

@@ -3505,9 +3505,17 @@ def rotate_crowded_slots(
             # (>=300s per fill tranche) in Tier-2 sizing (deskew.py).
             eng._rotation_pending = True
             ctx.budget_rebalance_needed = True
+            _out_q = str(slot.market.get("question") or slot.condition_id[:12])[:40]
+            _in_q = ""
+            for _plan in plans:
+                _pcid = str(_plan.get("condition_id") or "")
+                if _pcid and _pcid not in active_cids:
+                    _in_q = str((_plan.get("candidate") or {}).get("question") or "")[:40]
+                    break
             log.info(
-                f"[PORTFOLIO ROTATE] {slot.condition_id[:12]} "
-                f"${y_now:.2f}/d -> water ${water_yield * cap:.2f}/d "
+                f"[PORTFOLIO ROTATE] '{_out_q}'"
+                + (f" -> '{_in_q}'" if _in_q else "")
+                + f" ${y_now:.2f}/d -> water ${water_yield * cap:.2f}/d "
                 f"(reset {reset_s / 60.0:.0f}min"
                 + (f", cd{hold_s:.0f}s" if hold_s > 0.0 else "")
                 + ")"

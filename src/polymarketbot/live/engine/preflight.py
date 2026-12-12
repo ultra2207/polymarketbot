@@ -299,12 +299,16 @@ class PreflightMixin:
             api_key_configured=api_ok and has_key and not format_errors,
             rpc_connected=rpc_ok,
             wallet_address=addr,
-            usdc_balance=free_cash,
+            # Report the wallet basis, not this engine's slice remainder:
+            # in a portfolio get_cash() is slice-scoped ($23.49 of a $43.38
+            # wallet) and printing it as wallet free cash reads as a second,
+            # smaller wallet next to the banner's CLOB wallet line.
+            usdc_balance=basis_cash,
             pol_balance=self.pol_balance,
             allowances_approved=approved,
             dry_run_mode=self.dry_run,
             recommendations=recs,
-            free_cash=free_cash,
+            free_cash=basis_cash,
             locked_cash=locked_cash,
             order_version=order_version,
         )
