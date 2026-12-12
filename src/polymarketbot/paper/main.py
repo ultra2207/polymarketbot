@@ -35,15 +35,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help=(
-            "Max fraction of paper bankroll to deploy (0.85 or 85 for 85%%). "
-            "Defaults to 85%% only when neither --max-budget nor --max-budget-percentage is supplied."
+            "Max fraction of paper bankroll to deploy (0.98 or 98 for 98%%). "
+            "Defaults to 98%% only when neither --max-budget nor --max-budget-percentage is supplied."
         ),
     )
     parser.add_argument(
         "--max-budget",
         type=float,
         default=None,
-        help="Absolute sizing-cap ceiling in USD (default: none; uses 85%% of bankroll if no budget flag is passed).",
+        help="Absolute sizing-cap ceiling in USD (default: none; uses 98%% of bankroll if no budget flag is passed).",
     )
     parser.add_argument("--condition-id", type=str, default=None,
                         help="Pin one market by condition id instead of the KKT "

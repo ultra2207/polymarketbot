@@ -1193,7 +1193,10 @@ def optimize_spread_offset(
     return chosen["s_cents"], telemetry
 
 
-DEFAULT_MAX_BUDGET_PCT = 0.85
+# Operator-set default deployable fraction when no budget flag is passed
+# (raised 0.85 -> 0.98 on 2026-12-12); an explicit --max-budget or
+# --max-budget-percentage always wins over this default.
+DEFAULT_MAX_BUDGET_PCT = 0.98
 
 
 @dataclass(frozen=True)

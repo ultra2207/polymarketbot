@@ -629,7 +629,9 @@ def _build_rich_status(
     if rew_day > 0.0 or not is_dry:
         # No "Tot" figure: Day already falls back to actual_rewards_usd when
         # the daily field is absent, so Day+settled double-counted the same
-        # money (printed exactly 2x Day on 2026-12-12 live runs).
+        # money (printed exactly 2x Day on 2026-12-12 live runs). rew_settled
+        # itself stays: _wallet_accrual_until_reset below consumes it.
+        rew_settled = float(telemetry.get("actual_rewards_usd") or 0.0)
         body.append(f"| LR Mkt ${rew_mkt:.4f} Day ${rew_day:.4f} ", style="bold cyan")
         session_trading_net = float(telemetry.get("total_pnl") or 0.0)
         if is_dry:

@@ -72,15 +72,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=None,
         help=(
-            "Max fraction of the CLOB wallet to deploy (0.85 or 85 for 85%%). "
-            "Defaults to 85%% only when neither --max-budget nor --max-budget-percentage is supplied."
+            "Max fraction of the CLOB wallet to deploy (0.98 or 98 for 98%%). "
+            "Defaults to 98%% only when neither --max-budget nor --max-budget-percentage is supplied."
         ),
     )
     parser.add_argument(
         "--max-budget",
         type=float,
         default=None,
-        help="Absolute sizing-cap ceiling in USD (default: none; uses 85%% of wallet if no budget flag is passed).",
+        help="Absolute sizing-cap ceiling in USD (default: none; uses 98%% of wallet if no budget flag is passed).",
     )
     parser.add_argument(
         "--initial-cash",

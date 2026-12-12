@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from polymarketbot.logs import get_logger
+from polymarketbot.strategy.sizing import DEFAULT_MAX_BUDGET_PCT
 
 log = get_logger(__name__)
 
@@ -177,9 +178,15 @@ def audit_db(db: Path, capital: float, rep: Report, documented_shutdown: set[str
         )
 
     utilisation = max((capital - float(r["cash"])) / capital for r in snaps) if capital else 0.0
-    rep.fact(f"max capital utilisation={utilisation:.2%} (sizing cap 85%)")
-    if capital >= 10000.0 and utilisation > 0.86:
-        rep.issue(f"capital utilisation {utilisation:.2%} exceeds the 85% sizing cap")
+    rep.fact(
+        f"max capital utilisation={utilisation:.2%} "
+        f"(sizing cap {DEFAULT_MAX_BUDGET_PCT:.0%})"
+    )
+    if capital >= 10000.0 and utilisation > DEFAULT_MAX_BUDGET_PCT + 0.01:
+        rep.issue(
+            f"capital utilisation {utilisation:.2%} exceeds the "
+            f"{DEFAULT_MAX_BUDGET_PCT:.0%} sizing cap"
+        )
 
     deskew = list(conn.execute("select pathway, urgency, savings_cents from deskew_events"))
     for row in deskew:

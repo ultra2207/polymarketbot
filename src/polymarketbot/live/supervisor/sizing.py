@@ -216,7 +216,7 @@ def apply_sizing_cap(ctx: RunContext) -> int | None:
         return 1
     if cap.used_default_pct:
         log.info(
-            f"[SIZING CAP] Default --max-budget-percentage 85.0% applied "
+            f"[SIZING CAP] Default --max-budget-percentage {DEFAULT_MAX_BUDGET_PCT * 100.0:.1f}% applied "
             f"(no --max-budget or --max-budget-percentage passed): "
             f"${ctx.trading_bankroll:.2f} of ${ctx.total_wallet:.2f} wallet."
         )
