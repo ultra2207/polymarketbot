@@ -82,7 +82,7 @@ class MarketOpportunity:
     # tick. All three are inputs, never defaults.
     allocated_capital_usd: float | None = None
     quote_horizon_s: float | None = None
-    tick_size: float | None = None
+    level_size_shares: float | None = None
     # The measured quantities this score was built from: horizon fill
     # probability, required flow, signed markout, quote size, fills per day and
     # the market's tape regime (with its window and print count).
@@ -124,6 +124,7 @@ class MarketOpportunity:
             "allocated_capital_usd": self.allocated_capital_usd,
             "quote_horizon_s": self.quote_horizon_s,
             "tick_size": self.tick_size,
+            "level_size_shares": self.level_size_shares,
             "measured_inputs": self.measured_inputs,
         }
 

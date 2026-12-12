@@ -179,6 +179,7 @@ _OBJECT_MARKET_FIELDS = (
     "allocated_capital_usd",
     "quote_horizon_s",
     "tick_size",
+    "level_size_shares",
     "quote_size",
     "p_fill",
     "stay_fraction",
@@ -500,6 +501,25 @@ def _measured_clob_rtt_s(engine: Any) -> float | None:
             return milliseconds / 1000.0
     return None
 
+def _measured_taker_delay_s(engine: Any) -> float | None:
+    """This engine's measured taker delay in seconds, or ``None``.
+
+    Mirrors the deskew engine's own flight accounting: the taker delay is
+    whatever the venue measured for this engine (``_taker_delay_s``), and an
+    unmeasured delay refuses the taker route rather than pricing it at zero.
+    """
+    if engine is None:
+        return None
+    fn = getattr(engine, "_taker_delay_s", None)
+    if not callable(fn):
+        return None
+    try:
+        value = float(fn())
+    except Exception:  # noqa: BLE001 - a failed measurement is unmeasured
+        return None
+    return value if math.isfinite(value) and value >= 0.0 else None
+
+
 
 def _expected_fill_wait_s(horizon_s: float, p_fill: float) -> float | None:
     """Exponential expected wait from a measured horizon fill probability."""
@@ -550,6 +570,7 @@ def _time_to_flatten_s(
     *,
     held_shares: float = 0.0,
     rtt_s: float | None = 0.0,
+    taker_delay_s: float | None = None,
 ) -> float | None:
     """Measured time to clear ``shares``, or ``None`` when the telemetry is absent."""
     if shares <= 0.0:
@@ -563,11 +584,34 @@ def _time_to_flatten_s(
     if quote_size is None or quote_size <= 0.0 or rate is None:
         return None
     p_fill, horizon_s = rate
+    # Taker route: crossing the touch clears up to the measured touch depth
+    # (``level_size_shares``) in one measured flight (RTT + taker delay);
+    # any remainder beyond that depth waits on passive fills at the measured
+    # rate. The EV already charges the crossing cost on this route, so the
+    # lead time must price the fastest *available* unwind, not only the
+    # passive one - otherwise quiet free-LR markets (near-zero fill rate,
+    # deep book) are excluded by construction.
+    depth = _first_num(market, ("level_size_shares",))
+    taker_flight_s: float | None = None
+    if (
+        rtt_s is not None
+        and taker_delay_s is not None
+        and math.isfinite(rtt_s)
+        and math.isfinite(taker_delay_s)
+        and depth is not None
+        and depth > 0.0
+    ):
+        taker_flight_s = float(rtt_s) + float(taker_delay_s)
     if p_fill <= 0.0:
         # A measured zero fill probability means a resting quote never builds
-        # inventory; there is nothing to flatten.  With held inventory it means
-        # the position cannot be unwound by the measured flow, so fail safe.
-        return 0.0 if held_shares <= 0.0 else None
+        # inventory; there is nothing to flatten.  With held inventory the
+        # passive route is closed, but a taker flight that covers the whole
+        # position at the touch still unmeasured-flow markets safely.
+        if held_shares <= 0.0:
+            return 0.0
+        if taker_flight_s is not None and depth is not None and depth >= shares:
+            return taker_flight_s
+        return None
     wait_s = _expected_fill_wait_s(horizon_s, p_fill)
     if wait_s is None:
         return None
@@ -579,6 +623,12 @@ def _time_to_flatten_s(
     total_s = fills_needed * wait_s
     if math.isfinite(rtt_s) and rtt_s > 0.0:
         total_s += rtt_s
+    if taker_flight_s is not None and depth is not None:
+        taker_total_s = taker_flight_s
+        remainder = shares - depth
+        if remainder > 0.0:
+            taker_total_s += max(1, math.ceil(remainder / quote_size - 1e-9)) * wait_s
+        total_s = min(total_s, taker_total_s)
     return total_s
 
 
@@ -1060,6 +1110,7 @@ def build_inputs(
         mid,
         held_shares=held_net_shares,
         rtt_s=_measured_clob_rtt_s(engine),
+        taker_delay_s=_measured_taker_delay_s(engine),
     )
 
     # The variance term prices *held* inventory, not the planned quote: a flat

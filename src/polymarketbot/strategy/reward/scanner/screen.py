@@ -354,6 +354,7 @@ class OpportunityScanner:
             allocated_capital_usd=float(allocated_capital_usd),
             quote_horizon_s=float(quote_horizon_s),
             tick_size=float(tick_size),
+            level_size_shares=lvl_size,
             measured_inputs={
                 "p_fill": yield_metrics["p_fill"],
                 "priced_horizon_s": yield_metrics["priced_horizon_s"],
