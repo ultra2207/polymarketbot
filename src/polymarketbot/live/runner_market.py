@@ -603,6 +603,26 @@ def _resolve_token(requested: str | None, discovered: str | None, label: str, ci
     )
 
 
+def _passes_exit_gate(candidate: Any) -> bool:
+    """Auto-select screen: the same exit gate the switch scan applies.
+
+    Startup's single-market fallback picked near-resolution markets the
+    gate evicts within a minute (2026-12-12: BoI, then 4+ ships) while
+    the KKT path gates candidates at solve time. A candidate the gate
+    cannot price or would immediately evict is never auto-selected; an
+    unreadable gate verdict also fails closed (unmeasured is not passed).
+    """
+    try:
+        from polymarketbot.live.supervisor.exit_gate import (
+            exit_reason as _gate_exit_reason,
+        )
+
+        return _gate_exit_reason(candidate, time.time()) is None
+    except Exception as exc:  # noqa: BLE001 - unpriceable candidate never auto-selected
+        log.debug(f"[MARKET SELECT] exit-gate screen failed for candidate: {exc}")
+        return False
+
+
 def resolve_market_details(
     feed: LivePolymarketFeed,
     clob: Any,
@@ -699,17 +719,21 @@ def resolve_market_details(
             # A live run skips a neg-risk candidate only when no settlement path
             # exists for it; a v1 neg-risk pair merges through the NegRiskAdapter
             # (EOA) or the relayer's CTF collateral adapter.
-            best = next(
-                (
-                    candidate
-                    for candidate in optimal_markets
-                    if not (
-                        skip_neg_risk
-                        and _payload_is_neg_risk(candidate.get("raw_market"))
-                    )
-                ),
-                None,
-            )
+            best = None
+            gated_out = 0
+            for candidate in optimal_markets:
+                if skip_neg_risk and _payload_is_neg_risk(candidate.get("raw_market")):
+                    continue
+                if not _passes_exit_gate(candidate):
+                    gated_out += 1
+                    continue
+                best = candidate
+                break
+            if gated_out:
+                log.info(
+                    f"[MARKET SELECT] Skipped {gated_out} candidate(s) failing "
+                    "the exit gate at auto-select."
+                )
             if best is not None:
                 target_market = best.get("raw_market")
                 competing_score_override = _coerce_float(
@@ -731,11 +755,15 @@ def resolve_market_details(
                 )
         if target_market is None and markets:
             skipped_neg_risk = 0
+            skipped_gate = 0
             for market in sorted(markets, key=_reward_rate, reverse=True):
                 if market.get("closed") is True or market.get("archived") is True:
                     continue
                 if skip_neg_risk and _payload_is_neg_risk(market):
                     skipped_neg_risk += 1
+                    continue
+                if not _passes_exit_gate(market):
+                    skipped_gate += 1
                     continue
                 tokens = market.get("tokens") or []
                 if len(tokens) >= 2:
@@ -746,6 +774,11 @@ def resolve_market_details(
                     f"[MARKET SELECT] Skipped {skipped_neg_risk} neg-risk market(s): "
                     "no settlement path is available (neither EOA CTF settlement "
                     "nor the relayer)."
+                )
+            if skipped_gate:
+                log.warning(
+                    f"[MARKET SELECT] Skipped {skipped_gate} market(s) failing "
+                    "the exit gate at auto-select."
                 )
         if target_market is None:
             raise SystemExit(
