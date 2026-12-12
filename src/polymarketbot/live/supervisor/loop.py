@@ -1031,13 +1031,6 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
     # Floor interval only: `last_market_switch_scan` is stamped when a scan
     # *finishes* (switch.py), so the effective cadence is interval + duration.
     due = (now - ctx.last_market_switch_scan) >= switch.MARKET_STATUS_INTERVAL
-    if not is_portfolio:
-        # Single-market switch scans run at the switch-attempt floor
-        # (600s): with execution gated to one attempt per 10 minutes,
-        # scanning every 60s only burns CPU re-deciding the same verdict.
-        due = (now - ctx.last_market_switch_scan) >= max(
-            switch.MARKET_STATUS_INTERVAL, switch.SWITCH_MIN_INTERVAL_S
-        )
     if is_portfolio:
         should_run = has_draining_slot or has_unfundable_slot or rebalance_due or due
     else:

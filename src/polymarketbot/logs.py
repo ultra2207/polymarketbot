@@ -136,6 +136,8 @@ _IMPORTANT_MARKERS = (
     "Default --max-budget-percentage",
     "Auto-selected:",
     "[MARKET SWITCH] SWITCH",
+    "[MARKET SWITCH] EXECUTED",
+    "[PORTFOLIO ROTATE]",
     "[STATUS]",
     "Tier 2",
     "mergePositions",

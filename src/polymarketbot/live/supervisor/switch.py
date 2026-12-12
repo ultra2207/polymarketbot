@@ -66,12 +66,12 @@ if TYPE_CHECKING:  # the run record only appears in annotations
 log = get_logger("real_money_trader")
 
 #: Minimum seconds between switch EXECUTION attempts (operator-stated
-#: 2026-12-12). The measured switching cost is ~10 minutes of lost
-#: accrual; attempting more often than that guarantees the run never
-#: accrues on any market. Refused attempts also consume the interval,
-#: so a stream of unmeasurable candidates cannot spin the scan/decide
-#: loop (2026-12-12: six candidate proposals in ~60s, none executable).
-SWITCH_MIN_INTERVAL_S = 600.0
+#: 2026-12-12, revised 600s -> 300s same day: the 60s scan keeps data
+#: fresh, so a 5-minute floor cannot strand stale decisions). Refused
+#: attempts also consume the interval, so a stream of unmeasurable
+#: candidates cannot spin the scan/decide loop (2026-12-12: six
+#: candidate proposals in ~60s, none executable).
+SWITCH_MIN_INTERVAL_S = 300.0
 
 
 def init_switcher(ctx: RunContext) -> None:
@@ -1374,16 +1374,11 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
             else:
                 log.error(f"[MARKET SWITCH] Portfolio rescan failed: {exc}")
         return
-    # -- Rewards re-scan & opportunistic switch --------------------------
-    # Cadence is the switch-attempt floor (600s), not the 60s lifecycle
-    # poll: execution attempts are gated to one per SWITCH_MIN_INTERVAL_S,
-    # so scanning faster only re-decides the same verdict while burning a
-    # full-universe pass (measured 9-46s) every minute. Eviction checks
-    # (hostile/cooldown) ride this cadence; sub-10-minute cooldowns simply
-    # expire and quoting resumes on the current market.
-    if ctx.switcher is not None and now - ctx.last_market_switch_scan >= max(
-        MARKET_STATUS_INTERVAL, SWITCH_MIN_INTERVAL_S
-    ):
+    # -- Rewards re-scan & opportunistic switch (every 60 s) -------------
+    # The 60s scan stays (operator-stated 2026-12-12): decisions and
+    # rotations always price on data <60s old. Frequency is bounded at
+    # EXECUTION by SWITCH_MIN_INTERVAL_S, not by scanning less often.
+    if ctx.switcher is not None and now - ctx.last_market_switch_scan >= MARKET_STATUS_INTERVAL:
         ctx.last_market_switch_scan = now
         hostile_reason = _hostile_market_reason_for_engine(ctx.engine, ctx.market, now)
         pre_event_reason = _active_catalyst_exit_reason(

@@ -1005,6 +1005,10 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         # an order floor.
         self._min_size_suppressed = False
         self._min_size_rotation_pending = False
+        # Per-share rotation clock state (fills.py): FIFO lots [ts, qty] per
+        # token; a crowding rotation may only exit lots aged >=300s.
+        self._fill_lots: dict[str, list[list[float]]] = {"YES": [], "NO": []}
+        self._rotation_pending = False
         self._quote_floor_unfunded = False
         self._quote_floor_unfunded_key: tuple[float, float] | None = None
         self._min_size_refusal_logged = False

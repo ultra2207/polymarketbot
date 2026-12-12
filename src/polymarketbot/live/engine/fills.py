@@ -11,6 +11,12 @@ from polymarketbot.logs import get_logger
 
 logger = get_logger("real_money_engine")
 
+#: Per-share rotation maturity (operator-stated 2026-12-12): a share may
+#: only be rotated out (crowding/eviction exit) once its fill lot is at
+#: least this old. Each tranche matures on its own clock — 20sh filled at
+#: 06:30 exits at 06:35, 10sh filled at 06:32 exits at 06:37.
+ROTATION_LOT_MATURITY_S = 300.0
+
 
 class FillMixin:
     """Book confirmed fills into cash, inventory and measurement tables."""
@@ -131,6 +137,25 @@ class FillMixin:
             setattr(self, shares_attr, new_shares)
             setattr(self, avg_attr, round(float(avg), 10))
             self._track_inventory_age(ts)
+            # FIFO lot book for the per-share rotation clock (see
+            # ROTATION_LOT_MATURITY_S): buys append (net of any short
+            # cover), sells consume oldest lots first.
+            _lots = self._fill_lots.setdefault(tok, [])
+            if side == "BUY":
+                _cover = min(size, max(0.0, -shares)) if shares < 0.0 else 0.0
+                _long = size - _cover
+                if _long > 1e-12:
+                    _lots.append([float(ts), float(_long)])
+            elif shares > 1e-12:
+                _consume = min(size, shares)
+                while _consume > 1e-12 and _lots:
+                    _take = min(_consume, float(_lots[0][1]))
+                    _lots[0][1] -= _take
+                    _consume -= _take
+                    if float(_lots[0][1]) <= 1e-12:
+                        _lots.pop(0)
+            if float(new_shares) <= 1e-12:
+                _lots.clear()
             # The fee is the cost of this fill and the rebate its credit; both
             # live in realized PnL so equity − capital == realized + unrealized.
             realized -= fee
@@ -171,6 +196,12 @@ class FillMixin:
                     # merge's broadcast + receipt wait must not hold the lock.
                     # ``run_pending_ctf_merge`` executes it after release.
                     self._merge_requested = True
+
+    def _mature_lot_qty(self, tok: str, now_ts: float) -> float:
+        """Shares of ``tok`` whose fill lot is at least the maturity old."""
+        cutoff = float(now_ts) - ROTATION_LOT_MATURITY_S
+        lots = getattr(self, "_fill_lots", {}).get(str(tok).upper(), [])
+        return sum(float(q) for t, q in lots if float(t) <= cutoff)
 
     def _fill_mode(self) -> str:
         if getattr(self.clob_client, "is_simulated", False):

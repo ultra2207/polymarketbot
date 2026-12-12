@@ -520,6 +520,23 @@ class DeskewMixin:
         ):
             owned = self.shares_yes if target_token == "YES" else self.shares_no
             target_size = min(target_size, max(0.0, owned))
+        if getattr(self, "_rotation_pending", False):
+            # Per-share rotation clock (operator-stated 2026-12-12): while
+            # this slot rotates out, a cross may only exit shares whose
+            # fill lot is mature (>=300s); immature tranches stay under
+            # de-skew and exit as each lot matures. New LR investment is
+            # already halted by the rotation trigger.
+            held_token = (
+                target_token
+                if target_side == "SELL"
+                else ("NO" if str(target_token).upper() == "YES" else "YES")
+            )
+            mature_fn = getattr(self, "_mature_lot_qty", None)
+            if callable(mature_fn):
+                target_size = min(
+                    target_size,
+                    max(0.0, float(mature_fn(held_token, time.time()))),
+                )
         return target_size
 
     def _cancel_replaced_tier2_quotes(self, target_token: str, target_side: str) -> float:

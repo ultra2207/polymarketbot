@@ -3306,6 +3306,9 @@ def rotate_crowded_slots(
             slot.drain_reason = "crowding_rotation"
             if hasattr(eng, "halt_trading"):
                 eng.halt_trading("crowding rotation", cancel=False)
+            # Per-share rotation clock: exits are capped at mature lots
+            # (>=300s per fill tranche) in Tier-2 sizing (deskew.py).
+            eng._rotation_pending = True
             ctx.budget_rebalance_needed = True
             log.info(
                 f"[PORTFOLIO ROTATE] Crowding rotation: draining {slot.condition_id[:12]} "

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from polymarketbot.dataapi import DataAPIClient
@@ -238,6 +239,14 @@ class ReconcileMixin:
 
         self.shares_yes = shares_yes
         self.shares_no = shares_no
+        # Per-share rotation clock: acquisition times are unknown for
+        # reconciled inventory, so seed each leg as one lot stamped now
+        # (youngest assumption — the full maturity wait applies).
+        _now = time.time()
+        self._fill_lots = {
+            "YES": [[_now, shares_yes]] if shares_yes > 1e-12 else [],
+            "NO": [[_now, shares_no]] if shares_no > 1e-12 else [],
+        }
         if shares_yes > 0.0 and cost_yes > 0.0:
             self.avg_cost_yes = cost_yes / shares_yes
         if shares_no > 0.0 and cost_no > 0.0:
