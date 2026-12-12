@@ -364,6 +364,7 @@ def filter_candidates_optimistic_catalyst(
     kept: list[Any] = []
     missing: list[tuple[str, str]] = []
     targets: list[tuple[str, str, float]] = []
+    excluded_reasons: dict[str, int] = {}
     for item in ordered_items:
         if isinstance(item, dict):
             cid = str(item.get("condition_id") or "")
@@ -378,7 +379,8 @@ def filter_candidates_optimistic_catalyst(
             continue
         reason = gate_exit_reason(item, now)
         if reason is not None:
-            log.info(f"[EXIT GATE] Excluding {cid[:12]} from switch candidates: {reason}")
+            excluded_reasons[reason] = excluded_reasons.get(reason, 0) + 1
+            log.debug(f"[EXIT GATE] Excluding {cid[:12]} from switch candidates: {reason}")
             continue
         if coord is not None and question:
             cached = cached_map.get(cid)
@@ -388,6 +390,17 @@ def filter_candidates_optimistic_catalyst(
             elif isinstance(item, dict):
                 item["catalyst_analysis"] = cached
         kept.append(item)
+    if excluded_reasons:
+        summary = ", ".join(
+            f"{reason}={count}"
+            for reason, count in sorted(
+                excluded_reasons.items(), key=lambda kv: (-kv[1], kv[0])
+            )
+        )
+        log.info(
+            f"[EXIT GATE] Excluded {sum(excluded_reasons.values())} switch "
+            f"candidate(s): {summary}"
+        )
     ctx._pending_catalyst_targets = targets
     return kept, missing
 
