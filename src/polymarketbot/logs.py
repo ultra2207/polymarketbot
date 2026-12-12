@@ -141,7 +141,7 @@ _IMPORTANT_MARKERS = (
     "Auto-selected:",
     "[SWITCH PLANNED]",
     "[SWITCH EXECUTED]",
-    "[PORTFOLIO KKT] Allocating",
+    "[PORTFOLIO MILP] Allocating",
     "[PORTFOLIO] Deployed freed",
     "[ROTATE PLANNED]",
     "[FILL RISK CRITICAL]",

@@ -596,7 +596,7 @@ def _build_rich_status(
     markets_list = telemetry.get("markets") or []
     is_multi = len(markets_list) > 1
     mkt = (
-        f"{len(markets_list)} Markets (KKT)"
+        f"{len(markets_list)} Markets (MILP)"
         if is_multi
         else str(market.get("question") or market.get("condition_id", ""))[:44]
     )

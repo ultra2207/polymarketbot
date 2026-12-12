@@ -1605,7 +1605,7 @@ def _apply_measured_fill_side(cand: dict[str, Any]) -> dict[str, Any]:
                 float(queue_fill_multiplier(measured[0], measured[1], measured[2])),
             )
         except Exception as exc:  # noqa: BLE001 - an unavailable model is missing data
-            log.debug(f"[PORTFOLIO KKT] Queue multiplier unmeasured: {exc}")
+            log.debug(f"[PORTFOLIO MILP] Queue multiplier unmeasured: {exc}")
             multiplier = 1.0
     p_eff = min(1.0, max(0.0, p_raw * multiplier))
     if abs(p_eff - p_raw) > 1e-12:
@@ -1787,7 +1787,7 @@ def _log_gate_and_idle(
     allocated = sum(float(p.get("allocated_capital_usd") or 0.0) for p in plans)
     idle = max(0.0, float(budget_usd) - allocated)
     log.info(
-        f"[PORTFOLIO KKT] Exit gate: valid={len(valid)}/{total_candidates} "
+        f"[PORTFOLIO MILP] Exit gate: valid={len(valid)}/{total_candidates} "
         f"candidates, excluded={len(rejected)} ({detail}); "
         f"funded={len(plans)}, allocated=${allocated:.2f}, idle=${idle:.2f}."
     )
@@ -1807,7 +1807,7 @@ def _log_gate_and_idle(
             unfunded, float(budget_usd), log_summary=False
         )
     except Exception as exc:  # noqa: BLE001 - observability must never fail a solve
-        log.debug(f"[PORTFOLIO KKT] Net-max basis unavailable: {exc}")
+        log.debug(f"[PORTFOLIO MILP] Net-max basis unavailable: {exc}")
     best = None
     if parsed:
         best = max(parsed, key=lambda m: _net_basis_at_lot(m)[4])
@@ -1843,7 +1843,7 @@ def _log_gate_and_idle(
         else "n/a (nothing funded, no water level)"
     )
     log.info(
-        f"[PORTFOLIO KKT] Net-max stopped with ${idle:.2f} idle "
+        f"[PORTFOLIO MILP] Net-max stopped with ${idle:.2f} idle "
         f"(marginal water level {water_text}): "
         f"{last_basis}; {best_basis}."
     )
@@ -1858,7 +1858,7 @@ def solve_portfolio_milp(
     now: float | None = None,
     water_out: list[float] | None = None,
 ) -> list[dict[str, Any]]:
-    """Run KKT water-filling across calm candidates and return funded plans.
+    """Run the joint MILP across calm candidates and return funded plans.
 
     The candidate set is the *exit-gate valid* set, not the raw scan: every
     candidate is priced at its scanner lot first, then every funded slice is
@@ -2211,7 +2211,7 @@ def size_market_for_allocation(
             spread_off = _fallback_spread
             spread_policy = None
             log.info(
-                f"[PORTFOLIO KKT] {str(market.get('condition_id') or '')[:12]} "
+                f"[PORTFOLIO MILP] {str(market.get('condition_id') or '')[:12]} "
                 f"spread from scanner fallback {spread_off:.2f}c "
                 "(no live tape for spread inputs)"
             )
@@ -2248,7 +2248,7 @@ def size_market_for_allocation(
         spread_off = float(_tier_off)
         spread_policy = {"tightness_k_ticks": market.get("tightness_k_ticks")}
         log.info(
-            f"[PORTFOLIO KKT] {str(market.get('condition_id') or '')[:12]} "
+            f"[PORTFOLIO MILP] {str(market.get('condition_id') or '')[:12]} "
             f"spread from tightness tier {spread_off:.2f}c "
             f"(k={market.get('tightness_k_ticks')}, joint optimum)"
         )
@@ -2277,7 +2277,7 @@ def size_market_for_allocation(
                 raise
             spread_off, spread_policy = fallback_off, None
             log.info(
-                f"[PORTFOLIO KKT] {str(market.get('condition_id') or '')[:12]} "
+                f"[PORTFOLIO MILP] {str(market.get('condition_id') or '')[:12]} "
                 f"spread from scanner fallback {spread_off:.2f}c "
                 "(live tape unmeasured)"
             )
@@ -2308,12 +2308,12 @@ def size_market_for_allocation(
         )
         if q_ratio is None:
             log.warning(
-                f"[PORTFOLIO KKT] {cid_short} queue shield unmeasured "
+                f"[PORTFOLIO MILP] {cid_short} queue shield unmeasured "
                 "(no cached L2 ladder); sizing on the depth table alone."
             )
         else:
             log.info(
-                f"[PORTFOLIO KKT] {cid_short} queue shield ratio "
+                f"[PORTFOLIO MILP] {cid_short} queue shield ratio "
                 f"{q_ratio:.3g} at level {float(q_level or 0.0):.0f}sh "
                 f"for {float(raw_size):.0f}sh."
             )
@@ -2333,7 +2333,7 @@ def size_market_for_allocation(
             )
             if worst_cents is not None and worst_cents > float(tail_cents or 0.0):
                 log.info(
-                    f"[PORTFOLIO KKT] {cid_short} front-of-queue: tail "
+                    f"[PORTFOLIO MILP] {cid_short} front-of-queue: tail "
                     f"{float(tail_cents or 0.0):.2f}c -> measured worst-case "
                     f"{worst_cents:.2f}c (tick={float(tick_c) / 100.0:g}, "
                     f"horizon={float(measured_inputs['fill_rows'].horizon_s):g}s)."
@@ -2341,7 +2341,7 @@ def size_market_for_allocation(
                 tail_cents = worst_cents
             elif worst_cents is None:
                 log.warning(
-                    f"[PORTFOLIO KKT] {cid_short} front-of-queue with no measured "
+                    f"[PORTFOLIO MILP] {cid_short} front-of-queue with no measured "
                     "high-quantile tail (p99/max); the placement layer will join "
                     "the touch instead of resting at queue_ahead == 0."
                 )
@@ -2360,7 +2360,7 @@ def size_market_for_allocation(
         maker_fee = measured_inputs.get("maker_fee_usd_per_share")
         if maker_fee is None:
             log.warning(
-                f"[PORTFOLIO KKT] {cid_short} measured fill side carries no maker fee; "
+                f"[PORTFOLIO MILP] {cid_short} measured fill side carries no maker fee; "
                 "refusing the slice rather than pricing its fills at zero."
             )
             return None
@@ -2386,13 +2386,13 @@ def size_market_for_allocation(
         )
         if reward_cap <= 0.0:
             log.warning(
-                f"[PORTFOLIO KKT] {cid_short} has no reward-funded pair size: {cap_reason}; "
+                f"[PORTFOLIO MILP] {cid_short} has no reward-funded pair size: {cap_reason}; "
                 "dropping the slice instead of resting fill risk for unpaid reward."
             )
             return None
         if reward_cap + 1e-9 < raw_size:
             log.info(
-                f"[PORTFOLIO KKT] {cid_short} allocation ceiling {raw_size:.0f} -> "
+                f"[PORTFOLIO MILP] {cid_short} allocation ceiling {raw_size:.0f} -> "
                 f"{reward_cap:.0f} reward-funded shares (allocation "
                 f"${float(allocation_usd):.2f} is only the ceiling): {cap_reason}."
             )
@@ -2408,7 +2408,7 @@ def size_market_for_allocation(
     )
     if quote_capped and reward_cap is not None and pair_size > reward_cap + 1e-9:
         log.warning(
-            f"[PORTFOLIO KKT] {cid_short}: the venue's {pair_size:.0f}-share lot/minimum "
+            f"[PORTFOLIO MILP] {cid_short}: the venue's {pair_size:.0f}-share lot/minimum "
             f"exceeds the reward/queue break-even {reward_cap:.0f} shares; dropping the "
             "slice rather than quoting at a measured loss."
         )
@@ -2450,7 +2450,7 @@ def plan_live_portfolio(
     *,
     find_markets: Any = None,
 ) -> list[dict[str, Any]]:
-    """Discover candidates, solve global KKT water-filling and size viable slots.
+    """Discover candidates, solve the global joint MILP and size viable slots.
 
     Evaluates the full screened EV-positive universe (no candidate truncation,
     no deterministic catalyst pre-filter) while honoring AI-verified pre-event
@@ -2592,7 +2592,7 @@ def plan_live_portfolio(
                     )
                     if gate_reason is not None:
                         log.info(
-                            f"[PORTFOLIO KKT] Exit gate drops {cid[:12]} at "
+                            f"[PORTFOLIO MILP] Exit gate drops {cid[:12]} at "
                             f"${effective_cap:.2f}/{quote_sz:.0f}sh: {gate_reason}; "
                             "freeing its slice to the next valid market."
                         )
@@ -2676,7 +2676,7 @@ def plan_live_portfolio(
                             ),
                         )
                     except Exception as exc:  # noqa: BLE001 - worker resolution falls back per-market
-                        log.debug(f"[PORTFOLIO KKT] Batch Gamma prefetch skipped: {exc}")
+                        log.debug(f"[PORTFOLIO MILP] Batch Gamma prefetch skipped: {exc}")
                 if len(new_plans) == 1:
                     batch_results = [_resolve_and_size_new(new_plans[0])]
                 else:
@@ -2690,7 +2690,7 @@ def plan_live_portfolio(
 
                 for cid, status, payload in batch_results:
                     if status == "exclude_error":
-                        log.warning(f"[PORTFOLIO KKT] Skipping {cid[:12]}: {payload}")
+                        log.warning(f"[PORTFOLIO MILP] Skipping {cid[:12]}: {payload}")
                         ctx.switch_excluded_conditions.add(cid)
                         unviable_cids.add(cid)
                         pass_refusals[cid] = f"resolve/size error: {payload}"
@@ -2698,7 +2698,7 @@ def plan_live_portfolio(
                         continue
                     if status == "exclude_unmeasured":
                         log.warning(
-                            f"[PORTFOLIO KKT] Skipping {cid[:12]}: unmeasured input: {payload}"
+                            f"[PORTFOLIO MILP] Skipping {cid[:12]}: unmeasured input: {payload}"
                         )
                         unviable_cids.add(cid)
                         pass_refusals[cid] = f"unmeasured input: {payload}"
@@ -2724,7 +2724,7 @@ def plan_live_portfolio(
                         )
                     if sized is None:
                         log.warning(
-                            f"[PORTFOLIO KKT] {cid[:12]} cannot fit matched pair inside "
+                            f"[PORTFOLIO MILP] {cid[:12]} cannot fit matched pair inside "
                             f"${plan['allocated_capital_usd']:.2f} allocation; dropping slice."
                         )
                         unviable_cids.add(cid)
@@ -2741,7 +2741,7 @@ def plan_live_portfolio(
                     )
                     if gate_reason is not None:
                         log.info(
-                            f"[PORTFOLIO KKT] Exit gate drops {cid[:12]} at "
+                            f"[PORTFOLIO MILP] Exit gate drops {cid[:12]} at "
                             f"${effective_cap:.2f}/{quote_sz:.0f}sh: {gate_reason}; "
                             "freeing its slice to the next valid market."
                         )

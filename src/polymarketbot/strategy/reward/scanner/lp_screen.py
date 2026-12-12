@@ -1579,7 +1579,7 @@ def find_optimal_lp_markets(
         # Rank by cold-priced marginal yield: the allocator's own
         # ``_marginal_at_lot`` over the static fill side hydrate measured
         # (payout after competition, minus the cold fill loss), which is the
-        # quantity the KKT water level equalises. Raw pool size ranks a big
+        # quantity the MILP water level (dual lambda) equalises. Raw pool size ranks a big
         # toxic pool above a smaller clean one; this ranking does not.
         # Candidates the allocator cannot parse at this bankroll (no alpha,
         # lot above capital, unmeasured denominator) carry no cold yield and

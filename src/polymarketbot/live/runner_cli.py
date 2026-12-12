@@ -227,7 +227,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help=(
-            "Allocate across multiple qualifying markets via KKT water-filling when no "
+            "Allocate across multiple qualifying markets via joint MILP optimization when no "
             "--condition-id is pinned (default: enabled; --no-multi-market forces 1 market)."
         ),
     )

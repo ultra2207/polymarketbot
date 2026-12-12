@@ -1,10 +1,10 @@
 """Marginal-yield maths of the reward allocator, as pure functions.
 
 ``R(c) = P * alpha * c / (D + alpha * c)`` and its derivative are the whole
-optimisation: the MILP linearises this concave function, the KKT water-fill
-inverts the derivative in closed form, and the candidate screen ranks on it.
-Keeping the functions here means both solvers price the same curve, and the
-per-market statement (:func:`allocation_for_capital`) is built one way.
+optimisation: the MILP linearises this concave function per tier, the dual
+bound inverts the derivative in closed form, and the candidate screen ranks
+on it. Keeping the functions here means every path prices the same curve, and
+the per-market statement (:func:`allocation_for_capital`) is built one way.
 """
 
 from __future__ import annotations

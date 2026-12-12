@@ -930,7 +930,7 @@ def write_run_banner(ctx: RunContext) -> None:
     """Print the operator banner that states what this run may actually do."""
     slots = getattr(ctx, "slots", None) or []
     if len(slots) > 1:
-        cid_label = f"{len(slots)} markets (KKT water-filling)"
+        cid_label = f"{len(slots)} markets (MILP optimization)"
     else:
         from polymarketbot.live.supervisor.portfolio import market_url
 
