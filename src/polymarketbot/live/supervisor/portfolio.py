@@ -52,6 +52,7 @@ from polymarketbot.strategy.reward.fill_measurement import (
     markout_worst_case_cents,
 )
 from polymarketbot.strategy.reward.marginal import (
+    calculate_alpha,
     evaluate_market_payout,
     marginal_total_yield,
 )
@@ -1664,8 +1665,8 @@ def set_run_db_path(path: str | Path | None) -> None:
     log.info(f"[PORTFOLIO MILP] venue-epoch pricing DB: {_RUN_DB_PATH}")
 
 
-def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float]]:
-    """cid -> (implied pool USD/day, competing score) medians over epochs."""
+def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float, float]]:
+    """cid -> (implied pool USD/day, competing score, pool share %) medians."""
     db_path = _RUN_DB_PATH
     if db_path is None:
         return {}
@@ -1675,11 +1676,11 @@ def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float]]:
         return {}
     if _EPOCH_INPUTS_CACHE["mtime"] == mtime and _EPOCH_INPUTS_CACHE["path"] == db_path:
         return _EPOCH_INPUTS_CACHE["by_cid"]
-    by_cid: dict[str, tuple[float, float]] = {}
+    by_cid: dict[str, tuple[float, float, float]] = {}
     try:
         import sqlite3
 
-        rows_by_cid: dict[str, list[tuple[float, float]]] = {}
+        rows_by_cid: dict[str, list[tuple[float, float, float]]] = {}
         with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10) as con:
             # Current epoch-day window only: reward pools change over time
             # (Bank of Russia's list rate fell $119 -> $6/day; all-history
@@ -1691,15 +1692,16 @@ def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float]]:
                 "AND timestamp >= (SELECT MAX(timestamp) FROM reward_epochs) - 86400.0"
             ):
                 rows_by_cid.setdefault(str(cid), []).append(
-                    (float(comp), float(proj) / (float(share) / 100.0))
+                    (float(comp), float(proj) / (float(share) / 100.0), float(share))
                 )
         for cid, samples in rows_by_cid.items():
             if len(samples) < _EPOCH_MIN_SAMPLES:
                 continue
             comps = sorted(s[0] for s in samples)
             pools = sorted(s[1] for s in samples)
+            shares = sorted(s[2] for s in samples)
             mid = len(samples) // 2
-            by_cid[cid] = (pools[mid], comps[mid])
+            by_cid[cid] = (pools[mid], comps[mid], shares[mid])
     except Exception as exc:  # noqa: BLE001 - pricing inputs must never fail enrich
         # Negative-cache on this mtime: retry when the DB changes, and say
         # so once per rebuild attempt (visible in files, not swallowed).
@@ -1770,8 +1772,18 @@ def _enrich_candidate_for_milp(cand: dict[str, Any]) -> dict[str, Any] | None:
     _ep = _venue_epoch_inputs_by_cid().get(str(cand.get("condition_id") or ""))
     if _ep is not None:
         enriched["daily_pool"] = _ep[0]
-        enriched["competing_score"] = _ep[1]
-        enriched["conservative_competing_score"] = _ep[1]
+        # Share-implied denominator: model shares measured 74-88% where the
+        # venue epoch measured 15-35% (score-scale gap). Stamp the D that
+        # makes the model share at the activation lot equal the venue's
+        # measured share: alpha*lot/(D + alpha*lot) = s_venue.
+        _s_v = _ep[2] / 100.0
+        _alpha_now = calculate_alpha(float(max_spr), float(spread_offset_c)) if max_spr else 0.0
+        _lot_shares = float(min_sz) if min_sz else 0.0
+        if 0.0 < _s_v < 1.0 and _alpha_now > 0.0 and _lot_shares > 0.0:
+            enriched["competing_score"] = _alpha_now * _lot_shares * (1.0 - _s_v) / _s_v
+        else:
+            enriched["competing_score"] = _ep[1]
+        enriched["conservative_competing_score"] = enriched["competing_score"]
         enriched["_venue_epoch_priced"] = True
     enriched["real_mid"] = mid
     enriched["spread_offset_cents"] = spread_offset_c
