@@ -445,6 +445,19 @@ class ContinuousKktCache:
                     mu = marginal_total_yield(cap, m["P"], m["D"], m["alpha"], stay, fill)
                     if math.isfinite(mu) and mu > 0.0:
                         positive_marginals.append(mu)
+                    # Parsed pricing params for O(1) re-pricing at any cap:
+                    # rotation reads flat slots' live yield from these
+                    # instead of re-solving a single-candidate book per
+                    # flat slot per scan. The parse above already happened
+                    # for the shadow approximation, so this costs nothing.
+                    allocs_by_cid[cid]["yield_params"] = {
+                        "P": float(m["P"]),
+                        "D": float(m["D"]),
+                        "alpha": float(m["alpha"]),
+                        "stay": float(stay),
+                        "fill_flow": float(m.get("fill_flow") or 0.0),
+                        "c_reward": float(m.get("c_reward") or 0.0),
+                    }
 
         if positive_marginals:
             shadow_lambda = min(positive_marginals)

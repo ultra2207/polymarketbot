@@ -3217,6 +3217,60 @@ def _slot_horizon_s(slot: MarketSlot) -> float:
     return 86400.0
 
 
+def _slot_is_flat(slot: MarketSlot) -> bool:
+    eng = getattr(slot, "engine", None)
+    if eng is None:
+        return False
+    yes = _coerce_float(getattr(eng, "shares_yes", None))
+    no = _coerce_float(getattr(eng, "shares_no", None))
+    return yes is not None and no is not None and abs(yes) <= 1e-9 and abs(no) <= 1e-9
+
+
+def _cached_flat_yield(slot: MarketSlot, book: Any, now: float) -> float | None:
+    """Live yield (USD/day) for a FLAT slot from the cached KKT book, O(1).
+
+    The background cache solve (<= one scan interval old) already parsed
+    and priced this candidate; its allocation entry carries the parsed
+    curve params (``yield_params``). Re-pricing the same concave curve at
+    the slot's current cap is arithmetic, not a solve — the formula is
+    exactly :func:`allocation_for_capital`'s expected-total-yield
+    (payout x stay + bounded fill flow), so the number matches what a
+    single-candidate solve would report for the same inputs. Returns
+    ``None`` (caller falls back to the solve) when the slot is not flat,
+    the book is missing/stale, or this cid was not priced in the cache.
+    """
+    if book is None or not _slot_is_flat(slot):
+        return None
+    age_s = float(now) - float(getattr(book, "solved_ts", 0.0) or 0.0)
+    if not (0.0 <= age_s <= MARKET_STATUS_INTERVAL):
+        return None
+    allocs = getattr(book, "allocations_by_cid", None)
+    if not isinstance(allocs, dict):
+        return None
+    entry = allocs.get(slot.condition_id) or {}
+    params = entry.get("yield_params") if isinstance(entry, dict) else None
+    if not isinstance(params, dict):
+        return None
+    cap = float(slot.allocated_capital_usd)
+    if cap <= 0.0:
+        return 0.0
+    payout = evaluate_market_payout(
+        cap,
+        _coerce_float(params.get("P")),
+        _coerce_float(params.get("D")),
+        _coerce_float(params.get("alpha")) or 0.0,
+        reward_floor_capital=float(params.get("c_reward") or 0.0),
+    )
+    if payout is None:
+        return None
+    alpha = float(params.get("alpha") or 0.0)
+    denom = float(params.get("D") or 0.0) + alpha * cap
+    fill_usd = (
+        float(params.get("fill_flow") or 0.0) * alpha * cap / denom if denom > 0.0 else 0.0
+    )
+    return float(payout) * float(params.get("stay") or 0.0) + fill_usd
+
+
 def rotate_crowded_slots(
     ctx: RunContext,
     *,
@@ -3267,7 +3321,10 @@ def rotate_crowded_slots(
     if not pool_new:
         return None
 
-    slot_yields: list[tuple[float, float, MarketSlot]] = []
+    _cache_pre = getattr(ctx, "kkt_cache", None)
+    _book_pre = _cache_pre.snapshot() if _cache_pre is not None else None
+    slot_yields: list[tuple[float, float, MarketSlot, bool]] = []
+    n_cached_flat = 0
     for slot in active_slots:
         # Per-share maturity gate: a slot whose fills are all younger than
         # the 5-minute rotation clock is not flip-checked this scan (its
@@ -3277,10 +3334,26 @@ def rotate_crowded_slots(
         if not eligible:
             continue
         slot.last_flip_check_ts = float(now)
-        y_slot = _slot_live_daily_yield(slot, scan_by_cid, now=now)
+        # Flat slots re-measure every scan by design (nothing to mature),
+        # so price them from the cached book's parsed curve in O(1)
+        # instead of a single-candidate solve each. The cached number is
+        # a screen measurement only: a flat slot that actually screens in
+        # for rotation is re-priced by the exact solve in the drain loop
+        # below before any drain is marked.
+        y_slot = _cached_flat_yield(slot, _book_pre, now)
+        from_cache = y_slot is not None
+        if from_cache:
+            n_cached_flat += 1
+        else:
+            y_slot = _slot_live_daily_yield(slot, scan_by_cid, now=now)
         if y_slot is not None:
             slot_yields.append(
-                (y_slot / max(float(slot.allocated_capital_usd), 1e-6), float(y_slot), slot)
+                (
+                    y_slot / max(float(slot.allocated_capital_usd), 1e-6),
+                    float(y_slot),
+                    slot,
+                    from_cache,
+                )
             )
     if not slot_yields:
         return None
@@ -3308,8 +3381,8 @@ def rotate_crowded_slots(
             and _lam > 0.0
             and 0.0 <= _age_s <= MARKET_STATUS_INTERVAL
         ):
-            def _screens_beaten(_item: tuple[float, float, MarketSlot]) -> bool:
-                _r, _y_now, _s = _item
+            def _screens_beaten(_item: tuple[float, float, MarketSlot, bool]) -> bool:
+                _r, _y_now, _s, _fc = _item
                 _e, _hold = _slot_flip_gate(_s, now)
                 if _hold > 0.0:
                     return True
@@ -3319,7 +3392,8 @@ def rotate_crowded_slots(
                 log.info(
                     f"[PORTFOLIO ROTATE] Cached water ${_lam:.2f}/USD/day x cap beats "
                     f"none of {len(slot_yields)} eligible slot(s) (cache age "
-                    f"{_age_s:.0f}s); combined solve skipped this pass."
+                    f"{_age_s:.0f}s, {n_cached_flat} flat priced from cache); "
+                    "combined solve skipped this pass."
                 )
                 return None
 
@@ -3362,7 +3436,7 @@ def rotate_crowded_slots(
     budget_s = _rotation_budget_seconds(active_slots)
     started = time.monotonic()
     first_drained: MarketSlot | None = None
-    for _roi, y_now, slot in slot_yields:
+    for _roi, y_now, slot, _from_cache in slot_yields:
         if first_drained is not None:
             if budget_s is None:
                 # No measured round trip: one rotation is the only safe count.
@@ -3393,6 +3467,21 @@ def rotate_crowded_slots(
                 continue
         elif y_cand <= y_now:
             continue
+
+        if _from_cache:
+            # Cached-curve estimate screens rotation IN; the drain itself
+            # is decided only on the exact solve number (scan overlay,
+            # exit gate at allocation). Re-price once, here, and re-run
+            # the same beat check — a veto costs one solve, never a drain.
+            y_exact = _slot_live_daily_yield(slot, scan_by_cid, now=now)
+            if y_exact is not None:
+                if hold_s > 0.0:
+                    horizon_s = _slot_horizon_s(slot)
+                    if y_cand * horizon_s <= y_exact * max(0.0, horizon_s - hold_s):
+                        continue
+                elif y_cand <= y_exact:
+                    continue
+                y_now = float(y_exact)
 
         eng = slot.engine
         reset_s = _seconds_to_epoch_reset(now)
