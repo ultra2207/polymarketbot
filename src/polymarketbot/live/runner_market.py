@@ -684,10 +684,9 @@ def resolve_market_details(
 
     if requested_cid:
         requested_lower = requested_cid.strip().lower()
-        if (
-            isinstance(prefetched_market, Mapping)
-            and str(prefetched_market.get("condition_id", "")).strip().lower() == requested_lower
-        ):
+        if isinstance(prefetched_market, Mapping) and str(
+            prefetched_market.get("condition_id") or prefetched_market.get("conditionId") or ""
+        ).strip().lower() == requested_lower:
             target_market = dict(prefetched_market)
         else:
             markets = feed.get_rewards_markets_sync() or []
