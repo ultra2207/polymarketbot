@@ -1010,14 +1010,56 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
                 else:
                     self.kyle_tape.on_trade(token_id, vals[0], vals[1], vals[2], ts)
                 n += 1
+            seeded = self.kyle_tape.reading(token_id)
             if n:
-                seeded = self.kyle_tape.reading(token_id)
                 logger.info(
                     f"Kyle tape seeded {key[:12]}: replayed {n} recorded events "
                     f"from live_tape (windows={seeded.windows if seeded else 0})"
                 )
+            if seeded is None or seeded.windows < 2:
+                self._seed_kyle_from_api(token_id)
         except Exception as exc:  # noqa: BLE001 - seeding must never block the gate
             logger.debug(f"Kyle tape seed unavailable for {key[:12]}: {exc}")
+
+    def _seed_kyle_from_api(self, token_id: object) -> None:
+        """Replay recent venue prints (Data API) when recorded tape is thin.
+
+        Prints carry no book, so each print synthesizes a touch at its own
+        price (±0.01%): bucket first/last mids then track the print path,
+        which is enough to complete baseline windows at deploy; live book
+        updates take over from there. One fetch per token per process.
+        """
+        key = str(token_id)
+        try:
+            import requests
+
+            from polymarketbot.strategy.venue.reads import condition_tape
+
+            prints = condition_tape(
+                requests.Session(),
+                [str(self.condition_id or "")],
+                window_s=7200.0,
+            )
+        except Exception as exc:  # noqa: BLE001 - seeding must never block the gate
+            logger.debug(f"Kyle API tape seed unavailable for {key[:12]}: {exc}")
+            return
+        mine = sorted(
+            (p for p in prints if str(p.token_id) == key), key=lambda p: p.ts
+        )
+        n = 0
+        for p in mine:
+            eps = max(p.price * 1e-4, 1e-6)
+            bid, ask = p.price - eps, p.price + eps
+            if 0.0 < bid <= ask < 1.0:
+                self.kyle_tape.on_book(token_id, bid, ask, p.ts)
+            self.kyle_tape.on_trade(token_id, p.price, p.size, p.side, p.ts)
+            n += 1
+        if n:
+            seeded = self.kyle_tape.reading(token_id)
+            logger.info(
+                f"Kyle API tape seeded {key[:12]}: replayed {n} venue prints "
+                f"(windows={seeded.windows if seeded else 0})"
+            )
 
     def kyle_lambda_reading(
         self, token_side: str = "YES", now: float | None = None
