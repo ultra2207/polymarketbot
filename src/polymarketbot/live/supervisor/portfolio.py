@@ -1665,8 +1665,12 @@ def set_run_db_path(path: str | Path | None) -> None:
     log.info(f"[PORTFOLIO MILP] venue-epoch pricing DB: {_RUN_DB_PATH}")
 
 
-def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float, float]]:
-    """cid -> (implied pool USD/day, competing score, pool share %) medians."""
+def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float, float, float | None, float | None]]:
+    """cid -> (implied pool USD/day, competing, share %, session offset c, session shares).
+
+    The session offset/share are the deployed tier/size the epoch samples
+    were measured at — the anchor a share-implied denominator needs.
+    """
     db_path = _RUN_DB_PATH
     if db_path is None:
         return {}
@@ -1676,7 +1680,7 @@ def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float, float]]:
         return {}
     if _EPOCH_INPUTS_CACHE["mtime"] == mtime and _EPOCH_INPUTS_CACHE["path"] == db_path:
         return _EPOCH_INPUTS_CACHE["by_cid"]
-    by_cid: dict[str, tuple[float, float, float]] = {}
+    by_cid: dict[str, tuple[float, float, float, float | None, float | None]] = {}
     try:
         import sqlite3
 
@@ -1694,6 +1698,20 @@ def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float, float]]:
                 rows_by_cid.setdefault(str(cid), []).append(
                     (float(comp), float(proj) / (float(share) / 100.0), float(share))
                 )
+            sessions: dict[str, tuple[float | None, float | None]] = {}
+            try:
+                for cid_s, off, qsz in con.execute(
+                    "SELECT condition_id, spread_offset_cents, quote_size "
+                    "FROM reward_market_sessions ORDER BY started_ts DESC"
+                ):
+                    key = str(cid_s)
+                    if key not in sessions:
+                        sessions[key] = (
+                            float(off) if off is not None else None,
+                            float(qsz) if qsz is not None else None,
+                        )
+            except Exception:  # noqa: BLE001 - anchor is best-effort; cand offset stands
+                sessions = {}
         for cid, samples in rows_by_cid.items():
             if len(samples) < _EPOCH_MIN_SAMPLES:
                 continue
@@ -1701,7 +1719,8 @@ def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float, float]]:
             pools = sorted(s[1] for s in samples)
             shares = sorted(s[2] for s in samples)
             mid = len(samples) // 2
-            by_cid[cid] = (pools[mid], comps[mid], shares[mid])
+            off_c, q_sess = sessions.get(cid, (None, None))
+            by_cid[cid] = (pools[mid], comps[mid], shares[mid], off_c, q_sess)
     except Exception as exc:  # noqa: BLE001 - pricing inputs must never fail enrich
         # Negative-cache on this mtime: retry when the DB changes, and say
         # so once per rebuild attempt (visible in files, not swallowed).
@@ -1774,13 +1793,18 @@ def _enrich_candidate_for_milp(cand: dict[str, Any]) -> dict[str, Any] | None:
         enriched["daily_pool"] = _ep[0]
         # Share-implied denominator: model shares measured 74-88% where the
         # venue epoch measured 15-35% (score-scale gap). Stamp the D that
-        # makes the model share at the activation lot equal the venue's
-        # measured share: alpha*lot/(D + alpha*lot) = s_venue.
+        # makes the model share at the DEPLOYED tier/size (latest session
+        # offset + quote size — the anchor the epoch samples were measured
+        # at) equal the venue's measured share:
+        # alpha_anchor*q_anchor/(D + alpha_anchor*q_anchor) = s_venue.
+        # Anchoring at the scanner candidate's offset instead mis-scales D
+        # by the alpha ratio (15x observed 2026-12-13).
         _s_v = _ep[2] / 100.0
-        _alpha_now = calculate_alpha(float(max_spr), float(spread_offset_c)) if max_spr else 0.0
-        _lot_shares = float(min_sz) if min_sz else 0.0
-        if 0.0 < _s_v < 1.0 and _alpha_now > 0.0 and _lot_shares > 0.0:
-            enriched["competing_score"] = _alpha_now * _lot_shares * (1.0 - _s_v) / _s_v
+        _anchor_off = _ep[3] if _ep[3] is not None else float(spread_offset_c)
+        _alpha_anchor = calculate_alpha(float(max_spr), float(_anchor_off)) if max_spr else 0.0
+        _q_anchor = float(_ep[4]) if _ep[4] else (float(min_sz) if min_sz else 0.0)
+        if 0.0 < _s_v < 1.0 and _alpha_anchor > 0.0 and _q_anchor > 0.0:
+            enriched["competing_score"] = _alpha_anchor * _q_anchor * (1.0 - _s_v) / _s_v
         else:
             enriched["competing_score"] = _ep[1]
         enriched["conservative_competing_score"] = enriched["competing_score"]
