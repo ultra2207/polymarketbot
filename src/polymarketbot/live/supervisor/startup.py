@@ -333,6 +333,43 @@ async def prepare_venue(ctx: RunContext) -> int | None:
     return None
 
 
+def _held_complete_sets_par(ctx: RunContext) -> float:
+    """Par value (USD) of complete YES/NO sets in the latest position rows.
+
+    Complete sets are $1-redeemable capital held as ERC-1155 shares, not
+    USDC: a wallet whose cash sits in sets reads $0.07 at the CLOB balance
+    endpoint while holding $21.84 at par (2026-12-13 run 17). Sizing must
+    see that capital or the deploy refusal strands it before the loop's
+    merge path can ever run.
+    """
+    db_raw = getattr(ctx.args, "db_path", None) or getattr(ctx.args, "db", None)
+    if not db_raw:
+        return 0.0
+    from pathlib import Path
+
+    db_path = Path(str(db_raw))
+    if not db_path.exists():
+        return 0.0
+    try:
+        import sqlite3
+
+        latest: dict[str, float] = {}
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10) as con:
+            for cid, yes, no in con.execute(
+                "SELECT condition_id, shares_yes, shares_no FROM positions ORDER BY id DESC"
+            ):
+                key = str(cid)
+                if key not in latest:
+                    try:
+                        latest[key] = min(float(yes or 0.0), float(no or 0.0))
+                    except (TypeError, ValueError):
+                        latest[key] = 0.0
+        return sum(v for v in latest.values() if v > 0.0)
+    except Exception as exc:  # noqa: BLE001 - wallet basis must never fail startup
+        log.debug(f"[LIVE WALLET] held complete sets unreadable: {exc}")
+        return 0.0
+
+
 async def resolve_wallet(ctx: RunContext) -> int | None:
     """Read the wallet the sizing cap is derived from."""
     # -- Wallet: the CLOB collateral balance is the wallet. -----------------
@@ -362,11 +399,17 @@ async def resolve_wallet(ctx: RunContext) -> int | None:
             )
             return 1
         locked_cash = locked_raw or 0.0
-        ctx.total_wallet = available_cash
+        sets_par = 0.0 if getattr(ctx.args, "paper", False) else _held_complete_sets_par(ctx)
+        ctx.total_wallet = available_cash + sets_par
         log.info(
             f"[LIVE WALLET] CLOB available collateral ${available_cash:.2f} "
             f"(locked ${locked_cash:.2f})."
         )
+        if sets_par > 0.0:
+            log.warning(
+                f"[LIVE WALLET] + ${sets_par:.2f} unmerged complete sets at par "
+                f"(sizing basis ${ctx.total_wallet:.2f}); merges retry in-loop and at shutdown."
+            )
 
     return None
 
