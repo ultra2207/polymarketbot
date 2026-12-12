@@ -11,7 +11,9 @@ import time
 from datetime import datetime
 from typing import Any
 
-from polymarketbot.logs import IST
+from polymarketbot.logs import IST, get_logger
+
+log = get_logger(__name__)
 
 # ANSI color codes for high-density terminal telemetry
 C_RESET = "\033[0m"
@@ -325,24 +327,28 @@ def write_banner(
             f"transaction is broadcast.{C_RESET}"
         )
     if neg_risk:
+        # Settlement-path mechanics are TRACE: on a healthy setup (approval
+        # already granted) they are not operator action items, and the
+        # banner is operator-facing state, not a protocol explainer
+        # (2026-12-12). Only the unavailable path below stays in the banner.
         if paper or dry_run:
-            lines.append(
-                f"  {C_DIM}NEG-RISK MARKET:{C_RESET} pair merges are simulated. Live, an "
-                "EOA calls NegRiskAdapter.mergePositions(questionId,amount) (0xb10c5c17); "
+            log.trace(
+                "NEG-RISK MARKET: pair merges are simulated. Live, an EOA calls "
+                "NegRiskAdapter.mergePositions(questionId,amount) (0xb10c5c17); "
                 "a Deposit Wallet uses the relayer's CTF collateral adapter."
             )
         elif settlement_available and signature_type != 0:
-            lines.append(
-                f"  {C_GREEN}NEG-RISK MARKET:{C_RESET} pair merges settle through the "
-                "gasless CTF collateral adapter; the position holder must set "
-                "CTF.setApprovalForAll(NEGRISK_ADAPTER, true) before the first merge."
+            log.trace(
+                "NEG-RISK MARKET: pair merges settle through the gasless CTF "
+                "collateral adapter; requires "
+                "CTF.setApprovalForAll(NEGRISK_ADAPTER, true) before first merge."
             )
         elif settlement_available:
-            lines.append(
-                f"  {C_GREEN}NEG-RISK MARKET:{C_RESET} pair merges call "
-                "NegRiskAdapter.mergePositions(questionId,amount) (0xb10c5c17) directly; "
-                "the position holder must set "
-                "CTF.setApprovalForAll(NEGRISK_ADAPTER, true) before the first merge."
+            log.trace(
+                "NEG-RISK MARKET: pair merges call "
+                "NegRiskAdapter.mergePositions(questionId,amount) (0xb10c5c17) "
+                "directly; requires CTF.setApprovalForAll(NEGRISK_ADAPTER, true) "
+                "before first merge."
             )
         else:
             lines.append(
