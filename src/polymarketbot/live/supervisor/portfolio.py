@@ -1391,6 +1391,7 @@ def apply_candidate_metadata_to_market(
         "fill_risk_daily",
         "trades_unmeasured",
         "fill_unmeasured",
+        "fill_basis",
         "fees_daily",
         "explicit_event_ts",
         "explicit_event_utc",
@@ -1968,6 +1969,10 @@ def warn_if_fill_risk_unmeasured(market: Mapping[str, Any]) -> None:
     zero. That assumption must be loud at deployment: the real fill
     risk is unknown, not zero.
     """
+    if market.get("fill_basis") == "per_market_intensity":
+        # Fill risk priced from this market's own posterior history,
+        # not the cohort table: measured on a per-market basis.
+        return
     unmeasured = bool(
         market.get("fill_unmeasured") or market.get("trades_unmeasured")
     )

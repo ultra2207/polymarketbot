@@ -171,6 +171,40 @@ def _market_from_universe_row(row: dict[str, Any]) -> dict[str, Any] | None:
     return market
 
 
+def _apply_intensity_fill_side(
+    cand: dict[str, Any],
+    *,
+    horizon_s: float,
+    intensity_row: dict[str, Any] | None,
+) -> bool:
+    """Replace cohort-table fill probability with this market's posterior.
+
+    ``fills/day`` at the posterior 95% upper bound (the bound sizing
+    prices depth at) converts to a horizon fill probability; the
+    per-fill yield scales by the same ratio so markout-per-fill (the
+    cohort cell) is unchanged. A market with its own observed fills is
+    marked ``fill_basis="per_market_intensity"`` and no longer counts
+    as fill-unmeasured; a zero-history row changes nothing.
+    """
+    if not intensity_row or intensity_row.get("insufficient_data"):
+        return False
+    fills_day = float(intensity_row.get("ci95_hi") or 0.0)
+    if fills_day <= 0.0 or horizon_s <= 0.0:
+        return False
+    p_new = 1.0 - math.exp(-fills_day * (float(horizon_s) / 86_400.0))
+    p_old = float(cand.get("p_fill") or 0.0)
+    if p_old > 0.0 and cand.get("fill_yield_usd_per_usd_per_day") is not None:
+        cand["fill_yield_usd_per_usd_per_day"] = (
+            float(cand["fill_yield_usd_per_usd_per_day"]) * (p_new / p_old)
+        )
+    cand["p_fill"] = p_new
+    cand["stay_fraction"] = max(0.0, 1.0 - p_new)
+    if float(intensity_row.get("observed_fillable") or 0.0) > 0.0:
+        cand["fill_basis"] = "per_market_intensity"
+        cand["fill_unmeasured"] = False
+    return True
+
+
 def _apply_event_competing_denominator(scored: list[dict[str, Any]]) -> None:
     """Price neg-risk candidates against the event competing book.
 
@@ -1270,6 +1304,28 @@ def find_optimal_lp_markets(
                 cand["stay_fraction"] = fy.stay_fraction
                 cand["fill_yield_usd_per_usd_per_day"] = fy.fill_yield_usd_per_usd_per_day
                 cand["fill_horizon_s"] = fy.horizon_s
+                # Per-market basis where the daemon intensity model has
+                # this market's own history: fills/day from its posterior
+                # (95% upper bound, as sizing prices it), converted at
+                # the same horizon; the per-fill markout stays the
+                # measured cohort cell (per-market markout from sparse
+                # fills is noise). No-history/zero-volume markets keep
+                # the cohort table and stay flagged unmeasured.
+                try:
+                    from polymarketbot.strategy.reward.intensity_model import (
+                        load_market_intensity,
+                    )
+
+                    _intensity_row = load_market_intensity().get(
+                        str(cand.get("condition_id") or "")
+                    )
+                except Exception:  # noqa: BLE001 - artifact read must not abort the scan
+                    _intensity_row = None
+                _apply_intensity_fill_side(
+                    cand,
+                    horizon_s=float(fy.horizon_s),
+                    intensity_row=_intensity_row,
+                )
         return cand
 
     hydrate_started = time.monotonic()
