@@ -135,8 +135,10 @@ _CONSOLE_IMPORTANT_ONLY: bool = False
 _IMPORTANT_MARKERS = (
     "Default --max-budget-percentage",
     "Auto-selected:",
-    "[MARKET SWITCH] SWITCH",
-    "[MARKET SWITCH] EXECUTED",
+    "[SWITCH PLANNED]",
+    "[SWITCH EXECUTED]",
+    "[PORTFOLIO KKT] Allocating",
+    "[PORTFOLIO] Deployed freed",
     "[PORTFOLIO ROTATE]",
     "[STATUS]",
     "Tier 2",
