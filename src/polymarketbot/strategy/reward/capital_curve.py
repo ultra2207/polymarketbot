@@ -3,7 +3,7 @@
 ``--scan`` runs the production reward scan (``find_optimal_lp_markets``)
 with ``limit_output=None`` and writes per-market measurements to
 ``data/derived/reward_market_measurements.json``. The capital-curve sweep
-(KKT waterfill measurements) was retired with the waterfill solver; the
+was retired with the former allocator solve; the
 dynamic near-set/scan-interval helpers below remain for steady state and
 fall back to their funded-count floor on a stale curve artifact.
 """
@@ -22,8 +22,8 @@ from polymarketbot.strategy.reward.allocator_candidates import parse_candidates
 log = get_logger(__name__)
 
 SCAN_OUT = Path("data/derived/reward_market_measurements.json")
-CURVE_JSONL = Path("data/derived/kkt_capital_curve.jsonl")
-CURVE_OUT = Path("data/derived/kkt_capital_curve.json")
+CURVE_JSONL = Path("data/derived/milp_capital_curve.jsonl")
+CURVE_OUT = Path("data/derived/milp_capital_curve.json")
 
 
 def log_spaced(lo: float, hi: float, points: int) -> list[float]:

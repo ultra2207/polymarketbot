@@ -14,7 +14,7 @@ because one share pays $1) and ``q`` in shares, the penalty is
 
     0.5 * (1/$) * (price^2/hour) * shares^2 = $/hour.
 
-Risk aversion is not a free knob: :func:`gamma_per_usd_from_kkt` inverts the
+Risk aversion is not a free knob: :func:`gamma_per_usd_from_milp` inverts the
 allocator's own marginal condition at the size it actually allocates,
 
     d(reward)/d(share) = gamma * sigma_p_hour^2 * q*      (at the optimum)
@@ -37,12 +37,12 @@ which removes the measured sigma from the decision entirely.  The decision
 therefore uses a *measured constant* risk aversion (the persisted artifact, or
 the labeled ``configs/risk.yaml`` appetite when the artifact is missing), so
 the position's own current sigma stays in the variance term and a high-variance
-market binds sooner.  :func:`gamma_per_usd_from_kkt` defaults to the
+market binds sooner.  :func:`gamma_per_usd_from_milp` defaults to the
 ``purpose="decision"`` policy and returns ``None`` for it, which makes the
 caller fall through to the measured constant instead of fabricating a
 sigma-free coefficient; artifact derivation passes ``purpose="artifact"``.
 
-``risk_appetite_gamma_per_usd`` is the documented fallback: when the KKT
+``risk_appetite_gamma_per_usd`` is the documented fallback: when the MILP
 inversion is unidentifiable, the stated ``configs/risk.yaml`` appetite is
 converted to a coefficient at the measured size, sigma and remaining life.
 That is an explicit preference, not a measurement, and the caller labels it.
@@ -93,7 +93,7 @@ def inventory_variance_usd_per_hour(
     return float(penalty)
 
 
-def gamma_per_usd_from_kkt(
+def gamma_per_usd_from_milp(
     *,
     marginal_reward_per_share_usd_hour: float | None,
     sigma_p_hour: float | None,
@@ -192,7 +192,7 @@ def risk_appetite_gamma_per_usd(
 
 
 __all__ = [
-    "gamma_per_usd_from_kkt",
+    "gamma_per_usd_from_milp",
     "inventory_variance_usd_per_hour",
     "marginal_reward_per_share_usd_hour",
     "risk_appetite_gamma_per_usd",

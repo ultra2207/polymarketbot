@@ -1,4 +1,4 @@
-"""Multi-market portfolio coordination, shared collateral accounting and KKT planning."""
+"""Multi-market portfolio coordination, shared collateral accounting and MILP planning."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from polymarketbot.live.store import database_write_lock, write_transaction
 from polymarketbot.live.supervisor import sizing as _sizing_mod
 from polymarketbot.live.supervisor.exit_gate import exit_reason as gate_exit_reason
 from polymarketbot.live.supervisor.helpers import _close_engine_quietly
-from polymarketbot.live.supervisor.kkt_cache import create_pooled_http_session
+from polymarketbot.live.supervisor.milp_cache import create_pooled_http_session
 from polymarketbot.live.supervisor.sizing import (
     SMALL_OVERAGE_TOLERANCE_USD,
     fit_pair_to_budget,
@@ -158,7 +158,7 @@ class MarketSlot:
     planned_incoming_cid: str = ""
     last_market_check: float = 0.0
     last_redeem_attempt: float = 0.0
-    # Selection-time measured daily payout from the KKT candidate. It is the
+    # Selection-time measured daily payout from the MILP candidate. It is the
     # number that funded this slot, so it keeps the exit gate from evicting a
     # slot as "missing yield" before the first live epoch accrual window exists.
     expected_daily_usd: float = 0.0
@@ -388,7 +388,7 @@ class PortfolioCoordinator:
             # RealMoneyTradingEngine.__init__ runs reconcile_startup() before the
             # slot is attached here, so its RiskManager transiently inherited the
             # whole CLOB wallet balance (e.g. $3000) as peak_equity_usd while
-            # coordinator accounting caps the slot at its KKT slice ($272).
+            # coordinator accounting caps the slot at its MILP slice ($272).
             # Re-anchor onto the slot's own ledger now: the anchor is the slice,
             # and the risk baseline is ``slice + carried_pnl`` (realized − fees +
             # mark), never a transient read of the shared wallet's cash.
@@ -1435,7 +1435,7 @@ def active_cooldown_cids(ctx: Any, now: float | None = None) -> set[str]:
         elapsed = max(0.0, ts - started) if started > 0.0 else 0.0
         log.info(
             f"[PORTFOLIO COOLDOWN] Expired for {cid[:12]} after {elapsed:.0f}s "
-            f"(reason={entry.get('reason')}); re-eligible for KKT."
+            f"(reason={entry.get('reason')}); re-eligible for MILP."
         )
     return set(cooldowns.keys())
 
@@ -1448,7 +1448,7 @@ def record_condition_cooldown(
     until_ts: float,
     reason: str = "volatility_cooldown",
 ) -> None:
-    """Record a timed cooldown window so KKT rotates capital away until ``until_ts``."""
+    """Record a timed cooldown window so MILP rotates capital away until ``until_ts``."""
     cid = str(condition_id or "")
     if not cid or until_ts <= started_ts:
         return
@@ -1582,7 +1582,7 @@ def _measured_mean_markout_cents(tick: float, horizon_s: float | None) -> float 
 def _apply_measured_fill_side(cand: dict[str, Any]) -> dict[str, Any]:
     """Price the measured queue shield and tail into the marginal fill side.
 
-    The KKT marginal is ``dR/dc * stay + fill_yield``. The measured L3 queue
+    The MILP marginal is ``dR/dc * stay + fill_yield``. The measured L3 queue
     multiplier scales fills/day, and fills are what convert an accruing bid
     into inventory: both ``p_fill`` and the fill yield scale by it, keeping
     ``stay = 1 - p_fill`` consistent. The measured tail markout raises the
@@ -1639,8 +1639,8 @@ def _apply_measured_fill_side(cand: dict[str, Any]) -> dict[str, Any]:
     return cand
 
 
-def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
-    """Convert a scanner candidate into exact matched-pair KKT allocator inputs."""
+def _enrich_candidate_for_milp(cand: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert a scanner candidate into exact matched-pair MILP allocator inputs."""
     raw = cand.get("raw_market") or {}
     mid = _coerce_float(cand.get("real_mid", cand.get("mid_yes")))
     tick = _coerce_float(cand.get("tick_size"))
@@ -1700,7 +1700,7 @@ def _gate_at_allocation(
 
     The gate prices the flatten and adverse loss against the capital that is
     at risk. A candidate that passes at its scanner's provisional lot can still
-    fail once the KKT funds it at a multiple of that lot, which is exactly the
+    fail once the MILP funds it at a multiple of that lot, which is exactly the
     divergence that let the first solve open markets the switch then drained.
     Pricing the resting slice at ``capital / pair_cost`` shares reproduces the
     live slot's own quote sizing.
@@ -1862,7 +1862,7 @@ def solve_portfolio_milp(
 
     The candidate set is the *exit-gate valid* set, not the raw scan: every
     candidate is priced at its scanner lot first, then every funded slice is
-    re-priced at the capital the KKT actually assigns to it. A slice the gate
+    re-priced at the capital the MILP actually assigns to it. A slice the gate
     rejects at its assignment is removed and the same marginal solve is run on
     the remaining budget, so the capital it would have locked is redeployed to
     the next-best valid market instead of being stranded. The loop ends when
@@ -1880,7 +1880,7 @@ def solve_portfolio_milp(
         raw = c.get("raw_market") or {}
         if skip_neg_risk and bool(raw.get("neg_risk") if isinstance(raw, dict) else False):
             continue
-        item = _enrich_candidate_for_kkt(c)
+        item = _enrich_candidate_for_milp(c)
         if item is None:
             continue
         reason = gate_exit_reason(item, solve_now)
@@ -2072,7 +2072,7 @@ def build_engine_for_market(
     spread_off: float,
     comp_score: float | None,
 ) -> Any:
-    """Construct one market's engine seeded with its KKT-allocated capital cap."""
+    """Construct one market's engine seeded with its MILP-allocated capital cap."""
     warn_if_fill_risk_unmeasured(market)
     payload = market.get("raw_market") or market
     try:
@@ -2226,7 +2226,7 @@ def size_market_for_allocation(
     )
     if raw_size <= 0.0:
         # ``derive_quote_size`` checks order_min_usd against $1.00 mid sum whereas
-        # KKT activation lots and matched-pair quotes rest on two-sided bids
+        # MILP activation lots and matched-pair quotes rest on two-sided bids
         # (yes_bid + no_bid < $1.00). Fall back to ``min_sz`` and let
         # ``matched_pair_quote_size`` + ``fit_pair_to_budget`` be authoritative.
         if min_sz > 0.0 and float(allocation_usd) + max(0.0, float(remaining_wallet_slack_usd)) > 0.0:
@@ -2242,7 +2242,7 @@ def size_market_for_allocation(
         and _coerce_float(_tier_off) is not None
         and float(_tier_off) > 0.0
     ):
-        # The KKT collapse already chose this distance jointly with the
+        # The MILP collapse already chose this distance jointly with the
         # allocation; resting a different one re-creates the priced-vs-
         # rested mismatch (the operator flag above still wins).
         spread_off = float(_tier_off)
@@ -2282,10 +2282,10 @@ def size_market_for_allocation(
                 "(live tape unmeasured)"
             )
 
-    # The KKT slice is a spending ceiling, not an economic reason to rest it.
+    # The MILP slice is a spending ceiling, not an economic reason to rest it.
     # Bound the pair by the measured reward/queue break-even: a small pool
     # against a large competing score cannot pay for the fills a slice-sized
-    # pair attracts, however much capital the water-filler granted it.
+    # pair attracts, however much capital the allocator granted it.
     cid_short = str(market.get("condition_id") or "")[:12]
     reward_cap: float | None = None
     quote_capped = False
@@ -2454,7 +2454,7 @@ def plan_live_portfolio(
 
     Evaluates the full screened EV-positive universe (no candidate truncation,
     no deterministic catalyst pre-filter) while honoring AI-verified pre-event
-    exit windows and active timed cooldowns, and iteratively re-solves KKT when
+    exit windows and active timed cooldowns, and iteratively re-solves MILP when
     slices are rejected so capital is deployed optimally on tick 0.
     """
     scanner = find_markets or find_optimal_lp_markets
@@ -2532,7 +2532,7 @@ def plan_live_portfolio(
                 solve_pool.append(c)
 
             plans = _profiling.timed(
-                f"plan_portfolio/kkt_solve_pass{_pass}",
+                f"plan_portfolio/milp_solve_pass{_pass}",
                 lambda: solve_portfolio_milp(
                     candidates=solve_pool,
                     budget_usd=remaining_budget,
@@ -2549,7 +2549,7 @@ def plan_live_portfolio(
                     top_reasons = "; ".join(
                         f"{cid[:12]}: {reason}"
                         for cid, reason in list(pass_refusals.items())[:3]
-                    ) or "none recorded this cycle (see preceding KKT gate line)"
+                    ) or "none recorded this cycle (see preceding MILP gate line)"
                     log.error(
                         f"[PORTFOLIO PASS] pass {_pass} funded 0 while "
                         f"{len(accepted_by_cid)} markets already funded "
@@ -2557,7 +2557,7 @@ def plan_live_portfolio(
                         f"never replacing it with $0. Top refusals: {top_reasons}"
                     )
                 break
-            # A single-plan solve is a legitimate KKT outcome (one market
+            # A single-plan solve is a legitimate MILP outcome (one market
             # takes the whole budget at a small bankroll); the optimizer
             # decides the slot count, so no hand guard discards it into
             # the single-market auto-select fallback.
@@ -2684,7 +2684,7 @@ def plan_live_portfolio(
                         f"plan_portfolio/resolve_and_size_pass{_pass}_n{len(new_plans)}"
                     ), ThreadPoolExecutor(
                         max_workers=min(12, len(new_plans)),
-                        thread_name_prefix="kkt-resolve",
+                        thread_name_prefix="milp-resolve",
                     ) as pool:
                         batch_results = list(pool.map(_resolve_and_size_new, new_plans))
 
@@ -2770,18 +2770,18 @@ def plan_live_portfolio(
     if not resolved_slots:
         return []
 
-    from polymarketbot.live.supervisor.kkt_cache import ContinuousKktCache
+    from polymarketbot.live.supervisor.milp_cache import ContinuousMilpCache
 
-    cache = getattr(ctx, "kkt_cache", None)
+    cache = getattr(ctx, "milp_cache", None)
     if cache is None:
-        cache = ContinuousKktCache()
-        ctx.kkt_cache = cache
+        cache = ContinuousMilpCache()
+        ctx.milp_cache = cache
     enriched_pool: list[dict[str, Any]] = []
     for c in startup_pool:
         cid_c = str(c.get("condition_id") or "")
         if not cid_c or cid_c in (base_excluded | unviable_cids):
             continue
-        item = _enrich_candidate_for_kkt(c)
+        item = _enrich_candidate_for_milp(c)
         if item is not None:
             enriched_pool.append(item)
     seed_plans = [
@@ -2802,7 +2802,7 @@ def plan_live_portfolio(
         now=now,
     )
 
-    log.info(
+    log.log("NOTIFY", 
         f"[PORTFOLIO MILP] Allocating ${sum(s['allocated_capital_usd'] for s in resolved_slots):.2f} "
         f"across {len(resolved_slots)} markets (cap ${ctx.trading_bankroll:.2f}): "
         + ", ".join(
@@ -2826,7 +2826,7 @@ def _active_slot_candidate(
     as_incremental: bool = False,
     as_drawdown: bool = False,
 ) -> dict[str, Any] | None:
-    """Build KKT allocator inputs from a live active ``MarketSlot``."""
+    """Build MILP allocator inputs from a live active ``MarketSlot``."""
     mkt = slot.market
     cid = slot.condition_id
     mid = _coerce_float(mkt.get("mid_price"))
@@ -3192,7 +3192,7 @@ def rebalance_active_portfolio(
     """Re-optimize active slots + new candidates under ``ctx.trading_bankroll``.
 
     Handles both directions of dynamic percentage budgeting:
-    - **Drawdown** (committed > target): solves KKT/MILP over active slots under
+    - **Drawdown** (committed > target): solves MILP/MILP over active slots under
       ``budget_usd=target_budget`` bounded by ``old_cap``, cutting two-sidedly
       where expected profit falls the least (or draining unviable weak slots).
     - **Growth** (committed < target): solves incremental additions on active
@@ -3263,7 +3263,7 @@ def rebalance_active_portfolio(
                     "[PORTFOLIO PASS] drawdown re-solve funded 0 while "
                     f"{len(active_slots)} slots funded (${committed_cap:.2f} committed); "
                     "retaining the prior funded book, never draining it to $0 on a "
-                    "zero-fund re-solve (see preceding KKT gate line for refusals)"
+                    "zero-fund re-solve (see preceding MILP gate line for refusals)"
                 )
             return []
         ctx._drawdown_zero_sig = None  # type: ignore[attr-defined]
@@ -3571,7 +3571,7 @@ def _slot_is_flat(slot: MarketSlot) -> bool:
 
 
 def _cached_flat_yield(slot: MarketSlot, book: Any, now: float) -> float | None:
-    """Live yield (USD/day) for a FLAT slot from the cached KKT book, O(1).
+    """Live yield (USD/day) for a FLAT slot from the cached MILP book, O(1).
 
     The background cache solve (<= one scan interval old) already parsed
     and priced this candidate; its allocation entry carries the parsed
@@ -3625,7 +3625,7 @@ def rotate_crowded_slots(
 ) -> MarketSlot | None:
     """Flip-check slots at their decision cadence (operator rule 2026-12-12).
 
-    The 60s scan is a background data refresh (async rescan task + KKT
+    The 60s scan is a background data refresh (async rescan task + MILP
     cache supervisor), never a flip-decision cadence for the whole book:
     a slot is checked when its oldest fill tranche matures (per-share
     5-minute clock; exits themselves stay capped at mature lots in
@@ -3666,7 +3666,7 @@ def rotate_crowded_slots(
     if not pool_new:
         return None
 
-    _cache_pre = getattr(ctx, "kkt_cache", None)
+    _cache_pre = getattr(ctx, "milp_cache", None)
     _book_pre = _cache_pre.snapshot() if _cache_pre is not None else None
     slot_yields: list[tuple[float, float, MarketSlot, bool]] = []
     n_cached_flat = 0
@@ -3715,7 +3715,7 @@ def rotate_crowded_slots(
         return None
     slot_yields.sort(key=lambda item: item[0])
 
-    # Screen-then-confirm: the background KKT cache already solved the
+    # Screen-then-confirm: the background MILP cache already solved the
     # full book within the last scan interval and publishes its exact
     # shadow price (water level). If that water cannot beat ANY eligible
     # slot's live yield, the combined solve below cannot rotate anyone
@@ -3726,7 +3726,7 @@ def rotate_crowded_slots(
     # screen can only delay a crowding rotation to the next cache
     # refresh (~60s) when the two solves' water levels disagree; it
     # never rotates or retains by itself.
-    _cache = getattr(ctx, "kkt_cache", None)
+    _cache = getattr(ctx, "milp_cache", None)
     _book = _cache.snapshot() if _cache is not None else None
     if _book is not None:
         _lam = _coerce_float(getattr(_book, "shadow_lambda", None))
@@ -3801,7 +3801,7 @@ def rotate_crowded_slots(
                 # No measured round trip: one rotation is the only safe count.
                 break
             if time.monotonic() - started >= budget_s:
-                log.info(
+                log.log("NOTIFY", 
                     f"[ROTATE PLANNED] Rotation compute budget {budget_s:.2f}s "
                     "(measured cancel/replace window) exhausted; remaining crowded "
                     "slots wait for the next scan."
@@ -3893,7 +3893,7 @@ def rotate_crowded_slots(
                     break
             if _in_cid:
                 slot.planned_incoming_cid = _in_cid
-            log.info(
+            log.log("NOTIFY", 
                 f"[ROTATE PLANNED] '{_out_q}'"
                 + (f" -> '{_in_q}'" if _in_q else "")
                 + f" ${y_now:.2f}/d -> water ${water_yield * cap:.2f}/d "

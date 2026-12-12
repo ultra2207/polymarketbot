@@ -78,7 +78,7 @@ class PortfolioAllocationResult:
     active_markets_count: int
     allocations: list[MarketAllocation]
     solver_name: str
-    #: KKT price of capital at the optimum, USD per USD per day: the marginal
+    #: Dual price of capital at the optimum, USD per USD per day: the marginal
     #: reward yield the last funded market earns. Any other use of the same
     #: dollar (a CTF parity lock, a settlement buy) must beat it or the capital
     #: is better left on the reward book. ``None`` when no allocation was

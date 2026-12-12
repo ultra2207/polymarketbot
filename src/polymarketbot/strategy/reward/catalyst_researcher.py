@@ -57,7 +57,7 @@ _WS_RE = re.compile(r"\s+")
 _MEASURED_MARKET_ANALYSIS_SECONDS = 75.0
 _HANG_GUARD_MULTIPLE = 10.0
 _DEFAULT_MARKET_TIMEOUT_SECONDS = _MEASURED_MARKET_ANALYSIS_SECONDS * _HANG_GUARD_MULTIPLE
-# Research backlog horizon: how far ahead of the next full KKT re-triage (MARKET_STATUS_INTERVAL)
+# Research backlog horizon: how far ahead of the next full MILP re-triage (MARKET_STATUS_INTERVAL)
 # work is still worth queueing.  Used only to size the pending cap from measured latency.
 _DEFAULT_QUEUE_HORIZON_SECONDS = 3600.0
 # Character cap per compacted evidence block (see ``_compact_page_text``); the launch-time

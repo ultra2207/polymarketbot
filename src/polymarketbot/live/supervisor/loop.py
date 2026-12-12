@@ -19,8 +19,8 @@ from polymarketbot.live.supervisor.helpers import (
     _close_engine_quietly,
     _thread_optional,
 )
-from polymarketbot.live.supervisor.kkt_cache import (
-    DEFAULT_KKT_CACHE_REFRESH_INTERVAL_S,
+from polymarketbot.live.supervisor.milp_cache import (
+    DEFAULT_MILP_CACHE_REFRESH_INTERVAL_S,
     DEFAULT_WAITLIST_CATALYST_LIMIT,
     build_prioritized_catalyst_targets,
     create_pooled_http_session,
@@ -68,7 +68,7 @@ CANCEL_TOKENS_PER_SECOND = 80.0
 #  * BACKGROUND_POOL_WORKERS is the default pool (so unmodified ``to_thread``
 #    call sites land on it) and equals the largest background fan-out the
 #    supervisor schedules at once: the 12-way waitlist micro validation plus the
-#    single scan worker, the single KKT solve worker and two telemetry reads.
+#    single scan worker, the single MILP solve worker and two telemetry reads.
 VENUE_POOL_WORKERS = SHUTDOWN_CONCURRENCY
 BACKGROUND_POOL_WORKERS = 16
 
@@ -93,8 +93,8 @@ def init_state(ctx: RunContext) -> None:
     ctx._rescan_started_ts = None
     ctx._last_rescan_finished_ts = None
     ctx.venue_pool = None
-    ctx.kkt_cache_task = None
-    ctx.last_kkt_cache_refresh = ctx.start_time
+    ctx.milp_cache_task = None
+    ctx.last_milp_cache_refresh = ctx.start_time
     ctx.rescan_plan_budget_usd = None
     ctx.budget_rebalance_needed = False
     ctx.last_render = 0.0
@@ -1032,24 +1032,24 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
         ctx.rescan_task = asyncio.create_task(switch.rewards_rescan(ctx, now, feed_stale))
 
 
-async def _supervise_kkt_cache(ctx: RunContext, now: float) -> None:
-    """Control plane: continuously refresh full-universe KKT cache + Top-N Bonsai queue off-loop."""
+async def _supervise_milp_cache(ctx: RunContext, now: float) -> None:
+    """Control plane: continuously refresh full-universe MILP cache + Top-N Bonsai queue off-loop."""
     is_portfolio = getattr(ctx, "portfolio", None) is not None and bool(getattr(ctx, "slots", None))
     if not is_portfolio:
         return
-    task = getattr(ctx, "kkt_cache_task", None)
+    task = getattr(ctx, "milp_cache_task", None)
     if task is not None:
         if not task.done():
             return
-        ctx.kkt_cache_task = None
+        ctx.milp_cache_task = None
         if not task.cancelled():
             exc = task.exception()
             if exc is not None:
-                log.warning(f"[KKT CACHE] Background cache refresh failed: {exc}")
-    last_refresh = float(getattr(ctx, "last_kkt_cache_refresh", 0.0) or 0.0)
-    if (now - last_refresh) >= DEFAULT_KKT_CACHE_REFRESH_INTERVAL_S and ctx.running:
-        ctx.last_kkt_cache_refresh = now
-        ctx.kkt_cache_task = asyncio.create_task(switch.refresh_kkt_cache_once(ctx, now))
+                log.warning(f"[MILP CACHE] Background cache refresh failed: {exc}")
+    last_refresh = float(getattr(ctx, "last_milp_cache_refresh", 0.0) or 0.0)
+    if (now - last_refresh) >= DEFAULT_MILP_CACHE_REFRESH_INTERVAL_S and ctx.running:
+        ctx.last_milp_cache_refresh = now
+        ctx.milp_cache_task = asyncio.create_task(switch.refresh_milp_cache_once(ctx, now))
 
 
 def _shutdown_concurrency(rtt_s: float | None) -> int:
@@ -1454,7 +1454,7 @@ async def shutdown_trading_and_flatten(
         _shutdown_phase_end("cancel", phase_started)
 
     if confirmed:
-        log.info("All resting quotes cancelled; the venue reports no open orders.")
+        log.log("NOTIFY", "All resting quotes cancelled; the venue reports no open orders.")
         for eng in shutdown_engines:
             with suppress(AttributeError):
                 eng._shutdown_cancel_confirmed = True
@@ -1698,7 +1698,7 @@ async def run_loop(ctx: RunContext) -> int:
                         slot.engine.record_reward_market_session_start,
                         condition_id=str(slot.market.get("condition_id", "")),
                         question=str(slot.market.get("question", "")),
-                        selection_reason="portfolio_kkt",
+                        selection_reason="portfolio_milp",
                         daily_reward=slot.market.get("daily_reward"),
                         expected_payout_usd=slot.market.get("expected_payout_usd"),
                         quote_size=slot.quote_sz,
@@ -1761,16 +1761,16 @@ async def run_loop(ctx: RunContext) -> int:
                 coord = CatalystQueueCoordinator(db_path=str(cat_db))
                 ctx.catalyst_coordinator = coord
                 slots_now = list(getattr(ctx, "slots", None) or [])
-                kkt_cache = getattr(ctx, "kkt_cache", None)
+                milp_cache = getattr(ctx, "milp_cache", None)
                 waitlist = (
-                    kkt_cache.get_waitlist_candidates(
+                    milp_cache.get_waitlist_candidates(
                         active_conditions={s.condition_id for s in slots_now},
                         now=time.time(),
                     )
-                    if kkt_cache is not None
+                    if milp_cache is not None
                     else list(getattr(ctx, "_prefetched_scan_candidates", None) or [])
                 )
-                book = kkt_cache.snapshot() if kkt_cache is not None else None
+                book = milp_cache.snapshot() if milp_cache is not None else None
                 _duration = float(
                     getattr(getattr(ctx, "args", None), "duration", 0.0) or 0.0
                 )
@@ -1813,7 +1813,7 @@ async def run_loop(ctx: RunContext) -> int:
             # 1-CPU box, which is what made a 46 s scan starve the 5 s order
             # sync.  Install the two measured pools described above: the venue
             # pool for order/fill sync + quote evaluation, and the default
-            # (background) pool for scan, KKT solve, micro validation, telemetry
+            # (background) pool for scan, MILP solve, micro validation, telemetry
             # and ledger writes.
             venue_pool = concurrent.futures.ThreadPoolExecutor(
                 max_workers=VENUE_POOL_WORKERS, thread_name_prefix="venue-io"
@@ -1859,8 +1859,8 @@ async def run_loop(ctx: RunContext) -> int:
                         await sync_balances(ctx, now)
                     with _ph("tick/refresh_rewards", log_each=False):
                         await refresh_rewards(ctx, now)
-                    with _ph("tick/kkt_cache", log_each=False):
-                        await _supervise_kkt_cache(ctx, now)
+                    with _ph("tick/milp_cache", log_each=False):
+                        await _supervise_milp_cache(ctx, now)
                     with _ph("tick/rewards_rescan", log_each=False):
                         await _supervise_rewards_rescan(ctx, now, feed_stale)
                     if getattr(ctx, "_multi_market_started", False) and not getattr(
@@ -1892,13 +1892,13 @@ async def run_loop(ctx: RunContext) -> int:
             with suppress(asyncio.CancelledError, Exception):
                 await rescan_task
             ctx.rescan_task = None
-        kkt_cache_task = getattr(ctx, "kkt_cache_task", None)
-        if kkt_cache_task is not None:
-            if not kkt_cache_task.done():
-                kkt_cache_task.cancel()
+        milp_cache_task = getattr(ctx, "milp_cache_task", None)
+        if milp_cache_task is not None:
+            if not milp_cache_task.done():
+                milp_cache_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
-                await kkt_cache_task
-            ctx.kkt_cache_task = None
+                await milp_cache_task
+            ctx.milp_cache_task = None
         await refit.shutdown(ctx)
         bonsai_start_task = getattr(ctx, "_bonsai_start_task", None)
         if bonsai_start_task is not None and not bonsai_start_task.done():
@@ -2019,6 +2019,6 @@ async def run_loop(ctx: RunContext) -> int:
                 "[SHUTDOWN] Inventory/orders are NOT confirmed safe; exit code "
                 f"{ctx.exit_code} signals that orders may still be live."
             )
-        log.info("Real-Money Trading Engine shut down.")
+        log.log("NOTIFY", "Real-Money Trading Engine shut down.")
 
     return ctx.exit_code

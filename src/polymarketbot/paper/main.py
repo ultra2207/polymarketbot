@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live paper trader entry point: unified 1:1 execution on the live stack.
 
-Runs the exact live runner, supervisor, WebSocket feed, KKT portfolio allocator,
+Runs the exact live runner, supervisor, WebSocket feed, MILP portfolio allocator,
 Bonsai catalyst researcher, microstructure gate, quoting, de-skew, and CTF
 accounting pipelines against ``PaperClobClient`` and ``PaperCtfClient`` (L3 FIFO
 queue replay + measured CLOB RTT + measured Polygon block latency).
@@ -46,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Absolute sizing-cap ceiling in USD (default: none; uses 99.5%% of bankroll if no budget flag is passed).",
     )
     parser.add_argument("--condition-id", type=str, default=None,
-                        help="Pin one market by condition id instead of the KKT "
+                        help="Pin one market by condition id instead of the MILP "
                         "multi-market allocator (single-market path; for forcing "
                         "fills on a known liquid market in tests)")
     parser.add_argument("--token-yes", type=str, default=None,

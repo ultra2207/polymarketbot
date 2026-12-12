@@ -8,7 +8,7 @@ epoch projections (``projected_daily_usd`` per 60 s epoch, 1,440/day).
 Per-market ratios are published where matched days exist, plus one
 global ratio over all matched days. The allocator scales published
 ``rate_per_day`` pools by these measured ratios
-(:mod:`polymarketbot.strategy.reward.realized_calibration`), so KKT
+(:mod:`polymarketbot.strategy.reward.realized_calibration`), so MILP
 prices revenue the venue epoch actually pays.
 
 Publishes one complete artifact atomically (sidecar tmp + replace on

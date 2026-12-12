@@ -92,7 +92,7 @@ from polymarketbot.live.supervisor.markets import (
     _compute_competing_score,
     _format_open_order_ids,
 )
-from polymarketbot.logs import get_logger, set_console_important_only
+from polymarketbot.logs import get_logger, set_console_min_level
 from polymarketbot.strategy.onchain.ctf import PolygonCtfClient
 from polymarketbot.strategy.reward.scanner import (
     find_optimal_lp_markets,
@@ -241,8 +241,10 @@ async def run_live_runner_async(args: argparse.Namespace) -> int:
     """Async supervision loop for the real-money engine."""
     is_paper = bool(getattr(args, "paper", False))
     dry_run = (not bool(args.live)) and (not is_paper)
-    if not getattr(args, "verbose_ui", False):
-        set_console_important_only(True)
+    if getattr(args, "verbose_ui", False):
+        # Verbose UI: console floor drops to INFO (full detail on the
+        # terminal). The default floor is NOTIFY — see polymarketbot.logs.
+        set_console_min_level(20)
     if args.live and args.dry_run:
         log.warning("Both --live and --dry-run were supplied: forcing dry-run. No real orders.")
         dry_run = True

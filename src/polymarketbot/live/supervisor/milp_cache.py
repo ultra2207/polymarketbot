@@ -1,7 +1,7 @@
-"""Continuous cached KKT portfolio book, fast L2 micro-validation, and HTTP pooling.
+"""Continuous cached MILP portfolio book, fast L2 micro-validation, and HTTP pooling.
 
 Implements a decoupled Control Plane / Data Plane split for multi-market operation:
-- Control plane continuously solves the full-universe KKT allocation in the background,
+- Control plane continuously solves the full-universe MILP allocation in the background,
   maintaining a cached optimal book (global shadow price lambda, active allocations,
   and a ranked waitlist of viable marginal candidates).
 - Data / execution plane pops replacement candidates from the cache upon slot drain,
@@ -41,7 +41,7 @@ DEFAULT_WAITLIST_CATALYST_LIMIT: int | None = None
 # the cache is the data plane's <60s-old book, refreshed on the scan cadence,
 # never faster (operator rule 2026-12-12). Flip DECISIONS are separately
 # gated by per-share maturity, so a faster data refresh bought nothing.
-DEFAULT_KKT_CACHE_REFRESH_INTERVAL_S = 60.0
+DEFAULT_MILP_CACHE_REFRESH_INTERVAL_S = 60.0
 DEFAULT_COMPETING_DRIFT_RATIO = 2.5
 #: Solves retained per cid/metric for the measured noise estimate and the
 #: cadence median. 32 solves is ~32 min at the 60 s refresh: long
@@ -79,7 +79,7 @@ def resolve_waitlist_catalyst_limit(coordinator: Any | None = None) -> int:
     """How many ranked waitlist markets the catalyst queue can still clear.
 
     The queue is worth sizing to the work its slots can finish before the next
-    full KKT re-triage, not to a fixed count::
+    full MILP re-triage, not to a fixed count::
 
         limit = slots * round(horizon / measured_mean_seconds_per_market)
 
@@ -199,8 +199,8 @@ def _book_switch_cost_usd(
 
 
 @dataclass(frozen=True)
-class CachedKktBook:
-    """Immutable snapshot of a global KKT portfolio solve."""
+class CachedMilpBook:
+    """Immutable snapshot of a global MILP portfolio solve."""
 
     solved_ts: float
     budget_usd: float
@@ -215,10 +215,10 @@ class CachedKktBook:
 
 
 @dataclass
-class ContinuousKktCache:
-    """Thread-safe container holding the continuously refreshed global KKT book."""
+class ContinuousMilpCache:
+    """Thread-safe container holding the continuously refreshed global MILP book."""
 
-    latest: CachedKktBook | None = None
+    latest: CachedMilpBook | None = None
     _invalidated_until: dict[str, float] = field(default_factory=dict)
     # Observed solve-to-solve yield rate per cid, retained for one bounded
     # history window; the mean absolute successive change is the noise.
@@ -395,7 +395,7 @@ class ContinuousKktCache:
         deltas = [abs(b - a) for a, b in zip(rates, rates[1:])]
         return sum(deltas) / len(deltas)
 
-    def snapshot(self) -> CachedKktBook | None:
+    def snapshot(self) -> CachedMilpBook | None:
         with self._lock:
             return self.latest
 
@@ -410,8 +410,8 @@ class ContinuousKktCache:
         payback_horizon_seconds: float = 3600.0,
         now: float | None = None,
         shadow_lambda_override: float | None = None,
-    ) -> CachedKktBook:
-        """Publish a newly solved global KKT book + ranked waitlist."""
+    ) -> CachedMilpBook:
+        """Publish a newly solved global MILP book + ranked waitlist."""
         ts = float(now if now is not None else time.time())
         active_set = set(active_cids or ())
         allocs_by_cid: dict[str, dict[str, Any]] = {}
@@ -465,7 +465,7 @@ class ContinuousKktCache:
 
         if positive_marginals:
             shadow_lambda = min(positive_marginals)
-        # Exact shadow price from the solve's own KKT lambda when the caller
+        # Exact shadow price from the solve's own MILP lambda when the caller
         # captured it (water_out): the min-marginal above is only an
         # approximation (lot-bound slices price away from lambda), and
         # rotation screening reads this number as the water level.
@@ -625,7 +625,7 @@ class ContinuousKktCache:
             self._invalidated_until = {
                 cid: exp for cid, exp in self._invalidated_until.items() if exp > ts and cid not in cands_by_cid
             }
-            book = CachedKktBook(
+            book = CachedMilpBook(
                 solved_ts=ts,
                 budget_usd=float(budget_usd),
                 shadow_lambda=float(shadow_lambda),
@@ -686,7 +686,7 @@ def build_prioritized_catalyst_targets(
     """Build the Bonsai LLM queue ordered by capital at risk: funded markets, then waitlist.
 
     Ordering key is USD: the capital already allocated to a market for every market in
-    ``allocations_by_cid`` (the full KKT-selected set) and every active slot, then the
+    ``allocations_by_cid`` (the full MILP-selected set) and every active slot, then the
     prospective lot capital of the ranked waitlist. The queue is therefore served
     highest-capital first instead of in arrival order; the coordinator keeps the same
     key and never evicts a funded market to make room for speculative work.
@@ -724,7 +724,7 @@ def build_prioritized_catalyst_targets(
         active_slot_cids.add(cid)
         selected.append((cid, q, _slot_capital(slot, mkt), True))
 
-    # The rest of the KKT-selected book: capital is already allocated here, so these
+    # The rest of the MILP-selected book: capital is already allocated here, so these
     # markets outrank any prospective waitlist entry regardless of their size.
     for cid, plan in (allocations_by_cid or {}).items():
         key = str(cid or "").strip()
@@ -764,7 +764,7 @@ def build_prioritized_catalyst_targets(
     selected.sort(key=lambda t: t[2], reverse=True)
     waitlist.sort(key=lambda t: t[2], reverse=True)
 
-    # ---- research-slot water-filling -----------------------------------------------------
+    # ---- research-slot MILP solve -----------------------------------------------------
     # Slots are a scarce measured resource. Capacity is the coordinator's measured analysis
     # rate over the effective compute horizon (the remaining run window when the caller knows
     # it, otherwise the queue horizon); candidate value is the expected reward over the
@@ -843,7 +843,7 @@ def build_prioritized_catalyst_targets(
                 }
             )
         log.info(
-            f"[CATALYST] Water-filling admitted {len(active_entries) + len(admitted_alloc)}/"
+            f"[CATALYST] MILP admitted {len(active_entries) + len(admitted_alloc)}/"
             f"{len(selected)} selected + {len(admitted_wait)} waitlist (capacity={capacity}, "
             f"rate={rate:.2f}/min, horizon={horizon_s:.0f}s, shadow=${shadow:.4f}/analysis-s, "
             f"deferred={len(deferred)} ({deferred_cap / max(1e-9, total_cap):.1%} of capital), "
@@ -872,7 +872,7 @@ def micro_validate_candidate(
     Only *measurement* refusals remain: an unreadable book, an unmeasured mid,
     an unmeasurable score, or a competing score that has drifted beyond the
     measured ratio. The historical 12-88c mid comfort band is gone - it was a
-    second hard gate on the money path, and the KKT allocator's own marginal
+    second hard gate on the money path, and the MILP allocator's own marginal
     condition already prices where a market's capital belongs.
     """
     from polymarketbot.strategy.reward.scanner import get_real_l2_score

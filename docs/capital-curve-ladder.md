@@ -1,8 +1,8 @@
 # Capital curve ladder (measured)
 
-Reference table for the KKT water-filling allocation over the measured reward
+Reference table for the allocator's capital allocation over the measured reward
 universe (`data/derived/reward_market_measurements.json`). Each row solves
-`solve_water_filling` at that budget over the full parsed candidate set.
+the former allocator solve at that budget over the full parsed candidate set.
 
 - `net/day` = summed expected total yield of the funded slices (reward minus
   expected fill loss).

@@ -405,7 +405,7 @@ $997.67 of depth), `uv run python scripts/settlement_tail_budget_check.py`:
 
 | rule | cost | E[profit] | loss at the stated band | binding |
 |---|---|---|---|---|
-| risk-neutral water-fill (old) | $997.67 | $38.05 | - | cash + depth |
+| risk-neutral allocation (old) | $997.67 | $38.05 | - | cash + depth |
 | mean-variance, lambda = 1/equity (replaced) | $768.11 (recorded: $786.96) | $36.06 | - | - |
 | **tail budget, 99.5 %, $150** | **$522.06** | **$33.92** | **$150.00** | **tail budget** |
 | tail budget, same at 2x the tail | $275.88 | $29.46 | $150.00 | tail budget |
@@ -429,7 +429,7 @@ Two facts the framework makes explicit rather than hiding:
   That is reported as an output; it is not a constraint.
 
 Capital velocity enters as a *hurdle*, not a charge: the engine passes the
-reward book's measured KKT shadow yield (`_shadow_yield`, 0.0066-0.0924
+reward book's measured dual shadow yield (`_shadow_yield`, 0.0066-0.0924
 USD/USD/day) and a tranche whose profit per capital-day is below it is dropped
 with that reason. Window 9 earns about 0.78 USD/USD/day, so it clears the top of
 the measured range and nothing is dropped. When no shadow yield has been

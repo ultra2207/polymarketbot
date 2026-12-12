@@ -608,7 +608,7 @@ def _passes_exit_gate(candidate: Any) -> bool:
 
     Startup's single-market fallback picked near-resolution markets the
     gate evicts within a minute (2026-12-12: BoI, then 4+ ships) while
-    the KKT path gates candidates at solve time. A candidate the gate
+    the MILP path gates candidates at solve time. A candidate the gate
     cannot price or would immediately evict is never auto-selected; an
     unreadable gate verdict also fails closed (unmeasured is not passed).
     """
@@ -699,7 +699,7 @@ def resolve_market_details(
                 "Pass both --token-yes and --token-no to quote it anyway."
             )
     else:
-        # One deployment path: the KKT planner (or an explicit pin)
+        # One deployment path: the MILP planner (or an explicit pin)
         # owns market selection. There is no auto-select scan here.
         log.critical(
             "[DEPLOY] resolve_market_details called with no requested "
@@ -708,7 +708,7 @@ def resolve_market_details(
         )
         raise SystemExit(
             "No market selected: pass --condition-id for an explicit pin, "
-            "or let the KKT planner select (default startup path)."
+            "or let the MILP planner select (default startup path)."
         )
 
     detail: dict[str, Any] = {}
@@ -1047,7 +1047,7 @@ def resolve_candidate_market_details(
 ) -> dict[str, Any]:
     """Invoke ``resolve_fn`` with already-scanned candidate payload/tokens when supported.
 
-    KKT and single-market scanners pull up to thousands of markets across
+    MILP and single-market scanners pull up to thousands of markets across
     paginated CLOB responses, whereas ``feed.get_rewards_markets_sync()`` only
     returns page 1 (20 markets). Passing ``prefetched_market`` (for dict
     candidates carrying ``raw_market``) or token/reward fields (for

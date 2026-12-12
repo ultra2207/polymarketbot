@@ -139,7 +139,7 @@ def plan_quotes(
     output rather than on a hand-scaled budget. See :func:`commit_quotes` for
     the measurement behind the reserve ledger.
 
-    ``state``, when given, receives the optimum's KKT price of capital
+    ``state``, when given, receives the optimum's dual price of capital
     (``"shadow_yield"``, USD per USD per day). The engine publishes it as the
     opportunity-cost hurdle every other pillar must beat to use the same
     dollar; ``None`` means no allocation was solved, which the other pillars

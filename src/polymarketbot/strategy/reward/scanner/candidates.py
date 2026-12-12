@@ -611,7 +611,7 @@ def _screen_lp_candidate(
     # Capital sizing: the scanner publishes the *activation lot* the allocator
     # actually funds, not the whole bankroll deployed into one market.  Sizing
     # every candidate at ``bankroll / pair_cost`` priced the fill/markout EV at
-    # a size the KKT never deploys, so ``fill_risk_daily`` and
+    # a size the MILP never deploys, so ``fill_risk_daily`` and
     # ``conservative_net_daily`` were size-inconsistent at large bankrolls.
     # The lot is the larger of the venue order floor (5 shares / $1.00 per leg,
     # priced at the measured legs) and the reward campaign's ``min_size``

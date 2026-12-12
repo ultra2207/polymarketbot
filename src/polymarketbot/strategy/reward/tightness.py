@@ -92,7 +92,7 @@ def build_tightness_tiers(
     ``candidate`` is a scanner-shaped dict (``max_spread``, ``tick_size``,
     ``min_size``, ``spread_offset_cents``, ``p_fill`` as the fallback
     reference level). Returns tiers ordered tightest first, each with
-    the concave-form parameters the KKT solver consumes: ``alpha``
+    the concave-form parameters the MILP solver consumes: ``alpha``
     (score per USDC), ``stay_fraction``, ``fill_flow_usd_per_day`` at
     the tier's reference lot, ``pair_cost``, ``lot_capital_usd``.
     Empty when the distance response is unmeasured for this market.

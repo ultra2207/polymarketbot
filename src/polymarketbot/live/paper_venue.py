@@ -2,7 +2,7 @@
 
 ``PaperClobClient`` and ``PaperCtfClient`` expose the exact client interfaces used by
 :class:`~polymarketbot.live.engine.RealMoneyTradingEngine` and the live supervisor
-so paper trading runs the same async WS supervisor, KKT portfolio allocator,
+so paper trading runs the same async WS supervisor, MILP portfolio allocator,
 Bonsai catalyst researcher, microstructure gate, quoting logic, and de-skew
 pipelines — differing only at the venue boundary.
 """

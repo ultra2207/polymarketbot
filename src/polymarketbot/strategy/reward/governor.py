@@ -66,7 +66,7 @@ def solve_hysteresis(
       placement path pays). A cancel-and-place move pays it twice.
     * ``accrual_yield_usd_per_usd_per_day`` - the reward rate the resting
       capital actually earns, USD per USD per day.
-    * ``marginal_yield_usd_per_usd_per_day`` - the KKT price of capital from
+    * ``marginal_yield_usd_per_usd_per_day`` - the dual price of capital from
       the allocator's own solution: what the next dollar earns there.
     * ``cycle_seconds`` - the re-solve cadence, i.e. the period over which the
       marginal yield is credited.
@@ -332,7 +332,7 @@ class ContinuousOptimizationGovernor:
     ) -> HysteresisBreakEven | None:
         """The break-even for this cycle, or ``None`` when an input is unmeasured.
 
-        The marginal yield is the allocator's KKT price of capital at this
+        The marginal yield is the allocator's dual price of capital at this
         cycle's optimum: the measured reward yield one more dollar earns. It is
         not re-derived here, because a second estimate of the same quantity
         would be a second model.

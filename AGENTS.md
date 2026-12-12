@@ -170,15 +170,15 @@ executing, not after it times out.**
   - **Unified Mark-to-Par Accounting:** Net Equity = $\text{Cash} + \sum (\text{Shares} \times \text{ParValue}) - \text{FeesPaid}$.
     Never record an unfinalized discounted win ($0.940$) as an equity drawdown simply because par redemption
     is waiting on oracle finalization.
-  - **First-Principles Solvers:** Zero greedy heuristics or arbitrary caps. LP rewards must use KKT
-    water-filling convex optimization over the full active universe.
+  - **First-Principles Solvers:** Zero greedy heuristics or arbitrary caps. LP rewards must use joint MILP
+    optimization over the full active universe.
 
 - **Production Paper Trader & 30-Minute Continuous Audit Cycle:**
   1. The live paper trader daemon runs continuously with the single live pillar (RewardHarvester).
   2. Every 30 minutes, perform a rigorous system audit by dispatching **1 dedicated subagent**:
      - **Reward Harvester Auditor:** Inspects liquidity reward allocations, queue
-       priority decay, adverse selection fills, marginal yield optimization (KKT
-       water-filling), maker rebate credit, capital utilisation, and inventory
+       priority decay, adverse selection fills, marginal yield optimization (joint MILP),
+       maker rebate credit, capital utilisation, and inventory
        merge/deskew efficiency.
   3. All findings, detachments from reality, non-optimal code, and money left on the table are
      logged, reported, and remediated immediately.
@@ -286,7 +286,7 @@ round trip before it takes effect. This is not optional:
    produced it. Do not include older runs; they predate the current fixes and are not
    evidence about the current code.
    - **Reward Harvester Auditor** — liquidity reward allocations, queue priority/decay,
-     adverse-selection fills, marginal yield (KKT water-filling), maker rebate credit,
+     adverse-selection fills, marginal yield (joint MILP), maker rebate credit,
      capital utilisation, banned/hardcoded caps.
    Each auditor must report, with file:line evidence:
    - bugs and unexpected behaviour,

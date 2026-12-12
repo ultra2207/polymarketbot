@@ -99,7 +99,7 @@ class CtfMergeMixin:
 
         if self.dry_run:
             mock_hash = f"0xmock_tx_{uuid.uuid4().hex}"
-            logger.info(
+            logger.log("NOTIFY", 
                 f"[DRY-RUN CTF] Simulated mergePositions({amount_shares:.2f} sets) on condition {condition_id[:14]}... | "
                 f"Unlocked: ${amount_shares:.2f} USDC | TxHash: {mock_hash[:16]}..."
             )
@@ -149,7 +149,7 @@ class CtfMergeMixin:
                 is_dry_run=False,
             )
 
-        logger.info(
+        logger.log("NOTIFY", 
             f"Broadcasting live CTF mergePositions for {amount_shares:.2f} complete sets on Polygon PoS..."
         )
         outcome = self._broadcast_settlement(
@@ -184,7 +184,7 @@ class CtfMergeMixin:
                 status="failed",
             )
 
-        logger.info(
+        logger.log("NOTIFY", 
             f"CTF mergePositions confirmed: {amount_shares:.2f} sets, "
             f"tx={outcome.tx_hash}"
         )

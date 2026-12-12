@@ -6,7 +6,7 @@ by a measured factor (2026-12-12 live DB: $0.62 settled against $2.18 of
 modelled epoch integrals, ratio 0.285). The measurement daemon
 (:mod:`polymarketbot.tools.realized_calibration`) publishes that ratio —
 per market where settled payout days exist, else one global ratio — and
-the allocator scales every pool by it, so KKT prices revenue the venue
+the allocator scales every pool by it, so MILP prices revenue the venue
 epoch actually pays rather than the published list rate.
 
 Freshness follows the operator rule in

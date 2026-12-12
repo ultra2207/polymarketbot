@@ -148,7 +148,7 @@ def calculate_expected_yield(
     Capital
     -------
     ``allocated_capital_usd`` is required and there is no default: capital
-    allocation belongs to ``allocator.py`` (its MILP plus the KKT shadow price),
+    allocation belongs to ``allocator.py`` (its MILP plus the MILP shadow price),
     not to a scanner. The old ``bankroll_usd=300 * concentration_pct=0.75`` pair
     decided here that three quarters of a hard-coded bankroll went into every
     market independently, so the scanner "allocated" 75 % of the bankroll to

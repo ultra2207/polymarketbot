@@ -360,7 +360,7 @@ class MergeMixin:
                     f"for {self.condition_id}: {e}"
                 )
                 return None
-            logger.info(
+            logger.log("NOTIFY", 
                 f"[{route.value}] Broadcasting merge of {sets_to_merge:.6f} sets "
                 f"({amount_6dp} base units) to {target[:10]}..."
             )

@@ -1,4 +1,4 @@
-"""Derive the exit gate's risk-aversion coefficient from the allocator's KKT.
+"""Derive the exit gate's risk-aversion coefficient from the allocator's marginal condition.
 
 The inventory-variance term in the exit gate is
 ``0.5 * gamma * sigma_p_hour^2 * q^2``.  ``gamma`` is not a free constant: the
@@ -57,7 +57,7 @@ from typing import Any
 
 from polymarketbot.strategy.reward.exit_model import deadline, schedule
 from polymarketbot.strategy.reward.exit_model.inventory import (
-    gamma_per_usd_from_kkt,
+    gamma_per_usd_from_milp,
     marginal_reward_per_share_usd_hour,
 )
 from polymarketbot.strategy.reward.exit_model.kernel import classify_payoff
@@ -214,7 +214,7 @@ def derive(
         capital_per_share=quote,
     )
     inventory_shares = capital / quote
-    gamma = gamma_per_usd_from_kkt(
+    gamma = gamma_per_usd_from_milp(
         marginal_reward_per_share_usd_hour=marginal_share_hour,
         sigma_p_hour=sigma,
         inventory_shares=inventory_shares,
@@ -232,7 +232,7 @@ def derive(
             ":fields.annual_capital_hurdle_rate.best_market"
         ),
         "basis": (
-            "allocator KKT inversion at the best measured allocation: "
+            "allocator marginal inversion at the best measured allocation: "
             "gamma = (dR/dc * quote / 24) / (sigma_p_hour^2 * q*)"
         ),
         "formula": {

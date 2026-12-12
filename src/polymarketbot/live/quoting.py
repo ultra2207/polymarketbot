@@ -415,7 +415,7 @@ class QuotingMixin:
         # question) counts as absent: the carried category then answers, and
         # with neither, None lets the fitted pooled|bucket cell answer.
         # Marginal capital rate: the
-        # governor's last KKT shadow yield, stored per re-solve cycle as
+        # governor's last MILP shadow yield, stored per re-solve cycle as
         # shadow($/$/day) * cycle_s/86400; per hour = per_cycle * 24/cycle_s
         # ($ per $ per hour). Absent a solved cycle it stays None and the
         # patience test charges no opportunity cost (named in its reason).
@@ -1394,7 +1394,7 @@ class QuotingMixin:
                 active_price_sum += target_bid_no
 
             min_order_usd = float(getattr(self, "min_order_usd", 0.0) or 0.0)
-            # Publish the live pair lot before deciding anything: the next KKT
+            # Publish the live pair lot before deciding anything: the next MILP
             # pass must see the same prices this tick will rest at, including
             # a leg clamped to the venue tick.
             if target_bid_yes > 0.0 and target_bid_no > 0.0:

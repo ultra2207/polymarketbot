@@ -29,15 +29,15 @@ from polymarketbot.live.store import (
     resolve_catalyst_db_path,
 )
 from polymarketbot.live.supervisor.exit_gate import exit_reason as gate_exit_reason
-from polymarketbot.live.supervisor.kkt_cache import (
+from polymarketbot.live.supervisor.milp_cache import (
     DEFAULT_WAITLIST_CATALYST_LIMIT,
-    ContinuousKktCache,
+    ContinuousMilpCache,
     build_prioritized_catalyst_targets,
     create_pooled_http_session,
     micro_validate_candidate,
 )
 from polymarketbot.live.supervisor.portfolio import (
-    _enrich_candidate_for_kkt,
+    _enrich_candidate_for_milp,
     _gate_market_at_size,
     active_cooldown_cids,
     apply_candidate_metadata_to_market,
@@ -84,7 +84,7 @@ def init_switcher(ctx: RunContext) -> None:
     ctx.condition_cooldowns = {}
     if getattr(ctx, "slots", None):
         # Unified slot deployment (1..N markets): rotation/rebalance is
-        # owned by the portfolio epoch/KKT machinery for every slot
+        # owned by the portfolio epoch/MILP machinery for every slot
         # count; the legacy single-market switcher never builds.
         return
     if ctx.market.get("auto_selected"):
@@ -105,7 +105,7 @@ def _candidate_to_opportunity(c: dict[str, Any]) -> Any:
     raw_mkt = c.get("raw_market") or {}
     net_est = float(c.get("conservative_net_daily") or c.get("real_daily_payout") or 0.0)
     # Price at realized epoch economics (daemon-measured venue/modelled
-    # ratio), like the KKT solve — never the published list rate alone.
+    # ratio), like the MILP solve — never the published list rate alone.
     from polymarketbot.strategy.reward.realized_calibration import (
         realized_ratio_for,
     )
@@ -781,8 +781,8 @@ def _is_flat_zero_reward_cooldown(ctx: RunContext, now: float) -> bool:
     return _hostile_market_reason_for_engine(ctx.engine, ctx.market, now) is not None
 
 
-async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
-    """Control-plane solve: scan universe, solve global KKT, update cache & top-N Bonsai queue."""
+async def refresh_milp_cache_once(ctx: RunContext, now: float) -> None:
+    """Control-plane solve: scan universe, solve global MILP, update cache & top-N Bonsai queue."""
     from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
 
     portfolio = getattr(ctx, "portfolio", None)
@@ -802,7 +802,7 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
     try:
         candidates = await asyncio.to_thread(scanner, **scan_kwargs)
     except Exception as exc:  # noqa: BLE001
-        log.warning(f"[KKT CACHE] Universe scan failed: {exc}")
+        log.warning(f"[MILP CACHE] Universe scan failed: {exc}")
         return
 
     filtered_cands, _missing = filter_candidates_optimistic_catalyst(
@@ -814,10 +814,10 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
     excluded = set(getattr(ctx, "switch_excluded_conditions", set())) | cooldown_now
     skip_neg_risk = _skip_neg_risk_for_ctx(ctx)
 
-    cache = getattr(ctx, "kkt_cache", None)
+    cache = getattr(ctx, "milp_cache", None)
     if cache is None:
-        cache = ContinuousKktCache()
-        ctx.kkt_cache = cache
+        cache = ContinuousMilpCache()
+        ctx.milp_cache = cache
     try:
         # Keep a candidate across scanner-universe churn until its own screen metrics fail
         # by more than their measured noise; degradation beyond noise leaves immediately.
@@ -831,7 +831,7 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
             cid = str(cand.get("condition_id") or "")
             if not cid or cid in excluded:
                 continue
-            item = _enrich_candidate_for_kkt(cand)
+            item = _enrich_candidate_for_milp(cand)
             if item is not None:
                 enriched_pool.append(item)
         water: list[float] = []
@@ -843,10 +843,10 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
             now=now,
             water_out=water,
         )
-        cache = getattr(ctx, "kkt_cache", None)
+        cache = getattr(ctx, "milp_cache", None)
         if cache is None:
-            cache = ContinuousKktCache()
-            ctx.kkt_cache = cache
+            cache = ContinuousMilpCache()
+            ctx.milp_cache = cache
         # Measured per-market round-trip cost over the catalyst horizon: fees + adverse
         # fill + de-skew spend already paid for this condition. An allocation is retained
         # unless the new solve's marginal-yield gain beats this measured cost.
@@ -914,7 +914,7 @@ async def _micro_validate_waitlist_batch(
     session = getattr(ctx, "l2_session", None)
     if session is None:
         session = create_pooled_http_session(32)
-    cache = getattr(ctx, "kkt_cache", None)
+    cache = getattr(ctx, "milp_cache", None)
     sem = asyncio.Semaphore(12)
     batch = candidates[: max(1, int(max_validate))]
 
@@ -1000,7 +1000,7 @@ async def _deploy_replacement_plan(
             )
         except SizingInputsUnmeasured as exc:
             ctx.switch_excluded_conditions.add(cid)
-            cache = getattr(ctx, "kkt_cache", None)
+            cache = getattr(ctx, "milp_cache", None)
             if cache is not None:
                 cache.invalidate_candidate(cid, now=now)
             log.info(
@@ -1009,7 +1009,7 @@ async def _deploy_replacement_plan(
             )
             return None
         if sized is None:
-            cache = getattr(ctx, "kkt_cache", None)
+            cache = getattr(ctx, "milp_cache", None)
             if cache is not None:
                 cache.invalidate_candidate(cid, now=now)
             return None
@@ -1024,7 +1024,7 @@ async def _deploy_replacement_plan(
                 "capital is re-solved to the next valid candidate."
             )
             ctx.switch_excluded_conditions.add(cid)
-            cache = getattr(ctx, "kkt_cache", None)
+            cache = getattr(ctx, "milp_cache", None)
             if cache is not None:
                 cache.invalidate_candidate(cid, now=now)
             return None
@@ -1062,7 +1062,7 @@ async def _deploy_replacement_plan(
                 eng.record_reward_market_session_start,
                 condition_id=cid,
                 question=str(mkt.get("question", "")),
-                selection_reason="portfolio_kkt_deploy",
+                selection_reason="portfolio_milp_deploy",
                 daily_reward=mkt.get("daily_reward"),
                 expected_payout_usd=mkt.get("expected_payout_usd"),
                 quote_size=quote_sz,
@@ -1092,7 +1092,7 @@ async def _deploy_replacement_plan(
         portfolio.attach_slot(slot)
         ctx.slots.append(slot)
         eng.trading_enabled = not feed_stale and bool(ctx.feed.is_ws_connected)
-        log.info(
+        log.log("NOTIFY", 
             f"[PORTFOLIO] Deployed freed ${effective_cap:.2f} into '{mkt['question'][:40]}' "
             f"({quote_sz:.0f}sh @ {spread_off:.2f}c) {market_url(mkt)}"
         )
@@ -1100,7 +1100,7 @@ async def _deploy_replacement_plan(
 
 
 async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: bool) -> None:
-    """Cleanly close drained slots once flat and fill free budget via KKT."""
+    """Cleanly close drained slots once flat and fill free budget via MILP."""
     from polymarketbot.live.supervisor.feed import sync_feed_token_map
     from polymarketbot.live.supervisor.helpers import _close_engine_quietly
     from polymarketbot.live.supervisor.portfolio import (
@@ -1245,7 +1245,7 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         if drain_why == "insufficient_lot_cash":
             # The slot cannot fund the venue's integer lot right now. Closing
             # it forfeits the pool's day accrual and re-enters elsewhere; the
-            # KKT rescan (every scan interval) reallocates capital. Hold the
+            # MILP rescan (every scan interval) reallocates capital. Hold the
             # slot unquoted until then instead of draining it.
             # Once per episode: while already halted for this reason,
             # repeating warn+halt re-cancels venue orders and re-logs
@@ -1336,7 +1336,7 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
 
     active_cids = {s.condition_id for s in ctx.slots}
     cooldown_now = active_cooldown_cids(ctx, now)
-    cache = getattr(ctx, "kkt_cache", None)
+    cache = getattr(ctx, "milp_cache", None)
     cached_book = cache.snapshot() if cache is not None else None
     if cached_book is not None and cached_book.ranked_waitlist:
         waitlist_cands = cache.get_waitlist_candidates(
@@ -1500,7 +1500,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
     """Re-scan the rewards universe on the market-lifecycle cadence."""
     if getattr(ctx.args, "pin_markets", None):
         # Pinned test basket: composition is operator-fixed for the run; a
-        # KKT re-solve would replace the pins with funded reward markets.
+        # MILP re-solve would replace the pins with funded reward markets.
         if not getattr(ctx, "_pin_rescan_logged", False):
             ctx._pin_rescan_logged = True
             log.info(
@@ -1555,7 +1555,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                     )
                 else:
                     ctx.switch_excluded_conditions.add(cid_now)
-                log.info(
+                log.log("NOTIFY", 
                     "[SWITCH PLANNED] rotate "
                     f"'{str(ctx.market.get('question') or ctx.market['condition_id'][:12])[:40]}' "
                     f"(evict: {evict_why})"
@@ -1642,7 +1642,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                         defer_key = (str(candidate.condition_id), str(decision.reason or ""))
                         if defer_key != getattr(ctx, "_last_switch_defer_key", None):
                             ctx._last_switch_defer_key = defer_key
-                            log.info(
+                            log.log("NOTIFY", 
                                 "[SWITCH PLANNED] deferred -> "
                                 f"'{decision.to_question[:40]}'"
                             )
@@ -1980,7 +1980,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                     if ctx.recorder is not None:
                                         ctx.recorder.market = dict(ctx.market)
                                     ctx.switcher.refresh_active_market(candidate)
-                                    log.info(
+                                    log.log("NOTIFY", 
                                         "[SWITCH EXECUTED] "
                                         f"'{old_question[:40]}' -> "
                                         f"'{str(new_details['question'])[:40]}' "

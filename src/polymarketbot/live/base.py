@@ -1297,7 +1297,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
             # measured CLOB round trip (the same persisted p50 the placement
             # path pays) and the accrual yield this market actually earns per
             # dollar of resting notional. The marginal yield comes from the
-            # allocator's own KKT price inside the governor. A missing input
+            # allocator's own dual price inside the governor. A missing input
             # holds the position; it never falls back to a dwell constant.
             from polymarketbot.live.engine.deskew import persisted_clob_rtt_s
 

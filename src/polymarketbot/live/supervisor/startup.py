@@ -311,9 +311,9 @@ async def prepare_venue(ctx: RunContext) -> int | None:
     elif ctx.settlement_available:
         log.trace("[SETTLEMENT] On-chain CTF merge/redeem path: ENABLED (EOA signer).")
     elif ctx.dry_run and relayer_configured:
-        log.info("[SETTLEMENT] On-chain CTF merge/redeem path: SIMULATED (dry-run; Polymarket Relayer ready for --live).")
+        log.log("NOTIFY", "[SETTLEMENT] On-chain CTF merge/redeem path: SIMULATED (dry-run; Polymarket Relayer ready for --live).")
     elif ctx.dry_run:
-        log.info("[SETTLEMENT] On-chain CTF merge/redeem path: SIMULATED (dry-run; no live settlement path configured).")
+        log.log("NOTIFY", "[SETTLEMENT] On-chain CTF merge/redeem path: SIMULATED (dry-run; no live settlement path configured).")
     else:
         log.error("[SETTLEMENT] On-chain CTF merge/redeem path: REFUSED (no relayer or no signing key).")
     if not ctx.dry_run and not ctx.settlement_available and not ctx.args.allow_no_settlement:
@@ -614,14 +614,14 @@ async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
 
     An explicit operator pin (``--condition-id``/tokens) builds exactly
     that market as a single slot through the same machinery; otherwise
-    the KKT planner owns selection. Zero viable markets is a loud
+    the MILP planner owns selection. Zero viable markets is a loud
     refusal (``SystemExit``) — there is no silent single-market
     auto-select fallback.
     """
     pin_markets = getattr(ctx.args, "pin_markets", None)
     if pin_markets:
         return await _build_pinned_basket(ctx, list(pin_markets))
-    from polymarketbot.live.supervisor.kkt_cache import create_pooled_http_session
+    from polymarketbot.live.supervisor.milp_cache import create_pooled_http_session
     from polymarketbot.live.supervisor.portfolio import (
         MarketSlot,
         PortfolioCoordinator,
@@ -764,7 +764,7 @@ async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
     )
     if not planned:
         log.critical(
-            "[DEPLOY] KKT planner returned zero viable markets (calibrated "
+            "[DEPLOY] MILP planner returned zero viable markets (calibrated "
             "viability, exit gate and sizing refused every candidate); "
             "refusing to deploy — there is no fallback selection"
         )

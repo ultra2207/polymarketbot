@@ -360,7 +360,7 @@ def patience_decision(
     * ``opportunity_cost = freed_proceeds_cents_per_share *
       capital_marginal_rate_per_hour * dt_hours`` -- capital locked by waiting
       could cross now and redeploy at the marginal net EV rate (USD per USD
-      per hour, the caller's KKT shadow price). Units: (cents/share) x
+      per hour, the caller's MILP shadow price). Units: (cents/share) x
       ($/$/hour) x hours; the dollar conversion cancels, leaving cents/share.
       When either input is absent the term is zero and the reason names the
       omission (``capital_marginal_rate_per_hour``) so logs show it uncharged.

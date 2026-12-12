@@ -134,26 +134,19 @@ _RETENTION = int(os.environ.get("LOG_RETENTION", "40"))
 _COMPRESSION = os.environ.get("LOG_COMPRESSION", "gz")
 _FILE_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
 _APP_LEVEL = os.environ.get("LOG_APP_LEVEL", _FILE_LEVEL)
+# Console visibility is tiered by LEVEL, never by message text. NOTIFY (25,
+# between INFO and WARNING) and above print on the console for every logger;
+# INFO prints only when the operator lowers the floor (--verbose-ui sets it
+# to INFO); DEBUG/TRACE never print. File sinks keep INFO+ regardless, so
+# nothing is lost — only the terminal is curated. Events that must reach the
+# terminal emit at NOTIFY via ``log.notify(...)``: the decision sits at the
+# emit site with the message, so renaming a message can never silently
+# swallow it the way the old substring-marker list did (it swallowed the
+# "[PORTFOLIO MILP] Allocating" line on 2026-12-13 when the tag was renamed).
+logger.level("NOTIFY", 25, color="<bold><cyan>")
+CONSOLE_DEFAULT_MIN_LEVEL_NO = 25  # NOTIFY
 _CONSOLE_QUIET_LOGGERS: dict[str, int] = {}
-_CONSOLE_IMPORTANT_ONLY: bool = False
-_IMPORTANT_MARKERS = (
-    "Default --max-budget-percentage",
-    "Auto-selected:",
-    "[SWITCH PLANNED]",
-    "[SWITCH EXECUTED]",
-    "[PORTFOLIO MILP] Allocating",
-    "[PORTFOLIO] Deployed freed",
-    "[ROTATE PLANNED]",
-    "[FILL RISK CRITICAL]",
-    "[STATUS]",
-    "Tier 2",
-    "mergePositions",
-    "CTF merge",
-    "Maker fill",
-    "Filled ",
-    "All resting quotes cancelled",
-    "Real-Money Trading Engine shut down",
-)
+_CONSOLE_MIN_LEVEL_NO = CONSOLE_DEFAULT_MIN_LEVEL_NO
 
 
 def set_console_quiet_loggers(names: Iterable[str], *, min_level: int = 30) -> None:
@@ -162,10 +155,10 @@ def set_console_quiet_loggers(names: Iterable[str], *, min_level: int = 30) -> N
         _CONSOLE_QUIET_LOGGERS[str(n)] = int(min_level)
 
 
-def set_console_important_only(enabled: bool = True) -> None:
-    """Restrict stderr to ERROR+ plus crucial INFO milestones (full INFO stays in file logs)."""
-    global _CONSOLE_IMPORTANT_ONLY
-    _CONSOLE_IMPORTANT_ONLY = bool(enabled)
+def set_console_min_level(level_no: int) -> None:
+    """Set the console floor by level number (20=INFO for --verbose-ui). File logs are unaffected."""
+    global _CONSOLE_MIN_LEVEL_NO
+    _CONSOLE_MIN_LEVEL_NO = int(level_no)
 
 #: How many times a rotation rename is retried before it is deferred. Bounded so
 #: a second process holding the file cannot stall a logging call.
@@ -480,24 +473,11 @@ def get_logger(
             def only_stderr(record: Any, _slug: str = log_name) -> bool:
                 if record["extra"].get("_sink") != _slug:
                     return False
-                if _CONSOLE_IMPORTANT_ONLY:
-                    lvl = record["level"].no
-                    if lvl >= 40:  # ERROR / CRITICAL
-                        return True
-                    msg = record["message"]
-                    if lvl >= 30 and (
-                        "[PRICE JUMP" in msg
-                        or "[VOLATILITY" in msg
-                        or "DEGRADED:" in msg
-                        or "Failed to place" in msg
-                        or "QUOTE CANCELLATION" in msg
-                    ):
-                        return True
-                    return any(m in msg for m in _IMPORTANT_MARKERS)
+                lvl = record["level"].no
                 min_lvl = _CONSOLE_QUIET_LOGGERS.get(record["extra"].get("name"))
                 if min_lvl is not None:
-                    return record["level"].no >= min_lvl
-                return True
+                    return lvl >= min_lvl
+                return lvl >= _CONSOLE_MIN_LEVEL_NO
 
             stderr_id: int | None = None
             if sys.stderr is not None:

@@ -750,7 +750,7 @@ def find_optimal_lp_markets(
     competing score, and an expiry before the measured fill horizon. Negative
     net yield, a mid outside the historical 12-88c comfort band, and a touch
     spread wider than a caller's ratio are **published as measurements** and
-    left to the KKT allocator, which prices every candidate at its own marginal
+    left to the MILP allocator, which prices every candidate at its own marginal
     size. ``min_mid_price``/``max_mid_price`` are deprecated: their default is
     the full ``[0, 1]`` and no band is applied by this module.
 
@@ -778,7 +778,7 @@ def find_optimal_lp_markets(
     how many markets can reach the water level at the current bankroll, and
     only that set is worth the per-market ``/v2/trades`` measurement. The set
     is ranked by **cold-priced marginal yield** - the allocator's own
-    ``_marginal_at_lot`` over the static fill side, the quantity the KKT
+    ``_marginal_at_lot`` over the static fill side, the quantity the MILP
     equalises - not by raw pool size. Any market outside the set whose cold
     yield reaches ``flow_water_level`` (the curve's water level at this
     bankroll) is promoted into the live set and measured too. The rest are
@@ -1579,7 +1579,7 @@ def find_optimal_lp_markets(
         # Rank by cold-priced marginal yield: the allocator's own
         # ``_marginal_at_lot`` over the static fill side hydrate measured
         # (payout after competition, minus the cold fill loss), which is the
-        # quantity the MILP water level (dual lambda) equalises. Raw pool size ranks a big
+        # quantity the MILP dual lambda equalises. Raw pool size ranks a big
         # toxic pool above a smaller clean one; this ranking does not.
         # Candidates the allocator cannot parse at this bankroll (no alpha,
         # lot above capital, unmeasured denominator) carry no cold yield and
@@ -1846,7 +1846,7 @@ def find_optimal_lp_markets(
                 cand["opt_k_ticks"] = int(summary["k_ticks"])
                 cand["live_spread_policy"] = dict(summary)
                 # Wire measured live microstructure fill losses and stay fraction
-                # directly into KKT/MILP/marginal scoring so EV = R(c)*stay - losses
+                # directly into MILP/MILP/marginal scoring so EV = R(c)*stay - losses
                 # runs across 100% of screened markets even where the static horizon
                 # table has no matching (tick, band) cell.
                 cand["fill_yield_usd_per_usd_per_day"] = -loss_day / cap_usd
@@ -1883,7 +1883,7 @@ def find_optimal_lp_markets(
             cand["risk_adjusted_score"] = effective_roi_pct / fee_penalty
             # A negative net at THIS quote is not a reason to erase the market
             # from the universe. That quote is the whole bankroll in one market
-            # (a size no allocator deploys); the KKT solve prices every candidate
+            # (a size no allocator deploys); the MILP solve prices every candidate
             # at its own marginal lot and refuses the ones whose marginal yield
             # is below the k-th shadow price. The measured net is published on
             # the candidate so the refusal happens there, at the real size.
@@ -1950,7 +1950,7 @@ def find_optimal_lp_markets(
 
     final_candidates = scored[:limit_output]
     # Tightness frontier for the published set only: measured distance
-    # tiers the KKT enrich collapses per candidate (2-D pricing). Pure
+    # tiers the MILP enrich collapses per candidate (2-D pricing). Pure
     # arithmetic over cached tables; an unreadable artifact disables
     # tiers for this scan, never the scan itself.
     try:

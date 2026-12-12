@@ -106,7 +106,7 @@ def marginal_payout(
 ) -> float:
     """dR/dc = P * alpha * D / (D + alpha * c) ** 2, USD per USD per day.
 
-    This is the KKT price of capital in one market: at the optimum every
+    This is the dual price of capital in one market: at the optimum every
     active market shares the same marginal yield. ``alpha`` is the venue
     score per USDC of capital, so this is USD per USDC per day.
     """
@@ -194,7 +194,7 @@ def marginal_total_yield_concave(
     day, not a per-dollar yield. Sharing it through the same queue ratio as
     the reward makes the total concave and caps it at ``P stay + F`` as
     capital grows. The previous linear ``fill_yield * c`` term made the
-    marginal fill yield constant, so the KKT deployed every dollar forever at
+    marginal fill yield constant, so the allocator deployed every dollar forever at
     that yield and the reported net grew without bound.
     """
     denom = float(competing_score) + float(alpha) * float(capital)
@@ -265,7 +265,7 @@ def fill_flow_usd_per_day(cand: dict[str, Any]) -> float:
 
     ``fill_yield_usd_per_usd_per_day`` is a per-dollar yield measured at the
     candidate's reference quote; multiplying by that reference recovers the
-    finite fill flow the measured book supports. The KKT shares this flow
+    finite fill flow the measured book supports. The allocator shares this flow
     through the queue ratio instead of treating it as a constant per-dollar
     yield, which is what made capital unbounded.
     """

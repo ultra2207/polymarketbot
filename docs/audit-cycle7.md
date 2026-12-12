@@ -39,8 +39,8 @@ markets had a fee-aware +EV ask). Tick 4.47–4.59 s with the full universe.
    20–200-share minimum. Now accumulated per quote until it can clear.
 4. **Reward allocator carried invented constants**: `spread_offset_cents=1.50`,
    `floor_target=1.35`, a silent `1.15` retry ladder, a $200-vs-$180 lot unit
-   bug, a `d <= 0` filter that discarded the best markets, and a "water-filling"
-   that put the whole bankroll in one market. Replaced with the exact KKT
+   bug, a `d <= 0` filter that discarded the best markets, and a "single-market equalisation"
+   that put the whole bankroll in one market. Replaced with the exact MILP
    equalisation `dR/dc = PαD/(D+αc)²`, measured offsets, and a logged dominance
    prune (486 → 26 candidates, shadow yield floor logged).
 5. **CTF maker edge was fabricated**: `bid_yes + bid_no < 1` fired on 99.94 % of

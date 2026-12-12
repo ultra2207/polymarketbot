@@ -54,7 +54,7 @@ loop already has:
   schedule bucket for a scheduled catalyst, and the first-passage jump variance
   ``lambda (1-P)^2`` for deadline/open-ended markets.
 * ``gamma_per_usd`` - the dollar risk-aversion coefficient.  First the measured
-  allocator-KKT inversion persisted by
+  allocator marginal inversion persisted by
   ``polymarketbot.tools.derive_exit_gamma`` in
   ``data/derived/exit_gamma.json`` (marginal reward per share at the allocated
   size divided by ``sigma_p_hour^2 * q*``); if that artifact is absent, a live
@@ -90,7 +90,7 @@ from polymarketbot.strategy.reward.exit_model import (
 )
 from polymarketbot.strategy.reward.exit_model import binary, deadline, schedule
 from polymarketbot.strategy.reward.exit_model.inventory import (
-    gamma_per_usd_from_kkt,
+    gamma_per_usd_from_milp,
     marginal_reward_per_share_usd_hour,
     risk_appetite_gamma_per_usd,
 )
@@ -715,7 +715,7 @@ def _hourly_lr_yield_usd(
             # fall through to the candidate's measured reward instead of
             # evicting the market on the engine's silence.
 
-    # The slot's selection-time payout: the KKT allocated capital against this
+    # The slot's selection-time payout: the allocator's allocated capital against this
     # measured number, so it is evidence, not a guess.
     slot_expected = _num(getattr(source, "expected_daily_usd", None))
     if slot_expected is not None and slot_expected > 0.0:
@@ -836,7 +836,7 @@ def _derived_gamma_record() -> dict[str, Any] | None:
     """Load the measured allocator-implied risk aversion, once per process.
 
     ``data/derived/exit_gamma.json`` is written by
-    ``polymarketbot.tools.derive_exit_gamma`` by inverting the allocator's KKT
+    ``polymarketbot.tools.derive_exit_gamma`` by inverting the allocator's MILP
     condition at the size it actually allocated.  The provenance (market, size,
     marginal reward, sigma model and formula) is logged here and carried in
     the artifact; an unreadable/invalid artifact is treated as missing so the
@@ -955,8 +955,8 @@ def _gamma_per_usd(
     """Risk-aversion coefficient and its provenance label.
 
     Priority: a live inversion on this candidate's own measured marginal
-    reward at the *held* size (the allocator's KKT condition at the inventory
-    actually carried), then the persisted allocator-KKT inversion
+    reward at the *held* size (the allocator's MILP condition at the inventory
+    actually carried), then the persisted allocator marginal inversion
     (``data/derived/exit_gamma.json``, a measured default for candidates that
     lack the live inputs), then the explicitly labeled ``configs/risk.yaml``
     appetite.  ``(None, "")`` means unidentifiable; the kernel then exits
@@ -966,7 +966,7 @@ def _gamma_per_usd(
     at one measured allocation, and a fixed gamma applied to a much larger
     inventory overstates the variance term by the size ratio.  Inverting at the
     held size keeps ``1/2 * gamma * sigma^2 * q^2`` equal to half the marginal
-    reward at that size, which is the scale-consistent KKT condition.
+    reward at that size, which is the scale-consistent MILP condition.
     """
     if sigma_p_hour is not None and inventory_shares > 0.0:
         allocated = _first_num(
@@ -983,13 +983,13 @@ def _gamma_per_usd(
                 marginal_yield_per_dollar_day=marginal_day,
                 capital_per_share=capital_per_share,
             )
-            gamma = gamma_per_usd_from_kkt(
+            gamma = gamma_per_usd_from_milp(
                 marginal_reward_per_share_usd_hour=marginal_share_hour,
                 sigma_p_hour=sigma_p_hour,
                 inventory_shares=inventory_shares,
             )
             if gamma is not None:
-                return gamma, "candidate_marginal_kkt"
+                return gamma, "candidate_marginal_milp"
 
     record = _derived_gamma_record()
     if record is not None:

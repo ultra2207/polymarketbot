@@ -2,7 +2,7 @@
 
 A candidate dict is turned into the solver's market record here - the measured
 pool, the measured competing denominator, the score per dollar, the activation
-lot and the fill side - so the MILP and the KKT fallback solve the same set.
+lot and the fill side - so the MILP solves the same set.
 The dominance prune that follows is part of the same screen: a market whose
 marginal yield is below the optimum's shadow price cannot be active, so it is
 dropped with the bound logged.

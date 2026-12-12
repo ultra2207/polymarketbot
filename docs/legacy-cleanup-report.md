@@ -121,11 +121,11 @@ seams, preserving public import paths:
 | `strategy/onchain/ctf.py` | 1,472 | `onchain/ctf/` — 13 modules | 220 |
 | `strategy/venue/feed.py` | 974 | `venue/feed/` — 9 modules | 195 |
 | `strategy/reward/decision.py` | 1,095 | competition / candidates / accrual / fill / plan | 221 |
-| `strategy/reward/allocator.py` | 920 | marginal / milp / waterfill / candidates / reserve | 286 |
+| `strategy/reward/allocator.py` | 920 | marginal / milp / candidates / reserve | 286 |
 | `strategy/settlement/fair_value.py` | 966 | verdict index / join / UMA tape / overlay | 251 |
 
 Byte-identity was proven against `HEAD`, not asserted: 180 calldata cases, 12
-signed-transaction grids, 150 water-fill candidate sets, 500 marginal-maths
+signed-transaction grids, 150 allocator candidate sets, 500 marginal-maths
 cases, 400 accruals, 400 fill audits, 200 verdict models, plus a seven-event
 websocket sequence.
 

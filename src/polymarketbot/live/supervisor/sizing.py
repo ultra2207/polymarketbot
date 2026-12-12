@@ -215,7 +215,7 @@ def apply_sizing_cap(ctx: RunContext) -> int | None:
         )
         return 1
     if cap.used_default_pct:
-        log.info(
+        log.log("NOTIFY", 
             f"[SIZING CAP] Default --max-budget-percentage {DEFAULT_MAX_BUDGET_PCT * 100.0:.1f}% applied "
             f"(no --max-budget or --max-budget-percentage passed): "
             f"${ctx.trading_bankroll:.2f} of ${ctx.total_wallet:.2f} wallet."
@@ -813,7 +813,7 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
     # The capital slice is a spending limit, not an economic justification for
     # resting it: the quote's expected fill risk must be covered by the reward
     # the venue pool actually pays at that size. A $34/day pool cannot fund a
-    # $7,200 pair merely because the KKT slice handed out $10,917 of capital.
+    # $7,200 pair merely because the MILP slice handed out $10,917 of capital.
     # An operator-stated size bypasses this (allow_resize=False below).
     if measured is not None and ctx.args.quote_size is None:
         from polymarketbot.strategy.reward.scanner.venue import (
