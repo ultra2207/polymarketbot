@@ -1640,6 +1640,66 @@ def _apply_measured_fill_side(cand: dict[str, Any]) -> dict[str, Any]:
     return cand
 
 
+# ---------------------------------------------------------------------------
+# Venue-epoch pricing inputs: markets with live epoch history are priced
+# from what the venue itself measured — implied pool (projected / share)
+# and competing score, median over recent epochs — instead of one scanner
+# book snapshot (whose competing swung 2.3x between venue epochs on
+# 2026-12-13). The epoch table is rebuilt in a single pass whenever the
+# DB file changes (mtime key, like the calibration loader), so enrich
+# pays at most one scan between epoch writes. The runner binds the run
+# DB path once at startup; paper and live each price from their own DB.
+_RUN_DB_PATH: Path | None = None
+_EPOCH_INPUTS_CACHE: dict[str, Any] = {"mtime": None, "path": None, "by_cid": {}}
+_EPOCH_MIN_SAMPLES = 5
+
+
+def set_run_db_path(path: str | Path | None) -> None:
+    """Bind the epoch-pricing DB path for this process (runner startup)."""
+    global _RUN_DB_PATH
+    _RUN_DB_PATH = Path(str(path)) if path else None
+    _EPOCH_INPUTS_CACHE["mtime"] = None
+
+
+def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float]]:
+    """cid -> (implied pool USD/day, competing score) medians over epochs."""
+    db_path = _RUN_DB_PATH
+    if db_path is None:
+        return {}
+    try:
+        mtime = db_path.stat().st_mtime
+    except OSError:
+        return {}
+    if _EPOCH_INPUTS_CACHE["mtime"] == mtime and _EPOCH_INPUTS_CACHE["path"] == db_path:
+        return _EPOCH_INPUTS_CACHE["by_cid"]
+    by_cid: dict[str, tuple[float, float]] = {}
+    try:
+        import sqlite3
+
+        rows_by_cid: dict[str, list[tuple[float, float]]] = {}
+        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10) as con:
+            for cid, comp, share, proj in con.execute(
+                "SELECT condition_id, competing_score, pool_share_pct, projected_daily_usd "
+                "FROM reward_epochs "
+                "WHERE competing_score > 0 AND pool_share_pct > 0 AND projected_daily_usd > 0"
+            ):
+                rows_by_cid.setdefault(str(cid), []).append(
+                    (float(comp), float(proj) / (float(share) / 100.0))
+                )
+        for cid, samples in rows_by_cid.items():
+            if len(samples) < _EPOCH_MIN_SAMPLES:
+                continue
+            comps = sorted(s[0] for s in samples)
+            pools = sorted(s[1] for s in samples)
+            mid = len(samples) // 2
+            by_cid[cid] = (pools[mid], comps[mid])
+    except Exception as exc:  # noqa: BLE001 - pricing inputs must never fail enrich
+        log.debug(f"[PORTFOLIO MILP] venue-epoch inputs unavailable: {exc}")
+        return {}
+    _EPOCH_INPUTS_CACHE.update(mtime=mtime, path=db_path, by_cid=by_cid)
+    return by_cid
+
+
 def _enrich_candidate_for_milp(cand: dict[str, Any]) -> dict[str, Any] | None:
     """Convert a scanner candidate into exact matched-pair MILP allocator inputs."""
     raw = cand.get("raw_market") or {}
@@ -1678,6 +1738,14 @@ def _enrich_candidate_for_milp(cand: dict[str, Any]) -> dict[str, Any] | None:
     cons_comp = _coerce_float(cand.get("conservative_competing_score") or cand.get("competing_score"))
     if cons_comp is not None:
         enriched["competing_score"] = cons_comp
+    # Venue-epoch pricing: with live epoch history, the venue's own measured
+    # pool and competing score replace the single scanner snapshot.
+    _ep = _venue_epoch_inputs_by_cid().get(str(cand.get("condition_id") or ""))
+    if _ep is not None:
+        enriched["daily_pool"] = _ep[0]
+        enriched["competing_score"] = _ep[1]
+        enriched["conservative_competing_score"] = _ep[1]
+        enriched["_venue_epoch_priced"] = True
     enriched["real_mid"] = mid
     enriched["spread_offset_cents"] = spread_offset_c
     enriched["capital_per_share"] = pair_cost

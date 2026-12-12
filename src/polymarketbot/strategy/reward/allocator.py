@@ -310,6 +310,14 @@ class LiquidityRewardsAllocator:
             allocation, payout = priced
             allocation.quote_size = float(shares)
             allocations.append(allocation)
+            _stay, _fy = _fill_side_of(m2)
+            log.info(
+                f"[SOLVER INPUT] {str(market.get('condition_id') or '')[:12]} "
+                f"pool_cal=${float(m2.get('P') or 0.0):.2f}/d D={float(m2.get('D') or 0.0):.4f} "
+                f"alpha={float(m2.get('alpha') or 0.0):.4f} stay={_stay:.3f} "
+                f"fill_flow=${float(m2.get('fill_flow') or 0.0):.2f}/d cap=${cap:.2f} "
+                f"tier_k={tier.get('k_ticks') if tier else '-'}"
+            )
             total_allocated += cap
             total_payout += payout
         idle = float(usable_capital) - total_allocated

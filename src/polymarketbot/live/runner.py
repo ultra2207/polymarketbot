@@ -245,6 +245,9 @@ async def run_live_runner_async(args: argparse.Namespace) -> int:
         # Verbose UI: console floor drops to INFO (full detail on the
         # terminal). The default floor is NOTIFY — see polymarketbot.logs.
         set_console_min_level(20)
+    from polymarketbot.live.supervisor.portfolio import set_run_db_path
+
+    set_run_db_path(getattr(args, "db", None))
     if args.live and args.dry_run:
         log.warning("Both --live and --dry-run were supplied: forcing dry-run. No real orders.")
         dry_run = True
