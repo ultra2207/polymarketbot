@@ -159,10 +159,26 @@ async def finalize_equity_baseline(ctx: RunContext) -> int | None:
 
 
 def install_signal_handlers(ctx: RunContext) -> None:
-    """Stop the loop on SIGINT/SIGTERM; the handler must not touch the network."""
+    """Stop the loop on SIGTERM, or on a second SIGINT within 5 seconds.
 
-    def handle_signal(*_: Any) -> None:
+    A single Ctrl+C is caught and warned only — exiting a live session
+    on one stray interrupt (terminal copy, accidental keypress) costs
+    the book's quoting continuity. SIGTERM (service stop) exits
+    immediately as before. The handler must not touch the network.
+    """
+    first_sigint = {"ts": 0.0}
+
+    def handle_signal(signum: int, _frame: Any) -> None:
         # Signal handlers must not touch the network or SQLite.
+        if signum == signal.SIGINT:
+            now = time.monotonic()
+            if now - first_sigint["ts"] > 5.0:
+                first_sigint["ts"] = now
+                log.warning(
+                    "Ctrl+C received — trading continues. "
+                    "Press Ctrl+C again within 5 seconds to shut down."
+                )
+                return
         log.info("Shutdown signal received; stopping the supervision loop.")
         ctx.running = False
 
