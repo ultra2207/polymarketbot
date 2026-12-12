@@ -1679,10 +1679,14 @@ def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float]]:
 
         rows_by_cid: dict[str, list[tuple[float, float]]] = {}
         with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10) as con:
+            # Current epoch-day window only: reward pools change over time
+            # (Bank of Russia's list rate fell $119 -> $6/day; all-history
+            # medians priced the stale pool for days). 86400 s = one epoch day.
             for cid, comp, share, proj in con.execute(
                 "SELECT condition_id, competing_score, pool_share_pct, projected_daily_usd "
                 "FROM reward_epochs "
-                "WHERE competing_score > 0 AND pool_share_pct > 0 AND projected_daily_usd > 0"
+                "WHERE competing_score > 0 AND pool_share_pct > 0 AND projected_daily_usd > 0 "
+                "AND timestamp >= (SELECT MAX(timestamp) FROM reward_epochs) - 86400.0"
             ):
                 rows_by_cid.setdefault(str(cid), []).append(
                     (float(comp), float(proj) / (float(share) / 100.0))
