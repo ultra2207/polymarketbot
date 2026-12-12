@@ -1194,9 +1194,9 @@ def optimize_spread_offset(
 
 
 # Operator-set default deployable fraction when no budget flag is passed
-# (raised 0.85 -> 0.98 on 2026-12-12); an explicit --max-budget or
+# (raised 0.85 -> 0.98 -> 0.995 on 2026-12-12); an explicit --max-budget or
 # --max-budget-percentage always wins over this default.
-DEFAULT_MAX_BUDGET_PCT = 0.98
+DEFAULT_MAX_BUDGET_PCT = 0.995
 
 
 @dataclass(frozen=True)
