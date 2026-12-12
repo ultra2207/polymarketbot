@@ -43,6 +43,7 @@ from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
 from polymarketbot.strategy.reward.allocator_candidates import parse_candidates
 from polymarketbot.strategy.reward.capital_curve import (
+    CURVE_OUT,
     dynamic_near_set,
     dynamic_scan_interval,
 )
@@ -1332,9 +1333,9 @@ def live_lp_scan_kwargs(
     if near is None:
         log.warning(
             f"[SCAN POLICY] bankroll ${float(bankroll_usd):,.2f} -> no usable "
-            "capital curve; the scan will live-measure the full universe at "
-            "the derived duration and publish it cold-priced meanwhile - run "
-            "polymarketbot.tools.measurement_daemon to build the curve"
+            f"capital curve at {CURVE_OUT}; the scan live-measures the full "
+            "universe with no near-set limit. The capital-curve sweep is "
+            "retired; restore the artifact to reinstate the measured near set"
         )
         scan_size = None
         water = None

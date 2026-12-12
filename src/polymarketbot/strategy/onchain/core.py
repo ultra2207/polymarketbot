@@ -173,6 +173,9 @@ def _configured(name: str) -> str | None:
     return os.environ.get(name) or _env_file().get(name)
 
 
+_HOST_REWRITE_WARNED = False
+
+
 def normalise_endpoint(raw: str | None) -> str | None:
     """One usable RPC URL, or None when `raw` is unusable.
 
@@ -200,9 +203,13 @@ def normalise_endpoint(raw: str | None) -> str | None:
     segments = [s for s in parts.path.split("/") if s]
     if host.endswith("alchemy.com") and host != ALCHEMY_POLYGON_HOST:
         if len(segments) == 2 and segments[0] == "v2":
-            logger.warning(
-                f"RPC endpoint {host} is not Polygon; using {ALCHEMY_POLYGON_HOST} with the same key"
-            )
+            global _HOST_REWRITE_WARNED
+            if not _HOST_REWRITE_WARNED:
+                _HOST_REWRITE_WARNED = True
+                logger.warning(
+                    f"RPC endpoint {host} is not Polygon; using {ALCHEMY_POLYGON_HOST} with the same key"
+                    " (set POLYGON_RPC_URL to the polygon-mainnet host to silence)"
+                )
             parts = parts._replace(netloc=ALCHEMY_POLYGON_HOST)
         else:
             logger.warning(f"RPC endpoint {host} is an Alchemy host without a /v2/<key> path")
