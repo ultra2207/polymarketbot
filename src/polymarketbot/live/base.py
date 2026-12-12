@@ -1002,12 +1002,14 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
                                         (cols["price"][i], cols["size"][i], cols["side"][i]),
                                     )
                                 )
-            # Collect real-book layers first, replay once chronologically: the
+            # Collect every layer first, replay once chronologically: the
             # tracker only advances forward, so layered out-of-order replay
-            # silently drops the older layers' events. (Print-synthesized
-            # books from the API layer measured lambda~0 and polluted the
-            # baseline for hours; removed 2026-12-13.)
+            # silently drops the older layers' events. The API layer carries
+            # prints ONLY (no synthesized books): buckets count toward lambda
+            # only where a real book also observed the mid, so print-only
+            # buckets contribute flow without polluting the baseline.
             events += self._archive_tape_events(token_id)
+            events += self._api_tape_events(token_id)
             if not events:
                 return
             events.sort(key=lambda e: (e[0], e[1]))
@@ -1118,6 +1120,93 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
         except Exception as exc:  # noqa: BLE001 - seeding must never block the gate
             logger.debug(f"Kyle archive tape unavailable for {key[:12]}: {exc}")
             return []
+
+    def _api_tape_events(self, token_id: object) -> list[tuple[float, int, tuple[Any, ...]]]:
+        """Recent venue prints for this condition (24h), prints-only events."""
+        key = str(token_id)
+        raw: list[tuple[float, float, float, str]] = []
+        try:
+            import requests
+
+            from polymarketbot.strategy.venue.reads import DATA_API, condition_tape
+
+            prints = condition_tape(
+                requests.Session(),
+                [str(self.condition_id or "")],
+                window_s=86400.0,
+            )
+            raw = [
+                (p.ts, p.price, p.size, p.side) for p in prints if str(p.token_id) == key
+            ]
+            if not raw:
+                # condition_tape serves one newest page and treats 429/index
+                # lag as missing (measured: 472 fresh prints returned empty).
+                # Walk pages directly for the seeding horizon instead.
+                horizon = time.time() - 86400.0
+                session = requests.Session()
+                cursor: str | None = None
+                for _page in range(8):
+                    params: dict[str, Any] = {
+                        "condition": str(self.condition_id or ""),
+                        "limit": 500,
+                    }
+                    if cursor:
+                        params["cursor"] = cursor
+                    resp = None
+                    for _attempt in range(2):
+                        try:
+                            resp = session.get(
+                                f"{DATA_API}/v2/trades", params=params, timeout=8.0
+                            )
+                        except Exception:  # noqa: BLE001 - seeding is best-effort
+                            resp = None
+                        if resp is not None and resp.status_code == 429:
+                            time.sleep(2.0)
+                            continue
+                        break
+                    if resp is None or resp.status_code != 200:
+                        break
+                    payload = resp.json() or {}
+                    rows = payload.get("data") or []
+                    if not rows:
+                        break
+                    oldest: float | None = None
+                    for row in rows:
+                        try:
+                            ts = float(row.get("timestamp") or 0.0)
+                        except (TypeError, ValueError):
+                            continue
+                        if ts > 1e11:
+                            ts /= 1000.0
+                        if ts <= 0.0:
+                            continue
+                        oldest = ts if oldest is None else min(oldest, ts)
+                        if ts < horizon:
+                            continue
+                        if str(row.get("token_id") or row.get("asset") or "") != key:
+                            continue
+                        try:
+                            raw.append(
+                                (
+                                    ts,
+                                    float(row.get("price") or 0.0),
+                                    float(row.get("size") or 0.0),
+                                    str(row.get("side") or "").upper(),
+                                )
+                            )
+                        except (TypeError, ValueError):
+                            continue
+                    if len(rows) < 500 or (oldest is not None and oldest <= horizon):
+                        break
+                    cursor = (payload.get("pagination") or {}).get("next_cursor")
+                    if not cursor:
+                        break
+        except Exception as exc:  # noqa: BLE001 - seeding must never block the gate
+            logger.debug(f"Kyle API tape unavailable for {key[:12]}: {exc}")
+            return []
+        if raw:
+            logger.info(f"Kyle API tape fetched {key[:12]}: {len(raw)} venue prints")
+        return [(ts, 1, (price, size, side)) for ts, price, size, side in raw]
 
     def kyle_lambda_reading(
         self, token_side: str = "YES", now: float | None = None
