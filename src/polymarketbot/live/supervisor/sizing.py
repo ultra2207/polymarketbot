@@ -279,14 +279,28 @@ def sync_dynamic_sizing_cap(
         if not getattr(s, "draining", False) and not getattr(s, "market_halt_done", False)
     ]
     committed_cap = sum(float(s.allocated_capital_usd) for s in slots)
-    drawdown_breach = bool(slots) and committed_cap > new_bankroll + 1e-6
     step_cost = _smallest_pair_unit_cost(ctx)
     delta_material = abs(new_bankroll - old_bankroll) >= step_cost
     plan_budget = getattr(ctx, "rescan_plan_budget_usd", None)
     stale_in_flight = (
         plan_budget is not None and abs(new_bankroll - float(plan_budget)) >= step_cost
     )
-    changed = bool(drawdown_breach or delta_material or stale_in_flight)
+    # Drawdown breach fires on ENTRY only, under the same $0.50 operator
+    # tolerance as the portfolio pass (SMALL_OVERAGE_TOLERANCE_USD). The
+    # old level test (committed > bankroll + 1e-6, any sync) re-fired
+    # every balance sync while the drawdown solve retained the book:
+    # live 2026-12-13 00:14 logged "budget shifted ($41.97 -> $41.97);
+    # triggering immediate rebalance" every sync, forcing a portfolio
+    # pass (and re-halt/cancel churn) on cent jitter. The entry sync
+    # already flagged the rebalance; later passes run on scan cadence.
+    breach_now = bool(slots) and (
+        committed_cap > new_bankroll + SMALL_OVERAGE_TOLERANCE_USD
+    )
+    breach_before = bool(slots) and (
+        committed_cap > old_bankroll + SMALL_OVERAGE_TOLERANCE_USD
+    )
+    drawdown_entry = breach_now and not breach_before
+    changed = bool(drawdown_entry or delta_material or stale_in_flight)
 
     if changed:
         ctx.trading_bankroll = new_bankroll

@@ -3133,6 +3133,24 @@ def apply_slot_capital_allocation(
         f"[PORTFOLIO BUDGET] Resized {slot.condition_id[:12]} "
         f"${old_cap:.2f} -> ${effective_cap:.2f} ({old_sz:.0f} -> {quote_sz:.0f}sh two-sided)."
     )
+    # A successful resize proves the slot funds its venue lot again.
+    # The insufficient-lot-cash halt is sticky (``trading_enabled=False``
+    # until ``resume_trading``), and no other path cleared it: live
+    # 2026-12-13 00:15 left the slot allocated $41.96 with $42.31 free
+    # yet HALTED with 0 orders and user_score 0 epochs until restart.
+    if (
+        not getattr(eng, "trading_enabled", True)
+        and str(getattr(eng, "halt_reason", "") or "") == "insufficient lot cash"
+        and not slot.draining
+        and not slot.market_halt_done
+        and callable(getattr(eng, "resume_trading", None))
+    ):
+        if eng.resume_trading():
+            log.info(
+                f"[PORTFOLIO] {slot.condition_id[:12]} lot funded again at "
+                f"${effective_cap:.2f}; insufficient-lot-cash halt cleared, "
+                "quoting resumes."
+            )
     return True
 
 
@@ -3197,13 +3215,30 @@ def rebalance_active_portfolio(
         )
         plan_by_cid = {p["condition_id"]: p for p in plans}
         if not plans and active_slots:
-            log.error(
-                "[PORTFOLIO PASS] drawdown re-solve funded 0 while "
-                f"{len(active_slots)} slots funded (${committed_cap:.2f} committed); "
-                "retaining the prior funded book, never draining it to $0 on a "
-                "zero-fund re-solve (see preceding KKT gate line for refusals)"
+            # Once per distinct stuck book, not every pass: re-entering
+            # this branch each scan while the solve retains the book is
+            # the retained state, not a new failure (2026-12-13 00:14:
+            # identical ERROR every ~13s while slots sat halted).
+            _zero_sig = (
+                round(float(target_budget), 2),
+                round(float(committed_cap), 2),
+                tuple(sorted(s.condition_id for s in active_slots)),
             )
+            if getattr(ctx, "_drawdown_zero_sig", None) == _zero_sig:
+                log.debug(
+                    "[PORTFOLIO PASS] drawdown re-solve still funds 0 for the "
+                    "retained book; suppressing repeat ERROR."
+                )
+            else:
+                ctx._drawdown_zero_sig = _zero_sig  # type: ignore[attr-defined]
+                log.error(
+                    "[PORTFOLIO PASS] drawdown re-solve funded 0 while "
+                    f"{len(active_slots)} slots funded (${committed_cap:.2f} committed); "
+                    "retaining the prior funded book, never draining it to $0 on a "
+                    "zero-fund re-solve (see preceding KKT gate line for refusals)"
+                )
             return []
+        ctx._drawdown_zero_sig = None  # type: ignore[attr-defined]
         for slot in active_slots:
             plan = plan_by_cid.get(slot.condition_id)
             if plan is None:

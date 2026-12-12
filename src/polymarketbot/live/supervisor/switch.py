@@ -1245,11 +1245,17 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
             # it forfeits the pool's day accrual and re-enters elsewhere; the
             # KKT rescan (every scan interval) reallocates capital. Hold the
             # slot unquoted until then instead of draining it.
-            log.warning(
-                f"[PORTFOLIO] {slot.condition_id[:12]} cannot fund the venue lot "
-                "with free cash; holding the slot unquoted for the next allocation"
-            )
-            slot.engine.halt_trading("insufficient lot cash", cancel=True)
+            # Once per episode: while already halted for this reason,
+            # repeating warn+halt re-cancels venue orders and re-logs
+            # every pass (2026-12-13 00:15: identical WARNING + cancel
+            # churn each ~13s pass). The rescue branch above (or a
+            # resize) is what clears it, via apply_slot_capital_allocation.
+            if getattr(slot.engine, "trading_enabled", True):
+                log.warning(
+                    f"[PORTFOLIO] {slot.condition_id[:12]} cannot fund the venue lot "
+                    "with free cash; holding the slot unquoted for the next allocation"
+                )
+                slot.engine.halt_trading("insufficient lot cash", cancel=True)
             drain_why = None
         if drain_why == "volatility_cooldown":
             # The breaker already cancelled the quotes and suppresses quoting
