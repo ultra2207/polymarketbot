@@ -144,6 +144,7 @@ _IMPORTANT_MARKERS = (
     "[PORTFOLIO KKT] Allocating",
     "[PORTFOLIO] Deployed freed",
     "[ROTATE PLANNED]",
+    "[FILL RISK UNMEASURED]",
     "[STATUS]",
     "Tier 2",
     "mergePositions",

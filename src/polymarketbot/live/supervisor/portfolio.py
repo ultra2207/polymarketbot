@@ -1389,6 +1389,8 @@ def apply_candidate_metadata_to_market(
         "fill_yield_usd_per_usd_per_day",
         "fill_horizon_s",
         "fill_risk_daily",
+        "trades_unmeasured",
+        "fill_unmeasured",
         "fees_daily",
         "explicit_event_ts",
         "explicit_event_utc",
@@ -1955,6 +1957,37 @@ def solve_portfolio_kkt(
     return plans
 
 
+_FILL_RISK_WARNED_CIDS: set[str] = set()
+
+
+def warn_if_fill_risk_unmeasured(market: Mapping[str, Any]) -> None:
+    """Warn once per market deployed on assumed-zero fill risk.
+
+    A market with no measured fills (cold-tier/static-table pricing or
+    no fill side at all) enters the solve with fill risk priced at
+    zero. That assumption must be loud at deployment: the real fill
+    risk is unknown, not zero.
+    """
+    unmeasured = bool(
+        market.get("fill_unmeasured") or market.get("trades_unmeasured")
+    )
+    if not unmeasured and market.get("p_fill") is None and market.get("stay_fraction") is None:
+        unmeasured = True
+    if not unmeasured:
+        return
+    cid = str(market.get("condition_id") or "")
+    key = cid or str(market.get("question") or "")
+    if key in _FILL_RISK_WARNED_CIDS:
+        return
+    _FILL_RISK_WARNED_CIDS.add(key)
+    log.warning(
+        f"[FILL RISK UNMEASURED] {str(market.get('question') or '')[:48]!r} "
+        f"({cid[:12]}) deployed with assumed-zero fill risk: fill risk "
+        "priced from the cohort static fill table, 0 measured fills for "
+        "THIS market; real fill risk is UNKNOWN"
+    )
+
+
 def build_engine_for_market(
     ctx: RunContext,
     *,
@@ -1965,6 +1998,7 @@ def build_engine_for_market(
     comp_score: float | None,
 ) -> Any:
     """Construct one market's engine seeded with its KKT-allocated capital cap."""
+    warn_if_fill_risk_unmeasured(market)
     payload = market.get("raw_market") or market
     try:
         fee_schedule = schedule_for_market(payload)

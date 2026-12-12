@@ -669,6 +669,8 @@ def resolve_market_details(
     daily_reward_override: float | None = None
     selected_range_1h: float | None = None
     selected_range_24h: float | None = None
+    selected_fill_unmeasured: bool | None = None
+    selected_trades_unmeasured: bool | None = None
     selected_spread_policy: dict[str, Any] | None = None
     selected_expected_payout: float | None = None
 
@@ -758,6 +760,8 @@ def resolve_market_details(
                         daily_reward_override *= _ratio
                 selected_range_1h = _coerce_float(best.get("range_1h_cents"))
                 selected_range_24h = _coerce_float(best.get("range_24h_cents"))
+                selected_fill_unmeasured = bool(best.get("fill_unmeasured"))
+                selected_trades_unmeasured = bool(best.get("trades_unmeasured"))
                 live_pol = best.get("live_spread_policy")
                 if isinstance(live_pol, dict):
                     selected_spread_policy = dict(live_pol)
@@ -1106,6 +1110,8 @@ def resolve_market_details(
         "range_24h_cents": selected_range_24h,
         "live_spread_policy": selected_spread_policy,
         "expected_payout_usd": selected_expected_payout,
+        "fill_unmeasured": selected_fill_unmeasured,
+        "trades_unmeasured": selected_trades_unmeasured,
         "settlement_meta": raw_market.pop("_settlement_meta", None),
         "raw_market": validated_payload,
     }
