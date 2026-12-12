@@ -1774,7 +1774,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                         new_spread_offset = _fallback_off
                                         new_spread_policy = None
                                         log.info(
-                                            "[SWITCH PLANNED] "
+                                            "[MARKET SWITCH] "
                                             f"'{decision.from_question[:40]}' -> "
                                             f"'{decision.to_question[:40]}' "
                                             f"(scanner spread {_fallback_off:.2f}c; "
