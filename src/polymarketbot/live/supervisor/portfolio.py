@@ -1694,7 +1694,10 @@ def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float]]:
             mid = len(samples) // 2
             by_cid[cid] = (pools[mid], comps[mid])
     except Exception as exc:  # noqa: BLE001 - pricing inputs must never fail enrich
-        log.debug(f"[PORTFOLIO MILP] venue-epoch inputs unavailable: {exc}")
+        # Negative-cache on this mtime: retry when the DB changes, and say
+        # so once per rebuild attempt (visible in files, not swallowed).
+        _EPOCH_INPUTS_CACHE.update(mtime=mtime, path=db_path, by_cid={})
+        log.info(f"[PORTFOLIO MILP] venue-epoch inputs unavailable ({db_path}): {exc}")
         return {}
     _EPOCH_INPUTS_CACHE.update(mtime=mtime, path=db_path, by_cid=by_cid)
     return by_cid

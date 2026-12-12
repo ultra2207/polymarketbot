@@ -298,28 +298,31 @@ def _log_resolution(
     ts: float,
     source: str,
     confidence: float,
+    market: dict[str, Any] | None = None,
 ) -> None:
     """Log a resolution source/confidence once per market (late/conflicted visible)."""
     key = condition_id or question
     if key in _RESOLUTION_LOGGED:
         return
     _RESOLUTION_LOGGED.add(key)
-    if source.endswith("_conflict") or source.endswith("unanchored"):
-        # Genuine disagreement (explicit window conflict) or no usable
-        # boundary (unanchored -> missing ts, kernel exits): WARNING.
+    at_risk = _num((market or {}).get("allocated_capital_usd")) or 0.0
+    if at_risk <= 0.0:
+        # Screening derivation: no capital rides on this boundary yet, so
+        # there is no operator event to warn about (startup screening
+        # derives ~3,000 of these in seconds). Held/funded evaluations set
+        # allocated_capital_usd on the gate view and log below; screened-out
+        # markets surface via gate rejection counts instead.
+        return
+    if (
+        source.endswith("_conflict")
+        or source.endswith("_later")
+        or source.endswith("unanchored")
+        or confidence <= 0.80
+    ):
         log.warning(
             f"[EXIT GATE] resolution for {key[:12]} from {source} "
             f"(confidence={confidence:.2f}, ts={ts:.0f}): question and venue date "
             "disagree or the venue bound is late; using the earlier deterministic date."
-        )
-    elif source.endswith("_later") or confidence <= 0.80:
-        # Routine Gamma endDate padding past the question date: the chosen
-        # ts is the deterministic question date. File detail, not a warning
-        # (this branch fired 3,140x on 2026-12-12 startup screening).
-        log.info(
-            f"[EXIT GATE] resolution for {key[:12]} from {source} "
-            f"(confidence={confidence:.2f}, ts={ts:.0f}): Gamma endDate padded "
-            "past the question date; using the question date."
         )
     else:
         log.debug(
@@ -378,7 +381,7 @@ def _resolution_ts(
         estimate = None
     if estimate is not None and estimate.ts is not None and float(estimate.ts) > 0.0:
         ts = float(estimate.ts)
-        _log_resolution(condition_id, question, ts, estimate.source, float(estimate.confidence))
+        _log_resolution(condition_id, question, ts, estimate.source, float(estimate.confidence), market)
         if str(estimate.source).endswith("unanchored"):
             # The question names a resolution event (a nomination decided at a
             # convention) that precedes the venue's padded date, and the class
