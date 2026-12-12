@@ -14,6 +14,10 @@ import math
 from typing import Any
 
 from polymarketbot.logs import get_logger
+from polymarketbot.strategy.reward.realized_calibration import (
+    load_realized_calibration,
+    realized_ratio_for,
+)
 from polymarketbot.strategy.reward.marginal import (
     _fill_side_of,
     calculate_alpha,
@@ -420,6 +424,8 @@ def parse_candidates(
         tuple[str, int, float, bool, float]
     ] = []
     reallocate_slots: list[tuple[str, int, float, float]] = []
+    _calibration = load_realized_calibration()
+    _calibration_scaled = 0
     for cand in candidates:
         # The pool and the competing score are measurements: a missing one
         # is missing data, not zero. Reading a missing competing score as
@@ -431,6 +437,15 @@ def parse_candidates(
             unmeasured += 1
             continue
         p = float(raw_pool)
+        # Price the pool at what the venue epoch actually settles, not
+        # the published list rate: the daemon-measured realized ratio
+        # (per market where settled days exist, else global).
+        _ratio = realized_ratio_for(
+            str(cand.get("condition_id") or ""), _calibration
+        )
+        if _ratio is not None:
+            p *= _ratio
+            _calibration_scaled += 1
         d = float(raw_competing)
         if not math.isfinite(p) or not math.isfinite(d) or p <= 0.0 or d <= 0.0:
             unmeasured += 1
@@ -574,6 +589,12 @@ def parse_candidates(
             "fill_side": fill_side(cand),
             "fill_flow": fill_flow_usd_per_day(cand),
         })
+    if log_summary and _calibration is not None and _calibration_scaled:
+        log.info(
+            f"allocator: realized calibration scaled {_calibration_scaled}/"
+            f"{len(candidates)} pool(s) by the venue/modelled ratio "
+            f"(global={_calibration.get('global_ratio')})"
+        )
     if not log_summary:
         return parsed_candidates, unmeasured
     unpriced = sum(1 for m in parsed_candidates if m["fill_side"] is None)

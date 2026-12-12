@@ -172,6 +172,25 @@ JOBS: tuple[Job, ...] = (
         ("--max-partitions", "1", "--partition-timeout", "60.0"),
         failure_retry_s=300.0,
     ),
+    # Venue-settled vs modelled epoch revenue (reward_payouts vs
+    # reward_epochs in the live DB) -> pool calibration the allocator
+    # scales rate_per_day by. Cheap sqlite reads only.
+    Job(
+        "reward_realized_calibration",
+        "polymarketbot.tools.realized_calibration",
+        3600,
+        280,
+        failure_retry_s=300.0,
+    ),
+    # Per-event neg-risk from Gamma (the CLOB rewards payload carries
+    # no flag); incremental — only newly appearing events are fetched.
+    Job(
+        "event_neg_risk",
+        "polymarketbot.tools.event_neg_risk",
+        3600,
+        280,
+        failure_retry_s=3600.0,
+    ),
 )
 
 
@@ -206,6 +225,8 @@ OUTPUTS = {
     "markout_prints": ROOT / "data" / "derived" / "ctf_maker_markout.json",
     "exit_calibration": ROOT / "data" / "derived" / "exit_calibration.json",
     "volatility_cooldown": ROOT / "data" / "derived" / "volatility_cooldown.json",
+    "reward_realized_calibration": ROOT / "data" / "derived" / "reward_realized_calibration.json",
+    "event_neg_risk": ROOT / "data" / "derived" / "event_neg_risk.json",
 }
 
 

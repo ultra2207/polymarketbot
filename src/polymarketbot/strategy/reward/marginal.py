@@ -17,6 +17,14 @@ from polymarketbot.strategy.reward.models import MarketAllocation
 
 log = get_logger("rewards_allocator")
 
+VENUE_MIN_DAILY_PAYOUT_USD = 1.0
+"""The venue refuses a per-market daily reward payout below $1.00
+(``site/programs/liquidity-rewards.md:21``; see
+:mod:`polymarketbot.strategy.reward.accrual`). A market whose maximum
+achievable calibrated payout at the full budget is below this floor
+pays nothing at rollover, so the solver must not fund it."""
+
+
 def _fill_side_of(candidate: dict[str, Any]) -> tuple[float, float]:
     """``(stay_fraction, fill_yield_per_usd_per_day)`` for a parsed candidate.
 

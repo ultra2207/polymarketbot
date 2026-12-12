@@ -1627,6 +1627,12 @@ def _apply_measured_fill_side(cand: dict[str, Any]) -> dict[str, Any]:
 
 def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
     """Convert a scanner candidate into exact matched-pair KKT allocator inputs."""
+    if cand.get("event_denominator_unmeasured"):
+        # A neg-risk sibling's competing score is unmeasured, so the
+        # event denominator the venue divides by is unmeasured; pricing
+        # this market against its own snapshot alone would overstate
+        # its share by roughly the event size.
+        return None
     raw = cand.get("raw_market") or {}
     mid = _coerce_float(cand.get("real_mid", cand.get("mid_yes")))
     tick = _coerce_float(cand.get("tick_size"))
@@ -2372,8 +2378,10 @@ def plan_live_portfolio(
                         f"never replacing it with $0. Top refusals: {top_reasons}"
                     )
                 break
-            if not accepted_by_cid and len(plans) <= 1:
-                return []
+            # A single-plan solve is a legitimate KKT outcome (one market
+            # takes the whole budget at a small bankroll); the optimizer
+            # decides the slot count, so no hand guard discards it into
+            # the single-market auto-select fallback.
 
             progressed = False
             new_plans: list[dict[str, Any]] = []

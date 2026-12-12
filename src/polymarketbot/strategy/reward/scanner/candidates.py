@@ -687,6 +687,7 @@ def _screen_lp_candidate(
         "no_token": no_token,
         # Execution metadata required by the live runner; read, never invented.
         "neg_risk": metadata["neg_risk"],
+        "event_id": raw_market.get("event_id"),
         "tick_size": tick_size,
         "fee_rate_bps": metadata["fee_rate_bps"],
         "end_date_iso": metadata["end_date_iso"],

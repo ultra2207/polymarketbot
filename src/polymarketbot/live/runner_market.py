@@ -724,6 +724,12 @@ def resolve_market_details(
             for candidate in optimal_markets:
                 if skip_neg_risk and _payload_is_neg_risk(candidate.get("raw_market")):
                     continue
+                if candidate.get("event_denominator_unmeasured"):
+                    # Neg-risk sibling competing unmeasured: the event
+                    # denominator is unknown, so this candidate's share
+                    # cannot be priced from its own book alone.
+                    gated_out += 1
+                    continue
                 if not _passes_exit_gate(candidate):
                     gated_out += 1
                     continue
@@ -740,6 +746,16 @@ def resolve_market_details(
                     best.get("conservative_competing_score") or best.get("competing_score")
                 )
                 daily_reward_override = _coerce_float(best.get("daily_pool"))
+                if daily_reward_override:
+                    # Price at realized epoch economics, not the list
+                    # rate (daemon-measured venue/modelled ratio).
+                    from polymarketbot.strategy.reward.realized_calibration import (
+                        realized_ratio_for,
+                    )
+
+                    _ratio = realized_ratio_for(str(best.get("condition_id") or ""))
+                    if _ratio is not None:
+                        daily_reward_override *= _ratio
                 selected_range_1h = _coerce_float(best.get("range_1h_cents"))
                 selected_range_24h = _coerce_float(best.get("range_24h_cents"))
                 live_pol = best.get("live_spread_policy")

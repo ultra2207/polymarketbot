@@ -47,6 +47,7 @@ from polymarketbot.strategy.reward.allocator_candidates import (
     pair_capital_per_share,
 )
 from polymarketbot.strategy.reward.marginal import (
+    VENUE_MIN_DAILY_PAYOUT_USD,
     _fill_side_of,
     allocation_for_capital,
     marginal_total_yield_concave,
@@ -916,12 +917,24 @@ def _viable_markets(
     marginal = np.where(c > 0.0, at_lot, at_zero)
     base = (c <= budget) & (a.P > 0.0) & (a.D > 0.0) & (a.alpha > 0.0)
     positive = base & (marginal > 0.0)
+    # Venue floor: a market whose calibrated payout at its largest
+    # admissible slice (full budget, own c_max) cannot reach the $1/day
+    # minimum settles nothing at rollover, however positive its marginal.
+    cap_budget = np.minimum(float(budget), a.c_max)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cap_denom = a.D + a.alpha * cap_budget
+        cap_payout = np.where(
+            cap_denom > 0.0,
+            p_eff * a.alpha * cap_budget / np.where(cap_denom > 0.0, cap_denom, 1.0),
+            0.0,
+        )
+    clears_floor = cap_payout >= VENUE_MIN_DAILY_PAYOUT_USD
     # A zero activation lot is an incremental slice above existing capital:
     # the scalar path admitted it on its marginal alone, without the lot-level
     # total-yield test (its total is zero by construction).
     viable_mask = np.where(
         c <= 0.0, positive, positive & ((total_at_lot - entry) > 0.0)
-    )
+    ) & clears_floor
     non_positive_marginal = int((base & (marginal <= 0.0)).sum())
     viable = [m for m, keep in zip(parsed_candidates, viable_mask) if keep]
     if non_positive_marginal:
@@ -930,5 +943,13 @@ def _viable_markets(
             f"{len(parsed_candidates)} candidate(s) whose marginal total yield at "
             "their activation lot is not positive (the measured fill side exceeds "
             "the accrual there); no slice is funded at a negative expected value"
+        )
+    floor_refused = int((base & positive & ~clears_floor).sum())
+    if floor_refused:
+        log.info(
+            f"allocator: refused {floor_refused} candidate(s) whose calibrated "
+            f"payout at full budget cannot clear the venue "
+            f"${VENUE_MIN_DAILY_PAYOUT_USD:.2f}/day minimum; the venue settles "
+            "nothing below the floor at rollover"
         )
     return viable, non_positive_marginal
