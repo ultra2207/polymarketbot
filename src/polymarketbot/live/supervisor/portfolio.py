@@ -3121,7 +3121,10 @@ def rebalance_active_portfolio(
         ctx, now
     )
 
-    if committed_cap > target_budget + 1e-6 and active_slots:
+    # Allocations are cent-rounded per slot; the cap is exact. A
+    # sub-cent-per-slot rounding excess must not enter the drawdown
+    # branch at startup (tolerance = half a cent per active slot).
+    if committed_cap > target_budget + 0.005 * max(1, len(active_slots)) and active_slots:
         active_cands = [
             cand
             for s in active_slots
