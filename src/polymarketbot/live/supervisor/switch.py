@@ -1455,7 +1455,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                 else:
                     ctx.switch_excluded_conditions.add(cid_now)
                 log.info(
-                    f"[MARKET SWITCH] rotate {ctx.market['condition_id'][:12]} "
+                    f"[SWITCH PLANNED] rotate {ctx.market['condition_id'][:12]} "
                     f"({evict_why})"
                 )
             try:
@@ -1497,8 +1497,10 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                 # Console shows only the switch itself (operator request
                 # 2026-12-12); gain/forfeit/hurdle/reason stay on the
                 # journaled SwitchEvent below, not in the print.
+                _sw_tag = "SWITCH PLANNED" if decision.should_switch else "MARKET SWITCH"
+                _sw_verb = "" if decision.should_switch else "HOLD "
                 _sw_msg = (
-                    f"[MARKET SWITCH] {'SWITCH' if decision.should_switch else 'HOLD'} "
+                    f"[{_sw_tag}] {_sw_verb}"
                     f"'{decision.from_question[:40]}' -> "
                     f"'{decision.to_question[:40]}'"
                 )
@@ -1539,7 +1541,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                         if defer_key != getattr(ctx, "_last_switch_defer_key", None):
                             ctx._last_switch_defer_key = defer_key
                             log.info(
-                                f"[MARKET SWITCH] deferred -> "
+                                f"[SWITCH PLANNED] deferred -> "
                                 f"{candidate.condition_id[:12]}"
                             )
                 if (
@@ -1840,7 +1842,7 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                         ctx.recorder.market = dict(ctx.market)
                                     ctx.switcher.refresh_active_market(candidate)
                                     log.info(
-                                        "[MARKET SWITCH] EXECUTED "
+                                        "[SWITCH EXECUTED] "
                                         f"'{old_question[:40]}' -> "
                                         f"'{str(new_details['question'])[:40]}'"
                                     )
