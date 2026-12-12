@@ -305,7 +305,10 @@ def _log_resolution(
         return
     _RESOLUTION_LOGGED.add(key)
     if source.endswith("_conflict") or source.endswith("_later") or confidence <= 0.80:
-        log.warning(
+        # Routine Gamma padding on most markets makes this fire once per
+        # market at startup (3,140x on 2026-12-12); INFO keeps the
+        # once-per-market record in files without labelling it a warning.
+        log.info(
             f"[EXIT GATE] resolution for {key[:12]} from {source} "
             f"(confidence={confidence:.2f}, ts={ts:.0f}): question and venue date "
             "disagree or the venue bound is late; using the earlier deterministic date."
@@ -373,7 +376,7 @@ def _resolution_ts(
             # convention) that precedes the venue's padded date, and the class
             # cohort is too small to apply a measured lag. An unanchored
             # boundary understates hazard; return missing so the kernel exits.
-            log.info(
+            log.debug(
                 f"[EXIT GATE] {condition_id[:12]}: resolution boundary unanchored "
                 "for this question class; treating time-to-resolution as missing"
             )

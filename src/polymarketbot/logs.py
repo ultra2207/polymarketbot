@@ -22,7 +22,7 @@ Environment
 ``LOG_LEVEL``      per-file level (default ``INFO``)
 ``LOG_APP_LEVEL``  app.log level (defaults to ``LOG_LEVEL``)
 ``LOG_ROTATION``   rotation threshold (default ``10 MB``)
-``LOG_RETENTION``  rotations to keep per file (default ``3``)
+``LOG_RETENTION``  rotations to keep per file (default ``40``)
 ``LOG_COMPRESSION`` compression for rotated files (default ``gz``)
 
 Usage
@@ -126,7 +126,11 @@ _CONSOLE_FORMAT = (
 )
 
 _ROTATION = os.environ.get("LOG_ROTATION", "10 MB")
-_RETENTION = int(os.environ.get("LOG_RETENTION", "3"))
+# Operator rule 2026-12-12: keep at least 7-14 days of logs within a 10-20 GB
+# budget. 40 rotations x 10 MB caps each sink at 400 MB uncompressed (~40 MB
+# gzipped); post-fix daily volume per busy sink is a few MB, so coverage is
+# weeks, and even a flood-regressed sink (~55 MB/day) keeps ~7 days.
+_RETENTION = int(os.environ.get("LOG_RETENTION", "40"))
 _COMPRESSION = os.environ.get("LOG_COMPRESSION", "gz")
 _FILE_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
 _APP_LEVEL = os.environ.get("LOG_APP_LEVEL", _FILE_LEVEL)
@@ -139,7 +143,7 @@ _IMPORTANT_MARKERS = (
     "[SWITCH EXECUTED]",
     "[PORTFOLIO KKT] Allocating",
     "[PORTFOLIO] Deployed freed",
-    "[PORTFOLIO ROTATE]",
+    "[ROTATE PLANNED]",
     "[STATUS]",
     "Tier 2",
     "mergePositions",

@@ -222,7 +222,7 @@ without a positive measured result in that register.
   per-source-file log (for example `data/logs/polymarketbot.paper_trading.engine.log`,
   `data/logs/polymarketbot.paper.main.log`). Timestamps are IST.
 - All file sinks rotate at `LOG_ROTATION` (default `10 MB`), retain
-  `LOG_RETENTION` rotations (default `3`), and compress rotated files. Do not add an
+  `LOG_RETENTION` rotations (default `40`), and compress rotated files. Do not add an
   unrotated log file.
 - A long run must remain diagnosable from the logs alone: state, fills, allocations,
   errors, and the periodic equity snapshot go through loguru, not stdout.

@@ -145,7 +145,7 @@ def markout_tail_cents(tick: float, horizon_s: float | None = None) -> float | N
     log_key = (float(tick), key[1], chosen_horizon, estimator)
     if log_key not in _MARKOUT_TAIL_LOGGED:
         _MARKOUT_TAIL_LOGGED.add(log_key)
-        log.info(
+        log.debug(
             f"markout tail: tick={float(tick):g} requested_horizon="
             f"{'pooled' if horizon_s is None else f'{float(horizon_s):g}s'} "
             f"cell_horizon={chosen_horizon:g}s estimator={estimator} "

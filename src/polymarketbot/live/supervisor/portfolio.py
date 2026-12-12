@@ -3393,7 +3393,7 @@ def rotate_crowded_slots(
                 # to do nothing is not a console event. The rotate line at
                 # INFO is reserved for an actual drain.
                 log.debug(
-                    f"[PORTFOLIO ROTATE] Cached water ${_lam:.2f}/USD/day x cap beats "
+                    f"[ROTATE PLANNED] Cached water ${_lam:.2f}/USD/day x cap beats "
                     f"none of {len(slot_yields)} eligible slot(s) (cache age "
                     f"{_age_s:.0f}s, {n_cached_flat} flat priced from cache); "
                     "combined solve skipped this pass."
@@ -3446,7 +3446,7 @@ def rotate_crowded_slots(
                 break
             if time.monotonic() - started >= budget_s:
                 log.info(
-                    f"[PORTFOLIO ROTATE] Rotation compute budget {budget_s:.2f}s "
+                    f"[ROTATE PLANNED] Rotation compute budget {budget_s:.2f}s "
                     "(measured cancel/replace window) exhausted; remaining crowded "
                     "slots wait for the next scan."
                 )
@@ -3516,7 +3516,7 @@ def rotate_crowded_slots(
                     _in_q = str((_plan.get("candidate") or {}).get("question") or "")[:40]
                     break
             log.info(
-                f"[PORTFOLIO ROTATE] '{_out_q}'"
+                f"[ROTATE PLANNED] '{_out_q}'"
                 + (f" -> '{_in_q}'" if _in_q else "")
                 + f" ${y_now:.2f}/d -> water ${water_yield * cap:.2f}/d "
                 f"(reset {reset_s / 60.0:.0f}min"
