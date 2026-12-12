@@ -445,6 +445,7 @@ class OrderSyncMixin:
                 else "CLOSED",
             )
             self.active_quotes.pop(qid, None)
+            self._note_tracked_order_resolved()
         else:
             persist = getattr(self, "_persist_quote_row", None)
             if callable(persist):
@@ -597,6 +598,26 @@ class OrderSyncMixin:
         # order leaving the open list without a record confirms it is gone.
         return str(qdata.get("status", "") or "").upper() == "CANCELLING"
 
+    def _note_tracked_order_resolved(self) -> None:
+        """Flag the loop when the last tracked quote resolves mid-drain.
+
+        Finalize retries otherwise wait for the next cadence pass after
+        the venue record catches up (2026-12-12 live: 54s dead wait with
+        the slot already tracked-empty and flat). Consumed once by the
+        loop gate (``pop_drain_finalize_kick``); gated on drain state so
+        ordinary fills on a quoting engine never trigger rescans.
+        """
+        if not self.active_quotes and (
+            bool(getattr(self, "_rotation_pending", False))
+            or bool(getattr(self, "drain_halt", False))
+        ):
+            self._drain_finalize_kick = True
+
+    def pop_drain_finalize_kick(self) -> bool:
+        kicked = bool(getattr(self, "_drain_finalize_kick", False))
+        self._drain_finalize_kick = False
+        return kicked
+
     def _drop_cancelled_order(
         self,
         qid: str,
@@ -610,6 +631,7 @@ class OrderSyncMixin:
         self._release_reserved_cash(qdata)
         self.mark_quote_row(qid, "CANCELLED")
         self.active_quotes.pop(qid, None)
+        self._note_tracked_order_resolved()
         token_side = str(qdata.get("token_side", "")).upper()
         self.micro_risk.on_cancel(
             self.asset_id_yes if token_side == "YES" else self.asset_id_no,
@@ -823,6 +845,7 @@ class OrderSyncMixin:
                 else "CLOSED",
             )
             self.active_quotes.pop(qid, None)
+            self._note_tracked_order_resolved()
             tok_side = str(qdata.get("token_side", "")).upper()
             self.micro_risk.on_cancel(
                 self.asset_id_yes if tok_side == "YES" else self.asset_id_no,
@@ -921,6 +944,7 @@ class OrderSyncMixin:
                 self._release_reserved_cash(qdata)
                 self.mark_quote_row(qid, "FILLED")
                 self.active_quotes.pop(qid, None)
+                self._note_tracked_order_resolved()
                 tok_side = str(qdata.get("token_side", "")).upper()
                 self.micro_risk.on_cancel(
                     self.asset_id_yes if tok_side == "YES" else self.asset_id_no,
@@ -994,6 +1018,7 @@ class OrderSyncMixin:
                 else "CLOSED",
             )
             self.active_quotes.pop(qid, None)
+            self._note_tracked_order_resolved()
             tok_side = str(qdata.get("token_side", "")).upper()
             self.micro_risk.on_cancel(
                 self.asset_id_yes if tok_side == "YES" else self.asset_id_no,

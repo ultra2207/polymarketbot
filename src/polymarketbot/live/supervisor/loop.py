@@ -923,6 +923,16 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
         pop = getattr(_eng, "pop_instant_scan_trigger", None)
         if callable(pop) and bool(pop()):
             instant_trigger = True
+    # Last-tracked-order resolution on a draining engine (venue record
+    # caught up during listing lag): launch the finalize pass THIS tick
+    # instead of waiting out the cadence (2026-12-12 live: 54s dead wait
+    # between resolution and the next due pass). Consumed on pop; a
+    # finalize that still cannot detach (inventory) falls back to cadence.
+    drain_event_trigger = False
+    for _eng in [s.engine for s in slots or ()] + [getattr(ctx, "engine", None)]:
+        pop_ev = getattr(_eng, "pop_drain_finalize_kick", None)
+        if callable(pop_ev) and bool(pop_ev()):
+            drain_event_trigger = True
     # Floor interval only: `last_market_switch_scan` is stamped when a scan
     # *finishes* (switch.py), so the effective cadence is interval + duration.
     due = (now - ctx.last_market_switch_scan) >= switch.MARKET_STATUS_INTERVAL
@@ -998,10 +1008,13 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
             or instant_trigger
             or drain_kick
             or epoch_kick
+            or drain_event_trigger
             or (triggered and trigger_ok)
         )
     else:
-        should_run = ctx.switcher is not None and (due or rebalance_due or instant_trigger)
+        should_run = ctx.switcher is not None and (
+            due or rebalance_due or instant_trigger or drain_event_trigger
+        )
     if should_run and ctx.running:
         if drain_kick:
             for s in slots or ():
