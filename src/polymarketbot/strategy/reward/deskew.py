@@ -486,10 +486,14 @@ class DynamicDeSkewOptimizer:
         the 0.11c-cheaper merge BUY, every cross was refused for free cash, and
         the inventory went to the 02:51 shutdown.
 
-        ``force_flatten`` disables both hold branches: a caller that has
+        ``force_flatten`` disables every hold branch — neutrality, Tier-1
+        passive skew, patience, the scalar holding floor, the scalar
+        adverse-loss hold and the unmeasured-hold refusal: a caller that has
         already decided to leave the market (a switch migration blocked by
-        inventory) must cross the residual, not price it as a passive leg that
-        will complete before the decision to leave.
+        inventory, or a slot marked unfunded while holding) must cross the
+        residual, not price it as a passive leg that will complete before
+        the decision to leave. The exit is then priced on the direct cross
+        vs the synthetic merge alone, with no saving over holding claimed.
 
         ``patience_cohort`` / ``patience_utc_hour`` /
         ``patience_condition_id`` select the fitted passive-completion
@@ -553,8 +557,12 @@ class DynamicDeSkewOptimizer:
         )
         is_aged_inventory = holding_time_seconds >= eff_max_holding
 
-        # 1. Neutrality Check
-        if abs_q < eff_q_soft:
+        # 1. Neutrality Check. A forced flatten with inventory is never
+        # "neutral": the caller has decided to leave, so a sub-q_soft
+        # residual must still reach Tier-2 pricing instead of idling in the
+        # neutrality branch (2026-12-12 basket C-scenario: 10 sh sat 327s
+        # under force_flatten while this branch returned HOLD/FADE).
+        if abs_q < eff_q_soft and not (force_flatten and abs_q > 1e-12):
             if not is_toxic_flow:
                 return DeSkewDecision(
                     pathway=DeSkewPathway.HOLD_STABLE,
@@ -598,7 +606,7 @@ class DynamicDeSkewOptimizer:
         # Tier 1 (Passive Skew): q_soft <= |q| <= q_hard and toxicity is low
         # Tier 2 (Active Cross): |q| > q_hard OR toxic drift > 1.5c OR aged > max_holding_seconds
         requires_active_liquidation = (
-            abs_q > eff_q_hard or is_toxic_flow or is_aged_inventory
+            abs_q > eff_q_hard or is_toxic_flow or is_aged_inventory or force_flatten
         )
 
         q_crit = eff_q_hard
@@ -744,7 +752,7 @@ class DynamicDeSkewOptimizer:
         # cross before the fitted minimum round-trip holding time -- a
         # position opened fractions of a second ago is the pair the maker leg
         # is still completing, and crossing it locks in spread plus fee.
-        if patience is None:
+        if patience is None and not force_flatten:
             holding_floor_s = float(self.calibration.holding_min_seconds)
             if holding_time_seconds < holding_floor_s:
                 return DeSkewDecision(
@@ -812,6 +820,11 @@ class DynamicDeSkewOptimizer:
             micro_price_drift_cents=micro_price_drift_cents,
             holding_time_seconds=holding_time_seconds,
         )
+        if hold_cost_cents is None and force_flatten:
+            # Forced exit: holding is not an alternative at all, so the
+            # unmeasured holding cost cannot veto the cross. Price the exit
+            # on direct/synthetic alone; no saving over holding is claimed.
+            hold_cost_cents = 0.0
         if hold_cost_cents is None:
             reason = (
                 "measured-basis refusal: the fit carries no usable holding "
@@ -877,7 +890,10 @@ class DynamicDeSkewOptimizer:
         # to exit, and the reason must say so rather than claim the cross beat
         # a holding value it did not beat.
         hold_basis = (
-            f"past the fitted maximum holding {eff_max_holding:.0f}s "
+            "forced flatten: the caller has decided to leave, so holding "
+            "is not an alternative"
+            if force_flatten and not is_aged_inventory
+            else f"past the fitted maximum holding {eff_max_holding:.0f}s "
             f"({holding_time_seconds:.0f}s held), so holding is no longer a "
             "priced alternative"
             if is_aged_inventory and hold_cents >= best_exit_cents - 1e-12

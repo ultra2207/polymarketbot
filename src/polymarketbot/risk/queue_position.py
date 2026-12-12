@@ -120,7 +120,11 @@ def _progress(state: _OrderState) -> QueueProgress:
 class QueuePositionTracker:
     """Track every resting order's inferred FIFO position, per token, from L2."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, assume_front_of_queue: bool = False) -> None:
+        # TEST-ONLY (paper pinned baskets): when set, ``on_entry`` records
+        # zero size ahead regardless of the observed level, so the first
+        # at-level print fills the order. Never set outside the paper venue.
+        self._assume_front = bool(assume_front_of_queue)
         self._lock = threading.RLock()
         self._orders: dict[str, _OrderState] = {}
         # token_id -> order_ids in insertion order (dict used as an ordered set)
@@ -148,6 +152,8 @@ class QueuePositionTracker:
         levels = bids if normalised_side == "BUY" else asks
         observed = _level_size(levels, price)
         ahead_at_entry = 0.0 if observed is None else observed
+        if self._assume_front:
+            ahead_at_entry = 0.0
 
         entry = QueueEntry(
             order_id=order_id,

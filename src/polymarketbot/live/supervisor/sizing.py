@@ -774,14 +774,27 @@ def apply_quote_sizing(ctx: RunContext) -> int | None:
                 range_1h_cents=ctx.market.get("range_1h_cents"),
                 range_24h_cents=ctx.market.get("range_24h_cents"),
             )
-            ctx.spread_off, ctx.spread_policy = ctx.deps.optimize_spread_offset(
-                max_spread_cents=ctx.max_spr,
-                tick_size_cents=tick_c,
-                daily_reward_pool=ctx.daily_rew,
-                quote_size=ctx.quote_sz,
-                min_k_ticks=min_k,
-                **measured,
-            )
+            from polymarketbot.strategy.sizing import SizingInputsUnmeasured
+
+            try:
+                ctx.spread_off, ctx.spread_policy = ctx.deps.optimize_spread_offset(
+                    max_spread_cents=ctx.max_spr,
+                    tick_size_cents=tick_c,
+                    daily_reward_pool=ctx.daily_rew,
+                    quote_size=ctx.quote_sz,
+                    min_k_ticks=min_k,
+                    **measured,
+                )
+            except SizingInputsUnmeasured as exc:
+                # Measured inputs exist but no fill cell can be priced (e.g. a
+                # pinned market with no tape history): refuse cleanly like
+                # the unmeasured-inputs branch above instead of crashing.
+                log.critical(
+                    "[SIZING] The spread offset cannot be priced from measured "
+                    f"fill cells ({exc}). Refusing to size; pass --spread-offset "
+                    "to state the distance explicitly."
+                )
+                return 1
 
     # The capital slice is a spending limit, not an economic justification for
     # resting it: the quote's expected fill risk must be covered by the reward

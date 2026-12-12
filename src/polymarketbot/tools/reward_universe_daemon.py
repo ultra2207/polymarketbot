@@ -29,8 +29,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fetch-budget",
         type=float,
-        default=840.0,
-        help="Per-walk network budget in seconds (default 840)",
+        default=None,
+        help="Per-walk network budget in seconds (default: unlimited, "
+        "walks to cursor exhaustion; progress persists every 20 pages)",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="run a single walk and exit (the measurement daemon's census job)",
     )
     return parser
 
@@ -41,7 +47,7 @@ def main(argv: list[str] | None = None) -> int:
     while True:
         started = time.monotonic()
         try:
-            pools = refresh_universe_census(float(args.fetch_budget))
+            pools = refresh_universe_census(args.fetch_budget)
         except Exception as exc:  # noqa: BLE001 - the daemon must survive one failed walk
             log.error(f"[CENSUS DAEMON] walk failed: {type(exc).__name__}: {exc}")
             pools = None
@@ -50,6 +56,8 @@ def main(argv: list[str] | None = None) -> int:
             f"[CENSUS DAEMON] walk finished pools={pools} elapsed={elapsed:.1f}s; "
             f"next walk in {max(0.0, interval - elapsed):.0f}s"
         )
+        if args.once:
+            return 0
         time.sleep(max(0.0, interval - elapsed))
 
 

@@ -8,7 +8,12 @@ This daemon is the thing that keeps them fresh:
 * the pooled fill-intensity model (fast, every 30 min);
 * the per-market de-skew pathway mix (hourly);
 * the fill table and the single-leg markout (from the tape, every 6 h);
-* the census exit calibration (incremental pull + build, daily).
+* the census exit calibration (incremental pull + build, daily);
+* the reward-universe census walk (every 30 min, resumable across runs),
+  the cold full-universe scan behind it (every 6 h) and the capital curve built from
+  that scan (daily; the sweep is resumable by measurements fingerprint).
+  The cold scan is what the steady state's near-set size and water level
+  are derived from, so it is a daemon job like every other live artifact.
 
 Each job runs as a bounded subprocess; a failure is logged and retried on its
 next due time, never propagated into a trading process. State (last success,
@@ -58,13 +63,50 @@ class Job:
     name: str
     module: str
     interval_s: float
-    timeout_s: float
+    timeout_s: float | None
     args: tuple[str, ...] = ()
     failure_retry_s: float = 300.0
     validates_cells: bool = False
+    # Inherit the terminal instead of capturing output (the census walk's
+    # Rich progress bar is live UI; its log lines still land in its log file).
+    inherit_output: bool = False
 
 
 JOBS: tuple[Job, ...] = (
+    # Cold tier first: the census feeds the cold scan, the scan feeds the
+    # capital curve, and several fitters below read the scan's output.
+    # Each bounded walk persists its cursor/rows, so a timeout mid-job
+    # resumes on the next run instead of starting over.
+    # Uncapped walk (venue pace varies ~50x between walks) with no subprocess
+    # timeout: progress persists every 20 pages inside the walk, so an
+    # interruption resumes from the cursor instead of losing the walk.
+    Job(
+        "reward_universe_census",
+        "polymarketbot.tools.reward_universe_daemon",
+        3600,
+        None,
+        ("--once",),
+        failure_retry_s=300.0,
+        inherit_output=True,
+    ),
+    Job(
+        "capital_curve_scan",
+        "polymarketbot.strategy.reward.capital_curve",
+        21600,
+        280,
+        ("--scan",),
+        failure_retry_s=1800.0,
+    ),
+    # Measured 2026-12-12: a full 160-level sweep over ~6k candidates took
+    # 170 s; 280 s leaves headroom and the fingerprint resume covers a kill.
+    Job(
+        "capital_curve",
+        "polymarketbot.strategy.reward.capital_curve",
+        86400,
+        280,
+        ("--curve", "--reset"),
+        failure_retry_s=300.0,
+    ),
     Job("fill_intensity", "polymarketbot.tools.fit_intensity_model", 1800, 280),
     # incremental by default (watermarked partials); --force resets accumulation
     # and the artifact freezes at the first fit, so new tape never enters
@@ -73,11 +115,13 @@ JOBS: tuple[Job, ...] = (
         ()),  # incremental by default; --force would reset accumulation watermarks
 
     Job("fit_patience", "polymarketbot.tools.fit_patience", 3600, 280),
+    # Measured 268 s on 2026-12-12 against the old 280 s cap, and the markout
+    # variant timed out outright; both get the full bounded-subprocess budget.
     Job(
         "fill_table",
         "polymarketbot.tools.ctf_quote_fill_horizon",
         21600,
-        280,
+        590,
         ("--merge", "--horizons", "5", "10", "30", "60", "225",
          "600", "1200", "1800", "3600", "7200", "14400", "28800", "43200", "86400"),
         failure_retry_s=21600.0,
@@ -87,7 +131,7 @@ JOBS: tuple[Job, ...] = (
         "maker_markout",
         "polymarketbot.tools.ctf_quote_fill_horizon",
         21600,
-        280,
+        590,
         ("--markout", "--merge", "--horizons", "5", "10", "30", "60", "225",
          "600", "1200", "1800", "3600", "7200", "14400", "28800", "43200", "86400"),
         failure_retry_s=21600.0,
@@ -133,6 +177,9 @@ def _save_state(state: dict[str, Any]) -> None:
 
 
 OUTPUTS = {
+    "reward_universe_census": ROOT / "data" / "derived" / "reward_universe_cache.json",
+    "capital_curve_scan": ROOT / "data" / "derived" / "reward_market_measurements.json",
+    "capital_curve": ROOT / "data" / "derived" / "kkt_capital_curve.json",
     "fill_intensity": ROOT / "data" / "derived" / "market_fill_intensity.json",
     "deskew_pathways": ROOT / "data" / "derived" / "deskew_pathways.json",
     "fit_patience": ROOT / "data" / "derived" / "patience_curve.json",
@@ -198,7 +245,12 @@ def _run(job: Job) -> dict[str, Any]:
     log.info(f"{job.name}: start ({' '.join(cmd[2:]) or 'default'})")
     try:
         proc = subprocess.run(
-            cmd, cwd=str(ROOT), capture_output=True, text=True, timeout=job.timeout_s, check=False
+            cmd,
+            cwd=str(ROOT),
+            capture_output=not job.inherit_output,
+            text=True,
+            timeout=job.timeout_s,
+            check=False,
         )
     except subprocess.TimeoutExpired:
         return {
@@ -211,7 +263,13 @@ def _run(job: Job) -> dict[str, Any]:
     tail = (proc.stdout or "").strip().splitlines()[-3:]
     if proc.returncode != 0:
         err = (proc.stderr or "").strip().splitlines()[-3:]
-        log.warning(f"{job.name}: failed rc={proc.returncode} {err}")
+        if _STOP.is_set():
+            # Ctrl-C reaches the whole console group: the subprocess dies
+            # mid-read (rc 3221225786 = STATUS_CONTROL_C_EXIT on Windows).
+            # That is the operator's shutdown, not a job failure.
+            log.info(f"{job.name}: interrupted by shutdown rc={proc.returncode}")
+        else:
+            log.warning(f"{job.name}: failed rc={proc.returncode} {err}")
         return {
             "started": started, "duration_s": time.time() - started,
             "ok": False, "error": f"rc={proc.returncode}", "stderr": err,
@@ -246,7 +304,8 @@ def _run(job: Job) -> dict[str, Any]:
                 f"{job.name}: ok but {target.name} was not rewritten - "
                 "the job does not refresh this artifact"
             )
-    log.info(f"{job.name}: ok in {time.time() - started:.1f}s {tail}")
+    _tail_suffix = f" {tail}" if tail else ""
+    log.info(f"{job.name}: ok in {time.time() - started:.1f}s{_tail_suffix}")
     return {
         "started": started, "duration_s": time.time() - started, "ok": True,
         "tail": tail,
@@ -287,6 +346,10 @@ def main(argv: list[str] | None = None) -> int:
             continue
         job = due[0]
         result = _run(job)
+        # A success must clear the previous failure's error fields, or the
+        # state forever shows a stale error next to ok=True.
+        for _stale in ("error", "stderr"):
+            state["jobs"][job.name].pop(_stale, None)
         state["jobs"][job.name].update(result)
         state["jobs"][job.name]["next_due"] = time.time() + (
             job.interval_s if result["ok"] else job.failure_retry_s

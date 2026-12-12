@@ -168,8 +168,10 @@ class DeskewMixin:
         The venue holds a marketable order (250 ms on selected crypto/finance
         up-down markets, ``site/concepts/order-lifecycle.md``) and the order is
         not cancellable while it is in flight, so the landing decision has to
-        wait for it as well as the round trip. A market that applies a hold but
-        publishes no duration refuses the cross: treating it as zero is the
+        wait for it as well as the round trip. The client read resolves an
+        unpublished duration to that documented protocol hold
+        (``reads.ITODE_TAKER_HOLD_S``); a client still returning
+        ``(True, None)`` refuses the cross — treating it as zero was the
         fabricated latency this engine no longer allows.
         """
         read = getattr(self.clob_client, "get_taker_delay_s", None)
@@ -250,6 +252,24 @@ class DeskewMixin:
         if price is None or not (0.0 < price < 1.0):
             return None
         return price
+
+    def _max_cross_spread(self) -> float:
+        """Widest displayed spread a DIRECT_CROSS SELL may cross into.
+
+        The venue's paying band for this market, floored at 5¢: crossing a
+        wider book than the band the pool pays inside spends more spread than
+        the accrual the exit protects. Shared by the pre-flight gate and the
+        landing re-check so both read one bound.
+
+        TEST-ONLY: a pinned-basket run may pin
+        ``_test_max_cross_spread_override`` on the engine (see
+        ``--test-max-cross-spread``) to force every cross through the
+        pre-flight defer path; production engines never carry it.
+        """
+        override = getattr(self, "_test_max_cross_spread_override", None)
+        if override is not None:
+            return float(override)
+        return max(0.05, float(getattr(self, "rewards_max_spread", 4.5)) / 100.0)
 
     def _executable_spread(self, token_side: str) -> float:
         """Two-sided spread at decision time, or ``0.0`` when no full book."""
@@ -673,6 +693,8 @@ class DeskewMixin:
             return "displayed_depth"
         if "slippage" in text:
             return "landing_slippage"
+        if "spread" in text:
+            return "wide_spread"
         if "savings" in text:
             return "negative_savings"
         if "inventory" in text:
@@ -899,6 +921,39 @@ class DeskewMixin:
             self._record_tier2_refusal(refusal, target_size, target_price, ts)
             return True
 
+        # Pre-flight spread gate: a book already wider than the cross band at
+        # decision time will still be wider at landing, so deferring here
+        # saves the measured flight the landing check used to pay before
+        # refusing (three paid flights in 0.52s on 2026-12-12). The landing
+        # re-check below stays the guard for books that widen in flight.
+        # Both defer paths arm the refusal suppression and the re-attempt
+        # interval, so the next tick does not re-decide the same refusal.
+        if decision.pathway == DeSkewPathway.DIRECT_CROSS and target_side == "SELL":
+            _b_pre, _a_pre = self.get_best_bid_ask(target_token)
+            if _b_pre is not None and _a_pre is not None:
+                _spread_pre = float(_a_pre) - float(_b_pre)
+                _max_cross_pre = self._max_cross_spread()
+                if _spread_pre > _max_cross_pre + 1e-9:
+                    _refusal_pre = (
+                        f"spread ${_spread_pre:.3f} exceeds max cross "
+                        f"spread ${_max_cross_pre:.3f}"
+                    )
+                    self._record_tier2_refusal(
+                        _refusal_pre, target_size, target_price, ts
+                    )
+                    self._last_deskew_attempt_ts = ts
+                    self._record_deskew_attempt(
+                        decision,
+                        ts,
+                        outcome=(
+                            f"deferred pre-flight: {_refusal_pre}, "
+                            "passive fade instead"
+                        ),
+                        price=target_price,
+                        size=target_size,
+                    )
+                    return False
+
         # The taker leg cannot land at decision time: pay the measured flight,
         # then price against the book that exists on arrival. The approval is
         # re-taken at that landing price and size; it never re-sleeps.
@@ -944,26 +999,34 @@ class DeskewMixin:
             )
             return True
         # Never market-dump into an empty spread vacuum (e.g., $0.04 bid vs $0.39 ask);
-        # defer to passive Tier-1 ask/bid placement instead.
+        # defer to the passive Tier-1 fade instead. The defer arms the same
+        # refusal suppression and re-attempt interval as every other landing
+        # refusal: unarmed, the next tick re-paid the full flight and
+        # re-refused on the identical spread.
         if decision.pathway == DeSkewPathway.DIRECT_CROSS and target_side == "SELL":
             b_now, a_now = self.get_best_bid_ask(target_token)
             if b_now is not None and a_now is not None:
                 spread_now = float(a_now) - float(b_now)
-                max_cross_spread = max(0.05, float(getattr(self, "rewards_max_spread", 4.5)) / 100.0)
+                max_cross_spread = self._max_cross_spread()
                 if spread_now > max_cross_spread + 1e-9:
+                    self._record_tier2_refusal(
+                        f"spread ${spread_now:.3f} exceeds max cross "
+                        f"spread ${max_cross_spread:.3f} at landing",
+                        target_size,
+                        landing_price,
+                        ts,
+                        at_landing=True,
+                    )
+                    self._last_deskew_attempt_ts = landing_ts
                     self._record_deskew_attempt(
                         decision,
                         landing_ts,
                         outcome=(
                             f"landing deferred: spread ${spread_now:.3f} > "
-                            f"${max_cross_spread:.3f}, passive unwind instead"
+                            f"${max_cross_spread:.3f}, passive fade instead"
                         ),
                         price=landing_price,
                         size=target_size,
-                    )
-                    logger.warning(
-                        f"Tier 2 DIRECT_CROSS skipped on {target_token}: spread "
-                        f"${spread_now:.3f} > ${max_cross_spread:.3f}; falling back to passive unwind"
                     )
                     return False
         target_price = self.round_quote_price(landing_price, target_token)

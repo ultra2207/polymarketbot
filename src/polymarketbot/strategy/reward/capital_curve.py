@@ -69,12 +69,18 @@ def scan_universe(bankroll_usd: float, out: Path = SCAN_OUT) -> dict[str, Any]:
         "bankroll (universe fetch is disk-cached for 1h; a stale census refetches "
         "under the scanner's 600s budget)"
     )
+    # Cold tier by construction: books are audited live at scan time and the
+    # fill side comes from the static measured fill table (hydrate), never
+    # from the per-market /v2/trades pass. That pass is the hot tier the
+    # steady-state scanner spends only on its near set; letting it overwrite
+    # the fill yield for an arbitrary prefix here would mix the two tiers
+    # inside the curve's inputs.
     candidates = find_optimal_lp_markets(
         bankroll_usd=float(bankroll_usd),
         limit_output=None,
         exclude_catalysts=False,
         max_dust_mid_shift_ratio=1.0,
-        use_live_microstructure=True,
+        use_live_microstructure=False,
     )
     payload = {
         "fetched_at": time.time(),
@@ -139,6 +145,7 @@ def sweep(
     *,
     jsonl_path: Path = CURVE_JSONL,
     progress_every: int = 10,
+    measurements_fetched_at: float | None = None,
 ) -> list[dict[str, Any]]:
     """Solve the KKT at every level, persisting each row before the next."""
     jsonl_path.parent.mkdir(parents=True, exist_ok=True)
@@ -182,6 +189,7 @@ def sweep(
                 else 0
             )
             row = {
+                "measurements_fetched_at": measurements_fetched_at,
                 "capital": round(float(capital), 6),
                 "parsed": len(parsed_all),
                 "unmeasured": int(unmeasured),
@@ -228,6 +236,7 @@ def aggregate(jsonl_path: Path = CURVE_JSONL, out: Path = CURVE_OUT) -> dict[str
                 rows.append(json.loads(line))
             except json.JSONDecodeError:
                 continue
+    rows = [r for r in rows if isinstance(r, dict) and r.get("capital") is not None]
     rows.sort(key=lambda r: float(r["capital"]))
     document = {
         "generated_at": time.time(),
@@ -241,18 +250,47 @@ def aggregate(jsonl_path: Path = CURVE_JSONL, out: Path = CURVE_OUT) -> dict[str
     return document
 
 
-def dynamic_scan_size(
-    capital_usd: float, curve_path: Path = CURVE_OUT
-) -> int | None:
-    """The measured scan size the steady state should carry at ``capital_usd``.
+# The curve is rebuilt by the measurement daemon on this interval; a curve
+# older than twice the interval is stale and treated as absent, so the live
+# path refuses to size its near set from an old measurement instead of
+# pricing on it.
+CURVE_REFRESH_INTERVAL_S: float = 86_400.0
+CURVE_MAX_AGE_S: float = 2.0 * CURVE_REFRESH_INTERVAL_S
 
-    Uses the **next** checkpoint's ``funded`` count (at $75 the $100 row), so
-    the scan never under-covers a budget that is about to be reached: the
-    funded set at the current capital plus an 11% churn margin and a
-    100-market discovery buffer. ``None`` when no curve exists: the caller
-    keeps its own policy rather than reading a zero.
+
+def dynamic_near_set(
+    capital_usd: float, curve_path: Path = CURVE_OUT
+) -> dict[str, Any] | None:
+    """The measured near set at ``capital_usd``: size and water level.
+
+    Uses the **next** checkpoint's row (at $75 the $100 row), so the set never
+    under-covers a budget that is about to be reached. The size is the larger
+    of the two measured quantities:
+
+    * the funded count at that checkpoint inflated by the standing
+      ``funded * 1.1 + 100`` floor (11% churn margin + 100-market discovery
+      buffer) - the operator's sensible minimum, kept as a floor; and
+    * the curve's own ``near`` count: how many markets' marginal yield at
+      their lot reaches the water level at that capital. When the measured
+      near count outgrows the floor, it governs.
+
+    ``water`` is that checkpoint's shadow yield (USD per USD per day): a
+    market outside the set whose cold-priced marginal yield reaches it is
+    promoted into the live-measurement set by the scanner.
+
+    ``None`` when no usable curve exists (missing, empty, or older than
+    ``CURVE_MAX_AGE_S``): the caller keeps its own policy rather than reading
+    a guessed zero off a stale file.
     """
     if not curve_path.exists():
+        return None
+    age_s = time.time() - curve_path.stat().st_mtime
+    if age_s > CURVE_MAX_AGE_S:
+        log.warning(
+            f"[CAPITAL CURVE] {curve_path} is {age_s / 3600.0:.1f}h old "
+            f"(> {CURVE_MAX_AGE_S / 3600.0:.0f}h freshness budget); treating "
+            "the near set as unmeasured - run polymarketbot.tools.measurement_daemon"
+        )
         return None
     document = json.loads(curve_path.read_text())
     rows = document.get("rows") or []
@@ -261,7 +299,46 @@ def dynamic_scan_size(
     capital = max(0.0, float(capital_usd))
     row = next((r for r in rows if float(r["capital"]) >= capital), rows[-1])
     funded = float(row.get("funded") or 0.0)
-    return max(1, int(math.ceil(funded * 1.1 + 100.0)))
+    floor_size = int(math.ceil(funded * 1.1 + 100.0))
+    near_count = int(row.get("near") or 0)
+    water = row.get("water_usd_per_usd_per_day")
+    return {
+        "size": max(1, floor_size, near_count),
+        "water_usd_per_usd_per_day": None if water is None else float(water),
+        "funded": int(funded),
+        "near": near_count,
+        "checkpoint_capital": float(row["capital"]),
+    }
+
+
+def dynamic_scan_size(
+    capital_usd: float, curve_path: Path = CURVE_OUT
+) -> int | None:
+    """The measured scan size the steady state should carry at ``capital_usd``.
+
+    The near-set size from :func:`dynamic_near_set`; ``None`` when no usable
+    curve exists.
+    """
+    near = dynamic_near_set(capital_usd, curve_path)
+    return None if near is None else int(near["size"])
+
+
+def near_refresh_s(size: int) -> float:
+    """Seconds to live-refresh a near set of ``size`` markets.
+
+    ``size`` markets x the /v2/trades pages read per market x the client
+    pacing interval (``scanner.state.TRADES_PAGES`` /
+    ``TRADES_MIN_INTERVAL_S``): the measured rate ceiling turns the set size
+    into a duration with no hand-set constant. Cached windows cost nothing,
+    so this is the all-uncached bound.
+    """
+    from polymarketbot.strategy.reward.scanner import state as _scanner_state
+
+    return (
+        float(size)
+        * float(_scanner_state.TRADES_PAGES)
+        * float(_scanner_state.TRADES_MIN_INTERVAL_S)
+    )
 
 
 def dynamic_scan_interval(
@@ -269,14 +346,15 @@ def dynamic_scan_interval(
 ) -> float:
     """Re-scan cadence for ``capital_usd``.
 
-    Measured: the last scan pass's duration times a 2x safety factor, floored
-    at the 60 s steady-state cadence, so the next pass completes inside its
-    own interval instead of overlapping. Until a pass has been measured the
-    fallback scales with the scan size.
+    Measured twice over, floored at the near-set refresh time: twice the last
+    scan pass's duration (so the next pass completes inside its own interval
+    instead of overlapping), but never less than the time a full near-set
+    live refresh takes at the measured /v2/trades pacing. Until a pass has
+    been measured the refresh-time floor is the cadence.
+
+    ``inf`` when neither a usable curve nor a measured pass exists: no
+    derived cadence is available, and callers must not invent one.
     """
-    size = dynamic_scan_size(capital_usd, curve_path)
-    if size is None:
-        return 60.0
     from polymarketbot.strategy.reward.scanner import state as _scanner_state
 
     telemetry = getattr(_scanner_state, "GLOBAL_SCANNER_TELEMETRY", None)
@@ -285,9 +363,13 @@ def dynamic_scan_interval(
         if telemetry
         else 0.0
     )
+    near = dynamic_near_set(capital_usd, curve_path)
+    floor_s = near_refresh_s(int(near["size"])) if near is not None else 0.0
     if last > 0.0:
-        return max(60.0, 2.0 * last)
-    return max(60.0, 60.0 * math.ceil(size / 1000.0))
+        return max(floor_s, 2.0 * last)
+    if floor_s > 0.0:
+        return floor_s
+    return float("inf")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -304,19 +386,30 @@ def main(argv: list[str] | None = None) -> int:
     if args.scan:
         scan_universe(args.bankroll)
     if args.curve:
-        if args.reset and CURVE_JSONL.exists():
-            CURVE_JSONL.unlink()
         measurements = load_measurements()
         candidates = measurements.get("candidates") or []
         if not candidates:
             raise SystemExit("measurements file has no candidates; rerun --scan")
+        fetched_at = measurements.get("fetched_at")
+        if args.reset and CURVE_JSONL.exists():
+            # Reset only across a measurements change: rows stamped with the
+            # current scan are a resumable partial sweep (a killed daemon
+            # job continues them), rows from an older scan are stale.
+            stamped: Any = None
+            try:
+                first = CURVE_JSONL.read_text(errors="ignore").splitlines()[:1]
+                stamped = json.loads(first[0]).get("measurements_fetched_at") if first else None
+            except (OSError, ValueError, IndexError):
+                stamped = None
+            if stamped != fetched_at:
+                CURVE_JSONL.unlink()
         levels = log_spaced(args.lo, args.hi, args.points)
         log.info(
             f"[CAPITAL CURVE] sweeping {len(levels)} levels "
             f"${args.lo:,.0f}..${args.hi:,.0f} over {len(candidates)} measured "
-            f"markets (scan fetched {measurements.get('fetched_at')})"
+            f"markets (scan fetched {fetched_at})"
         )
-        sweep(candidates, levels)
+        sweep(candidates, levels, measurements_fetched_at=fetched_at)
         aggregate()
     if not (args.scan or args.curve):
         parser.print_help()

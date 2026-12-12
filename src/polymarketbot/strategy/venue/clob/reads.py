@@ -14,6 +14,14 @@ from polymarketbot.strategy.venue.clob.common import (
 
 logger = get_logger("clob_client")
 
+#: Documented protocol hold for ``itode`` markets (selected crypto/finance
+#: up/down windows) when the ``/clob-markets`` payload publishes the flag but
+#: no per-market duration — the abbreviated payload carries no duration field
+#: at all (verified against ``0x012d8e61…`` BTC 5m, 2026-12-12). Source: CLOB
+#: OpenAPI ``itode`` field ("held for the 250 ms taker-delay window") and
+#: ``concepts/order-lifecycle``. This is a venue protocol constant, not a fit.
+ITODE_TAKER_HOLD_S = 0.250
+
 
 def _parse_collateral_amount(value: Any) -> float:
     """Convert a CLOB fixed-math amount into decimal collateral units.
@@ -100,9 +108,10 @@ class ReadMixin:
           ``site/concepts/order-lifecycle.md``).
         * ``delay_seconds`` is the published ``trading.takerDelayMs`` (the field
           the unified SDK exposes; ``secondsDelay``/``seconds_delay`` are the
-          deprecated spellings). ``None`` means the market applies a hold but
-          does not publish its duration, so a caller must refuse to model it
-          away rather than treat it as zero.
+          deprecated spellings). When the market applies a hold but publishes
+          no duration (the abbreviated payload carries none), the documented
+          protocol hold ``ITODE_TAKER_HOLD_S`` is returned and warned — never
+          zero, which would fabricate the landing time.
 
         A failed read is reported as ``(False, None)`` and logged: quoting a
         maker does not depend on it, and pretending a cross had a hold would be
@@ -142,6 +151,13 @@ class ReadMixin:
                     break
         if delay_s is not None and delay_s <= 0.0:
             delay_s = None
+        if applies and delay_s is None:
+            logger.warning(
+                f"{condition_id[:12]} applies the itode taker hold but publishes "
+                f"no duration; using the documented protocol hold "
+                f"{ITODE_TAKER_HOLD_S * 1000:.0f}ms"
+            )
+            delay_s = ITODE_TAKER_HOLD_S
         return applies or delay_s is not None, delay_s
 
     def get_order(self, order_id: str) -> dict[str, Any] | None:

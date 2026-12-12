@@ -267,6 +267,28 @@ class QuotingMixin:
                 self.cancel_all_quotes()
             return
 
+        # TEST-ONLY (pinned-basket C scenario): simulate the order-floor
+        # outcome — slot marked unfunded while carrying inventory — so the
+        # force-flatten routing below is exercised deterministically. The
+        # floor check itself is proven live code; production engines never
+        # carry ``_test_force_unfunded_with_inventory``.
+        if getattr(self, "_test_force_unfunded_with_inventory", False):
+            _tnet = abs(float(pos.shares_yes) - float(pos.shares_no))
+            if _tnet > 1e-12 and not getattr(self, "_test_unfunded_forced", False):
+                self._test_unfunded_forced = True
+                self._quote_floor_unfunded = True
+                self._min_size_rotation_pending = True
+                logger.warning(
+                    f"TEST BEHAVIOR: simulating unfunded slot with "
+                    f"{_tnet:.2f} sh net inventory on "
+                    f"{self.condition_id[:12]} (basket C-scenario)"
+                )
+            elif _tnet <= 1e-12 and getattr(self, "_test_unfunded_forced", False):
+                self._test_unfunded_forced = False
+                self._quote_floor_unfunded = False
+                self._min_size_rotation_pending = False
+                clear_unfunded_latch(str(getattr(self, "condition_id", "") or ""))
+
         # Quote eligibility, not de-skew eligibility. Two states stop the maker
         # quoting and neither may strand inventory: the venue's integer lot
         # cannot be funded by this slot's capital (run 2, 2026-12-10 01:54:56:
@@ -424,6 +446,18 @@ class QuotingMixin:
             else None
         )
 
+        # An unfunded slot carrying inventory cannot quote its way out: every
+        # pathway below the tier-2 branch needs funded quotes, so a hold or
+        # fade decision idles the position indefinitely (2026-12-12: filled
+        # 27.25 YES, slot marked unfunded 1s later, position sat 227s after
+        # the last tier-2 attempt until shutdown). The slot has already
+        # decided it cannot quote this market; that is the same "caller has
+        # decided to leave" as a switch migration, so force the cross-family
+        # pathways exactly as ``_switch_flatten_required`` does.
+        _force_flatten = bool(
+            getattr(self, "_switch_flatten_required", False)
+        ) or (not quotes_funded and abs(net_q) > 1e-12)
+
         decision = optimizer.evaluate_skew(
             shares_yes=pos.shares_yes,
             shares_no=pos.shares_no,
@@ -441,13 +475,32 @@ class QuotingMixin:
             # A decided switch means the capital is leaving this market: the
             # hold branches (which price the passive leg completing) no longer
             # apply, so the residual must cross instead of aging out.
-            force_flatten=bool(getattr(self, "_switch_flatten_required", False)),
+            force_flatten=_force_flatten,
             patience_cohort=patience_cohort,
             patience_condition_id=self.condition_id,
             patience_utc_hour=datetime.fromtimestamp(ts, UTC).hour,
             capital_marginal_rate_per_hour=capital_marginal_rate_per_hour,
         )
         self.latest_deskew_decision = decision
+
+        # Pathway transitions on an inventory-carrying engine are exit-policy
+        # changes; log the change itself. Without this line, a decision that
+        # silently leaves DIRECT_CROSS is indistinguishable from a dead tick
+        # (2026-12-12: attempts stopped with no recorded reason).
+        _decision_sig = (decision.pathway.value, str(decision.urgency_level))
+        _prev_decision_sig = getattr(self, "_last_deskew_decision_sig", None)
+        self._last_deskew_decision_sig = _decision_sig
+        if (
+            _prev_decision_sig is not None
+            and _decision_sig != _prev_decision_sig
+            and abs(net_q) > 1e-12
+        ):
+            logger.info(
+                f"[DESKEW] {self.condition_id[:12]} pathway "
+                f"{_prev_decision_sig[0]}/{_prev_decision_sig[1]} -> "
+                f"{_decision_sig[0]}/{_decision_sig[1]} "
+                f"(net {net_q:+.2f} sh): {decision.reason}"
+            )
 
         # Tier 2: Emergency Taker. This is the exit for inventory the breaker
         # found already held, so it runs through the cooldown; the fallback

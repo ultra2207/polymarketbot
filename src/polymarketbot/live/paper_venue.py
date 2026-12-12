@@ -165,6 +165,9 @@ class PaperVenueState:
     """Thread-safe simulated Polymarket CLOB + ERC-1155 state."""
 
     initial_cash: float
+    #: TEST-ONLY: paper fills assume our orders sit at the front of the
+    #: queue (first at-level print fills). Pinned-basket runs only.
+    assume_front_of_queue: bool = False
     base_url: str = DEFAULT_CLOB_HOST
     rtt_probe: RttProbe | None = None
     uses_relayer: bool = False
@@ -199,6 +202,12 @@ class PaperVenueState:
     _lock: threading.RLock = field(default_factory=threading.RLock)
 
     def __post_init__(self) -> None:
+        if self.assume_front_of_queue:
+            self.queue_tracker = QueuePositionTracker(assume_front_of_queue=True)
+            log.warning(
+                "TEST BEHAVIOR: paper venue assumes front-of-queue fills "
+                "(pinned basket only; not a market-realistic fill model)"
+            )
         self.free_usdc = max(0.0, float(self.initial_cash))
         if self.http_session is None:
             from polymarketbot.net import configure_http_pool
@@ -934,6 +943,17 @@ class PaperClobClient:
                     break
         if delay_s is not None and delay_s <= 0.0:
             delay_s = None
+        if applies and delay_s is None:
+            # Mirror LiveClobClient: documented protocol hold, never refused
+            # and never zero (see reads.ITODE_TAKER_HOLD_S).
+            from polymarketbot.strategy.venue.clob.reads import ITODE_TAKER_HOLD_S
+
+            log.warning(
+                f"{cid[:12]} applies the itode taker hold but publishes no "
+                f"duration; using the documented protocol hold "
+                f"{ITODE_TAKER_HOLD_S * 1000:.0f}ms"
+            )
+            delay_s = ITODE_TAKER_HOLD_S
         res = (applies or delay_s is not None, delay_s)
         self._taker_delay_cache[cid] = res
         return res

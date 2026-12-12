@@ -367,9 +367,20 @@ def build_switching_engine(
     from polymarketbot.strategy.reward.capital_curve import dynamic_scan_interval
 
     interval = dynamic_scan_interval(float(bankroll_usd))
+    if not math.isfinite(interval):
+        # No usable capital curve and no measured scan pass yet: there is no
+        # derived cadence to hand the switch engine (its quote horizon is
+        # read at this interval), so refuse the engine instead of inventing
+        # one. The supervisor's forced re-scans still run.
+        log.error(
+            "[SCAN POLICY] no derived re-scan interval (no usable capital "
+            "curve, no measured scan pass); refusing the auto-switch engine - "
+            "run polymarketbot.tools.measurement_daemon to build the curve"
+        )
+        return None
     log.info(
         f"[SCAN POLICY] bankroll ${float(bankroll_usd):,.2f} -> re-scan "
-        f"interval {interval:.0f}s (max(60, 2x last measured pass))"
+        f"interval {interval:.0f}s (max(near-set refresh time, 2x last measured pass))"
     )
     from polymarketbot.strategy.reward.fill_measurement import (
         seconds_to_reward_reset,
@@ -905,6 +916,33 @@ def resolve_market_details(
         detail.get("end_date_iso"),
         detail.get("end_date"),
     )
+    # Recurring up/down windows publish a date-only CLOB ``end_date_iso``
+    # (midnight UTC) while Gamma's ``endDate`` carries the actual window
+    # end (measured 2026-12-12: CLOB btc-updown-15m end_date_iso
+    # 2026-12-12T00:00:00Z vs Gamma endDate 07:00:00Z). A midnight value is
+    # date granularity, not a close time: prefer Gamma's endDate whenever
+    # the resolved value is missing or exactly midnight UTC.
+    _end_parsed = _parse_iso_datetime(end_date_iso) if end_date_iso else None
+    _end_is_midnight = (
+        _end_parsed is not None
+        and _end_parsed.hour == 0
+        and _end_parsed.minute == 0
+        and _end_parsed.second == 0
+    )
+    if gamma is not None and (end_date_iso is None or _end_is_midnight):
+        try:
+            _gamma_row = gamma.market(cid)
+        except Exception as exc:  # noqa: BLE001 - metadata read, gate below decides
+            _gamma_row = None
+            log.warning(f"Gamma end-date read failed for {cid}: {exc}")
+        if isinstance(_gamma_row, dict):
+            _gamma_end = _first_string(
+                _gamma_row.get("endDate"),
+                _gamma_row.get("endDateIso"),
+                _gamma_row.get("end_date"),
+            )
+            if _gamma_end is not None:
+                end_date_iso = _gamma_end
 
     # Effective reward config: a documented ``--min-size`` / ``--max-spread``
     # override wins over the payload, and the payload is validated with those

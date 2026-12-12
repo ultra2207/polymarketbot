@@ -520,6 +520,11 @@ def _rescan_with_measured_friction(
                 continue
             if skip_neg_risk and bool(raw_mkt.get("neg_risk") if isinstance(raw_mkt, dict) else False):
                 continue
+            if c.get("fill_unmeasured"):
+                # No measured fill pricing: its payout is a gross number the
+                # spread optimizer will refuse by name at migration. Ranking it
+                # as a switch target wastes a whole scan per refusal.
+                continue
             opp = _candidate_to_opportunity(c)
             prev = by_cid.get(cid)
             if prev is None or opp.net_expected_yield > prev.net_expected_yield:
@@ -1337,6 +1342,16 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
 
 async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
     """Re-scan the rewards universe on the market-lifecycle cadence."""
+    if getattr(ctx.args, "pin_markets", None):
+        # Pinned test basket: composition is operator-fixed for the run; a
+        # KKT re-solve would replace the pins with funded reward markets.
+        if not getattr(ctx, "_pin_rescan_logged", False):
+            ctx._pin_rescan_logged = True
+            log.info(
+                "[MARKET SWITCH] pinned basket active; rescan/re-solve disabled "
+                "for the whole run"
+            )
+        return
     if getattr(ctx, "portfolio", None) is not None and getattr(ctx, "slots", None):
         try:
             await _drain_and_deploy_portfolio(ctx, now, feed_stale)
@@ -1555,6 +1570,9 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                     )
                                 except Exception as exc:  # noqa: BLE001 - refuse candidate safely
                                     ctx.switch_excluded_conditions.add(candidate.condition_id)
+                                    # Retry with the next candidate on the next tick
+                                    # instead of waiting a full scan interval.
+                                    ctx.last_market_switch_scan = 0.0
                                     log.warning(
                                         "[MARKET SWITCH] Candidate "
                                         f"{candidate.condition_id[:12]} spread optimization refused: {exc}; "

@@ -41,7 +41,7 @@ from polymarketbot.risk.models import RiskConfig, RiskStatus
 from polymarketbot.strategy.reward.accrual import REWARD_ELIGIBILITY_SECONDS
 from polymarketbot.strategy.reward.allocator import LiquidityRewardsAllocator
 from polymarketbot.strategy.reward.allocator_candidates import parse_candidates
-from polymarketbot.strategy.reward.capital_curve import dynamic_scan_size
+from polymarketbot.strategy.reward.capital_curve import dynamic_near_set
 from polymarketbot.strategy.reward.fill_measurement import (
     markout_tail_cents,
     markout_worst_case_cents,
@@ -1294,12 +1294,26 @@ def live_lp_scan_kwargs(
     floors expiry at the measured fill horizon. ``max_dust_mid_shift_ratio`` is
     the documented ghost-book policy (ratio 1.0).
     """
-    scan_size = dynamic_scan_size(float(bankroll_usd))
-    log.info(
-        f"[SCAN POLICY] bankroll ${float(bankroll_usd):,.2f} -> scan "
-        f"{scan_size if scan_size is not None else 'time-bounded default'} "
-        "markets (next capital-curve checkpoint funded*1.1+100)"
-    )
+    near = dynamic_near_set(float(bankroll_usd))
+    if near is None:
+        log.warning(
+            f"[SCAN POLICY] bankroll ${float(bankroll_usd):,.2f} -> no usable "
+            "capital curve; the scan will live-measure the full universe at "
+            "the derived duration and publish it cold-priced meanwhile - run "
+            "polymarketbot.tools.measurement_daemon to build the curve"
+        )
+        scan_size = None
+        water = None
+    else:
+        scan_size = int(near["size"])
+        water = near["water_usd_per_usd_per_day"]
+        log.info(
+            f"[SCAN POLICY] bankroll ${float(bankroll_usd):,.2f} -> near set "
+            f"{scan_size} markets (funded {near['funded']}x1.1+100 floor vs "
+            f"curve near {near['near']} at ${near['checkpoint_capital']:,.0f} "
+            f"checkpoint), water level {water} - markets outside the set "
+            "whose cold yield reaches the water level are promoted live"
+        )
     return {
         "bankroll_usd": float(bankroll_usd),
         "limit_output": limit_output,
@@ -1307,10 +1321,13 @@ def live_lp_scan_kwargs(
         "max_dust_mid_shift_ratio": 1.0,
         "use_live_microstructure": True,
         # Measured near set from the capital curve: at this bankroll only this
-        # many markets can reach the water level, so only they need the
-        # per-market trades measurement. ``None`` (no curve yet) keeps the
-        # scanner's time-bounded default rather than reading a guessed zero.
+        # many markets (ranked by cold-priced marginal yield inside the
+        # scanner) can reach the water level, so only they - plus promotions
+        # whose cold yield reaches ``flow_water_level`` - need the per-market
+        # trades measurement. ``None`` (no usable curve) leaves the scanner's
+        # live set unbounded rather than reading a guessed zero.
         "flow_candidate_limit": scan_size,
+        "flow_water_level": water,
     }
 
 

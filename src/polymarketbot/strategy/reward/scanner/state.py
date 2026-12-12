@@ -101,8 +101,19 @@ _SIDE_SCORE_CACHE: OrderedDict[
     str, tuple[float, tuple[float, float, float, float, float]]
 ] = OrderedDict()
 _TRADES_CACHE: OrderedDict[str, tuple[float, list[dict[str, Any]]]] = OrderedDict()
+# Fallback lifetime only: the trades stage derives its cache TTL per scan
+# (floored at the near-set refresh time, see ``lp_screen``); this constant
+# covers a scan that cannot derive one.
 TRADES_CACHE_TTL_SECONDS: float = 120.0
 _TRADES_CACHE_MAX_ENTRIES: int = 4096
+# The /v2/trades window the flow pass reads per candidate: two pages at the
+# client's pacing interval (0.036 s = ~27.7 req/s, under the venue's
+# documented 300 req/10s = 30 req/s ceiling for that endpoint). The near-set
+# refresh time - and therefore the derived trades budget, cache TTL and
+# switch-scan cadence - is ``live_set_size * TRADES_PAGES * TRADES_MIN_INTERVAL_S``
+# with these measured constants, never a hand-set duration.
+TRADES_PAGES: int = 2
+TRADES_MIN_INTERVAL_S: float = 0.036
 # One entry per process: the raw reward-pool universe exactly as fetched. The
 # paginated fetch is 5-19 s of network for a pool census the venue changes
 # slowly, while books and trades must stay fresh per scan - so the universe is

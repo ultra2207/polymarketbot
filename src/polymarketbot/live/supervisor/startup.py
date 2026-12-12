@@ -322,9 +322,17 @@ async def prepare_venue(ctx: RunContext) -> int | None:
         relayer_env = bool(
             getattr(ctx.deps.credentials_cls.from_env(), "relayer_api_key", "")
         )
+        assume_front = bool(getattr(ctx.args, "assume_queue_front", False))
+        if assume_front and not getattr(ctx.args, "pin_markets", None):
+            log.warning(
+                "--assume-queue-front is honored only for pinned baskets; "
+                "ignoring it for this run"
+            )
+            assume_front = False
         paper_state = PaperVenueState(
             initial_cash=float(initial_cash),
             uses_relayer=relayer_env,
+            assume_front_of_queue=assume_front,
         )
         if paper_state.measured_rtt_seconds() is None:
             log.critical("Paper venue refused: cannot measure live CLOB /time RTT.")
@@ -415,6 +423,145 @@ async def resolve_wallet(ctx: RunContext) -> int | None:
     return None
 
 
+async def _build_pinned_basket(ctx: RunContext, pins: list[dict[str, Any]]) -> bool:
+    """Build one slot per operator-pinned market (paper test baskets).
+
+    Every pin is resolved through the same venue validation as a single
+    pinned market, sized by an equal split of the sizing cap, and quoted at
+    the operator-stated ``--spread-offset`` (a basket spanning unmeasured
+    tape has no per-market fill table to optimize against). The portfolio
+    re-solve stays disabled for the whole run (see ``rewards_rescan``), so
+    the basket composition cannot drift between ticks.
+    """
+    from types import SimpleNamespace
+
+    from polymarketbot.gamma import GammaClient
+    from polymarketbot.live.runner_market import (
+        resolve_candidate_market_details,
+        resolve_market_details,
+    )
+    from polymarketbot.live.supervisor.portfolio import (
+        MarketSlot,
+        PortfolioCoordinator,
+        build_engine_for_market,
+    )
+
+    if ctx.args.spread_offset is None:
+        raise SystemExit(
+            "A pinned basket requires --spread-offset: basket markets are "
+            "not sized from a measured fill table."
+        )
+    allocated_each = round(float(ctx.trading_bankroll) / len(pins), 2)
+    if allocated_each <= 0.0:
+        raise SystemExit("Pinned basket allocation is non-positive at this bankroll.")
+    # TEST-ONLY: --test-max-cross-spread pins the Tier-2 cross bound on every
+    # basket engine without a per-pin capital cap, forcing DIRECT_CROSS SELL
+    # decisions into the pre-flight defer + cooldown path. Capped pins keep
+    # the real bound so their crosses execute (unfunded force-flatten proof).
+    test_max_cross = getattr(ctx.args, "test_max_cross_spread", None)
+    gamma = GammaClient()
+
+    def _build_one(pin: dict[str, Any]) -> MarketSlot:
+        cid = str(pin["condition_id"])
+        pin_cap = pin.get("capital_usd")
+        allocated = float(pin_cap) if pin_cap else allocated_each
+        candidate: Any = None
+        if pin.get("token_yes") and pin.get("token_no"):
+            candidate = SimpleNamespace(
+                tokens=[
+                    SimpleNamespace(outcome="YES", token_id=str(pin["token_yes"])),
+                    SimpleNamespace(outcome="NO", token_id=str(pin["token_no"])),
+                ]
+            )
+        market = resolve_candidate_market_details(
+            resolve_market_details,
+            ctx.feed,
+            ctx.clob_client,
+            cid,
+            allocated,
+            candidate,
+            gamma=gamma,
+            ctf_client=getattr(ctx, "ctf_client", None),
+        )
+        quote_sz = ctx.deps.derive_quote_size(
+            initial_cash=allocated,
+            mid_price=float(market["mid_price"]),
+            min_size=float(market["min_size"]),
+            order_min_usd=market.get("order_min_usd"),
+        )
+        if quote_sz is None or float(quote_sz) <= 0.0:
+            raise SystemExit(
+                f"Pinned basket market {cid[:12]} derives no fundable quote "
+                f"size inside its ${allocated:.2f} share"
+            )
+        eng = build_engine_for_market(
+            ctx,
+            market=market,
+            allocated_capital_usd=allocated,
+            quote_sz=float(quote_sz),
+            spread_off=float(ctx.args.spread_offset),
+            comp_score=market.get("competing_score_override"),
+        )
+        if test_max_cross is not None and not pin_cap:
+            eng._test_max_cross_spread_override = float(test_max_cross)
+            log.warning(
+                f"TEST BEHAVIOR: {cid[:12]} Tier-2 max cross spread overridden "
+                f"to ${float(test_max_cross):.3f} (pre-flight defer path "
+                "exercised); not a live bound"
+            )
+        if pin_cap:
+            eng._test_force_unfunded_with_inventory = True
+            log.warning(
+                f"TEST BEHAVIOR: {cid[:12]} will simulate an unfunded slot "
+                "once it carries inventory (force-flatten path exercised)"
+            )
+        return MarketSlot(
+            market=market,
+            engine=eng,
+            allocated_capital_usd=allocated,
+            quote_sz=float(quote_sz),
+            spread_off=float(ctx.args.spread_offset),
+            spread_policy=market.get("live_spread_policy") or {},
+            comp_score=market.get("competing_score_override"),
+            expected_daily_usd=float(market.get("expected_payout_usd") or 0.0),
+        )
+
+    built_slots = await asyncio.to_thread(lambda: [_build_one(p) for p in pins])
+    total_allocated = sum(float(s.allocated_capital_usd) for s in built_slots)
+    coord = PortfolioCoordinator(
+        budget_cap_usd=float(ctx.trading_bankroll),
+        effective_portfolio_cap=max(
+            float(ctx.trading_bankroll),
+            min(float(ctx.total_wallet), round(total_allocated, 2)),
+        ),
+        total_wallet_usd=float(ctx.total_wallet),
+        venue_free_cash=float(ctx.total_wallet),
+        dry_run=ctx.dry_run,
+    )
+    for slot in built_slots:
+        coord.attach_slot(slot)
+    ctx.portfolio = coord
+    ctx.slots = built_slots
+    ctx.market = built_slots[0].market
+    ctx.engine = built_slots[0].engine
+    ctx.quote_sz = built_slots[0].quote_sz
+    ctx.spread_off = built_slots[0].spread_off
+    ctx.spread_policy = built_slots[0].spread_policy
+    ctx.comp_score = built_slots[0].comp_score
+    ctx.daily_rew = sum(float(s.market["daily_reward"]) for s in built_slots)
+    ctx.max_spr = float(built_slots[0].market["max_spread"])
+    ctx.min_sz = float(built_slots[0].market["min_size"])
+    log.info(
+        "[PIN BASKET] built %d slot(s) at $%.2f equal share (per-pin caps "
+        "override; operator spread offset %.2fc): %s",
+        len(built_slots),
+        allocated_each,
+        float(ctx.args.spread_offset),
+        ", ".join(str(s.market.get("condition_id", ""))[:10] for s in built_slots),
+    )
+    return True
+
+
 async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
     """Plan and construct multiple slots via KKT water-filling when enabled.
 
@@ -422,6 +569,9 @@ async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
     resolution/construction to the standard path whenever only 1 market fits or
     multi-market mode is disabled.
     """
+    pin_markets = getattr(ctx.args, "pin_markets", None)
+    if pin_markets:
+        return await _build_pinned_basket(ctx, list(pin_markets))
     use_multi = bool(
         getattr(ctx.args, "multi_market", True)
         and getattr(ctx.deps, "allow_multi_market", False)
