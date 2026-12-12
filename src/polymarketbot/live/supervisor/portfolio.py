@@ -2326,6 +2326,50 @@ def size_market_for_allocation(
     Returns ``(quote_sz, spread_off, effective_cap, spread_policy, comp_score)`` or ``None``.
     """
     mid = float(market["mid_price"])
+    # Refresh the mid from the live book before any lot math: the scan mid
+    # can be a stale near-even default for thin candidates (measured
+    # 2026-12-13: scan mid funded a 20sh lot whose live cheap leg at 3.2c
+    # needs 31.25sh for the $1 notional floor, halting the slot unquoted
+    # while the allocator kept re-funding it at the stale mid). The engine
+    # enforces floors at quote prices on the live book, so the lot must be
+    # priced there too. Cached WS book first; new candidates are not
+    # subscribed yet, so fall back to one REST book read.
+    _feed = getattr(ctx, "feed", None)
+    if _feed is not None:
+        _live_mid: float | None = None
+        try:
+            _cached_book = getattr(_feed, "cached_book", None)
+            _tok_book = (
+                _cached_book(str(market.get("token_yes") or ""))
+                if callable(_cached_book)
+                else None
+            )
+            if _tok_book is not None and _tok_book.bids and _tok_book.asks:
+                _live_mid = (
+                    max(float(p) for p in _tok_book.bids)
+                    + min(float(p) for p in _tok_book.asks)
+                ) / 2.0
+            else:
+                _snap = _feed.get_book_sync(
+                    str(market.get("token_yes") or ""), max_retries=1
+                )
+                if _snap is not None and _snap.bids and _snap.asks:
+                    _live_mid = (
+                        max(float(lvl.price) for lvl in _snap.bids)
+                        + min(float(lvl.price) for lvl in _snap.asks)
+                    ) / 2.0
+        except Exception as exc:  # noqa: BLE001 - scan mid remains the basis
+            log.debug(f"[PORTFOLIO MILP] live mid refresh failed, keeping scan mid: {exc}")
+            _live_mid = None
+        if _live_mid is not None and 0.0 < _live_mid < 1.0:
+            if abs(_live_mid - mid) > float(market.get("tick_size") or 0.0):
+                log.info(
+                    f"[PORTFOLIO MILP] {str(market.get('condition_id') or '')[:12]} "
+                    f"mid refreshed {mid:.4f} -> {_live_mid:.4f} from live book "
+                    "(scan mid stale)"
+                )
+            mid = _live_mid
+            market["mid_price"] = _live_mid
     tick_usd = float(market["tick_size"])
     tick_c = float(market["tick_size_cents"])
     order_min = float(market.get("order_min_usd") or 0.0)
