@@ -341,7 +341,6 @@ _INTENSITY_PATH = (
 )
 _INTENSITY_CACHE: dict[str, dict[str, Any]] | None = None
 _INTENSITY_CACHE_MTIME: float | None = None
-_INTENSITY_MAX_AGE_S = 7200.0
 
 
 def load_market_intensity(
@@ -349,10 +348,9 @@ def load_market_intensity(
 ) -> dict[str, dict[str, Any]]:
     """Per-market intensity rows from the fitted artifact.
 
-    Empty when the artifact is missing or older than the daemon's refresh
-    budget: a market without a fresh measured upper bound has no defensible
-    fills/day and the pricer refuses it. The file is re-read when a refresh
-    lands (mtime change) or after 5 minutes.
+    Empty only when the artifact is missing/unreadable. Age never refuses
+    (operator rule 2026-12-12): past 7 days it warns once and loads anyway.
+    The file is re-read when a refresh lands (mtime change).
     """
     global _INTENSITY_CACHE, _INTENSITY_CACHE_MTIME
     target = Path(path) if path is not None else _INTENSITY_PATH
@@ -364,12 +362,9 @@ def load_market_intensity(
         return {}
     if path is None and _INTENSITY_CACHE is not None and _INTENSITY_CACHE_MTIME == mtime:
         return _INTENSITY_CACHE
-    from polymarketbot.strategy.reward.artifact_freshness import artifact_age_s
+    from polymarketbot.strategy.reward.artifact_freshness import warn_if_stale
 
-    if artifact_age_s(target) is None or float(artifact_age_s(target)) > _INTENSITY_MAX_AGE_S:
-        _INTENSITY_CACHE = {}
-        _INTENSITY_CACHE_MTIME = mtime
-        return {}
+    warn_if_stale(target, "fill-intensity artifact")
     try:
         payload = json.loads(target.read_text(encoding="utf-8"))
         rows = payload.get("markets") or {}

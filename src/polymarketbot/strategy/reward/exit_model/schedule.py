@@ -274,15 +274,10 @@ def load_exit_calibration(
         return None
     except OSError as exc:
         raise ValueError(f"exit calibration {target} unreadable: {exc}") from exc
-    from polymarketbot.strategy.reward.artifact_freshness import artifact_age_s
+    # Operator rule 2026-12-12: age warns past 7 days, never refuses.
+    from polymarketbot.strategy.reward.artifact_freshness import warn_if_stale
 
-    age = artifact_age_s(target)
-    if age is not None and age > 604800.0:
-        logger.warning(
-            f"exit calibration {target} is stale ({age / 86400.0:.1f}d old); "
-            "treating as unmeasured - run polymarketbot.tools.measurement_daemon"
-        )
-        return None
+    warn_if_stale(target, "exit calibration")
     key = (str(target.resolve()), stat.st_mtime_ns, stat.st_size)
     if key in _CACHE:
         return _CACHE[key]

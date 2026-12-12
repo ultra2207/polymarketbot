@@ -280,12 +280,10 @@ def aggregate(
     return document
 
 
-# The curve is rebuilt by the measurement daemon on this interval; a curve
-# older than twice the interval is stale and treated as absent, so the live
-# path refuses to size its near set from an old measurement instead of
-# pricing on it.
+# The curve is rebuilt by the measurement daemon daily. Age never refuses
+# (operator rule 2026-12-12): past 7 days the reader warns and uses the
+# curve anyway; only a missing/empty curve is unmeasured.
 CURVE_REFRESH_INTERVAL_S: float = 86_400.0
-CURVE_MAX_AGE_S: float = 2.0 * CURVE_REFRESH_INTERVAL_S
 
 
 def dynamic_near_set(
@@ -308,20 +306,15 @@ def dynamic_near_set(
     market outside the set whose cold-priced marginal yield reaches it is
     promoted into the live-measurement set by the scanner.
 
-    ``None`` when no usable curve exists (missing, empty, or older than
-    ``CURVE_MAX_AGE_S``): the caller keeps its own policy rather than reading
-    a guessed zero off a stale file.
+    ``None`` only when no usable curve exists (missing or empty): the
+    caller keeps its own policy rather than reading a guessed zero off a
+    stale file. Age warns past 7 days but never refuses.
     """
     if not curve_path.exists():
         return None
-    age_s = time.time() - curve_path.stat().st_mtime
-    if age_s > CURVE_MAX_AGE_S:
-        log.warning(
-            f"[CAPITAL CURVE] {curve_path} is {age_s / 3600.0:.1f}h old "
-            f"(> {CURVE_MAX_AGE_S / 3600.0:.0f}h freshness budget); treating "
-            "the near set as unmeasured - run polymarketbot.tools.measurement_daemon"
-        )
-        return None
+    from polymarketbot.strategy.reward.artifact_freshness import warn_if_stale
+
+    warn_if_stale(curve_path, "capital curve")
     document = json.loads(curve_path.read_text())
     rows = document.get("rows") or []
     if not rows:

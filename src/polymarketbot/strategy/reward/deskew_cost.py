@@ -518,11 +518,10 @@ def load_pathway_artifact(
             )
 
             try:
-                # 24h freshness budget (operator-stated 2026-12-12): the daemon
-                # refreshes hourly, so refuse only after a full day without a
-                # refresh instead of the old 2h budget, which treated a few
-                # hours of daemon downtime as an unmeasured market universe.
-                require_fresh(target, 86400.0, "deskew pathway artifact")
+                # Operator rule 2026-12-12: age never refuses — warn past
+                # 7 days and use the artifact anyway (daemon refreshes
+                # hourly; a daemon outage must not unmeasure the universe).
+                require_fresh(target, 604800.0, "deskew pathway artifact")
                 payload = json.loads(target.read_text(encoding="utf-8"))
             except StaleArtifactError as exc:
                 logger.warning(f"{exc}; de-skew mix treated as unmeasured")

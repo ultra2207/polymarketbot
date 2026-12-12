@@ -332,7 +332,12 @@ def _read_partial_universe() -> tuple[list[dict[str, Any]], str] | None:
 
 
 def _read_universe_disk() -> dict[str, Any] | None:
-    """Load a fresh (< ``state.UNIVERSE_DISK_TTL_SECONDS``) census, or ``None``."""
+    """Load the disk census at any age, or ``None`` when absent/unreadable.
+
+    Age never refuses (operator rule 2026-12-12): the caller warns past
+    7 days via ``warn_if_stale`` and uses the census anyway. The 1h disk
+    TTL now only bounds in-process promotion, not disk readability.
+    """
     try:
         path = Path(state.UNIVERSE_CACHE_PATH)
         if not path.exists():
@@ -348,7 +353,7 @@ def _read_universe_disk() -> dict[str, Any] | None:
     except (TypeError, ValueError):
         return None
     age_s = time.time() - fetched_at
-    if age_s < 0.0 or age_s >= state.UNIVERSE_DISK_TTL_SECONDS:
+    if age_s < 0.0:
         return None
     rows = payload.get("rows")
     if not isinstance(rows, list):
@@ -831,6 +836,9 @@ def find_optimal_lp_markets(
                     "scan; completion deferred to the daemon census"
                 )
             universe_source = "disk"
+            from polymarketbot.strategy.reward.artifact_freshness import warn_if_stale
+
+            warn_if_stale(state.UNIVERSE_CACHE_PATH, "reward universe census")
             raw_markets = disk_universe["markets"]
             pages = int(disk_universe["pages"])
             universe_fetch_s = float(disk_universe["fetch_s"])
