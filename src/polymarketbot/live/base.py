@@ -976,6 +976,11 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
                         continue
                     for part in sorted(tdir.glob("*.parquet")):
                         try:
+                            if part.stat().st_mtime > time.time() - 60.0:
+                                continue  # recorder writer may still hold it open
+                        except OSError:
+                            continue
+                        try:
                             tbl = pq.read_table(part)
                         except Exception:  # noqa: BLE001 - partial part while writing
                             continue
@@ -997,10 +1002,16 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
                                         (cols["price"][i], cols["size"][i], cols["side"][i]),
                                     )
                                 )
+            # Collect real-book layers first, replay once chronologically: the
+            # tracker only advances forward, so layered out-of-order replay
+            # silently drops the older layers' events. (Print-synthesized
+            # books from the API layer measured lambda~0 and polluted the
+            # baseline for hours; removed 2026-12-13.)
+            events += self._archive_tape_events(token_id)
             if not events:
                 return
             events.sort(key=lambda e: (e[0], e[1]))
-            horizon = events[-1][0] - 7200.0
+            horizon = events[-1][0] - 86400.0
             n = 0
             for ts, kind, vals in events:
                 if ts < horizon:
@@ -1010,21 +1021,16 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
                 else:
                     self.kyle_tape.on_trade(token_id, vals[0], vals[1], vals[2], ts)
                 n += 1
-            seeded = self.kyle_tape.reading(token_id)
             if n:
+                seeded = self.kyle_tape.reading(token_id)
                 logger.info(
                     f"Kyle tape seeded {key[:12]}: replayed {n} recorded events "
-                    f"from live_tape (windows={seeded.windows if seeded else 0})"
+                    f"(windows={seeded.windows if seeded else 0})"
                 )
-            if seeded is None or seeded.windows < 2:
-                self._seed_kyle_from_archive_tape(token_id)
-            seeded = self.kyle_tape.reading(token_id)
-            if seeded is None or seeded.windows < 2:
-                self._seed_kyle_from_api(token_id)
         except Exception as exc:  # noqa: BLE001 - seeding must never block the gate
             logger.debug(f"Kyle tape seed unavailable for {key[:12]}: {exc}")
 
-    def _seed_kyle_from_archive_tape(self, token_id: object) -> None:
+    def _archive_tape_events(self, token_id: object) -> list[tuple[float, int, tuple[Any, ...]]]:
         """Replay prints from the public tape archive (``data/tape/clob_trades``).
 
         The collector's partitions (through 2026-12-12; resumes when the
@@ -1040,7 +1046,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
 
             root = REPO_ROOT / "data" / "tape" / "clob_trades"
             if not root.exists():
-                return
+                return []
             dates = sorted(
                 (p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True
             )[:2]
@@ -1069,132 +1075,49 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
                             (ts, float(cols["price"][i]), float(cols["size"][i]), str(cols["side"][i]))
                         )
             if not rows:
-                return
+                return []
             rows.sort()
-            horizon = rows[-1][0] - 86400.0
-            n = 0
+            # Real books for the minutes this token traded: clob_events touch
+            # rows (best_bid/best_ask) around its own prints give the tracker
+            # a genuine mid path instead of print-synthesized touches.
+            from datetime import UTC, datetime
+
+            out: list[tuple[float, int, tuple[Any, ...]]] = []
             for ts, price, size, side in rows:
-                if ts < horizon:
-                    continue
-                eps = max(price * 1e-4, 1e-6)
-                bid, ask = price - eps, price + eps
-                if 0.0 < bid <= ask < 1.0:
-                    self.kyle_tape.on_book(token_id, bid, ask, ts)
-                self.kyle_tape.on_trade(token_id, price, size, side, ts)
-                n += 1
-            if n:
-                seeded = self.kyle_tape.reading(token_id)
-                logger.info(
-                    f"Kyle archive tape seeded {key[:12]}: replayed {n} prints "
-                    f"(windows={seeded.windows if seeded else 0})"
+                out.append((ts, 1, (price, size, side)))
+            ev_root = REPO_ROOT / "data" / "tape" / "clob_events"
+            for minute in sorted({int(ts // 60) for ts, _, _, _ in rows}):
+                dt = datetime.fromtimestamp(minute * 60, UTC)
+                part = (
+                    ev_root
+                    / f"date={dt:%Y-%m-%d}"
+                    / f"hour={dt:%H}"
+                    / f"minute={dt:%M}.parquet"
                 )
+                if not part.exists():
+                    continue
+                try:
+                    tbl = pq.read_table(
+                        part, columns=["asset_id", "recv_ts_ns", "best_bid", "best_ask"]
+                    )
+                except Exception:  # noqa: BLE001 - partial part while writing
+                    continue
+                cols = {n: tbl.column(n).to_pylist() for n in tbl.column_names}
+                for i, tok in enumerate(cols.get("asset_id") or []):
+                    if str(tok) != key:
+                        continue
+                    bb, ba = cols["best_bid"][i], cols["best_ask"][i]
+                    if bb is None or ba is None:
+                        continue
+                    out.append((float(cols["recv_ts_ns"][i]) / 1e9, 0, (bb, ba)))
+            if out:
+                logger.info(
+                    f"Kyle archive tape fetched {key[:12]}: {len(rows)} prints + real books"
+                )
+            return out
         except Exception as exc:  # noqa: BLE001 - seeding must never block the gate
-            logger.debug(f"Kyle archive tape seed unavailable for {key[:12]}: {exc}")
-
-    def _seed_kyle_from_api(self, token_id: object) -> None:
-        """Replay recent venue prints (Data API) when recorded tape is thin.
-
-        Prints carry no book, so each print synthesizes a touch at its own
-        price (±0.01%): bucket first/last mids then track the print path,
-        which is enough to complete baseline windows at deploy; live book
-        updates take over from there. One fetch per token per process.
-        """
-        key = str(token_id)
-        raw: list[tuple[float, float, float, str]] = []
-        try:
-            import requests
-
-            from polymarketbot.strategy.venue.reads import DATA_API, condition_tape
-
-            prints = condition_tape(
-                requests.Session(),
-                [str(self.condition_id or "")],
-                window_s=86400.0,
-            )
-            raw = [
-                (p.ts, p.price, p.size, p.side) for p in prints if str(p.token_id) == key
-            ]
-            if not raw:
-                # condition_tape serves one newest page and treats 429/index
-                # lag as missing (measured: 472 fresh prints returned empty).
-                # Walk pages directly for the seeding horizon instead.
-                horizon = time.time() - 86400.0
-                session = requests.Session()
-                cursor: str | None = None
-                for _page in range(8):
-                    params: dict[str, Any] = {
-                        "condition": str(self.condition_id or ""),
-                        "limit": 500,
-                    }
-                    if cursor:
-                        params["cursor"] = cursor
-                    resp = None
-                    for _attempt in range(2):
-                        try:
-                            resp = session.get(
-                                f"{DATA_API}/v2/trades", params=params, timeout=8.0
-                            )
-                        except Exception:  # noqa: BLE001 - seeding is best-effort
-                            resp = None
-                        if resp is not None and resp.status_code == 429:
-                            time.sleep(2.0)
-                            continue
-                        break
-                    if resp is None or resp.status_code != 200:
-                        break
-                    payload = resp.json() or {}
-                    rows = payload.get("data") or []
-                    if not rows:
-                        break
-                    oldest: float | None = None
-                    for row in rows:
-                        try:
-                            ts = float(row.get("timestamp") or 0.0)
-                        except (TypeError, ValueError):
-                            continue
-                        if ts > 1e11:
-                            ts /= 1000.0
-                        if ts <= 0.0:
-                            continue
-                        oldest = ts if oldest is None else min(oldest, ts)
-                        if ts < horizon:
-                            continue
-                        if str(row.get("token_id") or row.get("asset") or "") != key:
-                            continue
-                        try:
-                            raw.append(
-                                (
-                                    ts,
-                                    float(row.get("price") or 0.0),
-                                    float(row.get("size") or 0.0),
-                                    str(row.get("side") or "").upper(),
-                                )
-                            )
-                        except (TypeError, ValueError):
-                            continue
-                    if len(rows) < 500 or (oldest is not None and oldest <= horizon):
-                        break
-                    cursor = (payload.get("pagination") or {}).get("next_cursor")
-                    if not cursor:
-                        break
-        except Exception as exc:  # noqa: BLE001 - seeding must never block the gate
-            logger.debug(f"Kyle API tape seed unavailable for {key[:12]}: {exc}")
-            return
-        raw.sort()
-        n = 0
-        for ts, price, size, side in raw:
-            eps = max(price * 1e-4, 1e-6)
-            bid, ask = price - eps, price + eps
-            if 0.0 < bid <= ask < 1.0:
-                self.kyle_tape.on_book(token_id, bid, ask, ts)
-            self.kyle_tape.on_trade(token_id, price, size, side, ts)
-            n += 1
-        if n:
-            seeded = self.kyle_tape.reading(token_id)
-            logger.info(
-                f"Kyle API tape seeded {key[:12]}: replayed {n} venue prints "
-                f"(windows={seeded.windows if seeded else 0})"
-            )
+            logger.debug(f"Kyle archive tape unavailable for {key[:12]}: {exc}")
+            return []
 
     def kyle_lambda_reading(
         self, token_side: str = "YES", now: float | None = None
