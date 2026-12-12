@@ -840,8 +840,8 @@ def _build_rich_status(
 async def render_tick(ctx: RunContext, now: float) -> None:
     """Render the dashboard from the engine's latest telemetry."""
     # -- Dashboard ------------------------------------------------------
-    rich_live = getattr(ctx, "_rich_live", None)
-    interval = min(ctx.args.poll_interval, 1.0) if rich_live is not None else ctx.args.poll_interval
+    rich_console = getattr(ctx, "_rich_console", None)
+    interval = ctx.args.poll_interval
     if now - ctx.last_render >= interval:
         try:
             ctx.market["feed_age_seconds"] = ctx.feed.last_message_age_seconds
@@ -888,16 +888,13 @@ async def render_tick(ctx: RunContext, now: float) -> None:
                 ctx.start_time,
                 clear_screen=not ctx.args.no_clear,
             )
-        elif rich_live is not None:
-            size = rich_live.console.size
-            if getattr(ctx, "_last_live_size", None) != size:
-                # Rich tracks the previous render's height; after a resize it
-                # clears the wrong region and leaves stacked panels behind.
-                ctx._last_live_size = size
-                rich_live.console.clear()
-            rich_live.update(
-                _build_rich_status(telemetry, ctx.market, ctx.start_time),
-                refresh=True,
+        elif rich_console is not None:
+            # Append-only: print the panel as a static block each tick.
+            # A Rich Live region redraws in place and interleaved log
+            # records vanish from the operator's terminal (2026-12-12) —
+            # logs must survive in scrollback, so nothing is ever cleared.
+            rich_console.print(
+                _build_rich_status(telemetry, ctx.market, ctx.start_time)
             )
         else:
             q_count = len(telemetry.get("active_quotes") or {})
@@ -1687,17 +1684,14 @@ async def run_loop(ctx: RunContext) -> int:
         and sys.stderr.isatty()
     )
     live_ctx: Any = nullcontext(None)
+    rich_console: Any = None
     if use_rich:
         from rich.console import Console
-        from rich.live import Live
 
-        live_ctx = Live(
-            console=Console(stderr=True),
-            refresh_per_second=2,
-            redirect_stderr=True,
-            transient=False,
-            vertical_overflow="visible",
-        )
+        # Append-only rendering (see render_tick): a Console used with
+        # print(), never a Live region — nothing redraws or clears, so
+        # log records stay in the terminal scrollback.
+        rich_console = Console(stderr=True)
     try:
         mode = "dry_run" if (ctx.args.dry_run or not ctx.args.live) else "live"
         _sess_phase = _profiling.phase("run_loop_setup/record_market_sessions")
@@ -1818,8 +1812,8 @@ async def run_loop(ctx: RunContext) -> int:
                 if prioritized_targets:
                     coord.enqueue(prioritized_targets, replace_pending=True)
 
-        with live_ctx as live:
-            ctx._rich_live = live
+        with live_ctx:
+            ctx._rich_console = rich_console
             # The process-wide default pool is ``min(32, cpu+4)`` = 5 on this
             # 1-CPU box, which is what made a 46 s scan starve the 5 s order
             # sync.  Install the two measured pools described above: the venue
@@ -1896,7 +1890,7 @@ async def run_loop(ctx: RunContext) -> int:
 
                     await asyncio.sleep(LOOP_SLEEP_SECONDS)
             finally:
-                ctx._rich_live = None
+                ctx._rich_console = None
 
     except (KeyboardInterrupt, asyncio.CancelledError):
         log.info("Shutdown requested by operator or system interrupt.")

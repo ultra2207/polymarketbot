@@ -262,12 +262,16 @@ def render_dashboard(
     start_time: float,
     clear_screen: bool = True,
 ) -> None:
-    """Write the dashboard from a telemetry dict (never reads client secrets)."""
+    """Write the dashboard from a telemetry dict (never reads client secrets).
+
+    Append-only: ``clear_screen`` is accepted for call-site compatibility
+    but no longer clears — a full-screen clear erased interleaved log
+    records from the operator's terminal (2026-12-12). Logs must survive
+    in scrollback; the dashboard block simply appends each tick.
+    """
     elapsed = time.time() - start_time
     now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     lines = build_dashboard_lines(telemetry or {}, market_info, elapsed, now_str)
-    if clear_screen:
-        lines.insert(0, "\033[H\033[J")
     sys.stdout.write("\n".join(lines) + "\n")
     sys.stdout.flush()
 

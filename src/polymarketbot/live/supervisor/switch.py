@@ -65,6 +65,14 @@ if TYPE_CHECKING:  # the run record only appears in annotations
 
 log = get_logger("real_money_trader")
 
+#: Minimum seconds between switch EXECUTION attempts (operator-stated
+#: 2026-12-12). The measured switching cost is ~10 minutes of lost
+#: accrual; attempting more often than that guarantees the run never
+#: accrues on any market. Refused attempts also consume the interval,
+#: so a stream of unmeasurable candidates cannot spin the scan/decide
+#: loop (2026-12-12: six candidate proposals in ~60s, none executable).
+SWITCH_MIN_INTERVAL_S = 600.0
+
 
 def init_switcher(ctx: RunContext) -> None:
     """Build the re-scan engine for an auto-selected market (a pinned one never moves)."""
@@ -1459,8 +1467,27 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                 else:
                     log.debug(_sw_msg)
                 candidate = decision.candidate
+                _sw_allowed = True
                 if (
                     decision.should_switch
+                    and candidate is not None
+                    and candidate.condition_id != ctx.market["condition_id"]
+                ):
+                    _last_sw = float(
+                        getattr(ctx, "_last_switch_attempt_ts", 0.0) or 0.0
+                    )
+                    if now - _last_sw < SWITCH_MIN_INTERVAL_S:
+                        _sw_allowed = False
+                        log.debug(
+                            "[MARKET SWITCH] switch attempt deferred: "
+                            f"{now - _last_sw:.0f}s since the last attempt "
+                            f"< {SWITCH_MIN_INTERVAL_S:.0f}s minimum interval"
+                        )
+                    else:
+                        ctx._last_switch_attempt_ts = now
+                if (
+                    _sw_allowed
+                    and decision.should_switch
                     and candidate is not None
                     and candidate.condition_id != ctx.market["condition_id"]
                 ):
@@ -1570,9 +1597,9 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                     )
                                 except Exception as exc:  # noqa: BLE001 - refuse candidate safely
                                     ctx.switch_excluded_conditions.add(candidate.condition_id)
-                                    # Retry with the next candidate on the next tick
-                                    # instead of waiting a full scan interval.
-                                    ctx.last_market_switch_scan = 0.0
+                                    # Scan pacing stands: the next pass runs one
+                                    # interval after this one completed, and the
+                                    # attempt gate bounds switch frequency.
                                     log.warning(
                                         "[MARKET SWITCH] Candidate "
                                         f"{candidate.condition_id[:12]} spread optimization refused: {exc}; "
@@ -1743,6 +1770,15 @@ async def rewards_rescan(ctx: RunContext, now: float, feed_stale: bool) -> None:
                                     if ctx.recorder is not None:
                                         ctx.recorder.market = dict(ctx.market)
                                     ctx.switcher.refresh_active_market(candidate)
+                                    log.info(
+                                        "[MARKET SWITCH] EXECUTED "
+                                        f"'{old_question[:40]}' -> "
+                                        f"'{str(new_details['question'])[:40]}' | "
+                                        f"now quoting "
+                                        f"{str(new_details['condition_id'])[:12]} "
+                                        f"@ {new_quote_size:.2f}sh offset "
+                                        f"{new_spread_offset:.2f}c"
+                                    )
                                     if hasattr(ctx.engine, "close_reward_market_session"):
                                         await asyncio.to_thread(
                                             ctx.engine.close_reward_market_session,
