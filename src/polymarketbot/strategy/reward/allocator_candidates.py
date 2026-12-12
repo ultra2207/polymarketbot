@@ -714,15 +714,17 @@ def prune_dominated(
     # it first wastes the whole solve on candidates the floor then
     # refuses (2026-12-12: prune kept 2, floor refused both, funded $0).
     def _clears_payout_floor(m: dict[str, Any]) -> bool:
+        # Reward payout only: the venue floor applies to rewards paid.
+        # Fill PnL must not carry a sub-floor pool over the line.
         stay, _fill = _fill_side_of(m)
-        p_eff = float(m["P"]) * stay + float(m.get("fill_flow") or 0.0)
-        if p_eff <= 0.0:
+        reward_pool = float(m["P"]) * stay
+        if reward_pool <= 0.0:
             return False
         cap = float(m["c_max"]) if m.get("c_max") is not None else float(usable_capital)
         budget_at_cap = min(float(usable_capital), cap)
         denom = float(m["D"]) + float(m["alpha"]) * budget_at_cap
         return denom > 0.0 and (
-            p_eff * float(m["alpha"]) * budget_at_cap / denom
+            reward_pool * float(m["alpha"]) * budget_at_cap / denom
             >= VENUE_MIN_DAILY_PAYOUT_USD
         )
 

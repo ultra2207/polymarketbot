@@ -917,15 +917,18 @@ def _viable_markets(
     marginal = np.where(c > 0.0, at_lot, at_zero)
     base = (c <= budget) & (a.P > 0.0) & (a.D > 0.0) & (a.alpha > 0.0)
     positive = base & (marginal > 0.0)
-    # Venue floor: a market whose calibrated payout at its largest
-    # admissible slice (full budget, own c_max) cannot reach the $1/day
-    # minimum settles nothing at rollover, however positive its marginal.
+    # Venue floor: a market whose calibrated REWARD payout at its
+    # largest admissible slice (full budget, own c_max) cannot reach
+    # the $1/day minimum settles nothing at rollover, however positive
+    # its marginal. The floor applies to rewards paid, so fill PnL is
+    # excluded here (mixing it in let a $1/day-pool market clear the
+    # floor on modelled spread capture and settle $0 live).
     cap_budget = np.minimum(float(budget), a.c_max)
     with np.errstate(divide="ignore", invalid="ignore"):
         cap_denom = a.D + a.alpha * cap_budget
         cap_payout = np.where(
             cap_denom > 0.0,
-            p_eff * a.alpha * cap_budget / np.where(cap_denom > 0.0, cap_denom, 1.0),
+            (a.P * a.stay) * a.alpha * cap_budget / np.where(cap_denom > 0.0, cap_denom, 1.0),
             0.0,
         )
     clears_floor = cap_payout >= VENUE_MIN_DAILY_PAYOUT_USD
