@@ -668,6 +668,19 @@ async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
         )
         from polymarketbot.live.supervisor.sizing import apply_quote_sizing
 
+        # Token bypass for conditions outside the rewards list: build the
+        # same candidate shape the basket path uses, or the resolver's
+        # --token-yes/--token-no escape never engages.
+        pin_candidate = None
+        if getattr(ctx.args, "token_yes", None) and getattr(ctx.args, "token_no", None):
+            from types import SimpleNamespace
+
+            pin_candidate = SimpleNamespace(
+                tokens=[
+                    SimpleNamespace(outcome="YES", token_id=str(ctx.args.token_yes)),
+                    SimpleNamespace(outcome="NO", token_id=str(ctx.args.token_no)),
+                ]
+            )
         market = await asyncio.to_thread(
             resolve_candidate_market_details,
             resolve_market_details,
@@ -675,7 +688,7 @@ async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
             ctx.clob_client,
             ctx.args.condition_id,
             float(ctx.trading_bankroll),
-            None,
+            pin_candidate,
             gamma=GammaClient(),
             ctf_client=getattr(ctx, "ctf_client", None),
         )
