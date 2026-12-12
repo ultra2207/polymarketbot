@@ -587,6 +587,29 @@ async def _attempt_startup_orphan_flattens(ctx: RunContext) -> float:
             if not row:
                 log.warning(f"[STARTUP FLATTEN] {cid[:12]} skipped: Gamma market unavailable")
                 continue
+            if row.get("closed"):
+                # Resolved market: there is no book to sell into (GET /book
+                # 404s), the remainder's only exit is redeemPositions at par
+                # for the winning outcome (measured 2026-12-13: 5.43 YES on
+                # a closed market stranded across restarts).
+                ctf = getattr(ctx, "ctf_client", None)
+                if ctf is None:
+                    log.warning(
+                        f"[STARTUP FLATTEN] {cid[:12]} skipped: closed market remainder "
+                        f"{size:.2f} but no CTF client to redeem"
+                    )
+                    continue
+                res = await asyncio.to_thread(
+                    ctf.redeem_positions,
+                    cid,
+                    index_sets=[1, 2],
+                    neg_risk=bool(row.get("negRisk") or row.get("neg_risk")),
+                )
+                log.info(
+                    f"[STARTUP FLATTEN] {cid[:12]} redeemed closed-market remainder "
+                    f"{size:.2f} result={res}"
+                )
+                continue
             # Same Gamma-row normalization as the startup merge pass: the
             # resolver reads snake_case condition_id / rewards fields.
             row = dict(row)
