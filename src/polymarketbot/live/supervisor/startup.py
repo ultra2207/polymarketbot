@@ -398,7 +398,10 @@ async def _attempt_startup_merges(ctx: RunContext) -> None:
     for cid, sets in held:
         try:
             row = await asyncio.to_thread(gamma.market, cid)
-            candidate = {"raw_market": row} if row else None
+            if not row:
+                log.warning(f"[STARTUP MERGE] {cid[:12]} skipped: Gamma market unavailable")
+                continue
+            candidate = {"raw_market": row}
             market = await asyncio.to_thread(
                 resolve_candidate_market_details,
                 resolve_market_details,
