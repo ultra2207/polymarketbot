@@ -827,9 +827,95 @@ class OrderSyncMixin:
                     "cancelled locally, venue record unavailable",
                 )
                 return
-            logger.critical(
-                f"Order {order_id} left the open list with no cancellation record and "
-                "the venue returned no record; keeping it tracked, no fill booked"
+            # get_order only searches the OPEN list, so every departed order
+            # lands here — filled, or killed by the venue (e.g. a post-only
+            # quote crossed during its latency flight: accepted, then gone
+            # within a second, 2026-12-12 live). Trades are the venue's fill
+            # proof: book any matched amount they show for this order; with
+            # no matching trades it never filled and is gone for good, so
+            # drop it instead of tracking a phantom forever (which repeated
+            # a CRITICAL every sync pass and kept its cash locked).
+            trades = self._market_trades()
+            if trades is None:
+                if not qdata.get("_orphan_warned"):
+                    qdata["_orphan_warned"] = True
+                    logger.warning(
+                        f"Order {order_id} left the open list with no venue record "
+                        "and trades are unreadable; keeping it tracked until resolved"
+                    )
+                return
+            filled_total = 0.0
+            fill_price = float(qdata.get("price", 0.0) or 0.0)
+            for trade in trades:
+                makers = trade.get("maker_orders") or trade.get("makerOrders") or []
+                if not isinstance(makers, list):
+                    continue
+                for maker in makers:
+                    if not isinstance(maker, dict):
+                        continue
+                    if (
+                        str(
+                            maker.get("order_id")
+                            or maker.get("orderID")
+                            or maker.get("orderId")
+                            or ""
+                        )
+                        != order_id
+                    ):
+                        continue
+                    try:
+                        amount = float(
+                            maker.get("matched_amount")
+                            or maker.get("matchedAmount")
+                            or maker.get("size")
+                            or 0.0
+                        )
+                        mprice = float(maker.get("price") or fill_price)
+                    except (TypeError, ValueError):
+                        continue
+                    if amount > 0.0:
+                        filled_total += amount
+                        fill_price = mprice
+            fill_rec = None
+            prev_matched = float(qdata.get("size_matched", 0.0) or 0.0)
+            delta = min(
+                max(0.0, filled_total - prev_matched),
+                max(0.0, quote_size - prev_matched),
+            )
+            if delta > 1e-9 and 0.0 < fill_price < 1.0:
+                fill_rec = self._book_exchange_fill(
+                    qdata,
+                    str(qdata.get("token_side", "YES")).upper(),
+                    str(qdata.get("side", "BUY")).upper(),
+                    delta,
+                    fill_price,
+                    bool(qdata.get("is_taker", False)),
+                    ts,
+                    "trades record for departed order",
+                )
+                new_fills.append(fill_rec)
+                qdata["size_matched"] = prev_matched + delta
+            if quote_size > 0.0 and prev_matched + delta >= quote_size - 1e-9:
+                self._release_reserved_cash(qdata)
+                self.mark_quote_row(qid, "FILLED")
+                self.active_quotes.pop(qid, None)
+                tok_side = str(qdata.get("token_side", "")).upper()
+                self.micro_risk.on_cancel(
+                    self.asset_id_yes if tok_side == "YES" else self.asset_id_no,
+                    order_id,
+                )
+                logger.info(
+                    f"Order {order_id} resolved filled from trades "
+                    f"({prev_matched + delta:.2f}/{quote_size:.2f} shares)"
+                )
+                return
+            self._drop_cancelled_order(
+                qid,
+                qdata,
+                order_id,
+                "venue carries no record and no matching trades "
+                "(venue-cancelled/killed)",
+                booked_fill=fill_rec is not None,
             )
             return
         if not self._order_matches_market(ord_info):

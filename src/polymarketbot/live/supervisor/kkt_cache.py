@@ -37,10 +37,14 @@ log = get_logger("real_money_trader")
 # from the resolved slot budget" instead of a fixed 60. A caller that states a
 # positive integer gets exactly that many waitlist markets.
 DEFAULT_WAITLIST_CATALYST_LIMIT: int | None = None
-DEFAULT_KKT_CACHE_REFRESH_INTERVAL_S = 30.0
+# 60s, the same cadence as the market-status scan (MARKET_STATUS_INTERVAL):
+# the cache is the data plane's <60s-old book, refreshed on the scan cadence,
+# never faster (operator rule 2026-12-12). Flip DECISIONS are separately
+# gated by per-share maturity, so a faster data refresh bought nothing.
+DEFAULT_KKT_CACHE_REFRESH_INTERVAL_S = 60.0
 DEFAULT_COMPETING_DRIFT_RATIO = 2.5
 #: Solves retained per cid/metric for the measured noise estimate and the
-#: cadence median. 32 solves is ~16 min at the observed 30 s refresh: long
+#: cadence median. 32 solves is ~32 min at the 60 s refresh: long
 #: enough for a stable successive-change mean, short enough that ~1,080 cids x
 #: 4 metrics stay bounded instead of growing for the whole run (millions of
 #: floats/day unbounded).

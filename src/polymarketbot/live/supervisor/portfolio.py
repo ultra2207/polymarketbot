@@ -3368,7 +3368,7 @@ def rotate_crowded_slots(
     # still gets the full combined solve with incumbent-shifted curves.
     # Missing/stale cache falls through to the solve unchanged. The
     # screen can only delay a crowding rotation to the next cache
-    # refresh (~30s) when the two solves' water levels disagree; it
+    # refresh (~60s) when the two solves' water levels disagree; it
     # never rotates or retains by itself.
     _cache = getattr(ctx, "kkt_cache", None)
     _book = _cache.snapshot() if _cache is not None else None
@@ -3389,7 +3389,10 @@ def rotate_crowded_slots(
                 return _lam * float(_s.allocated_capital_usd) > _y_now  # type: ignore[operator]
 
             if not any(_screens_beaten(it) for it in slot_yields):
-                log.info(
+                # DEBUG only (operator rule 2026-12-12): a check that decides
+                # to do nothing is not a console event. The rotate line at
+                # INFO is reserved for an actual drain.
+                log.debug(
                     f"[PORTFOLIO ROTATE] Cached water ${_lam:.2f}/USD/day x cap beats "
                     f"none of {len(slot_yields)} eligible slot(s) (cache age "
                     f"{_age_s:.0f}s, {n_cached_flat} flat priced from cache); "
