@@ -81,8 +81,10 @@ def init_switcher(ctx: RunContext) -> None:
     # filtered from later scans so the next-best market can be considered.
     ctx.switch_excluded_conditions = set()
     ctx.condition_cooldowns = {}
-    if getattr(ctx, "portfolio", None) is not None and len(getattr(ctx, "slots", []) or []) > 1:
-        # Multi-market mode rebalances via KKT water-filling directly across slots.
+    if getattr(ctx, "slots", None):
+        # Unified slot deployment (1..N markets): rotation/rebalance is
+        # owned by the portfolio epoch/KKT machinery for every slot
+        # count; the legacy single-market switcher never builds.
         return
     if ctx.market.get("auto_selected"):
         try:

@@ -2114,6 +2114,7 @@ def size_market_for_allocation(
     )
     spread_policy = market.get("live_spread_policy")
     measured_inputs: dict[str, float] | None = None
+    _fallback_spread: float | None = None
 
     if ctx.args.spread_offset is not None:
         spread_off = float(ctx.args.spread_offset)
@@ -2132,8 +2133,23 @@ def size_market_for_allocation(
             fee_rate_bps=market.get("fee_rate_bps"),
         )
         if measured_inputs is None:
-            return None
-        comp_score = float(measured_inputs["competing_score"])
+            # No live tape to measure spread inputs from (dormant
+            # market): rest at the scanner-measured offset this
+            # candidate was priced at. The fill side still carries its
+            # measured basis (per-market posterior or cohort table,
+            # warned at deployment when cohort).
+            _fallback_spread = _scanner_spread_fallback(market)
+            if _fallback_spread is None:
+                return None
+            spread_off = _fallback_spread
+            spread_policy = None
+            log.info(
+                f"[PORTFOLIO KKT] {str(market.get('condition_id') or '')[:12]} "
+                f"spread from scanner fallback {spread_off:.2f}c "
+                "(no live tape for spread inputs)"
+            )
+        else:
+            comp_score = float(measured_inputs["competing_score"])
 
     raw_size = ctx.deps.derive_quote_size(
         initial_cash=float(allocation_usd),
@@ -2151,7 +2167,7 @@ def size_market_for_allocation(
         else:
             return None
 
-    if ctx.args.spread_offset is None:
+    if ctx.args.spread_offset is None and _fallback_spread is None:
         assert measured_inputs is not None
         try:
             spread_off, spread_policy = ctx.deps.optimize_spread_offset(
@@ -2666,7 +2682,7 @@ def plan_live_portfolio(
         session.close()
 
     resolved_slots = list(accepted_by_cid.values())
-    if len(resolved_slots) <= 1:
+    if not resolved_slots:
         return []
 
     from polymarketbot.live.supervisor.kkt_cache import ContinuousKktCache

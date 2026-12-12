@@ -610,52 +610,163 @@ async def _build_pinned_basket(ctx: RunContext, pins: list[dict[str, Any]]) -> b
 
 
 async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
-    """Plan and construct multiple slots via KKT water-filling when enabled.
+    """The one deployment path: build 1..N slots, never a fallback.
 
-    Returns ``True`` when ``>= 2`` slots were built, leaving single-market
-    resolution/construction to the standard path whenever only 1 market fits or
-    multi-market mode is disabled.
+    An explicit operator pin (``--condition-id``/tokens) builds exactly
+    that market as a single slot through the same machinery; otherwise
+    the KKT planner owns selection. Zero viable markets is a loud
+    refusal (``SystemExit``) — there is no silent single-market
+    auto-select fallback.
     """
     pin_markets = getattr(ctx.args, "pin_markets", None)
     if pin_markets:
         return await _build_pinned_basket(ctx, list(pin_markets))
-    use_multi = bool(
-        getattr(ctx.args, "multi_market", True)
-        and getattr(ctx.deps, "allow_multi_market", False)
-        and not ctx.args.condition_id
-        and not ctx.args.token_yes
-        and not ctx.args.token_no
-        and ctx.args.quote_size is None
-    )
-    if not use_multi:
-        return False
-
+    from polymarketbot.live.supervisor.kkt_cache import create_pooled_http_session
     from polymarketbot.live.supervisor.portfolio import (
         MarketSlot,
         PortfolioCoordinator,
         build_engine_for_market,
         plan_live_portfolio,
+        size_market_for_allocation,
     )
+
+    def _finish(built_slots: list[MarketSlot]) -> bool:
+        total_allocated = sum(float(s.allocated_capital_usd) for s in built_slots)
+        coord = PortfolioCoordinator(
+            budget_cap_usd=float(ctx.trading_bankroll),
+            effective_portfolio_cap=max(
+                float(ctx.trading_bankroll),
+                min(float(ctx.total_wallet), round(total_allocated, 2)),
+            ),
+            total_wallet_usd=float(ctx.total_wallet),
+            venue_free_cash=float(ctx.total_wallet),
+            dry_run=ctx.dry_run,
+        )
+        for slot in built_slots:
+            coord.attach_slot(slot)
+        ctx.portfolio = coord
+        ctx.slots = built_slots
+        ctx.market = built_slots[0].market
+        ctx.engine = built_slots[0].engine
+        ctx.quote_sz = built_slots[0].quote_sz
+        ctx.spread_off = built_slots[0].spread_off
+        ctx.spread_policy = built_slots[0].spread_policy
+        ctx.comp_score = built_slots[0].comp_score
+        ctx.daily_rew = sum(float(s.market["daily_reward"]) for s in built_slots)
+        ctx.max_spr = float(built_slots[0].market["max_spread"])
+        ctx.min_sz = float(built_slots[0].market["min_size"])
+        return True
+
+    if ctx.args.condition_id or ctx.args.token_yes or ctx.args.token_no:
+        # Explicit operator pin: exactly this market, one slot, same
+        # machinery (measured sizing unless the operator stated a size).
+        from polymarketbot.gamma import GammaClient
+        from polymarketbot.live.runner_market import (
+            resolve_candidate_market_details,
+            resolve_market_details,
+        )
+        from polymarketbot.live.supervisor.sizing import apply_quote_sizing
+
+        market = await asyncio.to_thread(
+            resolve_candidate_market_details,
+            resolve_market_details,
+            ctx.feed,
+            ctx.clob_client,
+            ctx.args.condition_id,
+            float(ctx.trading_bankroll),
+            None,
+            gamma=GammaClient(),
+            ctf_client=getattr(ctx, "ctf_client", None),
+        )
+        if market["neg_risk"] and not ctx.dry_run and not getattr(ctx.args, "paper", False):
+            signature_type = int(
+                getattr(getattr(ctx, "creds", None), "signature_type", 0) or 0
+            )
+            if signature_type not in (0, 3):
+                log.critical(
+                    f"Refusing live trading on a neg-risk market: signature_type="
+                    f"{signature_type} has no NegRiskAdapter settlement path. Only a "
+                    "direct EOA (0) or a Deposit Wallet relayer (3) can merge a neg-risk "
+                    "pair; pick a non-neg-risk market or change account type."
+                )
+                raise SystemExit(2)
+        if market["neg_risk"] and not ctx.dry_run and not neg_risk_settlement_available(
+            ctx.clob_client, getattr(ctx, "ctf_client", None)
+        ):
+            log.critical(
+                "Refusing live trading on a neg-risk market: neither the CTF EOA path "
+                "nor the gasless relayer can settle a NegRiskAdapter merge. Configure "
+                "on-chain settlement or pick a non-neg-risk market."
+            )
+            raise SystemExit(2)
+        ctx.market = market
+        if ctx.args.quote_size is not None:
+            abort = apply_quote_sizing(ctx)
+            if abort is not None:
+                raise SystemExit(abort)
+            quote_sz = float(ctx.quote_sz)
+            spread_off = float(ctx.spread_off)
+            comp = ctx.comp_score
+            effective = float(ctx.trading_bankroll)
+            spread_policy = getattr(ctx, "spread_policy", None)
+        else:
+            session = create_pooled_http_session(64)
+            try:
+                sized = size_market_for_allocation(
+                    ctx,
+                    market=market,
+                    allocation_usd=float(ctx.trading_bankroll),
+                    remaining_wallet_slack_usd=max(
+                        0.0, float(ctx.total_wallet) - float(ctx.trading_bankroll)
+                    ),
+                    http_session=session,
+                )
+            finally:
+                session.close()
+            if sized is None:
+                log.critical(
+                    f"[DEPLOY] explicit market {str(market.get('condition_id') or '')[:12]} "
+                    "cannot be sized inside the cap; refusing to deploy"
+                )
+                raise SystemExit(1)
+            quote_sz, spread_off, effective, spread_policy, comp = sized
+        eng = build_engine_for_market(
+            ctx,
+            market=market,
+            allocated_capital_usd=float(effective),
+            quote_sz=float(quote_sz),
+            spread_off=float(spread_off),
+            comp_score=comp,
+        )
+        slot = MarketSlot(
+            market=market,
+            engine=eng,
+            allocated_capital_usd=float(effective),
+            quote_sz=float(quote_sz),
+            spread_off=float(spread_off),
+            spread_policy=spread_policy or {},
+            comp_score=comp,
+            expected_daily_usd=float(market.get("expected_payout_usd") or 0.0),
+        )
+        log.info(
+            f"[DEPLOY] explicit single market built as one slot: "
+            f"{str(market.get('question') or '')[:48]!r} "
+            f"(${float(effective):.2f}, {float(quote_sz):.0f}sh @ {float(spread_off):.2f}c)"
+        )
+        return _finish([slot])
 
     planned = await asyncio.to_thread(
         plan_live_portfolio,
         ctx,
         find_markets=getattr(ctx.deps, "find_optimal_lp_markets", None),
     )
-    if len(planned) <= 1:
-        return False
-
-    total_allocated = sum(float(item["allocated_capital_usd"]) for item in planned)
-    coord = PortfolioCoordinator(
-        budget_cap_usd=float(ctx.trading_bankroll),
-        effective_portfolio_cap=max(
-            float(ctx.trading_bankroll),
-            min(float(ctx.total_wallet), round(total_allocated, 2)),
-        ),
-        total_wallet_usd=float(ctx.total_wallet),
-        venue_free_cash=float(ctx.total_wallet),
-        dry_run=ctx.dry_run,
-    )
+    if not planned:
+        log.critical(
+            "[DEPLOY] KKT planner returned zero viable markets (calibrated "
+            "viability, exit gate and sizing refused every candidate); "
+            "refusing to deploy — there is no fallback selection"
+        )
+        raise SystemExit(1)
     def _build_one(item: dict[str, Any]) -> MarketSlot:
         eng = build_engine_for_market(
             ctx,
@@ -690,169 +801,7 @@ async def resolve_and_build_portfolio(ctx: RunContext) -> bool:
 
         built_slots = await asyncio.to_thread(_build_all)
 
-    slots: list[MarketSlot] = []
-    for slot in built_slots:
-        coord.attach_slot(slot)
-        slots.append(slot)
-
-    ctx.portfolio = coord
-    ctx.slots = slots
-    ctx.market = slots[0].market
-    ctx.engine = slots[0].engine
-    ctx.quote_sz = slots[0].quote_sz
-    ctx.spread_off = slots[0].spread_off
-    ctx.spread_policy = slots[0].spread_policy
-    ctx.comp_score = slots[0].comp_score
-    ctx.daily_rew = sum(float(s.market["daily_reward"]) for s in slots)
-    ctx.max_spr = float(slots[0].market["max_spread"])
-    ctx.min_sz = float(slots[0].market["min_size"])
-    return True
-
-
-async def resolve_market(ctx: RunContext) -> int | None:
-    """Resolve the market and its real token ids, refusing an unmergeable one."""
-    resolve_kwargs: dict[str, Any] = {}
-    cached_scan = getattr(ctx, "_prefetched_scan_candidates", None)
-    try:
-        sig = inspect.signature(ctx.deps.resolve_market_details)
-    except (TypeError, ValueError):
-        sig = None
-    if sig is not None:
-        accepts_var_kw = any(
-            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
-        if (
-            cached_scan
-            and ctx.args.condition_id is None
-            and (accepts_var_kw or "find_markets" in sig.parameters)
-        ):
-            resolve_kwargs["find_markets"] = lambda **_kw: list(cached_scan)
-        # The client decides which settlement paths exist; the market's
-        # neg-risk admission must see it, not just the CLOB credentials.
-        if accepts_var_kw or "ctf_client" in sig.parameters:
-            resolve_kwargs["ctf_client"] = getattr(ctx, "ctf_client", None)
-    ctx.market = await asyncio.to_thread(
-        ctx.deps.resolve_market_details,
-        ctx.feed,
-        ctx.clob_client,
-        ctx.args.condition_id,
-        ctx.args.token_yes,
-        ctx.args.token_no,
-        ctx.trading_bankroll,
-        ctx.args.min_size,
-        ctx.args.max_spread,
-        ctx.args.daily_reward,
-        **resolve_kwargs,
-    )
-
-    if ctx.market["neg_risk"] and not ctx.dry_run:
-        # Settlement implements exactly two account types: the direct EOA
-        # (signature_type 0) and the Deposit Wallet batch (signature_type 3).
-        # A neg-risk pair that cannot be merged would strand complete sets, so
-        # the account type is checked here rather than discovered at merge time.
-        # The paper venue simulates settlement and carries no CLOB credentials.
-        if not bool(getattr(ctx.args, "paper", False)):
-            signature_type = int(
-                getattr(getattr(ctx, "creds", None), "signature_type", 0) or 0
-            )
-            if signature_type not in (0, 3):
-                log.critical(
-                    f"Refusing live trading on a neg-risk market: signature_type="
-                    f"{signature_type} has no NegRiskAdapter settlement path. Only a "
-                    "direct EOA (0) or a Deposit Wallet relayer (3) can merge a neg-risk "
-                    "pair; pick a non-neg-risk market or change account type."
-                )
-                return 2
-        if not neg_risk_settlement_available(
-            ctx.clob_client, getattr(ctx, "ctf_client", None)
-        ):
-            log.critical(
-                "Refusing live trading on a neg-risk market: neither the CTF EOA path "
-                "nor the gasless relayer can settle a NegRiskAdapter merge. Configure "
-                "on-chain settlement or pick a non-neg-risk market."
-            )
-            return 2
-    return None
-
-
-def _market_fee_schedule(ctx: RunContext) -> FeeSchedule:
-    """The market's own published fee schedule, or a refusal.
-
-    The Gamma payload carried by the resolved market is the authority: a
-    schedule that is present but unreadable stops startup instead of quoting
-    with an assumed fee, and so does a payload that says nothing about fees at
-    all. ``FeeSchedule.zero()`` is accepted only when the venue itself declares
-    the market fee-free (``feesEnabled: false``): a missing fee is unmeasured,
-    not $0.00, and the taker side (hedge, exit) would be priced free.
-    """
-    payload = ctx.market.get("raw_market") or ctx.market
-    try:
-        schedule = schedule_for_market(payload)
-    except FeeScheduleUnreadable as exc:
-        log.critical(
-            f"Refusing to trade {ctx.market.get('condition_id')}: {exc}"
-        )
-        raise SystemExit(1) from exc
-    if schedule.source == "zero":
-        # A zero schedule is only a *measured* zero when the venue declares the
-        # market fee-free: ``feesEnabled: false`` or a non-positive published
-        # ``fee_rate_bps``. Anything else - no fee field at all, or a positive
-        # bps with no curve - leaves the taker fee unmeasured, and pricing it
-        # at $0.00 would make every hedge and exit look free.
-        declared_bps = _coerce_float(payload.get("fee_rate_bps"))
-        declared_zero = declared_bps is not None and declared_bps <= 0.0
-        if payload.get("feesEnabled") is not False and not declared_zero:
-            log.critical(
-                f"Refusing to trade {ctx.market.get('condition_id')}: the market payload "
-                "does not state a measurable fee (no feeSchedule/feesEnabled=false and "
-                f"fee_rate_bps={payload.get('fee_rate_bps')!r}), so the taker fee is "
-                "unmeasured. A missing fee must not default to $0.00."
-            )
-            raise SystemExit(1)
-    return schedule
-
-
-def build_engine(ctx: RunContext) -> None:
-    """Construct the single-market engine seeded with the sizing cap."""
-    fee_schedule = _market_fee_schedule(ctx)
-    ctx.engine = ctx.deps.engine_cls(
-        condition_id=ctx.market["condition_id"],
-        asset_id_yes=ctx.market["token_yes"],
-        asset_id_no=ctx.market["token_no"],
-        clob_client=ctx.clob_client,
-        ctf_client=ctx.ctf_client,
-        # Sizing seed for RiskConfig / quote sizing only. reconcile_startup()
-        # replaces cash and the equity baseline with the venue's figures in live.
-        initial_cash=ctx.trading_bankroll,
-        total_wallet_balance=ctx.total_wallet,
-        budget_pct=ctx.budget_pct,
-        max_budget=ctx.max_budget,
-        quote_size=ctx.quote_sz,
-        spread_offset_cents=ctx.spread_off,
-        daily_reward_rate=ctx.daily_rew,
-        rewards_max_spread_cents=ctx.max_spr,
-        rewards_min_size=ctx.min_sz,
-        auto_merge_threshold=ctx.args.auto_merge_threshold,
-        db_path=ctx.args.db_path,
-        ledger_path=ctx.args.ledger_path,
-        institutional_mode=not ctx.args.legacy_mode,
-        competing_score_override=ctx.comp_score,
-        tick_size=ctx.market["tick_size"],
-        neg_risk=ctx.market["neg_risk"],
-        event_id=ctx.market.get("event_id"),
-        market_question=ctx.market.get("question"),
-        market_category=ctx.market.get("category"),
-        fee_rate_bps=ctx.market["fee_rate_bps"],
-        min_order_usd=ctx.market["order_min_usd"],
-        fee_schedule=fee_schedule,
-        days_to_resolution=ctx.market["days_to_resolution"],
-        book_stale_seconds=ctx.args.max_feed_staleness,
-        dry_run=ctx.dry_run,
-    )
-    log.info(
-        f"Fee schedule: rate={fee_schedule.rate} exponent={fee_schedule.exponent} "
-        f"rebate_rate={fee_schedule.rebate_rate} source={fee_schedule.source}"
-    )
+    return _finish(built_slots)
 
 
 async def run_startup_check(ctx: RunContext) -> int | None:

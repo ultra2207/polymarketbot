@@ -699,124 +699,17 @@ def resolve_market_details(
                 "Pass both --token-yes and --token-no to quote it anyway."
             )
     else:
-        markets = feed.get_rewards_markets_sync() or []
-        log.info(
-            f"Auto-scanning the Polymarket universe for a market fitting a "
-            f"${bankroll:.2f} sizing cap..."
+        # One deployment path: the KKT planner (or an explicit pin)
+        # owns market selection. There is no auto-select scan here.
+        log.critical(
+            "[DEPLOY] resolve_market_details called with no requested "
+            "condition and no prefetched market; refusing to auto-select "
+            "(removed: one deployment path — planner or explicit pin only)"
         )
-        try:
-            scan_kwargs: dict[str, Any] = {"bankroll_usd": bankroll, "limit_output": 15}
-            sig = inspect.signature(scan_markets)
-            accepts_var_kw = any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            )
-            calm_opts: dict[str, Any] = {
-                "exclude_catalysts": False,
-                "max_range_1h_cents": None,
-                "max_dust_mid_shift_ratio": 1.0,
-                "use_live_microstructure": True,
-            }
-            for k, v in calm_opts.items():
-                if accepts_var_kw or k in sig.parameters:
-                    scan_kwargs[k] = v
-            optimal_markets = scan_markets(**scan_kwargs)
-        except Exception as exc:  # noqa: BLE001 - caller-supplied scan; fall back to rate sort
-            log.warning(f"Optimal market scan failed ({exc}); falling back to the rewards rate sort.")
-            optimal_markets = []
-        if optimal_markets:
-            # A live run skips a neg-risk candidate only when no settlement path
-            # exists for it; a v1 neg-risk pair merges through the NegRiskAdapter
-            # (EOA) or the relayer's CTF collateral adapter.
-            best = None
-            gated_out = 0
-            for candidate in optimal_markets:
-                if skip_neg_risk and _payload_is_neg_risk(candidate.get("raw_market")):
-                    continue
-                if candidate.get("event_denominator_unmeasured"):
-                    # Neg-risk sibling competing unmeasured: the event
-                    # denominator is unknown, so this candidate's share
-                    # cannot be priced from its own book alone.
-                    gated_out += 1
-                    continue
-                if not _passes_exit_gate(candidate):
-                    gated_out += 1
-                    continue
-                best = candidate
-                break
-            if gated_out:
-                log.info(
-                    f"[MARKET SELECT] Skipped {gated_out} candidate(s) failing "
-                    "the exit gate at auto-select."
-                )
-            if best is not None:
-                target_market = best.get("raw_market")
-                competing_score_override = _coerce_float(
-                    best.get("conservative_competing_score") or best.get("competing_score")
-                )
-                daily_reward_override = _coerce_float(best.get("daily_pool"))
-                if daily_reward_override:
-                    # Price at realized epoch economics, not the list
-                    # rate (daemon-measured venue/modelled ratio).
-                    from polymarketbot.strategy.reward.realized_calibration import (
-                        realized_ratio_for,
-                    )
-
-                    _ratio = realized_ratio_for(str(best.get("condition_id") or ""))
-                    if _ratio is not None:
-                        daily_reward_override *= _ratio
-                selected_range_1h = _coerce_float(best.get("range_1h_cents"))
-                selected_range_24h = _coerce_float(best.get("range_24h_cents"))
-                selected_fill_unmeasured = bool(best.get("fill_unmeasured"))
-                selected_trades_unmeasured = bool(best.get("trades_unmeasured"))
-                selected_p_fill = _coerce_float(best.get("p_fill"))
-                selected_stay_fraction = _coerce_float(best.get("stay_fraction"))
-                selected_fill_horizon_s = _coerce_float(best.get("fill_horizon_s"))
-                selected_level_size_shares = _coerce_float(best.get("level_size_shares"))
-                selected_intensity_lambda_day = _coerce_float(best.get("intensity_lambda_day"))
-                selected_fill_basis = best.get("fill_basis")
-                live_pol = best.get("live_spread_policy")
-                if isinstance(live_pol, dict):
-                    selected_spread_policy = dict(live_pol)
-                selected_expected_payout = _coerce_float(
-                    best.get("conservative_net_daily") or best.get("real_daily_payout")
-                )
-                log.info(
-                    f"Auto-selected: '{best.get('question', 'n/a')}' "
-                    f"(Pool: ${daily_reward_override or 0.0:,.2f}/day, "
-                    f"Competing depth: {best.get('qualifying_shares', 0.0):,.0f} sh)"
-                )
-        if target_market is None and markets:
-            skipped_neg_risk = 0
-            skipped_gate = 0
-            for market in sorted(markets, key=_reward_rate, reverse=True):
-                if market.get("closed") is True or market.get("archived") is True:
-                    continue
-                if skip_neg_risk and _payload_is_neg_risk(market):
-                    skipped_neg_risk += 1
-                    continue
-                if not _passes_exit_gate(market):
-                    skipped_gate += 1
-                    continue
-                tokens = market.get("tokens") or []
-                if len(tokens) >= 2:
-                    target_market = market
-                    break
-            if skipped_neg_risk:
-                log.warning(
-                    f"[MARKET SELECT] Skipped {skipped_neg_risk} neg-risk market(s): "
-                    "no settlement path is available (neither EOA CTF settlement "
-                    "nor the relayer)."
-                )
-            if skipped_gate:
-                log.warning(
-                    f"[MARKET SELECT] Skipped {skipped_gate} market(s) failing "
-                    "the exit gate at auto-select."
-                )
-        if target_market is None:
-            raise SystemExit(
-                "No open rewards market could be resolved from the CLOB rewards list. "
-                "Supply --condition-id with --token-yes and --token-no."
-            )
+        raise SystemExit(
+            "No market selected: pass --condition-id for an explicit pin, "
+            "or let the KKT planner select (default startup path)."
+        )
 
     detail: dict[str, Any] = {}
     if target_market is not None:

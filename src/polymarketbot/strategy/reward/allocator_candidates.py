@@ -19,6 +19,7 @@ from polymarketbot.strategy.reward.realized_calibration import (
     realized_ratio_for,
 )
 from polymarketbot.strategy.reward.marginal import (
+    VENUE_MIN_DAILY_PAYOUT_USD,
     _fill_side_of,
     calculate_alpha,
     fill_flow_usd_per_day,
@@ -707,15 +708,43 @@ def prune_dominated(
         m["marginal_at_floor"] = marginal_total_yield(
             m["c_min"], m["P"], m["D"], m["alpha"], stay, fill
         )
+    # Venue $1/day floor BEFORE the dominance prune: a tiny-pool market
+    # against near-zero competing depth has a huge marginal-at-lot yet
+    # its total calibrated payout cannot clear the floor — pruning to
+    # it first wastes the whole solve on candidates the floor then
+    # refuses (2026-12-12: prune kept 2, floor refused both, funded $0).
+    def _clears_payout_floor(m: dict[str, Any]) -> bool:
+        stay, _fill = _fill_side_of(m)
+        p_eff = float(m["P"]) * stay + float(m.get("fill_flow") or 0.0)
+        if p_eff <= 0.0:
+            return False
+        cap = float(m["c_max"]) if m.get("c_max") is not None else float(usable_capital)
+        budget_at_cap = min(float(usable_capital), cap)
+        denom = float(m["D"]) + float(m["alpha"]) * budget_at_cap
+        return denom > 0.0 and (
+            p_eff * float(m["alpha"]) * budget_at_cap / denom
+            >= VENUE_MIN_DAILY_PAYOUT_USD
+        )
+
+    survivors = [m for m in parsed_candidates if _clears_payout_floor(m)]
+    floor_dropped = len(parsed_candidates) - len(survivors)
+    if floor_dropped:
+        log.info(
+            f"allocator prune: dropped {floor_dropped} candidate(s) whose "
+            f"calibrated payout at full budget cannot clear the venue "
+            f"${VENUE_MIN_DAILY_PAYOUT_USD:.2f}/day minimum (pre-prune floor)"
+        )
+    if not survivors:
+        return [], None
     shadow_floor: float | None = None
     k_max = 0
     spent = 0.0
-    for m in sorted(parsed_candidates, key=lambda item: item["c_min"]):
+    for m in sorted(survivors, key=lambda item: item["c_min"]):
         if spent + m["c_min"] > usable_capital:
             break
         spent += m["c_min"]
         k_max += 1
-    ranked = sorted(parsed_candidates, key=lambda item: item["marginal_at_floor"], reverse=True)
+    ranked = sorted(survivors, key=lambda item: item["marginal_at_floor"], reverse=True)
     if 0 < k_max < len(ranked):
         shadow_floor = ranked[k_max - 1]["marginal_at_floor"]
         kept = [m for m in ranked if m["marginal_at_floor"] >= shadow_floor]

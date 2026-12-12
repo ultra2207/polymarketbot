@@ -316,16 +316,7 @@ async def _run_supervision(ctx: RunContext) -> int:
         except Exception as exc:  # noqa: BLE001 - REST book pulls remain the fallback
             log.warning(f"scanner live-book source not installed: {exc}")
         with phase("resolve_and_build_portfolio"):
-            multi_built = await _startup.resolve_and_build_portfolio(ctx)
-        if not multi_built:
-            with phase("single_market_resolve"):
-                abort = await _startup.resolve_market(ctx)
-                if abort is not None:
-                    return abort
-                abort = _sizing.apply_quote_sizing(ctx)
-                if abort is not None:
-                    return abort
-                _startup.build_engine(ctx)
+            await _startup.resolve_and_build_portfolio(ctx)
         with phase("cancel_preexisting_orders"):
             abort = await _startup.cancel_preexisting_open_orders(ctx)
         if abort is not None:
