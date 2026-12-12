@@ -492,6 +492,18 @@ def _fill_policy(tick_size_cents: float, max_spread_cents: float):
 
 
 @lru_cache(maxsize=1)
+def _tightness_policy():
+    """The measured cohort distance-response table, cached per process."""
+    from polymarketbot.strategy.reward.tightness import load_spread_policy
+
+    try:
+        return load_spread_policy()
+    except Exception:  # noqa: BLE001 - tiers are an enhancement, never fatal
+        logger.warning("tightness policy table unreadable; tiers disabled this process")
+        return (0.0, {})
+
+
+@lru_cache(maxsize=1)
 def _maker_fee_usd() -> float | None:
     """Published maker fee per share from ``configs/fees.yaml``, or ``None``."""
     import yaml
@@ -2000,6 +2012,34 @@ def find_optimal_lp_markets(
     )
 
     final_candidates = scored[:limit_output]
+    # Tightness frontier for the published set only: measured distance
+    # tiers the KKT enrich collapses per candidate (2-D pricing). Pure
+    # arithmetic over cached tables; an unreadable artifact disables
+    # tiers for this scan, never the scan itself.
+    try:
+        from polymarketbot.strategy.reward.intensity_model import (
+            load_market_intensity,
+        )
+        from polymarketbot.strategy.reward.tightness import build_tightness_tiers
+
+        _intensity_rows = load_market_intensity()
+        _tight_policy = _tightness_policy()
+        _n_tiered = 0
+        for _cand in final_candidates:
+            _tiers = build_tightness_tiers(
+                _cand,
+                intensity_row=_intensity_rows.get(str(_cand.get("condition_id") or "")),
+                policy=_tight_policy,
+            )
+            if _tiers:
+                _cand["tightness_tiers"] = _tiers
+                _n_tiered += 1
+        logger.debug(
+            f"tightness tiers emitted for {_n_tiered}/{len(final_candidates)} "
+            "published candidates"
+        )
+    except Exception as exc:  # noqa: BLE001 - tiers must never abort a scan
+        logger.warning(f"tightness tier emission skipped: {exc}")
     stage_timings.append(("rank", time.monotonic() - rank_started))
     total_elapsed = time.monotonic() - fetch_started
     stage_summary = " ".join(f"{name}={secs:.2f}s" for name, secs in stage_timings)

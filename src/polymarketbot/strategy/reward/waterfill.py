@@ -293,6 +293,112 @@ def _dual_bound(a: _MarketArrays, budget: float) -> float:
     return best
 
 
+def _tier_dual_bound(a: _MarketArrays, markets: list[dict[str, Any]], budget: float) -> float | None:
+    """Lagrangian dual bound over the joint (market, tightness, activation) set.
+
+    Per market the inner max runs over the semicontinuous choice the
+    primal actually faces once tightness is a decision: inactive (0),
+    or any measured tier resting at ``[tier_lot, c_max]``. Weak duality
+    bounds every feasible joint allocation regardless of the tier
+    functions' non-concavity (a max of concave curves), and the inner
+    max is exact: finite tiers, concave in capital within each tier.
+    The dual ``g(lambda)`` is convex in ``lambda`` (a max of linear
+    functions), minimized here by golden-section search. ``None`` when
+    no candidate carries tiers (the fixed-tier bound already applies).
+    Already-active slots rest at a fixed distance, so they enter as
+    their single array row. The gap to the chosen allocation bounds
+    everything the collapse + lot repair left on the table jointly
+    over allocation, tightness, and market count.
+    """
+    rows_a: list[float] = []
+    rows_alpha: list[float] = []
+    rows_d: list[float] = []
+    rows_lot: list[float] = []
+    rows_cmax: list[float] = []
+    seg_starts: list[int] = []
+    any_tiers = False
+    for i, m in enumerate(markets):
+        p_i = float(a.P[i])
+        d_i = float(a.D[i])
+        cmax_i = min(float(a.c_max[i]), float(budget))
+        tiers = None
+        if float(m.get("existing_capital_usd") or 0.0) <= 0.0:
+            cand = m.get("cand") if isinstance(m.get("cand"), dict) else None
+            tiers = cand.get("tightness_tiers") if cand else None
+        start = len(rows_a)
+        added = False
+        if tiers:
+            any_tiers = True
+            for t in tiers:
+                a_k = p_i * float(t.get("stay_fraction") or 0.0) + float(
+                    t.get("fill_flow_usd_per_day") or 0.0
+                )
+                alpha_k = float(t.get("alpha") or 0.0)
+                lot_k = float(t.get("lot_capital_usd") or 0.0)
+                if a_k <= 0.0 or alpha_k <= 0.0 or lot_k <= 0.0 or lot_k > cmax_i:
+                    continue
+                rows_a.append(a_k)
+                rows_alpha.append(alpha_k)
+                rows_d.append(d_i)
+                rows_lot.append(lot_k)
+                rows_cmax.append(cmax_i)
+                added = True
+        if not added:
+            a_fixed = p_i * float(a.stay[i]) + float(a.fill[i])
+            alpha_fixed = float(a.alpha[i])
+            lot_fixed = float(a.c_min[i])
+            if a_fixed > 0.0 and alpha_fixed > 0.0 and 0.0 < lot_fixed <= cmax_i:
+                rows_a.append(a_fixed)
+                rows_alpha.append(alpha_fixed)
+                rows_d.append(d_i)
+                rows_lot.append(lot_fixed)
+                rows_cmax.append(cmax_i)
+                added = True
+        if added:
+            seg_starts.append(start)
+    if not any_tiers or not rows_a:
+        return None
+
+    big_a = np.asarray(rows_a, dtype=np.float64)
+    big_alpha = np.asarray(rows_alpha, dtype=np.float64)
+    big_d = np.asarray(rows_d, dtype=np.float64)
+    big_lot = np.asarray(rows_lot, dtype=np.float64)
+    big_cmax = np.asarray(rows_cmax, dtype=np.float64)
+    starts = np.asarray(seg_starts, dtype=np.int64)
+
+    def _g(lam: float) -> float:
+        if lam <= 0.0:
+            x = big_cmax.copy()
+        else:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                x = (np.sqrt(np.maximum(big_a * big_alpha * big_d / lam, 0.0)) - big_d) / big_alpha
+            x = np.clip(x, big_lot, big_cmax)
+        gains = big_a * big_alpha * x / (big_d + big_alpha * x) - lam * x
+        seg_max = np.maximum.reduceat(gains, starts) if starts.size else gains[:0]
+        return float(lam * budget + np.maximum(seg_max, 0.0).sum())
+
+    ceiling = float(np.max(big_a * big_alpha / np.maximum(big_d, 1e-300)))
+    lo, hi = 0.0, max(ceiling, 1e-300)
+    best = min(_g(lo), _g(hi))
+    inv_phi = (math.sqrt(5.0) - 1.0) / 2.0
+    c_pt = hi - inv_phi * (hi - lo)
+    d_pt = lo + inv_phi * (hi - lo)
+    f_c, f_d = _g(c_pt), _g(d_pt)
+    for _ in range(80):
+        best = min(best, f_c, f_d)
+        if f_c < f_d:
+            hi, d_pt, f_d = d_pt, c_pt, f_c
+            c_pt = hi - inv_phi * (hi - lo)
+            f_c = _g(c_pt)
+        else:
+            lo, c_pt, f_c = c_pt, d_pt, f_d
+            d_pt = lo + inv_phi * (hi - lo)
+            f_d = _g(d_pt)
+        if hi - lo <= _LAMBDA_REL_TOL * max(hi, 1e-18):
+            break
+    return best
+
+
 def _topped_scored(
     subset: list[dict[str, Any]], budget: float
 ) -> tuple[list[tuple[dict[str, Any], float]], float] | None:
@@ -563,9 +669,18 @@ def _active_set_at(
     else:
         lam_out, pairs_out, reward_out = lam, continuous, cont_reward
     gap = max(0.0, relaxed - reward_out)
+    tier_relaxed = _tier_dual_bound(a, markets, float(budget))
+    tier_tail = ""
+    if tier_relaxed is not None:
+        tier_gap = max(0.0, tier_relaxed - reward_out)
+        tier_tail = (
+            f" tier_dual=${tier_relaxed:,.2f}/day tier_gap=${tier_gap:.4f}/day "
+            f"({100.0 * tier_gap / tier_relaxed if tier_relaxed > 0 else 0.0:.3f}% of tier bound)"
+        )
     log.info(
         f"[KKT CERT] dual_bound=${relaxed:,.2f}/day chosen=${reward_out:,.2f}/day "
         f"proven_gap=${gap:.4f}/day ({100.0 * gap / relaxed if relaxed > 0 else 0.0:.3f}% of bound)"
+        f"{tier_tail} funded={len(pairs_out)}"
     )
     return lam_out, pairs_out
 

@@ -145,6 +145,8 @@ def _candidate_to_opportunity(c: dict[str, Any]) -> Any:
         "conservative_net_daily",
         "allocated_capital_usd",
         "spread_offset_cents",
+        "tightness_k_ticks",
+        "tightness_spread_offset_cents",
         "raw_market",
     ):
         if c.get(key) is not None:

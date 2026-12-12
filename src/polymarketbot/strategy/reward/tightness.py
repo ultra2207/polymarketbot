@@ -172,3 +172,40 @@ def build_tightness_tiers(
             }
         )
     return tiers
+
+
+def best_tier_at_capital(
+    tiers: list[dict[str, Any]],
+    *,
+    calibrated_pool_usd: float,
+    competing_score: float,
+    reference_offset_cents: float | None = None,
+    tick_size: float | None = None,
+) -> dict[str, Any] | None:
+    """Argmax tier by concave EV at each tier's own lot capital.
+
+    Returns ``None`` when the best tier is the reference tier the
+    candidate was already priced at (no collapse needed — the existing
+    scanner fill side, possibly tape-measured downstream, stands), or
+    when no tier has positive EV at its lot.
+    """
+
+    def _ev(t: dict[str, Any]) -> float:
+        x = float(t.get("lot_capital_usd") or 0.0)
+        if x <= 0.0:
+            return 0.0
+        a = calibrated_pool_usd * float(t.get("stay_fraction") or 0.0) + float(
+            t.get("fill_flow_usd_per_day") or 0.0
+        )
+        alpha = float(t.get("alpha") or 0.0)
+        return a * alpha * x / (competing_score + alpha * x)
+
+    if not tiers or calibrated_pool_usd <= 0.0 or competing_score <= 0.0:
+        return None
+    best = max(tiers, key=_ev)
+    if reference_offset_cents is not None and tick_size:
+        k_ref = int(round(float(reference_offset_cents) / (float(tick_size) * 100.0) - 0.5))
+        ref = next((t for t in tiers if int(t.get("k_ticks", -1)) == k_ref), None)
+        if ref is not None and _ev(best) <= _ev(ref):
+            return None
+    return best if _ev(best) > 0.0 else None

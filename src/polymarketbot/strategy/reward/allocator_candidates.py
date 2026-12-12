@@ -427,6 +427,7 @@ def parse_candidates(
     reallocate_slots: list[tuple[str, int, float, float]] = []
     _calibration = load_realized_calibration()
     _calibration_scaled = 0
+    _tightness_chosen = 0
     for cand in candidates:
         # The pool and the competing score are measurements: a missing one
         # is missing data, not zero. Reading a missing competing score as
@@ -590,6 +591,8 @@ def parse_candidates(
             "fill_side": fill_side(cand),
             "fill_flow": fill_flow_usd_per_day(cand),
         })
+        if cand.get("tightness_k_ticks") is not None:
+            _tightness_chosen += 1
     if log_summary and _calibration is not None and _calibration_scaled:
         log.info(
             f"allocator: realized calibration scaled {_calibration_scaled}/"
@@ -607,6 +610,13 @@ def parse_candidates(
         log.info(
             f"allocator: {unpriced}/{len(parsed_candidates)} candidate(s) carry no "
             "measured fill side; accrual-only objective (measured share, unpriced fills)"
+        )
+
+    if _tightness_chosen:
+        log.info(
+            f"allocator: tightness tier chosen over the scanner offset for "
+            f"{_tightness_chosen}/{len(parsed_candidates)} parsed candidate(s) "
+            "(joint market/tightness collapse at lot capital)"
         )
 
     thin = [

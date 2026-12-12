@@ -1408,6 +1408,12 @@ def apply_candidate_metadata_to_market(
             "sponsors_count",
         ):
             market[key] = cand.get(key)
+    if cand.get("tightness_k_ticks") is not None:
+        market["tightness_k_ticks"] = cand.get("tightness_k_ticks")
+        _tier_s = cand.get("tightness_spread_offset_cents") or cand.get("spread_offset_cents")
+        if _tier_s is not None:
+            market["tightness_spread_offset_cents"] = _tier_s
+            market["spread_offset_cents"] = _tier_s
     if expected_net_daily is not None:
         market["expected_payout_usd"] = float(expected_net_daily)
     market["auto_selected"] = True
@@ -1654,8 +1660,40 @@ def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
         or min_sz <= 0.0
     ):
         return None
+    _tier = None
+    if not cand.get("already_active"):
+        _tiers = cand.get("tightness_tiers")
+        if _tiers:
+            from polymarketbot.strategy.reward.realized_calibration import (
+                realized_ratio_for,
+            )
+            from polymarketbot.strategy.reward.tightness import (
+                best_tier_at_capital,
+            )
+
+            _pool = _coerce_float(cand.get("daily_pool"))
+            _comp = _coerce_float(
+                cand.get("conservative_competing_score") or cand.get("competing_score")
+            )
+            _ratio = realized_ratio_for(str(cand.get("condition_id") or ""))
+            if (
+                _pool is not None
+                and _pool > 0.0
+                and _ratio is not None
+                and _comp is not None
+                and _comp > 0.0
+            ):
+                _tier = best_tier_at_capital(
+                    _tiers,
+                    calibrated_pool_usd=_pool * _ratio,
+                    competing_score=_comp,
+                    reference_offset_cents=_coerce_float(cand.get("spread_offset_cents")),
+                    tick_size=float(tick),
+                )
     k_ticks = cand.get("opt_k_ticks")
-    if k_ticks is not None and int(k_ticks) >= 1:
+    if _tier is not None:
+        spread_offset_c = float(_tier["spread_offset_cents"])
+    elif k_ticks is not None and int(k_ticks) >= 1:
         spread_offset_c = int(k_ticks) * tick * 100.0
     else:
         spread_offset_c = _coerce_float(cand.get("spread_offset_cents")) or (tick * 100.0)
@@ -1679,6 +1717,17 @@ def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
     enriched["capital_per_share"] = pair_cost
     enriched["tick_size"] = float(tick)
     enriched["score_per_usd"] = 1.0 / pair_cost
+    if _tier is not None:
+        enriched["tightness_k_ticks"] = int(_tier["k_ticks"])
+        enriched["tightness_spread_offset_cents"] = float(_tier["spread_offset_cents"])
+        enriched["p_fill"] = float(_tier["p_fill"])
+        enriched["stay_fraction"] = float(_tier["stay_fraction"])
+        _tier_lot = float(_tier["lot_capital_usd"])
+        enriched["capital_required"] = _tier_lot
+        if _tier_lot > 0.0:
+            enriched["fill_yield_usd_per_usd_per_day"] = (
+                float(_tier["fill_flow_usd_per_day"]) / _tier_lot
+            )
     if order_min is not None and order_min > 0.0:
         enriched["order_min_usd"] = order_min
     # The measured queue shield and tail are priced from the cap's own measured
@@ -2224,7 +2273,25 @@ def size_market_for_allocation(
         else:
             return None
 
-    if ctx.args.spread_offset is None and _fallback_spread is None:
+    _tier_off = market.get("tightness_spread_offset_cents")
+    if (
+        ctx.args.spread_offset is None
+        and _fallback_spread is None
+        and _tier_off is not None
+        and _coerce_float(_tier_off) is not None
+        and float(_tier_off) > 0.0
+    ):
+        # The KKT collapse already chose this distance jointly with the
+        # allocation; resting a different one re-creates the priced-vs-
+        # rested mismatch (the operator flag above still wins).
+        spread_off = float(_tier_off)
+        spread_policy = {"tightness_k_ticks": market.get("tightness_k_ticks")}
+        log.info(
+            f"[PORTFOLIO KKT] {str(market.get('condition_id') or '')[:12]} "
+            f"spread from tightness tier {spread_off:.2f}c "
+            f"(k={market.get('tightness_k_ticks')}, joint optimum)"
+        )
+    elif ctx.args.spread_offset is None and _fallback_spread is None:
         assert measured_inputs is not None
         try:
             spread_off, spread_policy = ctx.deps.optimize_spread_offset(
