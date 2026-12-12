@@ -1664,32 +1664,38 @@ def _enrich_candidate_for_kkt(cand: dict[str, Any]) -> dict[str, Any] | None:
     if not cand.get("already_active"):
         _tiers = cand.get("tightness_tiers")
         if _tiers:
-            from polymarketbot.strategy.reward.realized_calibration import (
-                realized_ratio_for,
-            )
-            from polymarketbot.strategy.reward.tightness import (
-                best_tier_at_capital,
-            )
-
-            _pool = _coerce_float(cand.get("daily_pool"))
-            _comp = _coerce_float(
-                cand.get("conservative_competing_score") or cand.get("competing_score")
-            )
-            _ratio = realized_ratio_for(str(cand.get("condition_id") or ""))
-            if (
-                _pool is not None
-                and _pool > 0.0
-                and _ratio is not None
-                and _comp is not None
-                and _comp > 0.0
-            ):
-                _tier = best_tier_at_capital(
-                    _tiers,
-                    calibrated_pool_usd=_pool * _ratio,
-                    competing_score=_comp,
-                    reference_offset_cents=_coerce_float(cand.get("spread_offset_cents")),
-                    tick_size=float(tick),
+            _force = cand.get("_force_tightness_k")
+            if _force is not None:
+                _tier = next(
+                    (t for t in _tiers if int(t.get("k_ticks", -1)) == int(_force)), None
                 )
+            if _tier is None:
+                from polymarketbot.strategy.reward.realized_calibration import (
+                    realized_ratio_for,
+                )
+                from polymarketbot.strategy.reward.tightness import (
+                    best_tier_at_capital,
+                )
+
+                _pool = _coerce_float(cand.get("daily_pool"))
+                _comp = _coerce_float(
+                    cand.get("conservative_competing_score") or cand.get("competing_score")
+                )
+                _ratio = realized_ratio_for(str(cand.get("condition_id") or ""))
+                if (
+                    _pool is not None
+                    and _pool > 0.0
+                    and _ratio is not None
+                    and _comp is not None
+                    and _comp > 0.0
+                ):
+                    _tier = best_tier_at_capital(
+                        _tiers,
+                        calibrated_pool_usd=_pool * _ratio,
+                        competing_score=_comp,
+                        reference_offset_cents=_coerce_float(cand.get("spread_offset_cents")),
+                        tick_size=float(tick),
+                    )
     k_ticks = cand.get("opt_k_ticks")
     if _tier is not None:
         spread_offset_c = float(_tier["spread_offset_cents"])
@@ -1895,6 +1901,98 @@ def _log_kkt_gate_and_idle(
     )
 
 
+def _recollapse_tiers_at_water(
+    active: list[dict[str, Any]],
+    result: Any,
+    orig_by_cid: Mapping[str, Any],
+    budget_usd: float,
+    now: float,
+    attempted: set[tuple[str, int]],
+) -> bool:
+    """Re-choose tightness tiers by gains at the solved water level.
+
+    The enrich collapse picks each tier by EV at lot capital (before
+    any solve, no water level known). After a solve the exact joint
+    criterion is gains at lambda per market: argmax over tiers of
+    ``f_k(x*_k) - lambda*x*_k`` with ``x*_k`` the tier's clipped
+    water-level cap. Where that argmax differs from the resting tier
+    by more than the proven-regret tolerance, rebuild the enriched
+    candidate at the forced tier (gate re-checked) so the next solve
+    prices it there. Caller bounds rounds; ``attempted`` prevents
+    flip-flopping between tiers.
+    """
+    lam = (
+        _coerce_float(getattr(result, "shadow_yield_floor_usd_per_usd_per_day", None))
+        if result is not None
+        else None
+    )
+    if lam is None or lam <= 0.0:
+        return False
+    from polymarketbot.strategy.reward.realized_calibration import realized_ratio_for
+    from polymarketbot.strategy.reward.waterfill import _gap_tol
+
+    changed = False
+    for idx, item in enumerate(active):
+        if item.get("already_active"):
+            continue
+        tiers = item.get("tightness_tiers")
+        if not tiers:
+            continue
+        cid = str(item.get("condition_id") or "")
+        pool = _coerce_float(item.get("daily_pool"))
+        comp = _coerce_float(item.get("competing_score"))
+        ratio = realized_ratio_for(cid)
+        if pool is None or comp is None or ratio is None or pool <= 0.0 or comp <= 0.0:
+            continue
+        pool_cal = pool * ratio
+
+        def _gain(t: Mapping[str, Any]) -> float:
+            a_k = pool_cal * float(t.get("stay_fraction") or 0.0) + float(
+                t.get("fill_flow_usd_per_day") or 0.0
+            )
+            alpha_k = float(t.get("alpha") or 0.0)
+            lot_k = float(t.get("lot_capital_usd") or 0.0)
+            if a_k <= 0.0 or alpha_k <= 0.0 or lot_k <= 0.0 or lot_k > budget_usd:
+                return float("-inf")
+            x = (math.sqrt(a_k * alpha_k * comp / lam) - comp) / alpha_k
+            x = min(max(x, lot_k), budget_usd)
+            return a_k * alpha_k * x / (comp + alpha_k * x) - lam * x
+
+        gains = {int(t.get("k_ticks", -1)): _gain(t) for t in tiers}
+        if not gains:
+            continue
+        best_k = max(gains, key=lambda kk: gains[kk])
+        cur_k = item.get("tightness_k_ticks")
+        if cur_k is None:
+            tick_v = _coerce_float(item.get("tick_size"))
+            off_v = _coerce_float(item.get("spread_offset_cents"))
+            cur_k = (
+                int(round(off_v / (tick_v * 100.0) - 0.5))
+                if tick_v and off_v is not None
+                else best_k
+            )
+        cur_gain = gains.get(int(cur_k), float("-inf"))
+        if best_k == int(cur_k) or (cid, best_k) in attempted:
+            continue
+        if gains[best_k] - cur_gain <= _gap_tol(max(gains[best_k], 0.0)):
+            continue
+        attempted.add((cid, best_k))
+        orig = orig_by_cid.get(cid)
+        if orig is None:
+            continue
+        rebuilt = _enrich_candidate_for_kkt({**dict(orig), "_force_tightness_k": best_k})
+        if rebuilt is None or gate_exit_reason(rebuilt, now) is not None:
+            continue
+        active[idx] = rebuilt
+        changed = True
+        log.info(
+            f"[PORTFOLIO KKT] tightness recollapse {cid[:12]} k={int(cur_k)} -> k={best_k} "
+            f"at lambda={lam:.5f}/$/day (gains advantage "
+            f"${gains[best_k] - cur_gain:.4f}/day over resting tier)"
+        )
+    return changed
+
+
 def solve_portfolio_kkt(
     *,
     candidates: list[dict[str, Any]],
@@ -1948,6 +2046,13 @@ def solve_portfolio_kkt(
 
     allocator = LiquidityRewardsAllocator(reserve_pct=0.0)
     active = list(base)
+    _orig_by_cid = {
+        str(c.get("condition_id") or ""): c
+        for c in candidates
+        if str(c.get("condition_id") or "")
+    }
+    _tier_rounds = 0
+    _tier_attempted: set[tuple[str, int]] = set()
     result = None
     plans: list[dict[str, Any]] = []
     while active:
@@ -1983,6 +2088,11 @@ def solve_portfolio_kkt(
                 rejected[cid] = reason
                 failed = True
         if not failed:
+            if _tier_rounds < 2 and _recollapse_tiers_at_water(
+                active, result, _orig_by_cid, float(budget_usd), solve_now, _tier_attempted
+            ):
+                _tier_rounds += 1
+                continue
             break
         active = [item for item in active if str(item.get("condition_id") or "") not in rejected]
         if not active:

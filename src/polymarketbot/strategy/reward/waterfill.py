@@ -399,6 +399,57 @@ def _tier_dual_bound(a: _MarketArrays, markets: list[dict[str, Any]], budget: fl
     return best
 
 
+def _tier_model_value(
+    a: _MarketArrays,
+    markets: list[dict[str, Any]],
+    pairs: list[tuple[dict[str, Any], float]],
+) -> float:
+    """Chosen allocation valued under the tier model (same basis as the tier dual).
+
+    The production ``chosen`` reward prices the enriched measured fill
+    side; comparing it against the tier dual bound mixes objectives
+    (tier bound can sit below production chosen legitimately). The
+    tier gap is therefore measured bound-vs-this-value: both sides
+    price (P, D, tier alpha/stay/fill) identically, so the gap bounds
+    exactly what collapse + repair left on the joint table.
+    """
+    index_by_id = {id(m): i for i, m in enumerate(markets)}
+    total = 0.0
+    for m, x in pairs:
+        i = index_by_id.get(id(m))
+        if i is None or x <= 0.0:
+            continue
+        cand = m.get("cand") if isinstance(m.get("cand"), dict) else None
+        tiers = cand.get("tightness_tiers") if cand else None
+        chosen_k = cand.get("tightness_k_ticks") if cand else None
+        tier = None
+        if tiers and float(m.get("existing_capital_usd") or 0.0) <= 0.0:
+            if chosen_k is not None:
+                tier = next(
+                    (t for t in tiers if int(t.get("k_ticks", -1)) == int(chosen_k)), None
+                )
+            if tier is None:
+                tick_v = float(cand.get("tick_size") or 0.0) if cand else 0.0
+                off_v = float(cand.get("spread_offset_cents") or 0.0) if cand else 0.0
+                if tick_v > 0.0:
+                    k_ref = int(round(off_v / (tick_v * 100.0) - 0.5))
+                    tier = next(
+                        (t for t in tiers if int(t.get("k_ticks", -1)) == k_ref), None
+                    )
+        if tier is not None:
+            a_k = float(a.P[i]) * float(tier.get("stay_fraction") or 0.0) + float(
+                tier.get("fill_flow_usd_per_day") or 0.0
+            )
+            alpha_k = float(tier.get("alpha") or 0.0)
+        else:
+            a_k = float(a.P[i]) * float(a.stay[i]) + float(a.fill[i])
+            alpha_k = float(a.alpha[i])
+        denom = float(a.D[i]) + alpha_k * x
+        if denom > 0.0 and alpha_k > 0.0:
+            total += a_k * alpha_k * x / denom
+    return total
+
+
 def _topped_scored(
     subset: list[dict[str, Any]], budget: float
 ) -> tuple[list[tuple[dict[str, Any], float]], float] | None:
@@ -672,9 +723,11 @@ def _active_set_at(
     tier_relaxed = _tier_dual_bound(a, markets, float(budget))
     tier_tail = ""
     if tier_relaxed is not None:
-        tier_gap = max(0.0, tier_relaxed - reward_out)
+        tier_chosen = _tier_model_value(a, markets, pairs_out)
+        tier_gap = max(0.0, tier_relaxed - tier_chosen)
         tier_tail = (
-            f" tier_dual=${tier_relaxed:,.2f}/day tier_gap=${tier_gap:.4f}/day "
+            f" tier_dual=${tier_relaxed:,.2f}/day tier_chosen=${tier_chosen:,.2f}/day "
+            f"tier_gap=${tier_gap:.4f}/day "
             f"({100.0 * tier_gap / tier_relaxed if tier_relaxed > 0 else 0.0:.3f}% of tier bound)"
         )
     log.info(
