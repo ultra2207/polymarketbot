@@ -595,6 +595,16 @@ class RiskManager:
             )
             return
 
+        if self.portfolio_state.is_halted and any(
+            ev.reason == reason for ev in self.portfolio_state.circuit_breaker_events
+        ):
+            # Already halted for this reason: re-tripping on every evaluation
+            # tick logged CRITICAL 144 times in one 10-minute window
+            # (2026-12-13) without changing state. The first trip already
+            # logged and unquoted; resume() clears is_halted so a genuine
+            # re-trip after resume still logs.
+            return
+
         self.portfolio_state.is_halted = True
         self.portfolio_state.status = RiskStatus.HALTED
 

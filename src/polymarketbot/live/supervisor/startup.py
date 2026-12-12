@@ -513,7 +513,37 @@ async def _attempt_startup_merges(ctx: RunContext) -> None:
             log.warning(f"[STARTUP MERGE] {cid[:12]} failed: {exc}")
 
 
-async def _attempt_startup_orphan_flattens(ctx: RunContext) -> None:
+def _flatten_book_feed(ctx: RunContext) -> Any:
+    """Book-feed shim for resolver calls before the real feed exists.
+
+    The wallet phase runs before create_feed, so ctx.feed is None; the
+    resolver's mid-price fallback calls feed.get_book_sync(token). Measured
+    2026-12-13: a Gamma row without a published mid crashed the orphan
+    flatten on the None feed. Adapt the CLOB book read to the snapshot
+    shape the resolver consumes (bids/asks levels with .price).
+    """
+    if getattr(ctx, "feed", None) is not None:
+        return ctx.feed
+    from types import SimpleNamespace
+
+    def _get_book_sync(token_id: str, max_retries: int = 3) -> Any:
+        book = ctx.clob_client.get_order_book(token_id) or {}
+        bids = [
+            SimpleNamespace(price=float(r.get("price") or 0.0))
+            for r in (book.get("bids") or [])
+        ]
+        asks = [
+            SimpleNamespace(price=float(r.get("price") or 0.0))
+            for r in (book.get("asks") or [])
+        ]
+        if not bids or not asks:
+            return None
+        return SimpleNamespace(bids=bids, asks=asks)
+
+    return SimpleNamespace(get_book_sync=_get_book_sync)
+
+
+async def _attempt_startup_orphan_flattens(ctx: RunContext) -> float:
     """Sell one-sided remainders no deployed slot will manage (best-effort).
 
     Reconcile loads positions only for deployed markets, so inventory left
@@ -524,10 +554,10 @@ async def _attempt_startup_orphan_flattens(ctx: RunContext) -> None:
     sizing basis via the caller's post-flatten balance refresh.
     """
     if ctx.dry_run or getattr(ctx.args, "paper", False):
-        return
+        return 0.0
     agg = _venue_positions_agg(ctx)
     if not agg:
-        return
+        return 0.0
     from polymarketbot.gamma import GammaClient
     from polymarketbot.live.runner_market import (
         resolve_candidate_market_details,
@@ -543,7 +573,8 @@ async def _attempt_startup_orphan_flattens(ctx: RunContext) -> None:
             if rem > 1e-9:
                 remainders.append((cid, str(v[f"{side}_token"]), rem))
     if not remainders:
-        return
+        return 0.0
+    proceeds_usd = 0.0
     gamma = GammaClient()
     for cid, token_id, size in remainders[:3]:
         try:
@@ -576,7 +607,7 @@ async def _attempt_startup_orphan_flattens(ctx: RunContext) -> None:
             market = await asyncio.to_thread(
                 resolve_candidate_market_details,
                 resolve_market_details,
-                ctx.feed,
+                _flatten_book_feed(ctx),
                 ctx.clob_client,
                 cid,
                 float(size),
@@ -619,10 +650,13 @@ async def _attempt_startup_orphan_flattens(ctx: RunContext) -> None:
                 f"[STARTUP FLATTEN] {cid[:12]} SELL {sell_size:.2f} @ {price:.3f} "
                 f"orphan remainder result={res}"
             )
+            if getattr(res, "success", False):
+                proceeds_usd += sell_size * price
         except SystemExit as exc:
             log.warning(f"[STARTUP FLATTEN] {cid[:12]} skipped: {exc}")
         except Exception as exc:  # noqa: BLE001 - startup flattens are best-effort
             log.warning(f"[STARTUP FLATTEN] {cid[:12]} failed: {exc}")
+    return proceeds_usd
 
 
 async def resolve_wallet(ctx: RunContext) -> int | None:
@@ -673,12 +707,26 @@ async def resolve_wallet(ctx: RunContext) -> int | None:
                     ctx.total_wallet = cash2 + _held_complete_sets_par(ctx)
             except Exception as exc:  # noqa: BLE001 - basis refresh is best-effort
                 log.debug(f"[LIVE WALLET] post-merge balance refresh failed: {exc}")
-        await _attempt_startup_orphan_flattens(ctx)
+        _flat_proceeds = await _attempt_startup_orphan_flattens(ctx)
         try:
-            balance3 = await asyncio.to_thread(ctx.clob_client.get_balance)
-            cash3 = _coerce_float((balance3 or {}).get("available"))
-            if cash3 is not None:
-                ctx.total_wallet = cash3 + _held_complete_sets_par(ctx)
+            # Flatten proceeds settle after placement (measured 2026-12-13:
+            # a refresh 1s after the sell still read the pre-sell balance,
+            # halving the deployable basis for that run). Poll briefly until
+            # the expected proceeds are visible in available collateral.
+            _flat_deadline = time.monotonic() + 6.0
+            while True:
+                balance3 = await asyncio.to_thread(ctx.clob_client.get_balance)
+                cash3 = _coerce_float((balance3 or {}).get("available"))
+                if cash3 is not None:
+                    ctx.total_wallet = cash3 + _held_complete_sets_par(ctx)
+                    if (
+                        _flat_proceeds <= 0.0
+                        or cash3 >= available_cash + _flat_proceeds * 0.95
+                    ):
+                        break
+                if time.monotonic() >= _flat_deadline:
+                    break
+                await asyncio.sleep(0.5)
         except Exception as exc:  # noqa: BLE001 - basis refresh is best-effort
             log.debug(f"[LIVE WALLET] post-flatten balance refresh failed: {exc}")
 

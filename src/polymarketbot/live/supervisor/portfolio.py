@@ -1102,6 +1102,30 @@ class PortfolioCoordinator:
                 self._last_reconciled_rewards_usd = self._rewards_credited_total()
                 self._last_reconciled_rebates_usd = self._rebates_credited_total()
                 self._last_reconciled_settled_rewards_usd = self._settled_rewards_total()
+                # Align the account breaker's baselines with the anchored
+                # equity series: the anchor may already capitalize an inflow
+                # (e.g. startup orphan-flatten proceeds) that a later wallet
+                # sync would shift into peak_equity a second time,
+                # manufacturing a permanent phantom drawdown (measured
+                # 2026-12-13: peak $60.39 vs equity $40.52; breaker halted
+                # every slot and re-tripped CRITICAL every tick). Raising
+                # peak/day-start/bankroll to the anchor makes the next
+                # _sync_account_risk_bankroll delta zero for that inflow.
+                _acct_rm = self.risk_manager
+                if _acct_rm is not None:
+                    _acct_st = _acct_rm.portfolio_state
+                    _acct_st.peak_equity_usd = max(
+                        float(_acct_st.peak_equity_usd or 0.0),
+                        float(self.initial_equity_usd or 0.0),
+                    )
+                    _acct_st.day_start_equity_usd = max(
+                        float(_acct_st.day_start_equity_usd or 0.0),
+                        float(self.initial_equity_usd or 0.0),
+                    )
+                    _acct_st.bankroll_usd = max(
+                        float(_acct_st.bankroll_usd or 0.0),
+                        float(self.initial_equity_usd or 0.0),
+                    )
             equity = (
                 self.initial_equity_usd
                 + self.external_flows_usd
