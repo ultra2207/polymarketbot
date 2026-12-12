@@ -205,6 +205,7 @@ async def _check_one_slot_lifecycle(ctx: RunContext, slot: Any, now: float) -> N
             slot.market_halt_done = True
             slot.draining = True
             slot.drain_reason = reason
+            slot.drain_finalize_kicked = False
             log.warning(f"[MARKET LIFECYCLE] {cid[:12]} {reason}. Quoting halted.")
         elif slot.engine.trading_enabled:
             slot.engine.halt_trading(reason, cancel=False)

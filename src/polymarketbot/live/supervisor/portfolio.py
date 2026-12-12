@@ -136,6 +136,23 @@ class MarketSlot:
     drain_reason: str = ""
     pnl_baseline: float = 0.0
     last_flip_check_ts: float = 0.0
+    #: Epoch this slot was deployed/attached. Crowding rotations honor a
+    #: strict minimum hold from here (MIN_DEPLOY_HOLD_S, operator rule
+    #: 2026-12-12); volatility holds and risk-forced exits bypass it.
+    deployed_at: float = field(default_factory=time.time)
+    #: One-shot loop flag: the immediate drain-finalize rescan for this
+    #: drain episode has been launched (anti-spin; see loop.py gate).
+    drain_finalize_kicked: bool = False
+    #: Next 5-minute flip epoch (``deployed_at + k*MIN_DEPLOY_HOLD_S``) at
+    #: which a crowding flip check may run; 0 = first epoch (deployed+300).
+    #: Advanced only when a non-volatility flip check actually prices.
+    next_flip_at: float = 0.0
+    precompute_kicked_epoch: int = 0
+    maturity_kicked_epoch: int = 0
+    precomputed_for_epoch: int = 0
+    #: Precomputed (T-40s) planned redeploy target, carried through the
+    #: drain to the deploy pass (re-priced/sized again at landing).
+    planned_incoming_cid: str = ""
     last_market_check: float = 0.0
     last_redeem_attempt: float = 0.0
     # Selection-time measured daily payout from the KKT candidate. It is the
@@ -2860,6 +2877,7 @@ def apply_slot_capital_allocation(
     if sized is None:
         slot.draining = True
         slot.drain_reason = "budget_drawdown"
+        slot.drain_finalize_kicked = False
         if held_cost > 0.0:
             # Keep enough budget for the inventory already on the book so the
             # de-skew path can still price and flatten it; the reward bound is
@@ -3026,6 +3044,7 @@ def rebalance_active_portfolio(
             if plan is None:
                 slot.draining = True
                 slot.drain_reason = "budget_drawdown"
+                slot.drain_finalize_kicked = False
                 if hasattr(slot.engine, "halt_trading"):
                     slot.engine.halt_trading("budget drawdown", cancel=False)
                 log.info(
@@ -3167,6 +3186,43 @@ def _rotation_budget_seconds(active_slots: list[MarketSlot]) -> float | None:
 #: reset, switch right away if crowded out or exiting for any reason."
 EPOCH_RESET_GUARD_S = 300.0
 
+#: Strict minimum hold after deployment before a crowding rotation may
+#: drain the slot (operator rule 2026-12-12) — the same 300s quantum as
+#: the per-lot maturity clock (engine/fills.py) and the single-market
+#: switch floor (switch.py ``SWITCH_MIN_INTERVAL_S``). Applies to flat
+#: slots too (they previously flip-checked immediately and churned
+#: minute to minute); volatility holds bypass it in ``_slot_flip_gate``
+#: and risk-forced exits never reach the flip gate at all.
+MIN_DEPLOY_HOLD_S = 300.0
+
+#: How long before an epoch mark the planned rotation is precomputed
+#: (operator architecture 2026-12-12: calculate at ~4:20 so the target
+#: is known and execution at 5:00 sharp is cancel + replace only).
+PRECOMPUTE_LEAD_S = 40.0
+
+
+def _flip_epoch_index(deployed_s: float, epoch_ts: float) -> int:
+    if deployed_s <= 0.0:
+        return 0
+    return int(round((epoch_ts - deployed_s) / MIN_DEPLOY_HOLD_S))
+
+
+def _next_flip_epoch_ts(slot: MarketSlot) -> float:
+    dep = float(getattr(slot, "deployed_at", 0.0) or 0.0)
+    if dep <= 0.0:
+        return 0.0
+    nxt = float(getattr(slot, "next_flip_at", 0.0) or 0.0)
+    return nxt if nxt > dep else dep + MIN_DEPLOY_HOLD_S
+
+
+def _advance_flip_epoch(slot: MarketSlot, now: float) -> None:
+    """Consume the current epoch: next check at the following 5-min mark."""
+    dep = float(getattr(slot, "deployed_at", 0.0) or 0.0)
+    if dep <= 0.0:
+        return
+    k = int((float(now) - dep) // MIN_DEPLOY_HOLD_S) + 1
+    slot.next_flip_at = dep + k * MIN_DEPLOY_HOLD_S
+
 
 def _seconds_to_epoch_reset(now: float) -> float:
     """Seconds until the next 00:00 UTC reward epoch reset (daily protocol)."""
@@ -3176,12 +3232,15 @@ def _seconds_to_epoch_reset(now: float) -> float:
 def _slot_flip_gate(slot: MarketSlot, now: float) -> tuple[bool, float]:
     """Whether a flip check may run for ``slot`` now, and cooldown remaining.
 
-    Operator cadence (2026-12-12): the 60s scan refreshes DATA; flip
-    decisions are not re-made for every funded market on every scan. A
-    slot's shares carry a per-tranche 5-minute maturity clock — the check
-    runs when a tranche matures (latest cached data is then <60s old),
-    on a flat slot immediately (nothing to mature), or instantly when a
-    volatility hold is active (event-driven, never waits out the timer).
+    Operator cadence (2026-12-12, strict epoch form): flip decisions run
+    ONLY at 5-minute position epochs (``deployed_at + k*MIN_DEPLOY_HOLD_S``)
+    — the epoch mark triggers the redeployment decision. At T-40s
+    (``PRECOMPUTE_LEAD_S``) the slot is pre-priced and its planned target
+    stored (``_maybe_precompute_flip``) so epoch execution is sharp.
+    Within an epoch a filled slot additionally needs a tranche that
+    matured since the last check (per-share clock). The ONLY bypass is a
+    forced eviction: an active volatility hold checks instantly
+    (event-driven). Risk-forced drains never reach this gate.
     Returns ``(eligible, cooldown_remaining_s)``.
     """
     eng = slot.engine
@@ -3190,6 +3249,9 @@ def _slot_flip_gate(slot: MarketSlot, now: float) -> tuple[bool, float]:
     )
     if hold_s > 0.0:
         return True, hold_s
+    deployed_s = float(getattr(slot, "deployed_at", 0.0) or 0.0)
+    if deployed_s > 0.0 and float(now) < _next_flip_epoch_ts(slot):
+        return False, 0.0
     shares = abs(float(getattr(eng, "shares_yes", 0.0) or 0.0)) + abs(
         float(getattr(eng, "shares_no", 0.0) or 0.0)
     )
@@ -3207,6 +3269,59 @@ def _slot_flip_gate(slot: MarketSlot, now: float) -> tuple[bool, float]:
         return True, 0.0
     mature = float(mature_fn("YES", now)) + float(mature_fn("NO", now))
     return mature > 1e-9, 0.0
+
+
+def _maybe_precompute_flip(
+    slot: MarketSlot,
+    now: float,
+    *,
+    pool_new: list[dict[str, Any]],
+    book: Any,
+    scan_by_cid: dict[str, Any],
+) -> None:
+    """Price a slot in the T-40s window before its flip epoch (no stamp).
+
+    Stores the planned redeploy target on the slot when the cached water
+    already beats the slot's live yield, so the epoch pass executes
+    cancel + replace against a known target instead of discovering it.
+    The epoch pass still confirms with exact pricing before draining;
+    precompute never marks a drain by itself. Consumed once per epoch.
+    """
+    dep = float(getattr(slot, "deployed_at", 0.0) or 0.0)
+    if dep <= 0.0:
+        return
+    nxt = _next_flip_epoch_ts(slot)
+    if not (0.0 < nxt - float(now) <= PRECOMPUTE_LEAD_S):
+        return
+    k = _flip_epoch_index(dep, nxt)
+    if int(getattr(slot, "precomputed_for_epoch", 0) or 0) >= k:
+        return
+    slot.precomputed_for_epoch = k
+    y_now = _cached_flat_yield(slot, book, now)
+    if y_now is None:
+        y_now = _slot_live_daily_yield(slot, scan_by_cid, now=now)
+    if y_now is None:
+        return
+    lam = (
+        _coerce_float(getattr(book, "shadow_lambda", None))
+        if book is not None
+        else None
+    )
+    cap = float(slot.allocated_capital_usd)
+    if lam is None or not math.isfinite(lam) or lam * cap <= float(y_now):
+        return
+    incoming = ""
+    for cand in pool_new or []:
+        cid = str(cand.get("condition_id") or "")
+        if cid and cid != slot.condition_id:
+            incoming = cid
+            break
+    slot.planned_incoming_cid = incoming
+    log.debug(
+        f"[ROTATE PRECOMPUTE] {slot.condition_id[:12]} epoch {k} "
+        f"water ${lam * cap:.2f}/d beats live ${float(y_now):.2f}/d; "
+        f"planned -> {incoming[:12] or 'solver-pick'}"
+    )
 
 
 def _slot_horizon_s(slot: MarketSlot) -> float:
@@ -3285,7 +3400,8 @@ def rotate_crowded_slots(
     cache supervisor), never a flip-decision cadence for the whole book:
     a slot is checked when its oldest fill tranche matures (per-share
     5-minute clock; exits themselves stay capped at mature lots in
-    Tier-2 sizing), immediately when flat, or instantly on a volatility
+    Tier-2 sizing), when flat after the strict minimum deploy hold, or
+    instantly on a volatility
     hold. The check prices on the latest cached data (<60s old).
 
     Decisions: crowded out (water x cap > live yield) rotates right away
@@ -3329,9 +3445,18 @@ def rotate_crowded_slots(
         # Per-share maturity gate: a slot whose fills are all younger than
         # the 5-minute rotation clock is not flip-checked this scan (its
         # check runs when a tranche matures, on data <60s old). Flat slots
-        # and volatility-held slots check immediately.
+        # check once the strict minimum deploy hold expires;
+        # volatility-held slots check immediately.
         eligible, _hold_s = _slot_flip_gate(slot, now)
         if not eligible:
+            if _hold_s <= 0.0:
+                _maybe_precompute_flip(
+                    slot,
+                    now,
+                    pool_new=pool_new,
+                    book=_book_pre,
+                    scan_by_cid=scan_by_cid,
+                )
             continue
         slot.last_flip_check_ts = float(now)
         # Flat slots re-measure every scan by design (nothing to mature),
@@ -3347,6 +3472,8 @@ def rotate_crowded_slots(
         else:
             y_slot = _slot_live_daily_yield(slot, scan_by_cid, now=now)
         if y_slot is not None:
+            if _hold_s <= 0.0:
+                _advance_flip_epoch(slot, now)
             slot_yields.append(
                 (
                     y_slot / max(float(slot.allocated_capital_usd), 1e-6),
@@ -3502,19 +3629,41 @@ def rotate_crowded_slots(
         if should_rotate:
             slot.draining = True
             slot.drain_reason = "crowding_rotation"
+            slot.drain_finalize_kicked = False
             if hasattr(eng, "halt_trading"):
-                eng.halt_trading("crowding rotation", cancel=False)
+                # Flat slot: cancel now (one measured RTT inside halt) so
+                # the immediate finalize pass only confirms venue-empty.
+                # Filled slot: cancel=False keeps the graceful drain whose
+                # inventory exit stays reachable (engine/lifecycle.py).
+                eng.halt_trading(
+                    "crowding rotation", cancel=not _slot_is_flat(slot)
+                )
             # Per-share rotation clock: exits are capped at mature lots
             # (>=300s per fill tranche) in Tier-2 sizing (deskew.py).
             eng._rotation_pending = True
             ctx.budget_rebalance_needed = True
             _out_q = str(slot.market.get("question") or slot.condition_id[:12])[:40]
             _in_q = ""
-            for _plan in plans:
+            _in_cid = ""
+            _pre_cid = str(getattr(slot, "planned_incoming_cid", "") or "")
+            _plan_iter = (
+                sorted(
+                    plans,
+                    key=lambda p: 0
+                    if str(p.get("condition_id") or "") == _pre_cid
+                    else 1,
+                )
+                if _pre_cid
+                else plans
+            )
+            for _plan in _plan_iter:
                 _pcid = str(_plan.get("condition_id") or "")
                 if _pcid and _pcid not in active_cids:
+                    _in_cid = _pcid
                     _in_q = str((_plan.get("candidate") or {}).get("question") or "")[:40]
                     break
+            if _in_cid:
+                slot.planned_incoming_cid = _in_cid
             log.info(
                 f"[ROTATE PLANNED] '{_out_q}'"
                 + (f" -> '{_in_q}'" if _in_q else "")

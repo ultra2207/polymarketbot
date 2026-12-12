@@ -926,6 +926,9 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
     # Floor interval only: `last_market_switch_scan` is stamped when a scan
     # *finishes* (switch.py), so the effective cadence is interval + duration.
     due = (now - ctx.last_market_switch_scan) >= switch.MARKET_STATUS_INTERVAL
+    drain_kick = False
+    epoch_kick = False
+    epoch_kicks: list[tuple[Any, str, int]] = []
     if is_portfolio:
         # Triggered rescans (draining / unfundable slot, budget rebalance)
         # react immediately ONCE, then follow the measured scan cadence:
@@ -942,10 +945,74 @@ async def _supervise_rewards_rescan(ctx: RunContext, now: float, feed_stale: boo
         )
         # Instant (breaker) triggers bypass the cadence gate once: the
         # flag is consumed by popping above, so this cannot spin.
-        should_run = due or instant_trigger or (triggered and trigger_ok)
+        # A freshly draining slot gets ONE immediate finalize pass on the
+        # next tick (cancel/confirm/detach/deploy), bypassing the 60s
+        # cadence: the rotation decision is already made and priced, so
+        # waiting a full scan cycle only idles the freed capital
+        # (2026-12-12 live: ROTATE->deploy measured 70s). Consumed per
+        # drain episode (slot.drain_finalize_kicked, reset at every drain
+        # marking), so a slot that cannot finalize yet (filled, awaiting
+        # lot maturity) falls back to the cadence gate and cannot spin.
+        drain_kick = has_draining_slot and any(
+            not getattr(s, "drain_finalize_kicked", False)
+            for s in slots or ()
+            if getattr(s, "draining", False)
+        )
+        # Strict 5-minute epoch architecture (operator rule 2026-12-12):
+        # at T-40s before a slot's epoch mark, kick ONE pass that
+        # precomputes its planned rotation target; at the mark itself,
+        # kick ONE pass that executes the flip check sharp — instead of
+        # waiting for scan phase. Consumed per epoch per slot (anti-spin
+        # like the drain kick); forced evictions (volatility instant
+        # trigger, draining finalize) keep their own bypasses above.
+        from polymarketbot.live.supervisor.portfolio import (
+            MIN_DEPLOY_HOLD_S,
+            PRECOMPUTE_LEAD_S,
+        )
+
+        for s in slots or ():
+            if getattr(s, "draining", False) or getattr(s, "market_halt_done", False):
+                continue
+            if float(getattr(s, "allocated_capital_usd", 0.0) or 0.0) <= 0.0:
+                continue
+            dep = float(getattr(s, "deployed_at", 0.0) or 0.0)
+            if dep <= 0.0:
+                continue
+            nxt = float(getattr(s, "next_flip_at", 0.0) or 0.0)
+            if nxt <= dep:
+                nxt = dep + MIN_DEPLOY_HOLD_S
+            k = int(round((nxt - dep) / MIN_DEPLOY_HOLD_S))
+            if (
+                nxt - PRECOMPUTE_LEAD_S <= float(now) < nxt
+                and int(getattr(s, "precompute_kicked_epoch", 0) or 0) < k
+            ):
+                epoch_kick = True
+                epoch_kicks.append((s, "pre", k))
+            elif float(now) >= nxt and int(
+                getattr(s, "maturity_kicked_epoch", 0) or 0
+            ) < k:
+                epoch_kick = True
+                epoch_kicks.append((s, "mat", k))
+        should_run = (
+            due
+            or instant_trigger
+            or drain_kick
+            or epoch_kick
+            or (triggered and trigger_ok)
+        )
     else:
         should_run = ctx.switcher is not None and (due or rebalance_due or instant_trigger)
     if should_run and ctx.running:
+        if drain_kick:
+            for s in slots or ():
+                if getattr(s, "draining", False):
+                    s.drain_finalize_kicked = True  # type: ignore[attr-defined]
+        if epoch_kick:
+            for s, kind, k in epoch_kicks:
+                if kind == "pre":
+                    s.precompute_kicked_epoch = k  # type: ignore[attr-defined]
+                else:
+                    s.maturity_kicked_epoch = k  # type: ignore[attr-defined]
         ctx.rescan_plan_budget_usd = float(ctx.trading_bankroll)
         ctx._rescan_started_ts = now
         ctx._rescan_busy_logged = False

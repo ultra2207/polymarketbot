@@ -1078,11 +1078,32 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
     for slot in list(ctx.slots):
         if not slot.draining:
             continue
+        cancel_raised = False
         if not slot.quotes_cancelled:
             try:
                 slot.quotes_cancelled = bool(await asyncio.to_thread(slot.engine.cancel_all_quotes))
             except Exception as exc:  # noqa: BLE001
+                cancel_raised = True
                 log.warning(f"[PORTFOLIO] Drain cancel failed for {slot.condition_id[:12]}: {exc}")
+        if not slot.quotes_cancelled and not cancel_raised:
+            # The venue open-order listing can lag terminal orders
+            # indefinitely (2026-12-12 live: two venue-killed orders
+            # listed 10+ min after trades-based resolution, blocking
+            # this drain forever). Cancel-all pops every tracked order
+            # it cannot find live; tracked-live empty here + the flat
+            # check below is the deterministic empty condition, not
+            # the lagging listing.
+            active_quotes = getattr(slot.engine, "active_quotes", None)
+            if isinstance(active_quotes, dict) and not any(
+                str(qd.get("order_id") or "")
+                for qd in active_quotes.values()
+                if isinstance(qd, dict)
+            ):
+                slot.quotes_cancelled = True
+                log.info(
+                    f"[PORTFOLIO] Drain finalize {slot.condition_id[:12]}: no tracked "
+                    "live quotes remain (venue listing lags terminal orders); proceeding."
+                )
         if not slot.quotes_cancelled:
             continue
         pos = slot.engine.get_position(slot.condition_id) if hasattr(slot.engine, "get_position") else None
@@ -1097,6 +1118,9 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
                 end_reason=slot.drain_reason or "portfolio_rebalance",
                 accrued_reward_usd=getattr(slot.engine, "actual_market_reward_usd", None),
             )
+        _planned_cid = str(getattr(slot, "planned_incoming_cid", "") or "")
+        if _planned_cid:
+            ctx._drained_planned_cid = _planned_cid  # type: ignore[attr-defined]
         await _close_engine_quietly(slot.engine)
         portfolio.detach_slot(slot.condition_id)
         if slot in ctx.slots:
@@ -1216,6 +1240,7 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         if drain_why is not None:
             slot.draining = True
             slot.drain_reason = drain_why
+            slot.drain_finalize_kicked = False
             slot.engine.halt_trading(drain_why.replace("_", " "), cancel=False)
             if drain_why == "volatility_cooldown":
                 started_ts, until_ts = extract_engine_cooldown_window(slot.engine, slot.market, now)
@@ -1335,6 +1360,14 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         if str(c.get("condition_id") or "")
         not in (ctx.switch_excluded_conditions | cooldown_now | active_cids)
     ]
+    _planned_cid = str(getattr(ctx, "_drained_planned_cid", "") or "")
+    if _planned_cid:
+        ctx._drained_planned_cid = ""
+        remaining_cands.sort(
+            key=lambda c: 0
+            if str(c.get("condition_id") or "") == _planned_cid
+            else 1
+        )
     tried: set[str] = set()
     deployed_any = False
     while True:
