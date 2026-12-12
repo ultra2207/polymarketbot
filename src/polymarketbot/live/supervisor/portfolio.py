@@ -3171,6 +3171,43 @@ def _seconds_to_epoch_reset(now: float) -> float:
     return 86400.0 - (float(now) % 86400.0)
 
 
+def _slot_flip_gate(slot: MarketSlot, now: float) -> tuple[bool, float]:
+    """Whether a flip check may run for ``slot`` now, and cooldown remaining.
+
+    Operator cadence (2026-12-12): the 60s scan refreshes DATA; flip
+    decisions are not re-made for every funded market on every scan. A
+    slot's shares carry a per-tranche 5-minute maturity clock — the check
+    runs when a tranche matures (latest cached data is then <60s old),
+    on a flat slot immediately (nothing to mature), or instantly when a
+    volatility hold is active (event-driven, never waits out the timer).
+    Returns ``(eligible, cooldown_remaining_s)``.
+    """
+    eng = slot.engine
+    hold_s = max(
+        0.0, float(getattr(eng, "_volatility_cooldown_until", 0.0) or 0.0) - float(now)
+    )
+    if hold_s > 0.0:
+        return True, hold_s
+    shares = abs(float(getattr(eng, "shares_yes", 0.0) or 0.0)) + abs(
+        float(getattr(eng, "shares_no", 0.0) or 0.0)
+    )
+    if shares <= 1e-9:
+        return True, 0.0
+    mature_fn = getattr(eng, "_mature_lot_qty", None)
+    if not callable(mature_fn):
+        return True, 0.0
+    mature = float(mature_fn("YES", now)) + float(mature_fn("NO", now))
+    return mature > 1e-9, 0.0
+
+
+def _slot_horizon_s(slot: MarketSlot) -> float:
+    """Remaining horizon the stay-vs-switch calculation prices over."""
+    days = _coerce_float(slot.market.get("days_to_resolution") or slot.market.get("days_left"))
+    if days is not None and days > 0.0:
+        return float(days) * 86400.0
+    return 86400.0
+
+
 def rotate_crowded_slots(
     ctx: RunContext,
     *,
@@ -3179,22 +3216,26 @@ def rotate_crowded_slots(
     now: float,
     friction_fn: Any = None,
 ) -> MarketSlot | None:
-    """Drain crowded active slots immediately (operator rule 2026-12-12).
+    """Flip-check slots at their decision cadence (operator rule 2026-12-12).
 
-    Compares each active non-draining slot's live refreshed expected daily
-    yield (under current ``slot.comp_score``) against the marginal
-    redeploy yield from the combined solve's water level. A slot beaten
-    at the margin (``water * cap <= live yield`` is the only skip) rotates
-    right away — the amortized switching-cost hurdle no longer gates
-    crowding exits — except inside ``EPOCH_RESET_GUARD_S`` of the daily
-    00:00 UTC epoch reset, where the slot is kept for accrual
-    crystallization and rotation resumes on the next scan after reset.
+    The 60s scan is a background data refresh (async rescan task + KKT
+    cache supervisor), never a flip-decision cadence for the whole book:
+    a slot is checked when its oldest fill tranche matures (per-share
+    5-minute clock; exits themselves stay capped at mature lots in
+    Tier-2 sizing), immediately when flat, or instantly on a volatility
+    hold. The check prices on the latest cached data (<60s old).
 
-    Every crowded slot that clears its own hurdle is drained in the same scan
-    while the measured cancel/replace window still covers the extra solves: a
-    single slow competitor can crater several funded markets at once, and
-    draining one per 60 s cycle left the rest quoting into the crowd. Returns
-    the first slot drained (``None`` when none clears).
+    Decisions: crowded out (water x cap > live yield) rotates right away
+    — no switching-cost hurdle — except inside ``EPOCH_RESET_GUARD_S`` of
+    the daily reset. On a volatility hold the stay-vs-switch calculation
+    decides: staying earns the live yield only after the hold ends,
+    switching earns the water yield from now, over the slot horizon.
+    Risk-forced exits (hostile/exit-gate/floor drains elsewhere) rotate
+    unconditionally and never reach this yield comparison.
+
+    Every slot cleared in the same pass drains while the measured
+    cancel/replace window still covers the extra solves. Returns the
+    first slot drained (``None`` when none clears).
     """
     active_slots = [
         s
@@ -3219,6 +3260,13 @@ def rotate_crowded_slots(
 
     slot_yields: list[tuple[float, MarketSlot]] = []
     for slot in active_slots:
+        # Per-share maturity gate: a slot whose fills are all younger than
+        # the 5-minute rotation clock is not flip-checked this scan (its
+        # check runs when a tranche matures, on data <60s old). Flat slots
+        # and volatility-held slots check immediately.
+        eligible, _hold_s = _slot_flip_gate(slot, now)
+        if not eligible:
+            continue
         y_slot = _slot_live_daily_yield(slot, scan_by_cid, now=now)
         if y_slot is not None:
             slot_yields.append((y_slot / max(float(slot.allocated_capital_usd), 1e-6), slot))
@@ -3284,7 +3332,17 @@ def rotate_crowded_slots(
         # The freed capital lands at the margin, so it earns the water level,
         # not the top candidate's first-slice yield.
         y_cand = water_yield * cap
-        if y_cand <= y_now:
+        _eligible, hold_s = _slot_flip_gate(slot, now)
+        if hold_s > 0.0:
+            # Volatility hold (event-driven, checked instantly — never
+            # waits out the 5-minute share timer): staying earns the live
+            # yield only after the hold ends; switching earns the water
+            # yield from now. Rotate iff switching beats staying over the
+            # slot horizon; otherwise stay and requote when the hold ends.
+            horizon_s = _slot_horizon_s(slot)
+            if y_cand * horizon_s <= y_now * max(0.0, horizon_s - hold_s):
+                continue
+        elif y_cand <= y_now:
             continue
 
         eng = slot.engine
@@ -3312,7 +3370,9 @@ def rotate_crowded_slots(
             log.info(
                 f"[PORTFOLIO ROTATE] {slot.condition_id[:12]} "
                 f"${y_now:.2f}/d -> water ${water_yield * cap:.2f}/d "
-                f"(reset {reset_s / 60.0:.0f}min)"
+                f"(reset {reset_s / 60.0:.0f}min"
+                + (f", cd{hold_s:.0f}s" if hold_s > 0.0 else "")
+                + ")"
             )
             if first_drained is None:
                 first_drained = slot
