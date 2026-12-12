@@ -89,7 +89,12 @@ def scan_universe(bankroll_usd: float, out: Path = SCAN_OUT) -> dict[str, Any]:
         "candidates": candidates,
     }
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(payload, default=str))
+    # Atomic publish: the measurements file only ever holds a COMPLETE scan
+    # (daemon writes full artifacts only; a kill mid-write leaves the
+    # previous complete scan in place for the curve sweep to read).
+    _tmp = out.with_name(f".{out.name}.tmp")
+    _tmp.write_text(json.dumps(payload, default=str))
+    _tmp.replace(out)
     log.info(
         f"[CAPITAL CURVE] wrote {len(candidates)} measured candidates -> {out} "
         f"in {time.time() - started:.1f}s"
@@ -227,8 +232,21 @@ def sweep(
     return rows
 
 
-def aggregate(jsonl_path: Path = CURVE_JSONL, out: Path = CURVE_OUT) -> dict[str, Any]:
-    """Read the persisted rows back into one curve document."""
+def aggregate(
+    jsonl_path: Path = CURVE_JSONL,
+    out: Path = CURVE_OUT,
+    *,
+    expected_points: int | None = None,
+) -> dict[str, Any]:
+    """Read the persisted rows back into one curve document.
+
+    The JSONL is the sweep's sidecar (one row per level, written as it
+    solves). Only a COMPLETE sweep — ``expected_points`` rows known to the
+    caller — is promoted to the main curve file live readers size from;
+    a partial aggregate goes to the ``.partial`` sidecar next to it and
+    the previous complete curve stays in place (daemon writes full
+    artifacts only). The publish itself is atomic (tmp + replace).
+    """
     rows: list[dict[str, Any]] = []
     if jsonl_path.exists():
         for line in jsonl_path.read_text(errors="ignore").splitlines():
@@ -245,8 +263,20 @@ def aggregate(jsonl_path: Path = CURVE_JSONL, out: Path = CURVE_OUT) -> dict[str
         "capital_max": rows[-1]["capital"] if rows else None,
         "rows": rows,
     }
-    out.write_text(json.dumps(document, default=str))
-    log.info(f"[CAPITAL CURVE] aggregate {len(rows)} levels -> {out}")
+    complete = expected_points is not None and len(rows) >= int(expected_points)
+    target = out if complete else out.with_name(f"{out.stem}.partial{out.suffix}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    _tmp = target.with_name(f".{target.name}.tmp")
+    _tmp.write_text(json.dumps(document, default=str))
+    _tmp.replace(target)
+    if complete:
+        log.info(f"[CAPITAL CURVE] aggregate {len(rows)} levels -> {target}")
+    else:
+        log.warning(
+            f"[CAPITAL CURVE] partial aggregate ({len(rows)} of "
+            f"{expected_points} levels) -> {target}; previous complete "
+            f"curve at {out} retained"
+        )
     return document
 
 
@@ -410,7 +440,7 @@ def main(argv: list[str] | None = None) -> int:
             f"markets (scan fetched {fetched_at})"
         )
         sweep(candidates, levels, measurements_fetched_at=fetched_at)
-        aggregate()
+        aggregate(expected_points=len(levels))
     if not (args.scan or args.curve):
         parser.print_help()
     return 0

@@ -158,8 +158,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=3600.0,
         help=(
-            "Seconds between bounded tape refits in the background (default: 3600s). "
-            "The first block runs at startup; 0 disables refitting."
+            "DEPRECATED (accepted, ignored): refit production moved to the "
+            "measurement daemon (job refit_blocks) — live never does the "
+            "daemon's job. Kept so existing command lines keep parsing."
         ),
     )
     parser.add_argument(

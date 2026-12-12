@@ -848,6 +848,61 @@ def find_optimal_lp_markets(
                 },
                 state._UNIVERSE_CACHE_MAX_ENTRIES,
             )
+        elif fetch_budget_s is not None:
+            # Bounded live/paper scan NEVER walks the census — completing
+            # it is the measurement daemon's job (operator rule
+            # 2026-12-12: live consumes daemon output read-only; the main
+            # cache holds complete censuses only, partials live in the
+            # sidecar). Consume the daemon's partial sidecar as-is; with
+            # nothing on disk, refuse loudly instead of doing a 600s walk
+            # inline (measured startup block, 2026-12-12 16:23).
+            partial = _read_partial_universe()
+            if not partial or not partial[0]:
+                logger.error(
+                    "[SCANNER UNIVERSE ABSENT] no reward census on disk "
+                    f"({state.UNIVERSE_CACHE_PATH} or its .partial sidecar); "
+                    "bounded live scan does not walk the universe — the "
+                    "measurement daemon's census job owns it. Returning no "
+                    "candidates until a census exists."
+                )
+                return []
+            seed_markets_b, seed_cursor_b = partial
+            sidecar_fetched_at = now
+            for _candidate_path in (
+                _universe_partial_path(),
+                Path(state.UNIVERSE_CACHE_PATH),
+            ):
+                try:
+                    _payload = json.loads(
+                        _candidate_path.read_text(encoding="utf-8")
+                    )
+                    sidecar_fetched_at = float(_payload.get("fetched_at") or now)
+                    break
+                except (OSError, ValueError, TypeError):
+                    continue
+            logger.info(
+                f"[SCANNER UNIVERSE PARTIAL] using daemon partial census "
+                f"({len(seed_markets_b)} pools, cursor={seed_cursor_b!r}) for "
+                "this bounded live scan; completion stays with the daemon"
+            )
+            universe_source = "partial-sidecar"
+            raw_markets = seed_markets_b
+            pages = -(-len(seed_markets_b) // int(_PROTOCOL_PAGE_SIZE))
+            universe_fetch_s = 0.0
+            truncation = ("in_progress", seed_cursor_b)
+            universe_age_s = max(0.0, now - sidecar_fetched_at)
+            state._cache_put(
+                state._UNIVERSE_CACHE,
+                _UNIVERSE_CACHE_KEY,
+                {
+                    "markets": raw_markets,
+                    "pages": pages,
+                    "fetch_s": universe_fetch_s,
+                    "fetched_at": sidecar_fetched_at,
+                    "truncation": list(truncation),
+                },
+                state._UNIVERSE_CACHE_MAX_ENTRIES,
+            )
         else:
             partial = _read_partial_universe()
             seed_markets, seed_cursor = (

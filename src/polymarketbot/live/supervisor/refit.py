@@ -1,155 +1,64 @@
-"""Bounded background refits driven by the supervision clock.
+"""Refit-block production lives in the measurement daemon, not live.
 
-The live supervisor must not stop quoting while a fitter reads the tape.  A
-block is therefore a separate ``python -m polymarketbot.tools.refit`` process:
-it is bounded by ``--max-partitions`` and by each fitter's timeout, it resumes
-from ``data/derived/refit_state.json`` if a previous block was killed, and it
-publishes artifacts with ``os.replace`` so the engine never reads a half-written
-file.
+Historically the supervisor spawned bounded ``tools.refit`` blocks from
+inside the trading process (one tape partition per block, hourly). That
+made the live process a measurement producer — the same class of leak as
+the startup census walk (measured 2026-12-12: paper startup blocked
+>600s completing the daemon's census). Operator rule: live/paper consume
+daemon artifacts read-only and never do the daemon's job; daemon writers
+publish complete artifacts only, everything partial stays in sidecars.
 
-One block runs at supervisor startup and then every ``--refit-every`` seconds
-(default 3600).  Only one block may be in flight; a due block is skipped while
-the previous one is still running.  ``--refit-every 0`` disables the cadence.
-The loop reloads changed artifacts at its next tick boundary, never inside a
-tick.
+Production now runs as daemon job ``refit_blocks``
+(``polymarketbot.tools.refit --max-partitions 1 --partition-timeout 60``,
+the same cadence/block size the supervisor used). This module keeps the
+supervisor-facing API (``start``/``supervise``/``shutdown``) as no-ops so
+startup/loop wiring is unchanged; the ``--refit-*`` CLI flags are accepted
+for compatibility and ignored.
 """
 
 from __future__ import annotations
 
 import asyncio
-import os
-import sys
-import time
 from contextlib import suppress
-from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import Any
 
 from polymarketbot.logs import get_logger
 
-if TYPE_CHECKING:  # the run record only appears in annotations
-    from polymarketbot.live.supervisor.context import RunContext
-
 log = get_logger("real_money_trader")
 
-_REPO_ROOT = Path(__file__).resolve().parents[4]
+_LOGGED = False
 
 
-def _block_command(ctx: RunContext) -> list[str]:
-    return [
-        sys.executable,
-        "-m",
-        "polymarketbot.tools.refit",
-        "--max-partitions",
-        str(max(1, int(ctx.args.refit_max_partitions))),
-        "--partition-timeout",
-        f"{float(ctx.args.refit_partition_timeout):.1f}",
-    ]
-
-
-async def _run_block(ctx: RunContext) -> int:
-    command = _block_command(ctx)
-    env = os.environ.copy()
-    source = str(_REPO_ROOT / "src")
-    existing = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = source if not existing else source + os.pathsep + existing
-    log.info("[REFIT] block start: " + " ".join(command))
-    proc = await asyncio.create_subprocess_exec(
-        *command,
-        cwd=str(_REPO_ROOT),
-        env=env,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-    )
-    ctx.refit_process = proc
-    try:
-        output, _ = await proc.communicate()
-        returncode = int(proc.returncode or 0)
-    except asyncio.CancelledError:
-        if os.name == "nt":
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill",
-                "/F",
-                "/T",
-                "/PID",
-                str(proc.pid),
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await killer.wait()
-        else:
-            proc.terminate()
-        with suppress(Exception):
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
-        if proc.returncode is None:
-            proc.kill()
-            with suppress(Exception):
-                await proc.wait()
-        raise
-    finally:
-        ctx.refit_process = None
-    text = (output or b"").decode("utf-8", "replace").strip()
-    if text:
-        log.info(f"[REFIT] block output: {text[-2000:]}")
-    if returncode == 0:
-        log.info("[REFIT] block finished; changed artifacts reload at the next tick")
-    else:
-        ctx.refit_failures += 1
-        log.warning(
-            f"[REFIT] block exited {returncode} "
-            f"(failure {ctx.refit_failures}); the previous artifacts stay live"
+def _log_once() -> None:
+    global _LOGGED
+    if not _LOGGED:
+        _LOGGED = True
+        log.info(
+            "[REFIT] production moved to the measurement daemon "
+            "(job refit_blocks); live does not spawn refit blocks"
         )
-    return returncode
 
 
-def _launch(ctx: RunContext, now: float) -> None:
-    ctx.last_refit_at = now
-    ctx.refit_task = asyncio.create_task(_run_block(ctx))
+def start(ctx: Any) -> None:
+    """No-op: the daemon owns refit production (see module docstring)."""
+    _log_once()
 
 
-def start(ctx: RunContext) -> None:
-    """Launch the startup block (the first supervision tick reloads its output)."""
-    if float(getattr(ctx.args, "refit_every", 0.0) or 0.0) <= 0.0:
-        return
-    if ctx.refit_task is None:
-        _launch(ctx, time.time())
-
-
-async def supervise(ctx: RunContext, now: float) -> None:
-    """Collect a finished block and start the next one when it is due."""
-    every = float(getattr(ctx.args, "refit_every", 0.0) or 0.0)
-    if every <= 0.0:
-        return
-    task = ctx.refit_task
-    if task is not None:
-        if not task.done():
-            return
+async def supervise(ctx: Any, now: float) -> None:
+    """No-op, kept for loop wiring. Reaps a legacy task defensively."""
+    task = getattr(ctx, "refit_task", None)
+    if task is not None and task.done():
         ctx.refit_task = None
-        if task.cancelled():
-            return
-        error = task.exception()
-        if error is not None:
-            ctx.refit_failures += 1
-            log.warning(f"[REFIT] block raised: {error}")
-    if now - ctx.last_refit_at >= every:
-        _launch(ctx, now)
+        with suppress(BaseException):
+            task.exception()
 
 
-async def shutdown(ctx: RunContext) -> None:
-    """Cancel an in-flight block and wait for its process to be reaped.
-
-    The supervisor loop calls this from its ``finally`` while it may itself be
-    handling a cancellation.  ``asyncio.CancelledError`` is a ``BaseException``,
-    so it must be swallowed explicitly: a refit cancellation is an expected
-    shutdown event, never an error that escapes into the runner.
-    """
-    task = ctx.refit_task
+async def shutdown(ctx: Any) -> None:
+    """Cancel a legacy in-flight block if one somehow exists."""
+    task = getattr(ctx, "refit_task", None)
     ctx.refit_task = None
     if task is None or task.done():
         return
     task.cancel()
-    try:
+    with suppress(asyncio.CancelledError):
         await task
-    except asyncio.CancelledError:
-        pass
-    except Exception as exc:  # noqa: BLE001 - shutdown must finish
-        log.warning(f"[REFIT] block shutdown raised: {exc}")

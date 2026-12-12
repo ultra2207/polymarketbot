@@ -47,6 +47,22 @@ from polymarketbot.tools.tape_reader import read_tape
 
 log = get_logger("tools.ctf_quote_fill_horizon")
 
+
+def _write_artifact_atomic(target: Path, artifact: dict) -> None:
+    """Write ``artifact`` to ``target`` atomically (tmp in same dir + replace).
+
+    The main artifact only ever holds a COMPLETE document: a daemon job
+    killed mid-dump must leave the previous complete artifact readable, not
+    a truncated half-write (operator rule 2026-12-12: daemon writes full
+    stuff only; anything partial belongs in a sidecar, and this writer has
+    no partial state — merge inputs are fully built in memory first).
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(artifact, fh, indent=2)
+    tmp.replace(target)
+
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 TAPE_DIR = _REPO_ROOT / "data" / "tape"
 DEFAULT_OUT = _REPO_ROOT / "data" / "derived" / "ctf_quote_fill_horizon.json"
@@ -1275,9 +1291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{skipped} null replacement(s) skipped (prior measured cell kept), "
                 f"{len(keyed)} cell(s) total"
             )
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with open(target, "w", encoding="utf-8") as fh:
-            json.dump(artifact, fh, indent=2)
+        _write_artifact_atomic(target, artifact)
         log.info(f"wrote {target} ({artifact['coverage']['fills']:,} measured fills)")
         for cell in artifact["cells"]:
             log.info(
@@ -1295,9 +1309,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         artifact["decay"] = measure_decay(
             hours=args.hours, grid_s=args.grid_s, horizons=horizons
         )
-        out.parent.mkdir(parents=True, exist_ok=True)
-        with open(out, "w", encoding="utf-8") as fh:
-            json.dump(artifact, fh, indent=2)
+        _write_artifact_atomic(out, artifact)
         for cell in artifact["decay"]["cells"]:
             log.info(
                 f"  gap {cell['horizon_s']:>5.0f}s  survive={cell['survival_any']} "
@@ -1355,9 +1367,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"{replaced} cell(s) replaced, {skipped} null replacement(s) skipped "
             f"(prior measured cell kept), {len(keyed)} cell(s) total"
         )
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with open(out, "w", encoding="utf-8") as fh:
-        json.dump(artifact, fh, indent=2)
+    _write_artifact_atomic(out, artifact)
     log.info(
         f"wrote {out} ({artifact['coverage']['placements']:,} placements, "
         f"{artifact['coverage']['sell_prints']:,} SELL prints, "

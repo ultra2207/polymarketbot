@@ -291,11 +291,17 @@ def main(argv: list[str] | None = None) -> int:
         "source": "print_replay",
         "horizons": list(args.horizons),
     }
-    MARKOUT.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    # Atomic publish (tmp + replace in the target's directory): the daemon
+    # writes complete artifacts only, so a kill mid-write leaves the previous
+    # complete markout readable instead of a truncated half-write.
+    markout_tmp = MARKOUT.with_name(f".{MARKOUT.name}.tmp")
+    markout_tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    markout_tmp.replace(MARKOUT)
     log.info(f"markout artifact merged: {len(payload['cells'])} cells -> {MARKOUT}")
 
     out_path = Path(args.out)
-    out_path.write_text(
+    out_tmp = out_path.with_name(f".{out_path.name}.tmp")
+    out_tmp.write_text(
         json.dumps(
             {
                 "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -307,6 +313,7 @@ def main(argv: list[str] | None = None) -> int:
         ),
         encoding="utf-8",
     )
+    out_tmp.replace(out_path)
     log.info(f"per-market loss artifact written: {len(per_market):,} markets in {time.time() - started:.1f}s")
     return 0
 

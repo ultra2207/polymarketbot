@@ -154,6 +154,22 @@ JOBS: tuple[Job, ...] = (
         validates_cells=True,
     ),
     Job("exit_calibration", "polymarketbot.tools.exit_calibration", 86400, 280, ("census", "--seconds", "240")),
+    # Refit-block production (queue_fit / deskew_calibration /
+    # reserve_calibration / risk partials -> combined live artifacts).
+    # This ran inside the live supervisor until 2026-12-12; live/paper
+    # never do the daemon's job. Same cadence/block size the supervisor
+    # used (--refit-every 3600, 1 partition, 60s per fitter): partials are
+    # per-partition complete files and combine publishes atomically only
+    # when the summed sample meets each fitter's floor, so a killed block
+    # leaves the previous complete artifacts live-readable.
+    Job(
+        "refit_blocks",
+        "polymarketbot.tools.refit",
+        3600,
+        280,
+        ("--max-partitions", "1", "--partition-timeout", "60.0"),
+        failure_retry_s=300.0,
+    ),
 )
 
 
