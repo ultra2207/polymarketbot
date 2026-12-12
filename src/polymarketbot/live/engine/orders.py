@@ -252,6 +252,28 @@ class OrderSyncMixin:
             return None
         return [t for t in trades if isinstance(t, dict)]
 
+    def _venue_lists_open_order(self, order_id: str) -> bool | None:
+        """Whether the per-market open-order listing contains ``order_id``.
+
+        ``None`` when the listing is unreadable — unknown is never treated
+        as absent. This is the authoritative open check the get_order
+        search is not: a just-placed order can be missing from the search
+        for seconds while the listing already carries it (2026-12-12 live:
+        two orders resolved "venue-cancelled" 1-2s after placement were
+        still live at shutdown and needed manual cancel).
+        """
+        fetch = getattr(self.clob_client, "get_open_orders", None)
+        if not callable(fetch):
+            return None
+        try:
+            open_orders = fetch(market=self.condition_id)
+        except ClobAPIError as e:
+            logger.warning(f"Open-order read failed during order resolution: {e}")
+            return None
+        if not isinstance(open_orders, list):
+            return None
+        return any(self._order_id_of(o) == order_id for o in open_orders)
+
     def _book_pending_trade_fills(
         self,
         coid: str,
@@ -908,6 +930,21 @@ class OrderSyncMixin:
                     f"Order {order_id} resolved filled from trades "
                     f"({prev_matched + delta:.2f}/{quote_size:.2f} shares)"
                 )
+                return
+            listed_open = self._venue_lists_open_order(order_id)
+            if listed_open is not False:
+                # Live on the venue (search indexing lag) or the listing
+                # is unreadable: never drop on absent evidence. Any
+                # partial fill above is booked; the remainder (or the
+                # whole order) stays tracked until positively resolved.
+                if not qdata.get("_orphan_warned"):
+                    qdata["_orphan_warned"] = True
+                    logger.warning(
+                        f"Order {order_id} absent from get_order search with no "
+                        f"matching trades but venue listing "
+                        f"{'still lists it open' if listed_open else 'is unreadable'}; "
+                        "keeping it tracked until positively resolved"
+                    )
                 return
             self._drop_cancelled_order(
                 qid,

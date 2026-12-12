@@ -1086,13 +1086,13 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
                 cancel_raised = True
                 log.warning(f"[PORTFOLIO] Drain cancel failed for {slot.condition_id[:12]}: {exc}")
         if not slot.quotes_cancelled and not cancel_raised:
-            # The venue open-order listing can lag terminal orders
-            # indefinitely (2026-12-12 live: two venue-killed orders
-            # listed 10+ min after trades-based resolution, blocking
-            # this drain forever). Cancel-all pops every tracked order
-            # it cannot find live; tracked-live empty here + the flat
-            # check below is the deterministic empty condition, not
-            # the lagging listing.
+            # Cancel-all now actively cancels every venue-listed id
+            # (even untracked ones) and re-reads before reporting
+            # (engine/lifecycle.py). A listing that STILL holds ids
+            # after that active round is venue cache lag over terminal
+            # orders; tracked-live empty here + the flat check below
+            # is then the deterministic empty condition for this
+            # engine — a tracked order still live would block below.
             active_quotes = getattr(slot.engine, "active_quotes", None)
             if isinstance(active_quotes, dict) and not any(
                 str(qd.get("order_id") or "")

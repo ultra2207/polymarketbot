@@ -93,23 +93,55 @@ class LifecycleMixin:
             # trip; read the venue only after it has been paid.
             self._wait_venue_flight(max(0.0, cancel_rtt_s - cancel_elapsed_s))
 
-            try:
-                remaining = self.clob_client.get_open_orders(market=self.condition_id)
-            except ClobAPIError as e:
-                logger.error(
-                    f"Could not verify cancellations with the venue ({e}); keeping local quote state"
-                )
+            def _read_open_ids() -> set[str] | None:
+                try:
+                    listed = self.clob_client.get_open_orders(
+                        market=self.condition_id
+                    )
+                except ClobAPIError as e:
+                    logger.error(
+                        f"Could not verify cancellations with the venue ({e}); "
+                        "keeping local quote state"
+                    )
+                    return None
+                return {
+                    oid
+                    for oid in (self._order_id_of(o) for o in listed)
+                    if oid
+                }
+
+            def _fail_unverified() -> bool:
                 for qdata in self.active_quotes.values():
                     if qdata.get("order_id"):
                         qdata["status"] = "CANCELLING"
                 self.locked_cash = self._compute_locked_cash()
                 return False
 
-            remaining_ids = {
-                oid
-                for oid in (self._order_id_of(o) for o in remaining)
-                if oid
-            }
+            remaining_ids = _read_open_ids()
+            if remaining_ids is None:
+                return _fail_unverified()
+            if remaining_ids:
+                # The listing can carry orders local tracking no longer
+                # holds (resolved away during search indexing lag,
+                # 2026-12-12 live: two such orders blocked drain and
+                # shutdown for 15+ min) — those were never
+                # cancel-attempted above. Cancel every listed id by
+                # number, pay one more measured flight, and re-read:
+                # confirmation must be against a listing we actively
+                # tried to empty.
+                round_started = time.perf_counter()
+                for oid in sorted(remaining_ids):
+                    try:
+                        self.clob_client.cancel_order(oid)
+                    except Exception:  # noqa: BLE001 - the re-read below decides
+                        pass
+                self._wait_venue_flight(
+                    max(0.0, cancel_rtt_s - (time.perf_counter() - round_started))
+                )
+                reread_ids = _read_open_ids()
+                if reread_ids is None:
+                    return _fail_unverified()
+                remaining_ids = reread_ids
             for qid, qdata in list(self.active_quotes.items()):
                 order_id = str(qdata.get("order_id", "") or "")
                 if order_id and order_id in remaining_ids:
