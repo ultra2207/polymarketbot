@@ -405,6 +405,7 @@ class ContinuousKktCache:
         switch_cost_usd_by_cid: Mapping[str, float] | None = None,
         payback_horizon_seconds: float = 3600.0,
         now: float | None = None,
+        shadow_lambda_override: float | None = None,
     ) -> CachedKktBook:
         """Publish a newly solved global KKT book + ranked waitlist."""
         ts = float(now if now is not None else time.time())
@@ -447,6 +448,17 @@ class ContinuousKktCache:
 
         if positive_marginals:
             shadow_lambda = min(positive_marginals)
+        # Exact shadow price from the solve's own KKT lambda when the caller
+        # captured it (water_out): the min-marginal above is only an
+        # approximation (lot-bound slices price away from lambda), and
+        # rotation screening reads this number as the water level.
+        if shadow_lambda_override is not None:
+            try:
+                _ov = float(shadow_lambda_override)
+            except (TypeError, ValueError):
+                _ov = 0.0
+            if math.isfinite(_ov) and _ov > 0.0:
+                shadow_lambda = _ov
 
         cands_by_cid: dict[str, dict[str, Any]] = {}
         waitlist: list[dict[str, Any]] = []

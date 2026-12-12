@@ -777,12 +777,14 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
             item = _enrich_candidate_for_kkt(cand)
             if item is not None:
                 enriched_pool.append(item)
+        water: list[float] = []
         plans = solve_portfolio_kkt(
             candidates=enriched_pool,
             budget_usd=float(ctx.trading_bankroll or 0.0),
             skip_neg_risk=skip_neg_risk,
             excluded_conditions=excluded,
             now=now,
+            water_out=water,
         )
         cache = getattr(ctx, "kkt_cache", None)
         if cache is None:
@@ -808,6 +810,7 @@ async def refresh_kkt_cache_once(ctx: RunContext, now: float) -> None:
             active_cids=active_cids,
             switch_cost_usd_by_cid=switch_costs,
             now=now,
+            shadow_lambda_override=water[0] if water else None,
         )
         waitlist = cache.get_waitlist_candidates(
             excluded_conditions=excluded,

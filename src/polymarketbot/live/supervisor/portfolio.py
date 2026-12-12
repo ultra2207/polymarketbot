@@ -21,6 +21,7 @@ from polymarketbot.fees import FeeScheduleUnreadable, schedule_for_market
 from polymarketbot.fill_model import queue_fill_multiplier
 from polymarketbot.gamma import GammaClient
 from polymarketbot.live.runner_market import (
+    MARKET_STATUS_INTERVAL,
     _coerce_float,
     neg_risk_settlement_available,
     resolve_candidate_market_details,
@@ -3266,7 +3267,7 @@ def rotate_crowded_slots(
     if not pool_new:
         return None
 
-    slot_yields: list[tuple[float, MarketSlot]] = []
+    slot_yields: list[tuple[float, float, MarketSlot]] = []
     for slot in active_slots:
         # Per-share maturity gate: a slot whose fills are all younger than
         # the 5-minute rotation clock is not flip-checked this scan (its
@@ -3278,10 +3279,49 @@ def rotate_crowded_slots(
         slot.last_flip_check_ts = float(now)
         y_slot = _slot_live_daily_yield(slot, scan_by_cid, now=now)
         if y_slot is not None:
-            slot_yields.append((y_slot / max(float(slot.allocated_capital_usd), 1e-6), slot))
+            slot_yields.append(
+                (y_slot / max(float(slot.allocated_capital_usd), 1e-6), float(y_slot), slot)
+            )
     if not slot_yields:
         return None
     slot_yields.sort(key=lambda item: item[0])
+
+    # Screen-then-confirm: the background KKT cache already solved the
+    # full book within the last scan interval and publishes its exact
+    # shadow price (water level). If that water cannot beat ANY eligible
+    # slot's live yield, the combined solve below cannot rotate anyone
+    # either, so skip it this pass. Any screened-in slot (or any
+    # volatility-held slot, whose stay-vs-switch calc prices exactly)
+    # still gets the full combined solve with incumbent-shifted curves.
+    # Missing/stale cache falls through to the solve unchanged. The
+    # screen can only delay a crowding rotation to the next cache
+    # refresh (~30s) when the two solves' water levels disagree; it
+    # never rotates or retains by itself.
+    _cache = getattr(ctx, "kkt_cache", None)
+    _book = _cache.snapshot() if _cache is not None else None
+    if _book is not None:
+        _lam = _coerce_float(getattr(_book, "shadow_lambda", None))
+        _age_s = float(now) - float(getattr(_book, "solved_ts", 0.0) or 0.0)
+        if (
+            _lam is not None
+            and math.isfinite(_lam)
+            and _lam > 0.0
+            and 0.0 <= _age_s <= MARKET_STATUS_INTERVAL
+        ):
+            def _screens_beaten(_item: tuple[float, float, MarketSlot]) -> bool:
+                _r, _y_now, _s = _item
+                _e, _hold = _slot_flip_gate(_s, now)
+                if _hold > 0.0:
+                    return True
+                return _lam * float(_s.allocated_capital_usd) > _y_now  # type: ignore[operator]
+
+            if not any(_screens_beaten(it) for it in slot_yields):
+                log.info(
+                    f"[PORTFOLIO ROTATE] Cached water ${_lam:.2f}/USD/day x cap beats "
+                    f"none of {len(slot_yields)} eligible slot(s) (cache age "
+                    f"{_age_s:.0f}s); combined solve skipped this pass."
+                )
+                return None
 
     # One portfolio-wide solve over the active slots at their current capital
     # plus every new candidate. Its shadow yield is the marginal yield a freed
@@ -3322,7 +3362,7 @@ def rotate_crowded_slots(
     budget_s = _rotation_budget_seconds(active_slots)
     started = time.monotonic()
     first_drained: MarketSlot | None = None
-    for _roi, slot in slot_yields:
+    for _roi, y_now, slot in slot_yields:
         if first_drained is not None:
             if budget_s is None:
                 # No measured round trip: one rotation is the only safe count.
@@ -3335,9 +3375,9 @@ def rotate_crowded_slots(
                 )
                 break
         cap = float(slot.allocated_capital_usd)
-        y_now = _slot_live_daily_yield(slot, scan_by_cid, now=now)
-        if y_now is None:
-            continue
+        # y_now is the same-pass measurement from the eligibility loop
+        # above (same scan snapshot, same `now`); re-solving it per slot
+        # here only re-priced the identical number.
         # The freed capital lands at the margin, so it earns the water level,
         # not the top candidate's first-slice yield.
         y_cand = water_yield * cap
