@@ -51,11 +51,6 @@ from polymarketbot.strategy.reward.marginal import (
     marginal_total_yield,
 )
 from polymarketbot.strategy.reward.scanner import find_optimal_lp_markets
-from polymarketbot.strategy.reward.switching import (
-    calculate_switching_cost,
-    evaluate_switching_hurdle,
-    solve_switching_hurdle_inputs,
-)
 from polymarketbot.strategy.sizing import SizingInputsUnmeasured, resolve_min_k_ticks
 
 if TYPE_CHECKING:
@@ -3147,6 +3142,18 @@ def _rotation_budget_seconds(active_slots: list[MarketSlot]) -> float | None:
     return max(windows) if windows else None
 
 
+#: Seconds before the daily reward epoch reset (00:00 UTC) inside which a
+#: crowded slot is kept for accrual crystallization instead of rotated.
+#: Operator-stated 2026-12-12: "unless literally a few minutes away from
+#: reset, switch right away if crowded out or exiting for any reason."
+EPOCH_RESET_GUARD_S = 300.0
+
+
+def _seconds_to_epoch_reset(now: float) -> float:
+    """Seconds until the next 00:00 UTC reward epoch reset (daily protocol)."""
+    return 86400.0 - (float(now) % 86400.0)
+
+
 def rotate_crowded_slots(
     ctx: RunContext,
     *,
@@ -3155,12 +3162,16 @@ def rotate_crowded_slots(
     now: float,
     friction_fn: Any = None,
 ) -> MarketSlot | None:
-    """Drain crowded active slots whose uncrowded candidate clears switching cost.
+    """Drain crowded active slots immediately (operator rule 2026-12-12).
 
-    Compares each active non-draining slot's live refreshed expected daily yield
-    (under current ``slot.comp_score``) against the highest-yielding non-active
-    candidate funded at the same capital slice. Enforces exact measured crossing
-    friction + unquoted interval hurdle via ``switching.py``;
+    Compares each active non-draining slot's live refreshed expected daily
+    yield (under current ``slot.comp_score``) against the marginal
+    redeploy yield from the combined solve's water level. A slot beaten
+    at the margin (``water * cap <= live yield`` is the only skip) rotates
+    right away — the amortized switching-cost hurdle no longer gates
+    crowding exits — except inside ``EPOCH_RESET_GUARD_S`` of the daily
+    00:00 UTC epoch reset, where the slot is kept for accrual
+    crystallization and rotation resumes on the next scan after reset.
 
     Every crowded slot that clears its own hurdle is drained in the same scan
     while the measured cancel/replace window still covers the extra solves: a
@@ -3233,10 +3244,7 @@ def rotate_crowded_slots(
     if not plans or not water or not math.isfinite(water[0]) or water[0] <= 0.0:
         return None
     water_yield = float(water[0])  # USD per USD per day at the margin
-    top_cand = plans[0]["candidate"]
-    top_cid = str(plans[0]["condition_id"])
 
-    measure_friction = friction_fn or _sizing_mod.measure_crossing_friction_pct
     budget_s = _rotation_budget_seconds(active_slots)
     started = time.monotonic()
     first_drained: MarketSlot | None = None
@@ -3263,43 +3271,17 @@ def rotate_crowded_slots(
             continue
 
         eng = slot.engine
-        crossing_pct = measure_friction(
-            condition_id=top_cid,
-            token_yes=str(top_cand.get("yes_token") or ""),
-            http_session=getattr(ctx, "l2_session", None),
-        )
-        switching_cost = calculate_switching_cost(
-            crossing_spread_friction_pct=crossing_pct,
-            allocated_capital=cap,
-        )
-        if not math.isfinite(switching_cost):
+        reset_s = _seconds_to_epoch_reset(now)
+        if reset_s <= EPOCH_RESET_GUARD_S:
             continue
-        unquoted_s = _measured_unquoted_seconds(slot)
-        cand_days = _coerce_float(top_cand.get("days_left") or top_cand.get("days_to_resolution"))
-        slot_days = _coerce_float(slot.market.get("days_to_resolution") or slot.market.get("days_left"))
-        horizon_days = (
-            min(cand_days, slot_days)
-            if (cand_days is not None and cand_days > 0.0 and slot_days is not None and slot_days > 0.0)
-            else (cand_days if (cand_days is not None and cand_days > 0.0) else slot_days)
-        )
-        measured_horizon_h = (float(horizon_days) * 24.0) if (horizon_days is not None and horizon_days > 0.0) else None
-        hurdle_pct, horizon_h, _rt = solve_switching_hurdle_inputs(
-            switching_cost=switching_cost,
-            capital_moved=cap,
-            yield_now_daily=y_now,
-            yield_candidate_daily=y_cand,
-            holding_horizon_hours=measured_horizon_h,
-            unquoted_seconds=unquoted_s,
-        )
-        if not math.isfinite(hurdle_pct) or not math.isfinite(horizon_h):
-            continue
-        should_rotate, hurdle_thr, reason = evaluate_switching_hurdle(
-            y_net_current=y_now,
-            y_net_candidate=y_cand,
-            switching_cost=switching_cost,
-            switch_hurdle_pct=hurdle_pct,
-            horizon_hours=horizon_h,
-            amortize_costs=True,
+        # Crowded out and reset is not imminent: switch right away, no
+        # switching-cost hurdle (operator rule 2026-12-12). The freed
+        # capital lands at the water level, already shown > live yield.
+        should_rotate = True
+        hurdle_thr = 0.0
+        reason = (
+            f"crowded out: water ${y_cand:.2f}/d beats live ${y_now:.2f}/d "
+            f"at margin; epoch reset in {reset_s / 60.0:.0f}min, switching now"
         )
         if should_rotate:
             slot.draining = True
