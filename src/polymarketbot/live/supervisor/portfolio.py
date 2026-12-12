@@ -1651,7 +1651,9 @@ def _apply_measured_fill_side(cand: dict[str, Any]) -> dict[str, Any]:
 # DB path once at startup; paper and live each price from their own DB.
 _RUN_DB_PATH: Path | None = None
 _EPOCH_INPUTS_CACHE: dict[str, Any] = {"mtime": None, "path": None, "by_cid": {}}
-_EPOCH_MIN_SAMPLES = 5
+_EPOCH_MIN_SAMPLES = 3
+_SCAN_D_HISTORY: dict[str, list[float]] = {}
+_SCAN_D_MEDIAN_N = 5
 
 
 def set_run_db_path(path: str | Path | None) -> None:
@@ -1746,6 +1748,23 @@ def _enrich_candidate_for_milp(cand: dict[str, Any]) -> dict[str, Any] | None:
     cons_comp = _coerce_float(cand.get("conservative_competing_score") or cand.get("competing_score"))
     if cons_comp is not None:
         enriched["competing_score"] = cons_comp
+        # Scanner competing is a single-instant book snapshot: Kai's read
+        # 79.9 -> 99.9 -> 2.6 across consecutive solves (2026-12-13), and
+        # the 2.6 priced an ~88% pool share. Median over the last scans of
+        # this market (measured values only) steadies the snapshot.
+        _hist = _SCAN_D_HISTORY.setdefault(str(cand.get("condition_id") or ""), [])
+        _hist.append(float(cons_comp))
+        del _hist[:-_SCAN_D_MEDIAN_N]
+        if len(_hist) >= 2:
+            _sorted = sorted(_hist)
+            _mid = len(_sorted) // 2
+            _med = (
+                _sorted[_mid]
+                if len(_sorted) % 2
+                else 0.5 * (_sorted[_mid - 1] + _sorted[_mid])
+            )
+            enriched["competing_score"] = _med
+            enriched["conservative_competing_score"] = _med
     # Venue-epoch pricing: with live epoch history, the venue's own measured
     # pool and competing score replace the single scanner snapshot.
     _ep = _venue_epoch_inputs_by_cid().get(str(cand.get("condition_id") or ""))
