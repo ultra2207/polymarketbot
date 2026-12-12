@@ -203,6 +203,19 @@ class FillMixin:
         lots = getattr(self, "_fill_lots", {}).get(str(tok).upper(), [])
         return sum(float(q) for t, q in lots if float(t) <= cutoff)
 
+    def _lot_matured_since(self, tok: str, since_ts: float, now_ts: float) -> bool:
+        """True when a lot crossed maturity in ``(since_ts, now_ts]``.
+
+        Edge trigger for flip checks: the decision runs when a tranche's
+        5-minute clock expires, not on every scan thereafter.
+        """
+        lots = getattr(self, "_fill_lots", {}).get(str(tok).upper(), [])
+        return any(
+            float(q) > 1e-12
+            and float(since_ts) < float(t) + ROTATION_LOT_MATURITY_S <= float(now_ts)
+            for t, q in lots
+        )
+
     def _fill_mode(self) -> str:
         if getattr(self.clob_client, "is_simulated", False):
             return "PAPER"

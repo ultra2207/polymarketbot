@@ -134,6 +134,7 @@ class MarketSlot:
     draining: bool = False
     drain_reason: str = ""
     pnl_baseline: float = 0.0
+    last_flip_check_ts: float = 0.0
     last_market_check: float = 0.0
     last_redeem_attempt: float = 0.0
     # Selection-time measured daily payout from the KKT candidate. It is the
@@ -3193,6 +3194,13 @@ def _slot_flip_gate(slot: MarketSlot, now: float) -> tuple[bool, float]:
     )
     if shares <= 1e-9:
         return True, 0.0
+    # Edge trigger: eligible only when a tranche crossed maturity since
+    # the last flip check (not merely because old shares exist), so check
+    # frequency tracks fill events instead of the 60s scan cadence.
+    edge_fn = getattr(eng, "_lot_matured_since", None)
+    if callable(edge_fn):
+        last = float(getattr(slot, "last_flip_check_ts", 0.0) or 0.0)
+        return bool(edge_fn("YES", last, now) or edge_fn("NO", last, now)), 0.0
     mature_fn = getattr(eng, "_mature_lot_qty", None)
     if not callable(mature_fn):
         return True, 0.0
@@ -3267,6 +3275,7 @@ def rotate_crowded_slots(
         eligible, _hold_s = _slot_flip_gate(slot, now)
         if not eligible:
             continue
+        slot.last_flip_check_ts = float(now)
         y_slot = _slot_live_daily_yield(slot, scan_by_cid, now=now)
         if y_slot is not None:
             slot_yields.append((y_slot / max(float(slot.allocated_capital_usd), 1e-6), slot))
