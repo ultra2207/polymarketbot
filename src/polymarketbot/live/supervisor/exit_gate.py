@@ -304,14 +304,22 @@ def _log_resolution(
     if key in _RESOLUTION_LOGGED:
         return
     _RESOLUTION_LOGGED.add(key)
-    if source.endswith("_conflict") or source.endswith("_later") or confidence <= 0.80:
-        # Routine Gamma padding on most markets makes this fire once per
-        # market at startup (3,140x on 2026-12-12); WARNING per operator
-        # decision 2026-12-13 keeps it console-visible despite the volume.
+    if source.endswith("_conflict") or source.endswith("unanchored"):
+        # Genuine disagreement (explicit window conflict) or no usable
+        # boundary (unanchored -> missing ts, kernel exits): WARNING.
         log.warning(
             f"[EXIT GATE] resolution for {key[:12]} from {source} "
             f"(confidence={confidence:.2f}, ts={ts:.0f}): question and venue date "
             "disagree or the venue bound is late; using the earlier deterministic date."
+        )
+    elif source.endswith("_later") or confidence <= 0.80:
+        # Routine Gamma endDate padding past the question date: the chosen
+        # ts is the deterministic question date. File detail, not a warning
+        # (this branch fired 3,140x on 2026-12-12 startup screening).
+        log.info(
+            f"[EXIT GATE] resolution for {key[:12]} from {source} "
+            f"(confidence={confidence:.2f}, ts={ts:.0f}): Gamma endDate padded "
+            "past the question date; using the question date."
         )
     else:
         log.debug(
@@ -785,16 +793,22 @@ def _live_kyle_lambda(
     """
     condition_id = str(market.get("condition_id") or "")
     engine_cid = str(getattr(engine, "condition_id", "") or "")
-    getter = getattr(engine, "kyle_lambda_reading", None) if engine is not None else None
+    if engine is None:
+        # Candidate screening: no engine, no position, no breaker to
+        # disable. Screening is not a breaker event — return unmeasured
+        # silently. Live slot evaluation passes its own engine and still
+        # logs below when its tape is genuinely insufficient.
+        return None, None
+    getter = getattr(engine, "kyle_lambda_reading", None)
     value: float | None = None
     baseline: float | None = None
     reason = ""
     if getter is None:
         reason = "engine publishes no live Kyle lambda"
     elif engine_cid and condition_id and engine_cid != condition_id:
-        reason = (
-            f"engine trades {engine_cid[:12]}, not {condition_id[:12]}"
-        )
+        # Another slot's engine during screening: likewise not this
+        # market's breaker state. Silent for the same reason.
+        return None, None
     else:
         reading: Any = None
         try:
@@ -812,10 +826,10 @@ def _live_kyle_lambda(
             baseline = _num(reading.get("kyle_lambda_baseline"))
         if value is None:
             reason = (
-                f"no completed hour window with signed flow yet (windows={windows})"
+                f"no completed 5-minute window with signed flow yet (windows={windows})"
             )
         elif baseline is None:
-            reason = f"baseline needs >=2 completed hour windows (windows={windows})"
+            reason = f"baseline needs >=2 completed 5-minute windows (windows={windows})"
         elif baseline <= 0.0:
             reason = f"measured baseline {baseline:.6g} is not positive"
 
