@@ -2015,6 +2015,28 @@ def build_engine_for_market(
     return ctx.deps.engine_cls(**engine_kwargs)
 
 
+def _scanner_spread_fallback(market: dict[str, Any]) -> float | None:
+    """Scanner-measured spread offset for a market, validated in-band.
+
+    Mirrors the single-market switch fallback: the live-tape spread
+    optimizer refuses every candidate without measured fills (dormant
+    markets), while the scanner already priced that candidate from the
+    static fill table. Only ever the measured scanner offset (published
+    offset first, opt-k ticks second), never a guessed default.
+    """
+    raw = market.get("spread_offset_cents")
+    if raw is None and market.get("opt_k_ticks") is not None and market.get("tick_size"):
+        raw = float(market["opt_k_ticks"]) * float(market["tick_size"]) * 100.0
+    try:
+        off = float(raw) if raw is not None else None
+    except (TypeError, ValueError):
+        return None
+    if off is None or not (0.0 < off):
+        return None
+    max_spr = float(market.get("max_spread") or 0.0)
+    return off if max_spr > 0.0 and off <= max_spr else None
+
+
 def size_market_for_allocation(
     ctx: RunContext,
     *,
@@ -2089,19 +2111,33 @@ def size_market_for_allocation(
 
     if ctx.args.spread_offset is None:
         assert measured_inputs is not None
-        spread_off, spread_policy = ctx.deps.optimize_spread_offset(
-            max_spread_cents=float(market["max_spread"]),
-            tick_size_cents=tick_c,
-            daily_reward_pool=float(market["daily_reward"]),
-            quote_size=raw_size,
-            min_k_ticks=resolve_min_k_ticks(
+        try:
+            spread_off, spread_policy = ctx.deps.optimize_spread_offset(
                 max_spread_cents=float(market["max_spread"]),
                 tick_size_cents=tick_c,
-                range_1h_cents=market.get("range_1h_cents"),
-                range_24h_cents=market.get("range_24h_cents"),
-            ),
-            **measured_inputs,
-        )
+                daily_reward_pool=float(market["daily_reward"]),
+                quote_size=raw_size,
+                min_k_ticks=resolve_min_k_ticks(
+                    max_spread_cents=float(market["max_spread"]),
+                    tick_size_cents=tick_c,
+                    range_1h_cents=market.get("range_1h_cents"),
+                    range_24h_cents=market.get("range_24h_cents"),
+                ),
+                **measured_inputs,
+            )
+        except SizingInputsUnmeasured:
+            # Dormant candidate: no live fills history to optimize on.
+            # Rest at the scanner-measured offset it was priced at
+            # (validated in-band), exactly as the switch path does.
+            fallback_off = _scanner_spread_fallback(market)
+            if fallback_off is None:
+                raise
+            spread_off, spread_policy = fallback_off, None
+            log.info(
+                f"[PORTFOLIO KKT] {str(market.get('condition_id') or '')[:12]} "
+                f"spread from scanner fallback {spread_off:.2f}c "
+                "(live tape unmeasured)"
+            )
 
     # The KKT slice is a spending ceiling, not an economic reason to rest it.
     # Bound the pair by the measured reward/queue break-even: a small pool
@@ -2461,6 +2497,9 @@ def plan_live_portfolio(
                     cand_i,
                     expected_net_daily=float(plan_item["expected_net_daily"]),
                 )
+                for _spread_key in ("spread_offset_cents", "opt_k_ticks"):
+                    if market_i.get(_spread_key) is None and cand_i.get(_spread_key) is not None:
+                        market_i[_spread_key] = cand_i[_spread_key]
                 try:
                     sized_i = size_market_for_allocation(
                         ctx,

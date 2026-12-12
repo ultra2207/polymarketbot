@@ -101,12 +101,21 @@ def _candidate_to_opportunity(c: dict[str, Any]) -> Any:
     """Convert one ``find_optimal_lp_markets`` candidate into a ``MarketOpportunity``."""
     raw_mkt = c.get("raw_market") or {}
     net_est = float(c.get("conservative_net_daily") or c.get("real_daily_payout") or 0.0)
+    # Price at realized epoch economics (daemon-measured venue/modelled
+    # ratio), like the KKT solve — never the published list rate alone.
+    from polymarketbot.strategy.reward.realized_calibration import (
+        realized_ratio_for,
+    )
+
+    _ratio = realized_ratio_for(str(c.get("condition_id") or ""))
+    if _ratio is not None:
+        net_est *= _ratio
     opp_details = {
         "condition_id": str(c.get("condition_id") or ""),
         "question": str(c.get("question") or c.get("condition_id") or ""),
         "token_yes": str(c.get("yes_token") or ""),
         "token_no": str(c.get("no_token") or ""),
-        "daily_reward": float(c.get("daily_pool") or 0.0),
+        "daily_reward": float(c.get("daily_pool") or 0.0) * (_ratio or 1.0),
         "max_spread": float(c.get("max_spread") or 0.0),
         "min_size": float(c.get("min_size") or 0.0),
         "mid_price": float(c.get("real_mid") or 0.5),

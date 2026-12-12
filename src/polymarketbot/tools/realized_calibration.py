@@ -103,21 +103,25 @@ def _artifact(
         total_venue += v
         total_modelled += m
         matched_days += 1
-    # A per-market ratio is published only where the modelled mass is
-    # credible: below the venue's $1.00/day payout floor the modelled
-    # integral is a handful of epoch rows and the ratio is noise (one
-    # such cid priced a $530/day phantom pool on 2026-12-12). Thinner
-    # markets fall back to the global ratio in the loader.
-    from polymarketbot.strategy.reward.marginal import VENUE_MIN_DAILY_PAYOUT_USD
-
-    per_cid_ratio = {
-        cid: per_cid_venue[cid] / per_cid_modelled[cid]
-        for cid in sorted(per_cid_venue)
-        if per_cid_modelled[cid] >= VENUE_MIN_DAILY_PAYOUT_USD
-    }
     global_ratio = (
         total_venue / total_modelled if total_modelled > 0.0 else None
     )
+    # Per-market ratios shrink toward the global ratio by measured
+    # modelled mass: prior mass = the median cid's modelled total (a
+    # measured quantity, not a constant). Thin markets therefore sit
+    # near the global ratio instead of swinging on a handful of epoch
+    # rows (one such cid priced a $530/day phantom pool on 2026-12-12),
+    # while markets with real mass keep their own measured ratio —
+    # proven payers outrank fictional pools in the solve.
+    per_cid_ratio: dict[str, float] = {}
+    if global_ratio is not None and per_cid_modelled:
+        masses = sorted(per_cid_modelled.values())
+        prior_mass = float(masses[len(masses) // 2])
+        per_cid_ratio = {
+            cid: (per_cid_venue[cid] + global_ratio * prior_mass)
+            / (per_cid_modelled[cid] + prior_mass)
+            for cid in sorted(per_cid_venue)
+        }
     return {
         "generated_ts": time.time(),
         "global_ratio": global_ratio,
