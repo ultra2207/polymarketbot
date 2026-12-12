@@ -216,68 +216,6 @@ def _apply_intensity_fill_side(
     return True
 
 
-def _apply_event_competing_denominator(scored: list[dict[str, Any]]) -> None:
-    """Price neg-risk candidates against the event competing book.
-
-    The venue divides a neg-risk market's pool against the summed
-    competing score of every sibling market in the event, not against
-    the market's own snapshot alone (2026-12-12 live evidence: per-market
-    snapshots of ~18-47 against venue-realized payouts an order of
-    magnitude below the per-market model). Every sibling measured in
-    this audit contributes its deduplicated competing score; the sum
-    replaces each sibling's own denominator. A sibling whose competing
-    score could not be read makes the event denominator unmeasured:
-    members are flagged ``event_denominator_unmeasured`` and the KKT
-    enrich refuses them rather than pricing a fraction of the book.
-    Which events are neg-risk is measured per event from Gamma by the
-    measurement daemon (the CLOB rewards payload carries no flag);
-    multi-binary events keep per-market denominators, and an event
-    absent from the map is unmeasured, not assumed binary.
-    """
-    from polymarketbot.strategy.reward.event_neg_risk import load_event_neg_risk
-
-    neg_map = load_event_neg_risk()
-    if neg_map is None:
-        return
-    groups: dict[str, list[dict[str, Any]]] = {}
-    for cand in scored:
-        if cand.get("event_id") is not None:
-            groups.setdefault(str(cand["event_id"]), []).append(cand)
-    applied = 0
-    refused = 0
-    for event_id, members in groups.items():
-        if len(members) < 2:
-            continue
-        known = neg_map.get(event_id)
-        if known is False:
-            continue
-        if known is None and not any(m.get("neg_risk") for m in members):
-            # Event type unmeasured (Gamma fetch pending): the venue
-            # denominator may be event-wide; refuse rather than guess.
-            for member in members:
-                member["event_denominator_unmeasured"] = True
-            refused += len(members)
-            continue
-        values = [m.get("conservative_competing_score") for m in members]
-        if any(v is None for v in values):
-            for member in members:
-                member["event_denominator_unmeasured"] = True
-            refused += len(members)
-            continue
-        total = float(sum(float(v) for v in values))
-        for member in members:
-            member["conservative_competing_score"] = total
-            member["event_competing_score"] = total
-            member["event_siblings_measured"] = len(members)
-        applied += len(members)
-    if applied or refused:
-        logger.info(
-            f"[EVENT DENOMINATOR] neg-risk event competing applied to "
-            f"{applied} candidate(s); {refused} refused (sibling competing "
-            "unmeasured)"
-        )
-
-
 _UNIVERSE_READBACK_HEAD_BYTES = 4096
 
 
@@ -1607,7 +1545,6 @@ def find_optimal_lp_markets(
             "Ghost-book refusals (published band unreachable at the venue's minimum lot): "
             + ", ".join(f"{k}={v}" for k, v in ghost_rejects.most_common())
         )
-    _apply_event_competing_denominator(scored)
     stage_timings.append(("audit", time.monotonic() - audit_started))
 
     trades_started = time.monotonic()

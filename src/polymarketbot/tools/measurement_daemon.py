@@ -182,15 +182,6 @@ JOBS: tuple[Job, ...] = (
         280,
         failure_retry_s=300.0,
     ),
-    # Per-event neg-risk from Gamma (the CLOB rewards payload carries
-    # no flag); incremental — only newly appearing events are fetched.
-    Job(
-        "event_neg_risk",
-        "polymarketbot.tools.event_neg_risk",
-        3600,
-        280,
-        failure_retry_s=3600.0,
-    ),
 )
 
 
@@ -226,7 +217,6 @@ OUTPUTS = {
     "exit_calibration": ROOT / "data" / "derived" / "exit_calibration.json",
     "volatility_cooldown": ROOT / "data" / "derived" / "volatility_cooldown.json",
     "reward_realized_calibration": ROOT / "data" / "derived" / "reward_realized_calibration.json",
-    "event_neg_risk": ROOT / "data" / "derived" / "event_neg_risk.json",
 }
 
 
