@@ -333,8 +333,8 @@ async def prepare_venue(ctx: RunContext) -> int | None:
     return None
 
 
-def _held_complete_sets_par(ctx: RunContext) -> float:
-    """Par value (USD) of complete YES/NO sets in the latest position rows.
+def _held_complete_sets_list(ctx: RunContext) -> list[tuple[str, float]]:
+    """(condition_id, complete sets) from latest position rows, largest first.
 
     Complete sets are $1-redeemable capital held as ERC-1155 shares, not
     USDC: a wallet whose cash sits in sets reads $0.07 at the CLOB balance
@@ -344,12 +344,12 @@ def _held_complete_sets_par(ctx: RunContext) -> float:
     """
     db_raw = getattr(ctx.args, "db_path", None) or getattr(ctx.args, "db", None)
     if not db_raw:
-        return 0.0
+        return []
     from pathlib import Path
 
     db_path = Path(str(db_raw))
     if not db_path.exists():
-        return 0.0
+        return []
     try:
         import sqlite3
 
@@ -364,10 +364,66 @@ def _held_complete_sets_par(ctx: RunContext) -> float:
                         latest[key] = min(float(yes or 0.0), float(no or 0.0))
                     except (TypeError, ValueError):
                         latest[key] = 0.0
-        return sum(v for v in latest.values() if v > 0.0)
+        return sorted(
+            ((k, v) for k, v in latest.items() if v > 0.0), key=lambda kv: -kv[1]
+        )
     except Exception as exc:  # noqa: BLE001 - wallet basis must never fail startup
         log.debug(f"[LIVE WALLET] held complete sets unreadable: {exc}")
-        return 0.0
+        return []
+
+
+def _held_complete_sets_par(ctx: RunContext) -> float:
+    """Par value (USD) of held complete sets (see ``_held_complete_sets_list``)."""
+    return sum(v for _, v in _held_complete_sets_list(ctx))
+
+
+async def _attempt_startup_merges(ctx: RunContext) -> None:
+    """Merge held complete sets before deploy sizing (best-effort per condition).
+
+    A throwaway engine per condition (position loaded from the ledger DB)
+    runs the force-merge path; success converts sets to USDC cash before
+    the sizing cap is struck, failure leaves the par-value wallet basis.
+    """
+    from polymarketbot.gamma import GammaClient
+    from polymarketbot.live.runner_market import (
+        resolve_candidate_market_details,
+        resolve_market_details,
+    )
+    from polymarketbot.live.supervisor.portfolio import build_engine_for_market
+
+    held = _held_complete_sets_list(ctx)[:3]
+    if not held:
+        return
+    gamma = GammaClient()
+    for cid, sets in held:
+        try:
+            row = await asyncio.to_thread(gamma.market, cid)
+            candidate = {"raw_market": row} if row else None
+            market = await asyncio.to_thread(
+                resolve_candidate_market_details,
+                resolve_market_details,
+                ctx.feed,
+                ctx.clob_client,
+                cid,
+                float(sets),
+                candidate,
+                gamma=gamma,
+                ctf_client=getattr(ctx, "ctf_client", None),
+            )
+            engine = build_engine_for_market(
+                ctx,
+                market=market,
+                allocated_capital_usd=float(sets),
+                quote_sz=float(sets),
+                spread_off=0.0,
+                comp_score=None,
+            )
+            result = await asyncio.to_thread(engine.trigger_ctf_merge, None, force=True)
+            log.info(f"[STARTUP MERGE] {cid[:12]} sets={sets:.2f} result={result}")
+        except SystemExit as exc:
+            log.warning(f"[STARTUP MERGE] {cid[:12]} skipped: {exc}")
+        except Exception as exc:  # noqa: BLE001 - startup merges are best-effort
+            log.warning(f"[STARTUP MERGE] {cid[:12]} failed: {exc}")
 
 
 async def resolve_wallet(ctx: RunContext) -> int | None:
@@ -408,8 +464,16 @@ async def resolve_wallet(ctx: RunContext) -> int | None:
         if sets_par > 0.0:
             log.warning(
                 f"[LIVE WALLET] + ${sets_par:.2f} unmerged complete sets at par "
-                f"(sizing basis ${ctx.total_wallet:.2f}); merges retry in-loop and at shutdown."
+                f"(sizing basis ${ctx.total_wallet:.2f}); merging at startup, retries in-loop."
             )
+            await _attempt_startup_merges(ctx)
+            try:
+                balance2 = await asyncio.to_thread(ctx.clob_client.get_balance)
+                cash2 = _coerce_float((balance2 or {}).get("available"))
+                if cash2 is not None:
+                    ctx.total_wallet = cash2 + _held_complete_sets_par(ctx)
+            except Exception as exc:  # noqa: BLE001 - basis refresh is best-effort
+                log.debug(f"[LIVE WALLET] post-merge balance refresh failed: {exc}")
 
     return None
 

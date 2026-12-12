@@ -247,9 +247,14 @@ def solve_milp_joint(
         and best_bound is not None
         and abs(best_bound - pwl_objective) <= 1e-6 * max(1.0, abs(pwl_objective))
     )
+    _bound_s = (
+        "inf (no feasible activation)"
+        if best_bound is None or best_bound >= 1e19
+        else f"${best_bound:,.2f}"
+    )
     log.log(
         "INFO" if _optimal else "NOTIFY",
-        f"[MILP CERT] dual_bound=${best_bound if best_bound is None else round(best_bound, 2)}/day "
+        f"[MILP CERT] dual_bound={_bound_s}/day "
         f"objective=${pwl_objective:,.2f}/day tier_dual=${tier_bound:,.2f}/day "
         f"tier_chosen=${tier_chosen:,.2f}/day tier_gap=${tier_gap:.4f}/day "
         f"({100.0 * tier_gap / tier_bound if tier_bound > 0 else 0.0:.3f}% of tier bound) "
