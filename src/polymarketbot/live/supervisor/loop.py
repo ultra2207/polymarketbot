@@ -693,7 +693,11 @@ def _build_rich_status(
     body.append(f"| {pathway}", style="bold white")
     for idx, row in enumerate(markets_list, start=1):
         q_short = str(row.get("question") or row.get("condition_id", ""))[:28]
-        status_tag = " [DRAIN]" if row.get("draining") else ""
+        status_tag = (
+            " [DRAIN]"
+            if row.get("draining")
+            else (f" [{row.get('state')}]" if row.get("state") else "")
+        )
         body.append(
             f"\n  [{idx}] {q_short}{status_tag} | "
             f"Alloc ${float(row.get('allocated_capital_usd') or 0.0):.2f} "

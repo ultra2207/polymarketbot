@@ -919,17 +919,35 @@ async def _deploy_replacement_plan(
             cand,
             expected_net_daily=float(plan["expected_net_daily"]),
         )
-        sized = await asyncio.to_thread(
-            size_market_for_allocation,
-            ctx,
-            market=mkt,
-            allocation_usd=float(plan["allocated_capital_usd"]),
-            remaining_wallet_slack_usd=0.0,
-            http_session=session,
-            # The candidate's measured score (refreshed by the waitlist
-            # micro-validation), never the older market copy.
-            competing_score_override=_coerce_float(cand.get("competing_score")),
-        )
+        # An unpriceable candidate (no depth measurably fills: insufficient
+        # tape/listings data) must retire THIS plan only. Uncaught, it
+        # aborted the whole rescan and stranded freed capital every scan
+        # while the same candidate ranked first (measured 2026-12-12
+        # 17:33 live: $22.56 idle for 6+ minutes).
+        from polymarketbot.strategy.sizing import SizingInputsUnmeasured
+
+        try:
+            sized = await asyncio.to_thread(
+                size_market_for_allocation,
+                ctx,
+                market=mkt,
+                allocation_usd=float(plan["allocated_capital_usd"]),
+                remaining_wallet_slack_usd=0.0,
+                http_session=session,
+                # The candidate's measured score (refreshed by the waitlist
+                # micro-validation), never the older market copy.
+                competing_score_override=_coerce_float(cand.get("competing_score")),
+            )
+        except SizingInputsUnmeasured as exc:
+            ctx.switch_excluded_conditions.add(cid)
+            cache = getattr(ctx, "kkt_cache", None)
+            if cache is not None:
+                cache.invalidate_candidate(cid, now=now)
+            log.info(
+                f"[PORTFOLIO] Replacement {cid[:12]} unpriceable ({exc}); "
+                "excluded, freed capital re-solves to the next candidate."
+            )
+            return None
         if sized is None:
             cache = getattr(ctx, "kkt_cache", None)
             if cache is not None:
@@ -1312,7 +1330,7 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
         )
         if not plans:
             break
-        deployed_caps = await asyncio.gather(
+        deploy_results = await asyncio.gather(
             *[
                 _deploy_replacement_plan(
                     ctx,
@@ -1329,8 +1347,23 @@ async def _drain_and_deploy_portfolio(ctx: RunContext, now: float, feed_stale: b
                     MarketSlot=MarketSlot,
                 )
                 for plan in plans
-            ]
+            ],
+            return_exceptions=True,
         )
+        # One plan's unexpected failure retires that plan only; freed
+        # capital re-solves to the next candidate in this same pass.
+        deployed_caps: list[float | None] = []
+        for plan, res in zip(plans, deploy_results):
+            if isinstance(res, BaseException):
+                failed_cid = str(plan.get("condition_id") or "")
+                ctx.switch_excluded_conditions.add(failed_cid)
+                log.warning(
+                    f"[PORTFOLIO] Replacement {failed_cid[:12]} failed to "
+                    f"deploy ({res}); excluded, capital re-solves."
+                )
+                deployed_caps.append(None)
+            else:
+                deployed_caps.append(res)
         # A plan that could not be sized retires this pass; its capital stays in
         # the pool and the next iteration solves it out to the next-best
         # candidate immediately, instead of idling until the next 60 s cycle.

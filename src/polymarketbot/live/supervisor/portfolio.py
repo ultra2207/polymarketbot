@@ -1009,6 +1009,22 @@ class PortfolioCoordinator:
                 for q in t.get("active_quotes") or []:
                     if isinstance(q, dict):
                         all_quotes.append({**q, "condition_id": s.condition_id})
+                # Why this slot currently rests nothing, in one tag: the
+                # dashboard otherwise reads Alloc>0 / Lock 0 / Ord 0 as a
+                # contradiction (measured live 2026-12-12 17:36: a breaker
+                # cooldown cancelling quotes looked like free capital).
+                _now_ts = time.time()
+                _cd_left = float(getattr(eng, "_volatility_cooldown_until", 0.0) or 0.0) - _now_ts
+                if _cd_left > 0.0:
+                    slot_state = f"CD {_cd_left:.0f}s"
+                elif bool(getattr(eng, "_no_quotable_legs", False)):
+                    slot_state = "NO-LEG"
+                elif bool(getattr(eng, "_min_size_rotation_pending", False)):
+                    slot_state = "ROT-PEND"
+                elif not bool(getattr(eng, "trading_enabled", True)):
+                    slot_state = "HALTED"
+                else:
+                    slot_state = ""
                 slot_rows.append(
                     {
                         "condition_id": s.condition_id,
@@ -1025,6 +1041,7 @@ class PortfolioCoordinator:
                         "expected_payout_usd": s.market.get("expected_payout_usd"),
                         "pathway": ((t.get("latest_deskew") or {}).get("pathway") or "HOLD_STABLE"),
                         "draining": s.draining,
+                        "state": slot_state,
                     }
                 )
 
@@ -3293,10 +3310,9 @@ def rotate_crowded_slots(
             eng._rotation_pending = True
             ctx.budget_rebalance_needed = True
             log.info(
-                f"[PORTFOLIO ROTATE] Crowding rotation: draining {slot.condition_id[:12]} "
-                f"(${y_now:.2f}/d, D={float(slot.comp_score or 0.0):.1f}) -> water "
-                f"${water_yield * cap:.2f}/d at margin (${water_yield:.6f}/$/d, "
-                f"hurdle=${hurdle_thr:.2f}/d): {reason}"
+                f"[PORTFOLIO ROTATE] {slot.condition_id[:12]} "
+                f"${y_now:.2f}/d -> water ${water_yield * cap:.2f}/d "
+                f"(reset {reset_s / 60.0:.0f}min)"
             )
             if first_drained is None:
                 first_drained = slot
