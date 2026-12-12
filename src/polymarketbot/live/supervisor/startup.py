@@ -342,6 +342,44 @@ def _held_complete_sets_list(ctx: RunContext) -> list[tuple[str, float]]:
     see that capital or the deploy refusal strands it before the loop's
     merge path can ever run.
     """
+    # Venue truth first: Data API positions by maker address (v2 snake_case
+    # rows). DB rows are engine snapshots and can lag or be poisoned by a
+    # zero-loaded engine (0/0 rows overwrote held sets on 2026-12-13).
+    addr = str(getattr(getattr(ctx, "clob_client", None), "maker_address", "") or "")
+    if addr:
+        try:
+            from polymarketbot.dataapi import DataAPIClient
+
+            rows = DataAPIClient().positions(addr, max_pages=5)
+            agg: dict[str, list[float]] = {}
+            for row in rows or []:
+                cid_raw = row.get("condition_id") or row.get("conditionId") or ""
+                if not cid_raw:
+                    continue
+                try:
+                    sz = float(row.get("current_size") or row.get("size") or 0.0)
+                except (TypeError, ValueError):
+                    continue
+                if sz <= 0.0:
+                    continue
+                oi = row.get("outcome_index")
+                if oi is None:
+                    oi = row.get("outcomeIndex")
+                if oi is not None:
+                    try:
+                        is_yes = int(oi) == 0
+                    except (TypeError, ValueError):
+                        is_yes = str(row.get("outcome") or "").lower() == "yes"
+                else:
+                    is_yes = str(row.get("outcome") or "").lower() == "yes"
+                slot = agg.setdefault(str(cid_raw), [0.0, 0.0])
+                slot[0 if is_yes else 1] += sz
+            return sorted(
+                ((cid, min(v)) for cid, v in agg.items() if min(v) > 0.0),
+                key=lambda kv: -kv[1],
+            )
+        except Exception as exc:  # noqa: BLE001 - fall through to DB rows
+            log.debug(f"[LIVE WALLET] venue positions unreadable, using DB rows: {exc}")
     db_raw = getattr(ctx.args, "db_path", None) or getattr(ctx.args, "db", None)
     if not db_raw:
         return []

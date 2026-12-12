@@ -218,14 +218,19 @@ class ReconcileMixin:
             if condition_id != condition:
                 continue
             try:
-                size = float(row.get("size") or 0.0)
-                avg_price = float(row.get("avgPrice") or row.get("avg_price") or 0.0)
+                # v2 rows are snake_case (current_size/avg_price/outcome_index/
+                # token_id); camelCase reads returned None and silently zeroed
+                # every funded position at startup (measured 2026-12-13).
+                size = float(row.get("current_size") or row.get("size") or 0.0)
+                avg_price = float(row.get("avg_price") or row.get("avgPrice") or 0.0)
             except (TypeError, ValueError):
                 continue
             if size <= 0.0:
                 continue
-            outcome = row.get("outcomeIndex")
-            asset = str(row.get("asset") or row.get("tokenId") or "")
+            outcome = row.get("outcome_index")
+            if outcome is None:
+                outcome = row.get("outcomeIndex")
+            asset = str(row.get("token_id") or row.get("asset") or row.get("tokenId") or "")
             if outcome is not None:
                 is_yes = int(outcome) == 0
             else:
