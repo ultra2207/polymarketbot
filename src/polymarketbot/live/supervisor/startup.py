@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import math
 import sys
 import time
 from pathlib import Path
@@ -333,6 +334,54 @@ async def prepare_venue(ctx: RunContext) -> int | None:
     return None
 
 
+def _venue_positions_agg(ctx: RunContext) -> dict[str, dict[str, Any]] | None:
+    """Venue positions grouped by condition (Data API v2 snake_case rows).
+
+    Returns ``{cid: {"yes", "no", "yes_token", "no_token"}}``, or None when
+    venue truth is unavailable (no maker address / query failed) so callers
+    fall back to DB rows instead of treating unreadable as flat.
+    """
+    addr = str(getattr(getattr(ctx, "clob_client", None), "maker_address", "") or "")
+    if not addr:
+        return None
+    try:
+        from polymarketbot.dataapi import DataAPIClient
+
+        rows = DataAPIClient().positions(addr, max_pages=5)
+    except Exception as exc:  # noqa: BLE001 - caller falls back to DB rows
+        log.debug(f"[LIVE WALLET] venue positions unreadable, using DB rows: {exc}")
+        return None
+    agg: dict[str, dict[str, Any]] = {}
+    for row in rows or []:
+        cid_raw = row.get("condition_id") or row.get("conditionId") or ""
+        if not cid_raw:
+            continue
+        try:
+            sz = float(row.get("current_size") or row.get("size") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if sz <= 0.0:
+            continue
+        oi = row.get("outcome_index")
+        if oi is None:
+            oi = row.get("outcomeIndex")
+        if oi is not None:
+            try:
+                is_yes = int(oi) == 0
+            except (TypeError, ValueError):
+                is_yes = str(row.get("outcome") or "").lower() == "yes"
+        else:
+            is_yes = str(row.get("outcome") or "").lower() == "yes"
+        slot = agg.setdefault(
+            str(cid_raw), {"yes": 0.0, "no": 0.0, "yes_token": "", "no_token": ""}
+        )
+        slot["yes" if is_yes else "no"] += sz
+        tok = str(row.get("token_id") or row.get("asset") or row.get("tokenId") or "")
+        if tok:
+            slot["yes_token" if is_yes else "no_token"] = tok
+    return agg
+
+
 def _held_complete_sets_list(ctx: RunContext) -> list[tuple[str, float]]:
     """(condition_id, complete sets) from latest position rows, largest first.
 
@@ -345,41 +394,16 @@ def _held_complete_sets_list(ctx: RunContext) -> list[tuple[str, float]]:
     # Venue truth first: Data API positions by maker address (v2 snake_case
     # rows). DB rows are engine snapshots and can lag or be poisoned by a
     # zero-loaded engine (0/0 rows overwrote held sets on 2026-12-13).
-    addr = str(getattr(getattr(ctx, "clob_client", None), "maker_address", "") or "")
-    if addr:
-        try:
-            from polymarketbot.dataapi import DataAPIClient
-
-            rows = DataAPIClient().positions(addr, max_pages=5)
-            agg: dict[str, list[float]] = {}
-            for row in rows or []:
-                cid_raw = row.get("condition_id") or row.get("conditionId") or ""
-                if not cid_raw:
-                    continue
-                try:
-                    sz = float(row.get("current_size") or row.get("size") or 0.0)
-                except (TypeError, ValueError):
-                    continue
-                if sz <= 0.0:
-                    continue
-                oi = row.get("outcome_index")
-                if oi is None:
-                    oi = row.get("outcomeIndex")
-                if oi is not None:
-                    try:
-                        is_yes = int(oi) == 0
-                    except (TypeError, ValueError):
-                        is_yes = str(row.get("outcome") or "").lower() == "yes"
-                else:
-                    is_yes = str(row.get("outcome") or "").lower() == "yes"
-                slot = agg.setdefault(str(cid_raw), [0.0, 0.0])
-                slot[0 if is_yes else 1] += sz
-            return sorted(
-                ((cid, min(v)) for cid, v in agg.items() if min(v) > 0.0),
-                key=lambda kv: -kv[1],
-            )
-        except Exception as exc:  # noqa: BLE001 - fall through to DB rows
-            log.debug(f"[LIVE WALLET] venue positions unreadable, using DB rows: {exc}")
+    agg = _venue_positions_agg(ctx)
+    if agg is not None:
+        return sorted(
+            (
+                (cid, min(v["yes"], v["no"]))
+                for cid, v in agg.items()
+                if min(v["yes"], v["no"]) > 0.0
+            ),
+            key=lambda kv: -kv[1],
+        )
     db_raw = getattr(ctx.args, "db_path", None) or getattr(ctx.args, "db", None)
     if not db_raw:
         return []
@@ -489,6 +513,118 @@ async def _attempt_startup_merges(ctx: RunContext) -> None:
             log.warning(f"[STARTUP MERGE] {cid[:12]} failed: {exc}")
 
 
+async def _attempt_startup_orphan_flattens(ctx: RunContext) -> None:
+    """Sell one-sided remainders no deployed slot will manage (best-effort).
+
+    Reconcile loads positions only for deployed markets, so inventory left
+    by a killed/superseded run (measured 2026-12-13: 22.6 Kai NO after a YES
+    deskew, ~$20.59 unmanaged while the next run deployed elsewhere) would
+    sit until resolution. The caller merges complete sets first; here each
+    single-leg remainder is sold at the best bid and the proceeds join the
+    sizing basis via the caller's post-flatten balance refresh.
+    """
+    if ctx.dry_run or getattr(ctx.args, "paper", False):
+        return
+    agg = _venue_positions_agg(ctx)
+    if not agg:
+        return
+    from polymarketbot.gamma import GammaClient
+    from polymarketbot.live.runner_market import (
+        resolve_candidate_market_details,
+        resolve_market_details,
+    )
+    from polymarketbot.strategy.venue.clob.ticks import CLOB_MIN_ORDER_NOTIONAL_USD
+
+    remainders: list[tuple[str, str, float]] = []  # (condition_id, token_id, size)
+    for cid, v in agg.items():
+        sets = min(float(v["yes"]), float(v["no"]))
+        for side in ("yes", "no"):
+            rem = float(v[side]) - sets
+            if rem > 1e-9:
+                remainders.append((cid, str(v[f"{side}_token"]), rem))
+    if not remainders:
+        return
+    gamma = GammaClient()
+    for cid, token_id, size in remainders[:3]:
+        try:
+            if not token_id:
+                log.warning(
+                    f"[STARTUP FLATTEN] {cid[:12]} skipped: no token id for remainder"
+                )
+                continue
+            row = await asyncio.to_thread(gamma.market, cid)
+            if not row:
+                log.warning(f"[STARTUP FLATTEN] {cid[:12]} skipped: Gamma market unavailable")
+                continue
+            # Same Gamma-row normalization as the startup merge pass: the
+            # resolver reads snake_case condition_id / rewards fields.
+            row = dict(row)
+            row.setdefault("condition_id", row.get("conditionId") or cid)
+            if not row.get("rewards_min_size"):
+                row["rewards_min_size"] = GammaClient.min_order_size(row)
+            if not row.get("rewards_max_spread"):
+                _spr = (
+                    row.get("spread")
+                    or row.get("maxSpread")
+                    or row.get("rewards_max_spread_cents")
+                )
+                try:
+                    _spr_f = float(_spr)  # type: ignore[arg-type]
+                    row["rewards_max_spread"] = _spr_f * 100.0 if _spr_f < 1.0 else _spr_f
+                except (TypeError, ValueError):
+                    pass
+            market = await asyncio.to_thread(
+                resolve_candidate_market_details,
+                resolve_market_details,
+                ctx.feed,
+                ctx.clob_client,
+                cid,
+                float(size),
+                {"raw_market": row},
+                gamma=gamma,
+                ctf_client=getattr(ctx, "ctf_client", None),
+            )
+            book = await asyncio.to_thread(ctx.clob_client.get_order_book, token_id)
+            bids = [
+                float(b.get("price") or 0.0)
+                for b in ((book or {}).get("bids") or [])
+                if float(b.get("price") or 0.0) > 0
+            ]
+            if not bids:
+                log.warning(
+                    f"[STARTUP FLATTEN] {cid[:12]} skipped: no bids to sell {size:.2f} into"
+                )
+                continue
+            price = max(bids)
+            sell_size = math.floor(size * 100.0 + 1e-9) / 100.0
+            if sell_size * price < CLOB_MIN_ORDER_NOTIONAL_USD:
+                log.debug(
+                    f"[STARTUP FLATTEN] {cid[:12]} remainder {sell_size:.2f} @ {price:.3f} "
+                    "below venue notional floor; left held"
+                )
+                continue
+            res = await asyncio.to_thread(
+                ctx.clob_client.place_order,
+                token_id=token_id,
+                side="SELL",
+                price=price,
+                size=sell_size,
+                tick_size=float(market.get("tick_size") or 0.01),
+                neg_risk=bool(market.get("neg_risk")),
+                fee_rate_bps=int(market.get("fee_rate_bps") or 0),
+                min_order_usd=CLOB_MIN_ORDER_NOTIONAL_USD,
+                post_only=False,
+            )
+            log.info(
+                f"[STARTUP FLATTEN] {cid[:12]} SELL {sell_size:.2f} @ {price:.3f} "
+                f"orphan remainder result={res}"
+            )
+        except SystemExit as exc:
+            log.warning(f"[STARTUP FLATTEN] {cid[:12]} skipped: {exc}")
+        except Exception as exc:  # noqa: BLE001 - startup flattens are best-effort
+            log.warning(f"[STARTUP FLATTEN] {cid[:12]} failed: {exc}")
+
+
 async def resolve_wallet(ctx: RunContext) -> int | None:
     """Read the wallet the sizing cap is derived from."""
     # -- Wallet: the CLOB collateral balance is the wallet. -----------------
@@ -537,6 +673,14 @@ async def resolve_wallet(ctx: RunContext) -> int | None:
                     ctx.total_wallet = cash2 + _held_complete_sets_par(ctx)
             except Exception as exc:  # noqa: BLE001 - basis refresh is best-effort
                 log.debug(f"[LIVE WALLET] post-merge balance refresh failed: {exc}")
+        await _attempt_startup_orphan_flattens(ctx)
+        try:
+            balance3 = await asyncio.to_thread(ctx.clob_client.get_balance)
+            cash3 = _coerce_float((balance3 or {}).get("available"))
+            if cash3 is not None:
+                ctx.total_wallet = cash3 + _held_complete_sets_par(ctx)
+        except Exception as exc:  # noqa: BLE001 - basis refresh is best-effort
+            log.debug(f"[LIVE WALLET] post-flatten balance refresh failed: {exc}")
 
     return None
 
