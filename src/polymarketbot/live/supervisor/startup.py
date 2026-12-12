@@ -441,8 +441,17 @@ async def _attempt_startup_merges(ctx: RunContext) -> None:
                 continue
             # Gamma rows are camelCase; the resolver's prefetched validation
             # reads snake_case condition_id (scanner rows already carry it).
+            # rewards_min_size likewise: a non-rewards market publishes only
+            # the venue order minimum (orderMinSize), which is the honest
+            # floor for a merge-only engine that never quotes.
             row = dict(row)
             row.setdefault("condition_id", row.get("conditionId") or cid)
+            if not row.get("rewards_min_size"):
+                row["rewards_min_size"] = GammaClient.min_order_size(row)
+            if not row.get("rewards_max_spread"):
+                row["rewards_max_spread"] = (
+                    row.get("spread") or row.get("maxSpread") or row.get("rewards_max_spread_cents")
+                )
             candidate = {"raw_market": row}
             market = await asyncio.to_thread(
                 resolve_candidate_market_details,
