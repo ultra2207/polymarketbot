@@ -1017,9 +1017,79 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
                     f"from live_tape (windows={seeded.windows if seeded else 0})"
                 )
             if seeded is None or seeded.windows < 2:
+                self._seed_kyle_from_archive_tape(token_id)
+            seeded = self.kyle_tape.reading(token_id)
+            if seeded is None or seeded.windows < 2:
                 self._seed_kyle_from_api(token_id)
         except Exception as exc:  # noqa: BLE001 - seeding must never block the gate
             logger.debug(f"Kyle tape seed unavailable for {key[:12]}: {exc}")
+
+    def _seed_kyle_from_archive_tape(self, token_id: object) -> None:
+        """Replay prints from the public tape archive (``data/tape/clob_trades``).
+
+        The collector's partitions (through 2026-12-12; resumes when the
+        measurement daemon runs) cover traded markets far beyond our own
+        session tape. Print-synthesized touches (same as the API path)
+        complete baseline windows at deploy wherever the tape has flow.
+        """
+        key = str(token_id)
+        try:
+            import pyarrow.parquet as pq
+
+            from polymarketbot.live.recorder import REPO_ROOT
+
+            root = REPO_ROOT / "data" / "tape" / "clob_trades"
+            if not root.exists():
+                return
+            dates = sorted(
+                (p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True
+            )[:2]
+            rows: list[tuple[float, float, float, str]] = []
+            for d in dates:
+                for part in sorted(d.rglob("*.parquet")):
+                    try:
+                        tbl = pq.read_table(
+                            part,
+                            columns=["asset_id", "price", "size", "side", "venue_ts_ms", "recv_ts_ns"],
+                        )
+                    except Exception:  # noqa: BLE001 - partial part while writing
+                        continue
+                    cols = {n: tbl.column(n).to_pylist() for n in tbl.column_names}
+                    assets = cols.get("asset_id") or []
+                    for i, tok in enumerate(assets):
+                        if str(tok) != key:
+                            continue
+                        ts_ms = (cols.get("venue_ts_ms") or [None] * len(assets))[i]
+                        ts = (
+                            float(ts_ms) / 1000.0
+                            if ts_ms
+                            else float(cols["recv_ts_ns"][i]) / 1e9
+                        )
+                        rows.append(
+                            (ts, float(cols["price"][i]), float(cols["size"][i]), str(cols["side"][i]))
+                        )
+            if not rows:
+                return
+            rows.sort()
+            horizon = rows[-1][0] - 7200.0
+            n = 0
+            for ts, price, size, side in rows:
+                if ts < horizon:
+                    continue
+                eps = max(price * 1e-4, 1e-6)
+                bid, ask = price - eps, price + eps
+                if 0.0 < bid <= ask < 1.0:
+                    self.kyle_tape.on_book(token_id, bid, ask, ts)
+                self.kyle_tape.on_trade(token_id, price, size, side, ts)
+                n += 1
+            if n:
+                seeded = self.kyle_tape.reading(token_id)
+                logger.info(
+                    f"Kyle archive tape seeded {key[:12]}: replayed {n} prints "
+                    f"(windows={seeded.windows if seeded else 0})"
+                )
+        except Exception as exc:  # noqa: BLE001 - seeding must never block the gate
+            logger.debug(f"Kyle archive tape seed unavailable for {key[:12]}: {exc}")
 
     def _seed_kyle_from_api(self, token_id: object) -> None:
         """Replay recent venue prints (Data API) when recorded tape is thin.
