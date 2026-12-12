@@ -89,6 +89,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--db", default=DEFAULT_DB, help="SQLite journal path")
     parser.add_argument("--fresh", action="store_true",
                         help="Start with fresh virtual collateral equal to --capital")
+    parser.add_argument("--no-market-url", action="store_true",
+                        help="Suppress Polymarket URLs printed at deployment (default: shown)")
     parser.add_argument(
         "--profile",
         action="store_true",
@@ -145,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     live_args.db_path = str(args.db)
     live_args.ledger_path = str(Path(args.db).with_suffix(".ledger.json"))
     live_args.fresh = bool(args.fresh)
+    live_args.no_market_url = bool(getattr(args, "no_market_url", False))
     live_args.no_clear = True
     live_args.llm_catalyst = bool(args.llm_catalyst) and not bool(args.no_catalyst)
     live_args.no_catalyst = bool(args.no_catalyst)

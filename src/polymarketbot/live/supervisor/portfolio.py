@@ -1962,6 +1962,13 @@ def solve_portfolio_kkt(
 
 _GAMMA_URL_CLIENT: Any = None
 _MARKET_URL_CACHE: dict[str, str] = {}
+_MARKET_URL_ENABLED: bool = True
+
+
+def set_market_url_enabled(enabled: bool) -> None:
+    """Toggle Polymarket URL printing (``--no-market-url``; default on)."""
+    global _MARKET_URL_ENABLED
+    _MARKET_URL_ENABLED = bool(enabled)
 
 
 def market_url(market: Mapping[str, Any]) -> str:
@@ -1972,6 +1979,8 @@ def market_url(market: Mapping[str, Any]) -> str:
     measured anywhere — callers print the URL only when non-empty
     rather than fabricating one. Cached per condition id.
     """
+    if not _MARKET_URL_ENABLED:
+        return ""
     cid = str(market.get("condition_id") or "")
     if cid and cid in _MARKET_URL_CACHE:
         return _MARKET_URL_CACHE[cid]

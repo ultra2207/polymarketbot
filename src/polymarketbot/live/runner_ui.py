@@ -319,7 +319,7 @@ def write_banner(
         f"  CLOB wallet: ${total_wallet:,.2f} | sizing cap: ${trading_bankroll:,.2f} "
         f"({budget_pct * 100.0:.1f}% of wallet"
         + (f", max ${max_budget:,.2f}" if max_budget is not None else "")
-        + ") — the cap is not cash",
+        + ")",
     ]
     if dry_run:
         lines.append(

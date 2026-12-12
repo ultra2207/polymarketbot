@@ -101,6 +101,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Half-spread offset from mid in cents (default: optimized for the market).",
     )
     parser.add_argument(
+        "--no-market-url",
+        action="store_true",
+        help="Suppress Polymarket URLs printed at deployment (default: shown).",
+    )
+    parser.add_argument(
         "--daily-reward",
         type=float,
         default=None,

@@ -315,6 +315,9 @@ async def _run_supervision(ctx: RunContext) -> int:
                 set_live_book_source(cached_book)
         except Exception as exc:  # noqa: BLE001 - REST book pulls remain the fallback
             log.warning(f"scanner live-book source not installed: {exc}")
+        from polymarketbot.live.supervisor.portfolio import set_market_url_enabled
+
+        set_market_url_enabled(not bool(getattr(ctx.args, "no_market_url", False)))
         with phase("resolve_and_build_portfolio"):
             await _startup.resolve_and_build_portfolio(ctx)
         with phase("cancel_preexisting_orders"):
