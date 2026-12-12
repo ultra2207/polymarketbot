@@ -1128,14 +1128,21 @@ class DeskewMixin:
         # The cross replaces both passive deskew options: pull the resting
         # sell of the held leg (BUY cross) or the completing opposite bid
         # (SELL cross) so neither can also fill against the crossed remainder.
+        _opposite = "NO" if target_token == "YES" else "YES"
         if target_side == "BUY":
-            self._cancel_quote(
-                f"SELL_{'NO' if target_token == 'YES' else 'YES'}"
-            )
+            self._cancel_quote(f"SELL_{_opposite}")
+            # Our own resting SELL on the SAME token is what a BUY cross
+            # matches; leaving it live self-trades. Measured 2026-12-13:
+            # the SELL cross crossed our resting BUY_YES and the venue STP-
+            # rejected 12 attempts over 30s before one landed.
+            self._cancel_quote(f"SELL_{target_token}")
         else:
-            self._cancel_quote(
-                f"BUY_{'NO' if target_token == 'YES' else 'YES'}"
-            )
+            self._cancel_quote(f"BUY_{_opposite}")
+            self._cancel_quote(f"BUY_{target_token}")
+        # A cancel is only complete once it lands; placing inside its flight
+        # still crosses the resting quote. Pay the measured flight again
+        # after the cancels so they are venue-effective before the cross.
+        time.sleep(float(flight_s))
         place_started = time.perf_counter()
         res = self.clob_client.place_order(
             token_id=token_id,
@@ -1153,11 +1160,11 @@ class DeskewMixin:
             # A rejected POST never landed; its wall time is the venue's local
             # refusal latency, not the round trip a cross has to price.
             self._last_clob_rtt_ms = place_elapsed_ms
-        logger.warning(
-            f"Tier 2 landing: venue accepted {target_side} {target_size:.2f} "
-            f"{target_token} @ ${target_price:.3f} after the {flight_s:.3f}s flight | "
-            f"place rtt {place_elapsed_ms:.1f}ms | order {res.order_id}"
-        )
+            logger.warning(
+                f"Tier 2 landing: venue accepted {target_side} {target_size:.2f} "
+                f"{target_token} @ ${target_price:.3f} after the {flight_s:.3f}s flight | "
+                f"place rtt {place_elapsed_ms:.1f}ms | order {res.order_id}"
+            )
         self._last_deskew_attempt_ts = landing_ts
         if not res.success:
             self._record_deskew_attempt(

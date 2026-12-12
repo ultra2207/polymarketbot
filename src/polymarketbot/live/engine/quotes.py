@@ -297,6 +297,14 @@ class QuoteMixin:
             leg_prices=[price],
         )
         below_min_usd = floor_shares > 0 and requested_size + 1e-9 < floor_shares
+        if below_min_usd and floor_shares * price <= float(getattr(self, "cash", 0.0) or 0.0):
+            # Position-aware sizing after a one-sided fill shrank this leg a
+            # hair under the pair floor (measured 2026-12-13: 18.81sh vs the
+            # 20sh floor, refusing the completing quote while 40 YES sat held).
+            # Free cash covers the floor notional, so snap up to the floor
+            # instead of cancelling the pair and stranding the held leg.
+            requested_size = floor_shares
+            below_min_usd = False
         if below_min_usd:
             reason_code = "ORDER_MIN_NOTIONAL"
             self._min_size_refusal_reason = reason_code
