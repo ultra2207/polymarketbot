@@ -2011,22 +2011,34 @@ def _venue_epoch_inputs_by_cid(
                     _s_venue = _venue_usd / (_live_pool * _held_s / 86400.0)
                     if 0.0 < _s_venue < 1.0:
                         share_med = _s_venue * 100.0
-                        # Venue-implied D vs epoch D for this cid: the
-                        # venue pays on a denominator the recorder snapshot
-                        # understates in the tail (measured 2026-12-13
-                        # range 0.12x-12.67x across 11 held cids).
-                        _users = sorted(s[4] for s in samples if s[4] > 0.0)
-                        if _users and comps[mid] > 0.0 and len(samples) >= 2:
-                            _um = _users[len(_users) // 2]
-                            _venue_ratios.append(
-                                (_um * (1.0 - _s_venue) / _s_venue) / comps[mid]
-                            )
                     elif cid not in _EPOCH_SAT_LOGGED:
                         _EPOCH_SAT_LOGGED.add(cid)
                         log.info(
                             f"[PORTFOLIO MILP] {cid[:12]} payout share {_s_venue:.3f} "
                             f"outside (0,1) (usd=${_venue_usd:.4f} pool=${_live_pool:.2f}/d "
                             f"held={_held_s:.0f}s); modelled share stands"
+                        )
+                    # Venue-implied D vs epoch D for this cid, on the
+                    # epoch-implied pool the recorder modelled under (the
+                    # live-pool share above mixes today's pool change into
+                    # the statistic and starved the cohort <5 in run32B).
+                    # Measured range 2026-12-13: 0.12x-12.67x across held
+                    # cids; the tail is what the optimizer selects.
+                    _users_r = sorted(s[4] for s in samples if s[4] > 0.0)
+                    _s_r = (
+                        _venue_usd / (pools[mid] * _held_s / 86400.0)
+                        if pools[mid] > 0.0 and _held_s > 0.0
+                        else 0.0
+                    )
+                    if (
+                        _users_r
+                        and comps[mid] > 0.0
+                        and len(samples) >= 2
+                        and 0.0 < _s_r < 1.0
+                    ):
+                        _um_r = _users_r[len(_users_r) // 2]
+                        _venue_ratios.append(
+                            (_um_r * (1.0 - _s_r) / _s_r) / comps[mid]
                         )
             off_c, q_sess = sessions.get(cid, (None, None))
             by_cid[cid] = (pools[mid], comps[mid], share_med, off_c, q_sess)
