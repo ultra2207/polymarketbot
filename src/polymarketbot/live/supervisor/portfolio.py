@@ -1953,6 +1953,22 @@ def _venue_epoch_inputs_by_cid(
         _live_rates_map, _pool_cutoff = (
             _live_pool_rates(ctx) if ctx is not None else (None, 0.0)
         )
+        _all_gaps = sorted(
+            int(s[k][3] - s[k - 1][3])
+            for s in rows_by_cid.values()
+            for k in range(1, len(s))
+            if 0 < s[k][3] - s[k - 1][3] <= 1800
+        )
+        _mid_gap = len(_all_gaps) // 2
+        _median_gap_s = (
+            (
+                float(_all_gaps[_mid_gap])
+                if len(_all_gaps) % 2
+                else 0.5 * (_all_gaps[_mid_gap - 1] + _all_gaps[_mid_gap])
+            )
+            if _all_gaps
+            else 60.0
+        )
         for cid, samples in rows_by_cid.items():
             if len(samples) < _EPOCH_MIN_SAMPLES:
                 continue
@@ -1972,22 +1988,23 @@ def _venue_epoch_inputs_by_cid(
                     # instead of falling back to the modelled ~100% share.
                     _live_pool = pools[mid]
                 _ts_list = sorted(s[3] for s in samples if s[3] >= _day_start)
-                if len(_ts_list) < 2:
-                    _ts_list = sorted(s[3] for s in samples)
                 # Held time integrates consecutive-epoch gaps capped at
                 # 1800s (the calibration/backtest convention): the raw
                 # first-to-last span counts dead gaps between runs as held
                 # time and dilutes the derived share (measured 2026-12-13:
                 # ea25 span ~20h vs ~0.4h actually held).
+                # Held time = sum of capped gaps between consecutive
+                # positive-share epochs. The old code added the first gap
+                # a second time (and fell back to all samples / 300s),
+                # overstating held ~2x for sparse cids and diluting
+                # s_venue (measured 2026-12-13: held_old 1034s vs 355s
+                # for a 1-positive-epoch cid). Single positive epoch:
+                # pooled median epoch gap, measured above.
                 _held_s = 0.0
                 for _i in range(1, len(_ts_list)):
                     _held_s += min(max(_ts_list[_i] - _ts_list[_i - 1], 0.0), 1800.0)
-                if len(_ts_list) > 1:
-                    _held_s += min(
-                        max(_ts_list[1] - _ts_list[0], 0.0), 1800.0
-                    )
-                else:
-                    _held_s = 300.0
+                if len(_ts_list) < 2:
+                    _held_s = _median_gap_s
                 if _live_pool and _live_pool > 0.0 and _held_s > 0.0:
                     _s_venue = _venue_usd / (_live_pool * _held_s / 86400.0)
                     if 0.0 < _s_venue < 1.0:
