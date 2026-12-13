@@ -1709,6 +1709,7 @@ def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
         log.debug(f"[PORTFOLIO MILP] live pool list fetch failed, keeping scan pools: {exc}")
         return None, 0.0
     rates: dict[str, float] = {}
+    comp_map: dict[str, float] = {}
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -1724,11 +1725,33 @@ def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
                     continue
         if total > 0.0:
             rates[cid] = total
+        _comp_raw = row.get("market_competitiveness")
+        if _comp_raw is not None:
+            try:
+                comp_map[cid] = float(_comp_raw)
+            except (TypeError, ValueError):
+                continue
     if not rates:
         return None, 0.0
     cutoff = min(rates.values())
-    _LIVE_POOL_CACHE.update(ts=now, rates=rates, cutoff=cutoff)
+    _LIVE_POOL_CACHE.update(ts=now, rates=rates, cutoff=cutoff, comp=comp_map)
     return rates, cutoff
+
+
+def _live_competitiveness(ctx: RunContext | None) -> dict[str, float] | None:
+    """Venue-published per-market competitiveness from the bulk rewards list.
+
+    Shares the 60s bulk cache with ``_live_pool_rates``. ``None`` when the
+    list is unreadable (callers keep scanner D; missing is not zero).
+    """
+    if ctx is None:
+        return None
+    cached = _LIVE_POOL_CACHE.get("rates")
+    now = time.monotonic()
+    if cached is None or now - float(_LIVE_POOL_CACHE.get("ts") or 0.0) >= _LIVE_POOL_TTL_S:
+        _live_pool_rates(ctx)
+    comp = _LIVE_POOL_CACHE.get("comp")
+    return comp if isinstance(comp, dict) and comp else None
 
 
 def _venue_pool_rate_for(ctx: RunContext, cid: str) -> float | None:
@@ -2034,6 +2057,19 @@ def _enrich_candidate_for_milp(
                 if _precise is not None:
                     enriched["daily_pool"] = _precise
                 # _precise None (unreadable): claimed pool stands
+    if not enriched.get("_venue_epoch_priced"):
+        # Fresh market (no payout-derived D): scanner competing is a
+        # snapshot that misses flickering competition by orders of
+        # magnitude (measured 2026-12-13: scanner D 0.3-8 vs venue-implied
+        # ~1000s). The venue's own competitiveness aggregate from the bulk
+        # list replaces it — but only in score-units regime (>=20 and above
+        # the scanner reading), so a 0-1 ratio-shaped value can never stamp.
+        _comp_map = _live_competitiveness(ctx)
+        _comp_val = (_comp_map or {}).get(str(cand.get("condition_id") or ""))
+        _cur_d = _coerce_float(enriched.get("competing_score")) or 0.0
+        if _comp_val is not None and _comp_val >= 20.0 and _comp_val > _cur_d:
+            enriched["competing_score"] = _comp_val
+            enriched["conservative_competing_score"] = _comp_val
     return _apply_measured_fill_side(enriched)
 
 
