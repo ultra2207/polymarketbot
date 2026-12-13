@@ -1903,9 +1903,9 @@ def _venue_epoch_inputs_by_cid(
             # cid's first epochs (rn 2..7, 30-120s apart) over the window.
             # Pre-deploy scanner snapshots stale-low by 5-10x within a
             # minute on fresh markets (measured 2026-12-13: D=4.42 at
-            # solve -> 24.4 first epoch -> 44.3 second). The medians here
-            # are the measured growth the enrich stage applies to fresh
-            # snapshots; None when unmeasured (snapshot stands, logged).
+            # solve -> 24.4 first epoch -> 44.3 second). The p90 growth
+            # here is what enrich applies to fresh snapshots; None when
+            # unmeasured (snapshot stands, logged).
             _d_ratio60: float | None = None
             _d_delta60: float | None = None
             try:
@@ -1917,29 +1917,36 @@ def _venue_epoch_inputs_by_cid(
                     "LAG(timestamp) OVER w AS prev_ts "
                     "FROM reward_epochs WHERE timestamp >= ? AND competing_score >= 0"
                     " WINDOW w AS (PARTITION BY condition_id ORDER BY timestamp)"
-                    ") SELECT prev_d, competing_score FROM ranked "
+                    ") SELECT prev_d, competing_score, rn FROM ranked "
                     "WHERE prev_d IS NOT NULL AND rn BETWEEN 2 AND 7 "
                     "AND timestamp - prev_ts BETWEEN 30 AND 120",
                     (_window_start,),
                 ).fetchall()
-                _ratios = sorted(
-                    float(c) / float(p) for p, c in _pairs if p > 0.0 and c > 0.0
+                # p90 of the early tiny-D cohort, not the median: the
+                # optimizer selects the stalest tiny snapshots (winner's
+                # curse), and early growth is heavy-tailed (measured
+                # 2026-12-13: rn2-3 prev<10 pairs ratio p50=1.10 p90=4.90,
+                # delta p50=+0.35 p90=+8.08; the $91/day cert cid jumped
+                # 4.42 -> 24.4 by its first epoch, ~= p90). Median pricing
+                # (ratio 1.005) left certs at $99/day fantasy.
+                _cohort = [
+                    (float(p), float(c)) for p, c, rn in _pairs if rn <= 3 and p < 10.0
+                ]
+                _src = (
+                    _cohort
+                    if len(_cohort) >= 10
+                    else [(float(p), float(c)) for p, c, _rn in _pairs]
                 )
-                _deltas = sorted(float(c) - float(p) for p, c in _pairs)
+                _ratios = sorted(c / p for p, c in _src if p > 0.0 and c > 0.0)
+                _deltas = sorted(c - p for p, c in _src)
                 if _ratios:
-                    _m = len(_ratios) // 2
-                    _d_ratio60 = (
-                        _ratios[_m]
-                        if len(_ratios) % 2
-                        else 0.5 * (_ratios[_m - 1] + _ratios[_m])
-                    )
+                    _d_ratio60 = _ratios[
+                        min(len(_ratios) - 1, int(0.90 * len(_ratios)))
+                    ]
                 if _deltas:
-                    _m = len(_deltas) // 2
-                    _d_delta60 = (
-                        _deltas[_m]
-                        if len(_deltas) % 2
-                        else 0.5 * (_deltas[_m - 1] + _deltas[_m])
-                    )
+                    _d_delta60 = _deltas[
+                        min(len(_deltas) - 1, int(0.90 * len(_deltas)))
+                    ]
             except Exception:  # noqa: BLE001 - dynamics best-effort
                 _d_ratio60 = None
                 _d_delta60 = None
@@ -2012,8 +2019,9 @@ def _venue_epoch_inputs_by_cid(
 def _epoch_d_dynamics(ctx: RunContext | None) -> tuple[float, float]:
     """(ratio60, delta60) fresh-market D growth measured from reward_epochs.
 
-    ``(1.0, 0.0)`` when unmeasured (no fresh-phase pairs): the snapshot
-    stands unadjusted. Never invented.
+    p90 of the early (rn<=3) tiny-D (prev<10) cohort when measured, else
+    p90 of all fresh-phase pairs. ``(1.0, 0.0)`` when unmeasured: the
+    snapshot stands unadjusted. Never invented.
     """
     _venue_epoch_inputs_by_cid(ctx)
     _r = _EPOCH_INPUTS_CACHE.get("d_ratio60")
