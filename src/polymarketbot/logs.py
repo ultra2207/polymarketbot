@@ -19,7 +19,7 @@ module). Sinks are keyed by source file and filtered, not replaced: a later
 Environment
 -----------
 ``LOG_DIR``        override output directory (default ``data/logs``)
-``LOG_LEVEL``      per-file level (default ``INFO``)
+``LOG_LEVEL``      per-file level (default ``TRACE`` — maximum verbosity always)
 ``LOG_APP_LEVEL``  app.log level (defaults to ``LOG_LEVEL``)
 ``LOG_ROTATION``   rotation threshold (default ``10 MB``)
 ``LOG_RETENTION``  rotations to keep per file (default ``40``)
@@ -132,19 +132,15 @@ _ROTATION = os.environ.get("LOG_ROTATION", "10 MB")
 # weeks, and even a flood-regressed sink (~55 MB/day) keeps ~7 days.
 _RETENTION = int(os.environ.get("LOG_RETENTION", "40"))
 _COMPRESSION = os.environ.get("LOG_COMPRESSION", "gz")
-_FILE_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
+_FILE_LEVEL = os.environ.get("LOG_LEVEL", "TRACE")
 _APP_LEVEL = os.environ.get("LOG_APP_LEVEL", _FILE_LEVEL)
-# Console visibility is tiered by LEVEL, never by message text. NOTIFY (25,
-# between INFO and WARNING) and above print on the console for every logger;
-# INFO prints only when the operator lowers the floor (--verbose-ui sets it
-# to INFO); DEBUG/TRACE never print. File sinks keep INFO+ regardless, so
-# nothing is lost — only the terminal is curated. Events that must reach the
-# terminal emit at NOTIFY via ``log.notify(...)``: the decision sits at the
-# emit site with the message, so renaming a message can never silently
-# swallow it the way the old substring-marker list did (it swallowed the
-# "[PORTFOLIO MILP] Allocating" line on 2026-12-13 when the tag was renamed).
+# Operator rule 2026-12-13: logs always run at MAXIMUM verbosity. Every sink
+# (console, per-file, app.log) defaults to TRACE so no record is ever dropped
+# for level reasons; LOG_LEVEL/LOG_APP_LEVEL remain explicit env overrides.
+# (Previously the console floor was NOTIFY=25 and file sinks INFO, which
+# silently ate DEBUG/TRACE lines needed to audit a run.)
 logger.level("NOTIFY", 25, color="<bold><cyan>")
-CONSOLE_DEFAULT_MIN_LEVEL_NO = 25  # NOTIFY
+CONSOLE_DEFAULT_MIN_LEVEL_NO = 5  # TRACE
 _CONSOLE_QUIET_LOGGERS: dict[str, int] = {}
 _CONSOLE_MIN_LEVEL_NO = CONSOLE_DEFAULT_MIN_LEVEL_NO
 
@@ -156,7 +152,7 @@ def set_console_quiet_loggers(names: Iterable[str], *, min_level: int = 30) -> N
 
 
 def set_console_min_level(level_no: int) -> None:
-    """Set the console floor by level number (20=INFO for --verbose-ui). File logs are unaffected."""
+    """Set the console floor by level number (5=TRACE, the always-on default). File logs are unaffected."""
     global _CONSOLE_MIN_LEVEL_NO
     _CONSOLE_MIN_LEVEL_NO = int(level_no)
 

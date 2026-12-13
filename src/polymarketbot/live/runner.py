@@ -242,9 +242,9 @@ async def run_live_runner_async(args: argparse.Namespace) -> int:
     is_paper = bool(getattr(args, "paper", False))
     dry_run = (not bool(args.live)) and (not is_paper)
     if getattr(args, "verbose_ui", False):
-        # Verbose UI: console floor drops to INFO (full detail on the
-        # terminal). The default floor is NOTIFY — see polymarketbot.logs.
-        set_console_min_level(20)
+        # Verbose UI: console floor at TRACE (maximum verbosity is the
+        # always-on default — see polymarketbot.logs).
+        set_console_min_level(5)
     from polymarketbot.strategy.reward.allocator import set_force_max_lr_path_b
 
     set_force_max_lr_path_b(bool(getattr(args, "max_lr_path_b", False)))
