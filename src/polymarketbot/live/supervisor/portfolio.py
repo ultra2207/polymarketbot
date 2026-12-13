@@ -2335,32 +2335,34 @@ def size_market_for_allocation(
     # priced there too. Cached WS book first; new candidates are not
     # subscribed yet, so fall back to one REST book read.
     _feed = getattr(ctx, "feed", None)
+    _touch_bids: list[float] = []
     if _feed is not None:
         _live_mid: float | None = None
         try:
             _cached_book = getattr(_feed, "cached_book", None)
-            _tok_book = (
-                _cached_book(str(market.get("token_yes") or ""))
-                if callable(_cached_book)
-                else None
-            )
-            if _tok_book is not None and _tok_book.bids and _tok_book.asks:
-                _live_mid = (
-                    max(float(p) for p in _tok_book.bids)
-                    + min(float(p) for p in _tok_book.asks)
-                ) / 2.0
-            else:
-                _snap = _feed.get_book_sync(
-                    str(market.get("token_yes") or ""), max_retries=1
-                )
-                if _snap is not None and _snap.bids and _snap.asks:
-                    _live_mid = (
-                        max(float(lvl.price) for lvl in _snap.bids)
-                        + min(float(lvl.price) for lvl in _snap.asks)
-                    ) / 2.0
+            for _tok_key in ("token_yes", "token_no"):
+                _tok = str(market.get(_tok_key) or "")
+                if not _tok:
+                    continue
+                _tok_book = _cached_book(_tok) if callable(_cached_book) else None
+                _bids: list[float] = []
+                _asks: list[float] = []
+                if _tok_book is not None and _tok_book.bids and _tok_book.asks:
+                    _bids = [float(p) for p in _tok_book.bids]
+                    _asks = [float(p) for p in _tok_book.asks]
+                else:
+                    _snap = _feed.get_book_sync(_tok, max_retries=1)
+                    if _snap is not None and _snap.bids and _snap.asks:
+                        _bids = [float(lvl.price) for lvl in _snap.bids]
+                        _asks = [float(lvl.price) for lvl in _snap.asks]
+                if _bids:
+                    _touch_bids.append(max(_bids))
+                if _tok_key == "token_yes" and _bids and _asks:
+                    _live_mid = (max(_bids) + min(_asks)) / 2.0
         except Exception as exc:  # noqa: BLE001 - scan mid remains the basis
             log.debug(f"[PORTFOLIO MILP] live mid refresh failed, keeping scan mid: {exc}")
             _live_mid = None
+            _touch_bids = []
         if _live_mid is not None and 0.0 < _live_mid < 1.0:
             if abs(_live_mid - mid) > float(market.get("tick_size") or 0.0):
                 log.info(
@@ -2640,6 +2642,29 @@ def size_market_for_allocation(
         return None
     if pair_cost > effective_cap + 1e-9:
         return None
+    if _touch_bids:
+        # The engine rests at the touch (queue-aware pricing walks to the
+        # touch/back-of-queue), not at the modelled mid-offset bid the lot
+        # above was priced on. On wide thin books those differ by multiples:
+        # measured 2026-12-13 twice (actual best bids 0.3c/1c against
+        # modelled ~5c bids) the fitted pair was sub-floor at the touch and
+        # the slot sat unquoted while the allocator kept re-funding it.
+        # Price the floor at the actual touch bids (one tick under for
+        # post-only landing) and refuse the slice when even the fitted
+        # count cannot clear it.
+        _touch_floor = _sizing_mod.minimum_pair_shares(
+            rewards_min_size=min_sz,
+            min_order_usd=order_min,
+            leg_prices=[max(tick_usd, b - tick_usd) for b in _touch_bids],
+        )
+        if _touch_floor > pair_size + 1e-9:
+            log.warning(
+                f"[PORTFOLIO MILP] {cid_short} live touch lot {_touch_floor:.2f}sh "
+                f"(touch bids {_touch_bids}) exceeds fitted {pair_size:.2f}sh; "
+                "refusing the slice instead of resting a sub-floor pair the "
+                "engine must halt unquoted"
+            )
+            return None
     return pair_size, spread_off, effective_cap, spread_policy, (
         None if comp_score is None else float(comp_score)
     )
