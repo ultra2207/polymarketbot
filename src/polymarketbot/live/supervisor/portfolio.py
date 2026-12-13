@@ -3493,6 +3493,27 @@ def plan_live_portfolio(
                         progressed = True
                         continue
                     quote_sz, spread_off, effective_cap, spread_policy, comp_score = sized
+                    _vr90 = _epoch_venue_ratio90(ctx)
+                    _d_solve = _coerce_float(
+                        (plan.get("candidate") or {}).get("competing_score")
+                    )
+                    if (
+                        _vr90 is not None
+                        and comp_score is not None
+                        and _d_solve is not None
+                        and _d_solve > 0.0
+                        and float(comp_score) > _d_solve * _vr90
+                    ):
+                        log.warning(
+                            f"[PORTFOLIO MILP] {cid[:12]} deploy-time D "
+                            f"{float(comp_score):.2f} exceeds solved D "
+                            f"{_d_solve:.2f} x venue-ratio90 {_vr90:.2f}; "
+                            "dropping slot this cycle (stale-D prediction unreliable)."
+                        )
+                        unviable_cids.add(cid)
+                        pass_refusals[cid] = "deploy-time D spike beyond venue-ratio90"
+                        progressed = True
+                        continue
                     gate_reason = _gate_market_at_size(
                         market,
                         effective_cap,
