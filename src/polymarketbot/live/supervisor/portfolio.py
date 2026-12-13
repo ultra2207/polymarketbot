@@ -1731,6 +1731,46 @@ def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
     return rates, cutoff
 
 
+def _venue_pool_rate_for(ctx: RunContext, cid: str) -> float | None:
+    """Definitive live pool $/day for one market (GET /markets rewards.rates).
+
+    ``0.0`` when the venue publishes no rates (pool dead), ``None`` when
+    unreadable. Cached per condition on the bulk-list TTL.
+    """
+    cache = _LIVE_POOL_CACHE.setdefault("per_cid", {})
+    now = time.monotonic()
+    hit = cache.get(cid)
+    if hit is not None and now - float(hit[0]) < _LIVE_POOL_TTL_S:
+        return float(hit[1])
+    clob = getattr(ctx, "clob_client", None)
+    get_market = getattr(clob, "get_market", None)
+    if not callable(get_market):
+        return None
+    try:
+        detail = get_market(cid) or {}
+    except Exception as exc:  # noqa: BLE001 - unreadable is not zero
+        log.debug(f"[PORTFOLIO MILP] live pool rate fetch failed for {cid[:12]}: {exc}")
+        return None
+    raw = detail.get("raw") if isinstance(detail.get("raw"), dict) else detail
+    rewards = raw.get("rewards") if isinstance(raw, dict) else None
+    rates = rewards.get("rates") if isinstance(rewards, dict) else None
+    if not rates:
+        cache[cid] = (now, 0.0)
+        return 0.0
+    total = 0.0
+    for r in rates:
+        if isinstance(r, dict):
+            for k in ("rewards_daily_rate", "rate_per_day"):
+                if r.get(k) is not None:
+                    try:
+                        total += float(r[k])
+                    except (TypeError, ValueError):
+                        pass
+                    break
+    cache[cid] = (now, total)
+    return total
+
+
 def set_run_db_path(path: str | Path | None) -> None:
     """Bind the epoch-pricing DB path for this process (runner startup)."""
     global _RUN_DB_PATH
@@ -1908,13 +1948,22 @@ def _enrich_candidate_for_milp(cand: dict[str, Any]) -> dict[str, Any] | None:
                 )
             )
             if _claimed is not None and _pool_cutoff > 0.0 and _claimed >= _pool_cutoff:
-                log.warning(
-                    f"[PORTFOLIO MILP] {_cid_e[:12]} claimed pool ${_claimed:.2f}/d but "
-                    f"absent from the live venue rewards list (cutoff "
-                    f"${_pool_cutoff:.2f}/d, top 500): venue pool dead or rotated; "
-                    "excluding candidate"
-                )
-                return None
+                # Absent from the top-500 live list while claiming at least
+                # the cutoff rate: either the campaign died/rotated, or it
+                # is live below the cutoff. One definitive per-cid read
+                # decides (measured 2026-12-13: Emir claimed $43/d, venue
+                # rates=None; a $1/d live pool would rank the same way).
+                _precise = _venue_pool_rate_for(ctx, _cid_e)
+                if _precise is not None and _precise <= 0.0:
+                    log.warning(
+                        f"[PORTFOLIO MILP] {_cid_e[:12]} claimed pool ${_claimed:.2f}/d "
+                        f"but venue rates are empty (absent from live list, cutoff "
+                        f"${_pool_cutoff:.2f}/d): pool dead; excluding candidate"
+                    )
+                    return None
+                if _precise is not None:
+                    enriched["daily_pool"] = _precise
+                # _precise None (unreadable): claimed pool stands
     return _apply_measured_fill_side(enriched)
 
 

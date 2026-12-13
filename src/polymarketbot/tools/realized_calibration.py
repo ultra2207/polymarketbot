@@ -31,6 +31,8 @@ from collections import defaultdict
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+import requests
+
 from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.marginal import VENUE_MIN_DAILY_PAYOUT_USD
 
@@ -43,6 +45,66 @@ EPOCHS_PER_DAY = 1440.0
 
 def _utc_day_of(ts: float) -> str:
     return datetime.fromtimestamp(float(ts), UTC).date().isoformat()
+
+
+def _live_pools(cids: set[str]) -> dict[str, float]:
+    """Current live venue pools $/day for the given conditions.
+
+    Bulk ``/rewards/markets/multi`` first (one call), then a definitive
+    per-market ``/markets/{cid}`` rates read for conditions the bulk list
+    does not carry. Unreadable conditions are simply absent from the
+    result (missing is not zero).
+    """
+    pools: dict[str, float] = {}
+    try:
+        resp = requests.get(
+            "https://clob.polymarket.com/rewards/markets/multi",
+            params={"order_by": "rate_per_day", "position": "DESC", "page_size": 500},
+            timeout=15,
+        )
+        if resp.status_code == 200:
+            for row in (resp.json() or {}).get("data") or []:
+                if not isinstance(row, dict):
+                    continue
+                cid = str(row.get("condition_id") or "")
+                total = 0.0
+                for camp in row.get("rewards_config") or []:
+                    if isinstance(camp, dict) and camp.get("rate_per_day") is not None:
+                        try:
+                            total += float(camp["rate_per_day"])
+                        except (TypeError, ValueError):
+                            continue
+                if cid and total > 0.0:
+                    pools[cid] = total
+    except Exception as exc:  # noqa: BLE001 - per-cid reads below still apply
+        log.warning(f"realized calibration: bulk live pools fetch failed: {exc}")
+    for cid in sorted(cids):
+        if cid in pools:
+            continue
+        try:
+            resp = requests.get(
+                f"https://clob.polymarket.com/markets/{cid}", timeout=8
+            )
+        except Exception:
+            continue
+        if resp.status_code != 200:
+            continue
+        rates = ((resp.json() or {}).get("rewards") or {}).get("rates")
+        if not rates:
+            pools[cid] = 0.0
+            continue
+        total = 0.0
+        for r in rates:
+            if isinstance(r, dict):
+                for k in ("rewards_daily_rate", "rate_per_day"):
+                    if r.get(k) is not None:
+                        try:
+                            total += float(r[k])
+                        except (TypeError, ValueError):
+                            pass
+                        break
+        pools[cid] = total
+    return pools
 
 
 def build_calibration(db_path: Path) -> dict:
@@ -69,17 +131,48 @@ def build_calibration(db_path: Path) -> dict:
             ):
                 if cid and day and usd and float(usd) > 0.0:
                     venue[(str(cid), str(day))] += float(usd)
+        epoch_rows: list[tuple] = []
         if "reward_epochs" in tables:
-            for cid, ts, projected in conn.execute(
-                "SELECT condition_id, timestamp, projected_daily_usd"
-                " FROM reward_epochs WHERE projected_daily_usd > 0"
-            ):
-                if cid and ts is not None and projected:
-                    modelled[(str(cid), _utc_day_of(float(ts)))] += (
-                        float(projected) / EPOCHS_PER_DAY
-                    )
+            epoch_rows = conn.execute(
+                "SELECT condition_id, timestamp, projected_daily_usd, pool_share_pct"
+                " FROM reward_epochs ORDER BY condition_id, timestamp"
+            ).fetchall()
     finally:
         conn.close()
+    # Modelled revenue repriced on LIVE pools: the stored projections were
+    # struck on scan-time pools that rot when campaigns end (measured
+    # 2026-12-13: Emir modelled $38/day on a $43/day stale pool the venue
+    # had zeroed; a ratio fitted on those projections absorbs the pool
+    # fiction and then double-discounts once pools are live-verified).
+    # Integrates each epoch's recorded share over its actual spacing.
+    live_pools = (
+        _live_pools({str(r[0]) for r in epoch_rows if r[0]}) if epoch_rows else {}
+    )
+    use_live = bool(live_pools)
+    if not use_live and epoch_rows:
+        log.warning(
+            "realized calibration: live pools unreadable; falling back to "
+            "stored epoch projections (stale-pool basis)"
+        )
+    prev_ts: dict[str, float] = {}
+    for cid, ts, projected, share_pct in epoch_rows:
+        if not cid or ts is None:
+            continue
+        cid_s = str(cid)
+        ts_f = float(ts)
+        if use_live:
+            pool = live_pools.get(cid_s)
+            if pool is None or share_pct is None:
+                continue
+            dt = 300.0
+            if cid_s in prev_ts:
+                dt = min(max(ts_f - prev_ts[cid_s], 0.0), 1800.0)
+            prev_ts[cid_s] = ts_f
+            modelled[(cid_s, _utc_day_of(ts_f))] += (
+                pool * (float(share_pct) / 100.0) * dt / 86400.0
+            )
+        elif projected:
+            modelled[(cid_s, _utc_day_of(ts_f))] += float(projected) / EPOCHS_PER_DAY
     return _artifact(venue, modelled)
 
 
