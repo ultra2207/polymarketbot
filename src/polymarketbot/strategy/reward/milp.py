@@ -287,6 +287,8 @@ def solve_milp_joint(
         log.warning(
             "allocator: MILP optimal but funded 0; top activation values "
             f"(net@lot, reward@cmax): {[(round(v, 4), round(r, 4)) for v, r in _acts[:5]]} "
+            f"status={status} objective={float(solver.Objective().Value()):.4f} "
+            f"usable={usable_capital:.2f} "
             f"options={sum(len(o) for o in per_market)} skip_reasons={_option_diag}"
         )
     pwl_objective = float(solver.Objective().Value())
