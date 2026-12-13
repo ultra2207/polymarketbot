@@ -1679,6 +1679,56 @@ _EPOCH_INPUTS_CACHE: dict[str, Any] = {"mtime": None, "path": None, "by_cid": {}
 _EPOCH_MIN_SAMPLES = 3
 _SCAN_D_HISTORY: dict[str, list[float]] = {}
 _SCAN_D_MEDIAN_N = 5
+_LIVE_POOL_CACHE: dict[str, Any] = {"ts": 0.0, "rates": None, "cutoff": 0.0}
+_LIVE_POOL_TTL_S = 60.0
+
+
+def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
+    """Live venue reward pools ``{condition_id: $/day}`` and the list cutoff.
+
+    One bulk ``GET /rewards/markets/multi`` (top 500 by rate) per TTL
+    window. The disk universe the scanner prices from is refreshed by the
+    census daemon; when that daemon is down the pools rot (measured
+    2026-12-13: Emir still funded at a stale $43/day while the venue
+    payload showed ``rewards.rates=None`` and the market was absent from
+    the live list). Returns ``(None, 0.0)`` when the live list cannot be
+    fetched: callers keep scan pools rather than treating unreadable as
+    zero.
+    """
+    now = time.monotonic()
+    cached = _LIVE_POOL_CACHE.get("rates")
+    if cached is not None and now - float(_LIVE_POOL_CACHE.get("ts") or 0.0) < _LIVE_POOL_TTL_S:
+        return cached, float(_LIVE_POOL_CACHE.get("cutoff") or 0.0)
+    feed = getattr(ctx, "feed", None)
+    fetch = getattr(feed, "get_rewards_markets_sync", None) if feed is not None else None
+    if not callable(fetch):
+        return None, 0.0
+    try:
+        rows = fetch(500) or []
+    except Exception as exc:  # noqa: BLE001 - scan pools stand when unreadable
+        log.debug(f"[PORTFOLIO MILP] live pool list fetch failed, keeping scan pools: {exc}")
+        return None, 0.0
+    rates: dict[str, float] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        cid = str(row.get("condition_id") or "")
+        if not cid:
+            continue
+        total = 0.0
+        for camp in row.get("rewards_config") or []:
+            if isinstance(camp, dict) and camp.get("rate_per_day") is not None:
+                try:
+                    total += float(camp["rate_per_day"])
+                except (TypeError, ValueError):
+                    continue
+        if total > 0.0:
+            rates[cid] = total
+    if not rates:
+        return None, 0.0
+    cutoff = min(rates.values())
+    _LIVE_POOL_CACHE.update(ts=now, rates=rates, cutoff=cutoff)
+    return rates, cutoff
 
 
 def set_run_db_path(path: str | Path | None) -> None:
@@ -1846,6 +1896,25 @@ def _enrich_candidate_for_milp(cand: dict[str, Any]) -> dict[str, Any] | None:
     # used here: the cap is the only stage that measured this market's ladder
     # and horizon, and inventing the terms at scan size priced a different
     # market than the sizer does.
+    _live_rates, _pool_cutoff = _live_pool_rates(ctx)
+    if _live_rates is not None:
+        _cid_e = str(cand.get("condition_id") or "")
+        if _cid_e in _live_rates:
+            enriched["daily_pool"] = _live_rates[_cid_e]
+        else:
+            _claimed = _coerce_float(
+                enriched.get(
+                    "daily_pool", cand.get("daily_pool", cand.get("daily_reward"))
+                )
+            )
+            if _claimed is not None and _pool_cutoff > 0.0 and _claimed >= _pool_cutoff:
+                log.warning(
+                    f"[PORTFOLIO MILP] {_cid_e[:12]} claimed pool ${_claimed:.2f}/d but "
+                    f"absent from the live venue rewards list (cutoff "
+                    f"${_pool_cutoff:.2f}/d, top 500): venue pool dead or rotated; "
+                    "excluding candidate"
+                )
+                return None
     return _apply_measured_fill_side(enriched)
 
 
@@ -2372,6 +2441,41 @@ def size_market_for_allocation(
                 )
             mid = _live_mid
             market["mid_price"] = _live_mid
+    # Definitive pool truth at sizing time (funded candidates only, one CLOB
+    # read): campaigns rotate/end between scans and the disk universe alone
+    # funded Emir at $43/day while venue rewards.rates was None (measured
+    # 2026-12-13: modelled $38/day at 89% share vs $0.0001 settled).
+    _pool_detail: dict[str, Any] | None = None
+    try:
+        _pool_detail = ctx.clob_client.get_market(str(market.get("condition_id") or ""))
+    except Exception as exc:  # noqa: BLE001 - scan pool stands when unreadable
+        log.debug(f"[PORTFOLIO MILP] live pool check failed, keeping scan pool: {exc}")
+    if _pool_detail:
+        _raw_pool = (
+            _pool_detail.get("raw")
+            if isinstance(_pool_detail.get("raw"), dict)
+            else _pool_detail
+        )
+        _rewards = _raw_pool.get("rewards") if isinstance(_raw_pool, dict) else None
+        _rates = _rewards.get("rates") if isinstance(_rewards, dict) else None
+        if not _rates:
+            log.warning(
+                f"[PORTFOLIO MILP] {str(market.get('condition_id') or '')[:12]} venue "
+                "rewards.rates is None/empty (pool dead); refusing slice"
+            )
+            return None
+        _live_pool = 0.0
+        for _r in _rates:
+            if isinstance(_r, dict):
+                for _k in ("rewards_daily_rate", "rate_per_day"):
+                    if _r.get(_k) is not None:
+                        try:
+                            _live_pool += float(_r[_k])
+                        except (TypeError, ValueError):
+                            pass
+                        break
+        if _live_pool > 0.0:
+            market["daily_reward"] = _live_pool
     tick_usd = float(market["tick_size"])
     tick_c = float(market["tick_size_cents"])
     order_min = float(market.get("order_min_usd") or 0.0)
