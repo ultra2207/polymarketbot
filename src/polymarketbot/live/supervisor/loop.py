@@ -1674,8 +1674,8 @@ async def run_loop(ctx: RunContext) -> int:
             "storage_sentinel",
             "rewards.fill_measurement",
             "trading.session_recorder",
-        ], min_level=30)
-        set_console_quiet_loggers(["rewards_scanner", "trading.base"], min_level=40)
+        ], min_level="WARNING")
+        set_console_quiet_loggers(["rewards_scanner", "trading.base"], min_level="ERROR")
     use_rich = (
         not getattr(ctx.args, "verbose_ui", False)
         and sys.stderr is not None

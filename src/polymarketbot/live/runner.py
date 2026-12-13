@@ -244,7 +244,7 @@ async def run_live_runner_async(args: argparse.Namespace) -> int:
     if getattr(args, "verbose_ui", False):
         # Verbose UI: console (stdout) floor drops to INFO. File logs are
         # always TRACE regardless — see polymarketbot.logs.
-        set_console_min_level(20)
+        set_console_min_level("INFO")
     from polymarketbot.strategy.reward.allocator import set_force_max_lr_path_b
 
     set_force_max_lr_path_b(bool(getattr(args, "max_lr_path_b", False)))

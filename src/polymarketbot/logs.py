@@ -21,6 +21,7 @@ Environment
 ``LOG_DIR``        override output directory (default ``data/logs``)
 ``LOG_LEVEL``      per-file level (default ``TRACE`` — maximum verbosity always)
 ``LOG_APP_LEVEL``  app.log level (defaults to ``LOG_LEVEL``)
+``LOG_CONSOLE_LEVEL`` stdout level (default ``NOTIFY``; ``--verbose-ui`` uses ``INFO``)
 ``LOG_ROTATION``   rotation threshold (default ``10 MB``)
 ``LOG_RETENTION``  rotations to keep per file (default ``40``)
 ``LOG_COMPRESSION`` compression for rotated files (default ``gz``)
@@ -141,21 +142,34 @@ _APP_LEVEL = os.environ.get("LOG_APP_LEVEL", _FILE_LEVEL)
 # the operator lowers the floor (--verbose-ui). Nothing is lost — the
 # terminal is tiered, the files are complete.
 logger.level("NOTIFY", 25, color="<bold><cyan>")
-CONSOLE_DEFAULT_MIN_LEVEL_NO = 25  # NOTIFY
+
+
+def _level_no(level: str | int) -> int:
+    """Resolve a level name ('NOTIFY') or number (25) to its level number."""
+    if isinstance(level, int):
+        return level
+    try:
+        return int(logger.level(str(level)).no)
+    except (ValueError, TypeError, KeyError):
+        sys.stderr.write(f"loguru: unknown log level {level!r}; using NOTIFY\n")
+        return 25
+
+
+CONSOLE_DEFAULT_MIN_LEVEL_NO = _level_no(os.environ.get("LOG_CONSOLE_LEVEL", "NOTIFY"))
 _CONSOLE_QUIET_LOGGERS: dict[str, int] = {}
 _CONSOLE_MIN_LEVEL_NO = CONSOLE_DEFAULT_MIN_LEVEL_NO
 
 
-def set_console_quiet_loggers(names: Iterable[str], *, min_level: int = 30) -> None:
+def set_console_quiet_loggers(names: Iterable[str], *, min_level: str | int = "WARNING") -> None:
     """Restrict named loggers to ``min_level``+ on stderr while keeping full file logs."""
     for n in names:
-        _CONSOLE_QUIET_LOGGERS[str(n)] = int(min_level)
+        _CONSOLE_QUIET_LOGGERS[str(n)] = _level_no(min_level)
 
 
-def set_console_min_level(level_no: int) -> None:
-    """Set the console floor by level number (20=INFO for --verbose-ui). File logs are unaffected (always TRACE)."""
+def set_console_min_level(level: str | int) -> None:
+    """Set the console floor by level name or number ('INFO' for --verbose-ui). File logs are unaffected (always TRACE)."""
     global _CONSOLE_MIN_LEVEL_NO
-    _CONSOLE_MIN_LEVEL_NO = int(level_no)
+    _CONSOLE_MIN_LEVEL_NO = _level_no(level)
 
 #: How many times a rotation rename is retried before it is deferred. Bounded so
 #: a second process holding the file cannot stall a logging call.
