@@ -274,7 +274,13 @@ def render_dashboard(
     elapsed = time.time() - start_time
     now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     lines = build_dashboard_lines(telemetry or {}, market_info, elapsed, now_str)
-    sys.stdout.write("\n".join(lines) + "\n")
+    _text = "\n".join(lines) + "\n"
+    try:
+        sys.stdout.write(_text)
+    except UnicodeEncodeError:
+        # Windows cp1252 stdout cannot encode market names (Šoškić crashed
+        # the verbose trader 2026-12-13): write UTF-8 bytes directly.
+        sys.stdout.buffer.write(_text.encode("utf-8", "replace"))
     sys.stdout.flush()
 
 

@@ -1682,6 +1682,7 @@ _SCAN_D_MEDIAN_N = 5
 _LIVE_POOL_CACHE: dict[str, Any] = {"ts": 0.0, "rates": None, "cutoff": 0.0}
 _LIVE_POOL_TTL_S = 60.0
 _POOL_DEAD_LOGGED: set[str] = set()
+_EPOCH_BRANCH_MISS_LOGGED: set[str] = set()
 
 
 def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
@@ -2013,6 +2014,13 @@ def _enrich_candidate_for_milp(
             enriched["competing_score"] = _alpha_anchor * _q_anchor * (1.0 - _s_v) / _s_v
             enriched["conservative_competing_score"] = enriched["competing_score"]
             enriched["_venue_epoch_priced"] = True
+        elif str(cand.get("condition_id") or "") not in _EPOCH_BRANCH_MISS_LOGGED:
+            _EPOCH_BRANCH_MISS_LOGGED.add(str(cand.get("condition_id") or ""))
+            log.info(
+                f"[PORTFOLIO MILP] {str(cand.get('condition_id') or '')[:12]} venue-share "
+                f"branch not taken (s={_s_v:.5f} alpha_anchor={_alpha_anchor:.4f} "
+                f"q_anchor={_q_anchor:.2f} ep_share%={_ep[2]:.3f}); keeping scanner D"
+            )
         # else: keep the scanner-D competing stamped above. Falling back to
         # the epoch competing median priced D~0 for print-less markets
         # (measured 2026-12-13: Dejan sibling D=0.0000 -> 100% share assumed
