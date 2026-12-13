@@ -282,6 +282,16 @@ def solve_milp_joint(
             f"allocator: MILP zero feasible options across {len(parsed_candidates)} "
             f"parsed markets: {_option_diag}"
         )
+        # No variables to build: return the empty solution directly instead
+        # of handing SCIP/HiGHS an empty model (backend status 99 noise).
+        return MilpSolution(
+            pairs=[],
+            pwl_objective=0.0,
+            best_bound=0.0,
+            lam=0.0,
+            tier_bound=0.0,
+            tier_chosen=0.0,
+        )
     entry_costs = [float(m.get("amortized_entry_cost_usd") or 0.0) for m in parsed_candidates]
     # Measured compute budget: secant segments per option scale the model
     # (27k options x 10 segments timed SCIP out with a trivial incumbent,
@@ -290,7 +300,7 @@ def solve_milp_joint(
     _total_opts = sum(len(o) for o in per_market)
     _eff_segments = int(num_segments)
     if _total_opts > 8000:
-        _eff_segments = 20
+        _eff_segments = 40
     elif _total_opts > 2500:
         _eff_segments = min(_eff_segments, 10)
     if _eff_segments != int(num_segments) or _option_diag.get(
