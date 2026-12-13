@@ -22,6 +22,7 @@ book against the joint optimum of the modeled problem.
 from __future__ import annotations
 
 import math
+import time
 from typing import Any, NamedTuple
 
 from ortools.linear_solver import pywraplp
@@ -216,6 +217,7 @@ def solve_milp_joint(
     time_limit_ms: int = 60_000,
 ) -> MilpSolution | None:
     """Solve the joint allocation MILP; ``None`` when no solver answered."""
+    _pass_t0 = time.perf_counter()
     solver = pywraplp.Solver.CreateSolver("SCIP")
     if not solver:
         log.warning("SCIP solver unavailable, falling back to CBC.")
@@ -355,9 +357,23 @@ def solve_milp_joint(
                 break
     except Exception as _hint_exc:  # noqa: BLE001 - hint is advisory only
         log.debug(f"allocator: MILP warm-start hint skipped: {_hint_exc}")
-    solver.SetTimeLimit(int(time_limit_ms))
+    # The budget covers model BUILD + solve: SCIP's clock starts at Solve(),
+    # but building ~500k vars/constraints in Python took 134s of a 120s
+    # budget on 2026-12-13 (segments log -> cert), so the limit never fired
+    # during the phase that actually consumed the time.
+    _build_ms = (time.perf_counter() - _pass_t0) * 1000.0
+    _remaining_ms = int(time_limit_ms) - int(_build_ms)
+    if _remaining_ms < int(time_limit_ms) * 0.5:
+        log.warning(
+            f"allocator: MILP model build consumed {_build_ms:.0f}ms of the "
+            f"{int(time_limit_ms)}ms pass budget (options={_total_opts}, "
+            f"segments={_eff_segments}); solve gets {max(1000, _remaining_ms)}ms"
+        )
+    solver.SetTimeLimit(max(1000, _remaining_ms))
+    _solve_t0 = time.perf_counter()
 
     status = solver.Solve()
+    _solve_ms = (time.perf_counter() - _solve_t0) * 1000.0
     if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
         _floor_clearing = sum(
             1
@@ -431,7 +447,8 @@ def solve_milp_joint(
         f"objective=${pwl_objective:,.2f}/day tier_dual=${tier_bound:,.2f}/day "
         f"tier_chosen=${tier_chosen:,.2f}/day tier_gap=${tier_gap:.4f}/day "
         f"({100.0 * tier_gap / tier_bound if tier_bound > 0 else 0.0:.3f}% of tier bound) "
-        f"funded={len(pairs)} lambda={lam:.6f}/$/day"
+        f"funded={len(pairs)} lambda={lam:.6f}/$/day "
+        f"build={_build_ms:.0f}ms solve={_solve_ms:.0f}ms status={status}"
     )
     return MilpSolution(
         pairs=pairs,
