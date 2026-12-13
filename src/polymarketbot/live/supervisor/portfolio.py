@@ -3164,6 +3164,42 @@ def size_market_for_allocation(
                 "engine must halt unquoted"
             )
             return None
+    # Deploy-time D re-measure: the scan snapshot is 60-180s old by sizing
+    # time and fresh-market D outgrows it within a minute (measured
+    # 2026-12-13: snapshot 4.42 -> epoch 24.4/44.3). Re-score both books
+    # now; the refreshed dedup score feeds later passes via comp_score.
+    try:
+        from polymarketbot.strategy.reward.scanner.venue import (
+            compute_pair_competing_bounds,
+            get_real_l2_score,
+        )
+
+        _max_spr_s = _coerce_float(market.get("max_spread")) or 0.0
+        _tok_y = str(market.get("token_yes") or "")
+        _tok_n = str(market.get("token_no") or "")
+        if http_session is not None and _tok_y and _max_spr_s > 0.0:
+            _sy, _qy, _my = get_real_l2_score(http_session, _tok_y, _max_spr_s)
+            _sn, _qn = None, None
+            if _tok_n:
+                _sn, _qn, _mn = get_real_l2_score(http_session, _tok_n, _max_spr_s)
+            if _sy is not None and (_tok_n == "" or _sn is not None):
+                _eff, _dedup, _qual = compute_pair_competing_bounds(
+                    yes_token=_tok_y,
+                    no_token=_tok_n or None,
+                    score_yes=float(_sy),
+                    qual_yes=float(_qy or 0.0),
+                    score_no=float(_sn) if _sn is not None else None,
+                    qual_no=float(_qn) if _qn is not None else None,
+                    mid_yes=_my,
+                )
+                if _dedup > 0.0 and (comp_score is None or abs(_dedup - comp_score) > 1e-9):
+                    log.info(
+                        f"[PORTFOLIO MILP] {cid_short} deploy-time D re-measure: "
+                        f"{comp_score if comp_score is not None else 0.0:.2f} -> {_dedup:.2f}"
+                    )
+                    comp_score = float(_dedup)
+    except Exception as exc:  # noqa: BLE001 - keep scan score on failure
+        log.debug(f"[PORTFOLIO MILP] {cid_short} deploy-time D re-measure skipped: {exc}")
     return pair_size, spread_off, effective_cap, spread_policy, (
         None if comp_score is None else float(comp_score)
     )
@@ -3263,6 +3299,7 @@ def plan_live_portfolio(
                     skip_neg_risk=skip_neg_risk,
                     excluded_conditions=base_excluded | unviable_cids,
                     now=now,
+                    ctx=ctx,
                 ),
             )
             if not plans:
