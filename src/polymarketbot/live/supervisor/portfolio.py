@@ -1779,11 +1779,18 @@ def set_run_db_path(path: str | Path | None) -> None:
     log.info(f"[PORTFOLIO MILP] venue-epoch pricing DB: {_RUN_DB_PATH}")
 
 
-def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float, float, float | None, float | None]]:
-    """cid -> (implied pool USD/day, competing, share %, session offset c, session shares).
+def _venue_epoch_inputs_by_cid(
+    ctx: RunContext | None = None,
+) -> dict[str, tuple[float, float, float, float | None, float | None]]:
+    """cid -> (implied pool USD/day, competing, venue share %, session offset c, session shares).
 
     The session offset/share are the deployed tier/size the epoch samples
-    were measured at — the anchor a share-implied denominator needs.
+    were measured at — the anchor a share-implied denominator needs. The
+    share is the venue's realized share (settled/max-accrual payouts over
+    live pool x held time), NOT the engine's modelled epoch share:
+    deriving D from the modelled share is circular (measured 2026-12-13:
+    Emir modelled 89% share at D~1 vs venue-realised ~26%). Falls back to
+    the modelled median share only when no payout rows exist.
     """
     db_path = _RUN_DB_PATH
     if db_path is None:
@@ -1798,20 +1805,39 @@ def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float, float, float |
     try:
         import sqlite3
 
-        rows_by_cid: dict[str, list[tuple[float, float, float]]] = {}
+        rows_by_cid: dict[str, list[tuple[float, float, float, float]]] = {}
         with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10) as con:
             # Current epoch-day window only: reward pools change over time
             # (Bank of Russia's list rate fell $119 -> $6/day; all-history
             # medians priced the stale pool for days). 86400 s = one epoch day.
-            for cid, comp, share, proj in con.execute(
-                "SELECT condition_id, competing_score, pool_share_pct, projected_daily_usd "
+            _max_ts_row = con.execute(
+                "SELECT MAX(timestamp) FROM reward_epochs"
+            ).fetchone()
+            _window_start = float(_max_ts_row[0] or 0.0) - 86400.0
+            for cid, comp, share, proj, ts in con.execute(
+                "SELECT condition_id, competing_score, pool_share_pct, projected_daily_usd, timestamp "
                 "FROM reward_epochs "
                 "WHERE competing_score > 0 AND pool_share_pct > 0 AND projected_daily_usd > 0 "
                 "AND timestamp >= (SELECT MAX(timestamp) FROM reward_epochs) - 86400.0"
             ):
                 rows_by_cid.setdefault(str(cid), []).append(
-                    (float(comp), float(proj) / (float(share) / 100.0), float(share))
+                    (
+                        float(comp),
+                        float(proj) / (float(share) / 100.0),
+                        float(share),
+                        float(ts),
+                    )
                 )
+            payouts_by_cid: dict[str, float] = {}
+            try:
+                for cid_p, usd_p in con.execute(
+                    "SELECT condition_id, COALESCE(SUM(usd), 0.0) "
+                    "FROM reward_payouts WHERE observed_ts >= ? GROUP BY condition_id",
+                    (_window_start,),
+                ):
+                    payouts_by_cid[str(cid_p)] = float(usd_p or 0.0)
+            except Exception:  # noqa: BLE001 - modelled share stands without payouts
+                payouts_by_cid = {}
             sessions: dict[str, tuple[float | None, float | None]] = {}
             try:
                 for cid_s, off, qsz in con.execute(
@@ -1826,6 +1852,9 @@ def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float, float, float |
                         )
             except Exception:  # noqa: BLE001 - anchor is best-effort; cand offset stands
                 sessions = {}
+        _live_rates_map, _pool_cutoff = (
+            _live_pool_rates(ctx) if ctx is not None else (None, 0.0)
+        )
         for cid, samples in rows_by_cid.items():
             if len(samples) < _EPOCH_MIN_SAMPLES:
                 continue
@@ -1833,8 +1862,21 @@ def _venue_epoch_inputs_by_cid() -> dict[str, tuple[float, float, float, float |
             pools = sorted(s[1] for s in samples)
             shares = sorted(s[2] for s in samples)
             mid = len(samples) // 2
+            share_med = shares[mid]
+            _venue_usd = payouts_by_cid.get(cid)
+            if _venue_usd is not None and ctx is not None:
+                _live_pool = (_live_rates_map or {}).get(cid)
+                if _live_pool is None:
+                    _live_pool = _venue_pool_rate_for(ctx, cid) or 0.0
+                _ts_list = sorted(s[3] for s in samples)
+                _span = _ts_list[-1] - _ts_list[0]
+                _held_s = _span + (_span / max(len(_ts_list) - 1, 1))
+                if _live_pool and _live_pool > 0.0 and _held_s > 0.0:
+                    _s_venue = _venue_usd / (_live_pool * _held_s / 86400.0)
+                    if 0.0 < _s_venue < 1.0:
+                        share_med = _s_venue * 100.0
             off_c, q_sess = sessions.get(cid, (None, None))
-            by_cid[cid] = (pools[mid], comps[mid], shares[mid], off_c, q_sess)
+            by_cid[cid] = (pools[mid], comps[mid], share_med, off_c, q_sess)
     except Exception as exc:  # noqa: BLE001 - pricing inputs must never fail enrich
         # Negative-cache on this mtime: retry when the DB changes, and say
         # so once per rebuild attempt (visible in files, not swallowed).
@@ -1902,7 +1944,7 @@ def _enrich_candidate_for_milp(cand: dict[str, Any]) -> dict[str, Any] | None:
             enriched["conservative_competing_score"] = _med
     # Venue-epoch pricing: with live epoch history, the venue's own measured
     # pool and competing score replace the single scanner snapshot.
-    _ep = _venue_epoch_inputs_by_cid().get(str(cand.get("condition_id") or ""))
+    _ep = _venue_epoch_inputs_by_cid(ctx).get(str(cand.get("condition_id") or ""))
     if _ep is not None:
         enriched["daily_pool"] = _ep[0]
         # Share-implied denominator: model shares measured 74-88% where the
