@@ -272,6 +272,23 @@ def solve_milp_joint(
         )
         tier_chosen += _opt_value(o, x) - entry_costs[ri]
         pairs.append((parsed_candidates[ri], x, o.get("tier")))
+    if not pairs:
+        _acts = sorted(
+            (
+                (
+                    _opt_value(o, o["lot"]) - entry_costs[ri],
+                    _opt_reward(o, o["cmax"]),
+                )
+                for ri, opts in enumerate(per_market)
+                for o in opts
+            ),
+            reverse=True,
+        )
+        log.warning(
+            "allocator: MILP optimal but funded 0; top activation values "
+            f"(net@lot, reward@cmax): {[(round(v, 4), round(r, 4)) for v, r in _acts[:5]]} "
+            f"options={sum(len(o) for o in per_market)} skip_reasons={_option_diag}"
+        )
     pwl_objective = float(solver.Objective().Value())
     try:
         best_bound = float(solver.Objective().BestBound())
