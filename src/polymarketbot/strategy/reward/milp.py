@@ -100,24 +100,27 @@ def _market_options(
             )
     if len(opts) > 1:
         # Exact tier-dominance prune (inside the optimizer, economic proof):
-        # value and reward both increase in A, alpha and P*stay and a lower
-        # lot only widens the feasible range, so a dominated tier can never
-        # beat its dominator at any feasible capital. Measured 2026-12-13:
-        # 27k tier options made SCIP time out with a trivial incumbent;
-        # dominated tiers are dead model weight, not universe shrinkage.
+        # value A*alpha*x/(D+alpha*x) and reward R0*alpha*x/(D+alpha*x)
+        # cross-multiply to linear forms in x, so tier a dominates b at
+        # every capital iff A_a>=A_b, A_a*alpha_a>=A_b*alpha_b, and the same
+        # pair for R0=P*stay, with lot_a<=lot_b widening the feasible range.
+        # Measured 2026-12-13: 27k tier options made SCIP time out with a
+        # trivial incumbent; dominated tiers are dead model weight, not
+        # universe shrinkage.
         def _dominates(a: dict[str, Any], b: dict[str, Any]) -> bool:
             r0a, r0b = a["P"] * a["stay"], b["P"] * b["stay"]
+            if a["lot"] > b["lot"] or a["A"] < b["A"] or r0a < r0b:
+                return False
+            if a["A"] * a["alpha"] < b["A"] * b["alpha"]:
+                return False
+            if r0a * a["alpha"] < r0b * b["alpha"]:
+                return False
             return (
-                a["A"] >= b["A"]
-                and a["alpha"] >= b["alpha"]
-                and a["lot"] <= b["lot"]
-                and r0a >= r0b
-                and (
-                    a["A"] > b["A"]
-                    or a["alpha"] > b["alpha"]
-                    or a["lot"] < b["lot"]
-                    or r0a > r0b
-                )
+                a["A"] > b["A"]
+                or a["lot"] < b["lot"]
+                or r0a > r0b
+                or a["A"] * a["alpha"] > b["A"] * b["alpha"]
+                or r0a * a["alpha"] > r0b * b["alpha"]
             )
 
         kept = [
@@ -226,13 +229,17 @@ def solve_milp_joint(
     _total_opts = sum(len(o) for o in per_market)
     _eff_segments = int(num_segments)
     if _total_opts > 8000:
-        _eff_segments = min(_eff_segments, 4)
+        _eff_segments = min(_eff_segments, 8)
     elif _total_opts > 2500:
-        _eff_segments = min(_eff_segments, 6)
-    if _eff_segments != int(num_segments):
+        _eff_segments = min(_eff_segments, 8)
+    if _eff_segments != int(num_segments) or _option_diag.get(
+        "tier_dominated_pruned"
+    ):
         log.info(
             f"allocator: MILP secant segments={_eff_segments} "
-            f"(options={_total_opts}); tier dual bound certifies regret"
+            f"(options={_total_opts}, dominated tiers pruned="
+            f"{_option_diag.get('tier_dominated_pruned', 0)}); "
+            "tier dual bound certifies regret"
         )
     y_vars: dict[tuple[int, int], Any] = {}
     w_vars: dict[tuple[int, int, int], Any] = {}
