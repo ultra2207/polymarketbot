@@ -239,6 +239,9 @@ def _phase_deps() -> Deps:
 
 async def run_live_runner_async(args: argparse.Namespace) -> int:
     """Async supervision loop for the real-money engine."""
+    from polymarketbot.netdns import install_doh_fallback
+
+    install_doh_fallback()
     is_paper = bool(getattr(args, "paper", False))
     dry_run = (not bool(args.live)) and (not is_paper)
     if getattr(args, "verbose_ui", False):
