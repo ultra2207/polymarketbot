@@ -1899,7 +1899,9 @@ def _venue_epoch_inputs_by_cid(
     return by_cid
 
 
-def _enrich_candidate_for_milp(cand: dict[str, Any]) -> dict[str, Any] | None:
+def _enrich_candidate_for_milp(
+    cand: dict[str, Any], ctx: RunContext | None = None
+) -> dict[str, Any] | None:
     """Convert a scanner candidate into exact matched-pair MILP allocator inputs."""
     raw = cand.get("raw_market") or {}
     mid = _coerce_float(cand.get("real_mid", cand.get("mid_yes")))
@@ -2185,6 +2187,7 @@ def solve_portfolio_milp(
     excluded_conditions: set[str] | None = None,
     now: float | None = None,
     water_out: list[float] | None = None,
+    ctx: RunContext | None = None,
 ) -> list[dict[str, Any]]:
     """Run the joint MILP across calm candidates and return funded plans.
 
@@ -2208,7 +2211,7 @@ def solve_portfolio_milp(
         raw = c.get("raw_market") or {}
         if skip_neg_risk and bool(raw.get("neg_risk") if isinstance(raw, dict) else False):
             continue
-        item = _enrich_candidate_for_milp(c)
+        item = _enrich_candidate_for_milp(c, ctx)
         if item is None:
             continue
         reason = gate_exit_reason(item, solve_now)
@@ -3225,7 +3228,7 @@ def plan_live_portfolio(
         cid_c = str(c.get("condition_id") or "")
         if not cid_c or cid_c in (base_excluded | unviable_cids):
             continue
-        item = _enrich_candidate_for_milp(c)
+        item = _enrich_candidate_for_milp(c, ctx)
         if item is not None:
             enriched_pool.append(item)
     seed_plans = [
@@ -3757,6 +3760,7 @@ def rebalance_active_portfolio(
             budget_usd=float(budget),
             skip_neg_risk=skip_neg_risk,
             now=now,
+            ctx=ctx,
         )
 
     def _apply_growth(plan: dict[str, Any]) -> float | None:

@@ -831,7 +831,7 @@ async def refresh_milp_cache_once(ctx: RunContext, now: float) -> None:
             cid = str(cand.get("condition_id") or "")
             if not cid or cid in excluded:
                 continue
-            item = _enrich_candidate_for_milp(cand)
+            item = _enrich_candidate_for_milp(cand, ctx)
             if item is not None:
                 enriched_pool.append(item)
         water: list[float] = []
@@ -842,6 +842,7 @@ async def refresh_milp_cache_once(ctx: RunContext, now: float) -> None:
             excluded_conditions=excluded,
             now=now,
             water_out=water,
+            ctx=ctx,
         )
         cache = getattr(ctx, "milp_cache", None)
         if cache is None:
