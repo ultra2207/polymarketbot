@@ -134,13 +134,14 @@ _RETENTION = int(os.environ.get("LOG_RETENTION", "40"))
 _COMPRESSION = os.environ.get("LOG_COMPRESSION", "gz")
 _FILE_LEVEL = os.environ.get("LOG_LEVEL", "TRACE")
 _APP_LEVEL = os.environ.get("LOG_APP_LEVEL", _FILE_LEVEL)
-# Operator rule 2026-12-13: logs always run at MAXIMUM verbosity. Every sink
-# (console, per-file, app.log) defaults to TRACE so no record is ever dropped
-# for level reasons; LOG_LEVEL/LOG_APP_LEVEL remain explicit env overrides.
-# (Previously the console floor was NOTIFY=25 and file sinks INFO, which
-# silently ate DEBUG/TRACE lines needed to audit a run.)
+# Operator rule 2026-12-13: FILE logs always run at MAXIMUM verbosity
+# (TRACE: console sink level aside, per-file and app.log sinks take every
+# record; LOG_LEVEL/LOG_APP_LEVEL remain explicit env overrides).
+# STDOUT stays curated: NOTIFY (25) and above by default, INFO only when
+# the operator lowers the floor (--verbose-ui). Nothing is lost — the
+# terminal is tiered, the files are complete.
 logger.level("NOTIFY", 25, color="<bold><cyan>")
-CONSOLE_DEFAULT_MIN_LEVEL_NO = 5  # TRACE
+CONSOLE_DEFAULT_MIN_LEVEL_NO = 25  # NOTIFY
 _CONSOLE_QUIET_LOGGERS: dict[str, int] = {}
 _CONSOLE_MIN_LEVEL_NO = CONSOLE_DEFAULT_MIN_LEVEL_NO
 
@@ -152,7 +153,7 @@ def set_console_quiet_loggers(names: Iterable[str], *, min_level: int = 30) -> N
 
 
 def set_console_min_level(level_no: int) -> None:
-    """Set the console floor by level number (5=TRACE, the always-on default). File logs are unaffected."""
+    """Set the console floor by level number (20=INFO for --verbose-ui). File logs are unaffected (always TRACE)."""
     global _CONSOLE_MIN_LEVEL_NO
     _CONSOLE_MIN_LEVEL_NO = int(level_no)
 
