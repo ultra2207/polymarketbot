@@ -1861,8 +1861,8 @@ def _venue_epoch_inputs_by_cid(
             # time integrate over the same market day, else a two-day payout
             # sum over one day's held time derives share >= 1 silently.
             _day_start = ((_max_ts - 19800.0) // 86400.0) * 86400.0 + 19800.0
-            for cid, comp, share, proj, ts in con.execute(
-                "SELECT condition_id, competing_score, pool_share_pct, projected_daily_usd, timestamp "
+            for cid, comp, share, proj, user, ts in con.execute(
+                "SELECT condition_id, competing_score, pool_share_pct, projected_daily_usd, user_score, timestamp "
                 "FROM reward_epochs "
                 "WHERE competing_score > 0 AND pool_share_pct > 0 AND projected_daily_usd > 0 "
                 "AND timestamp >= (SELECT MAX(timestamp) FROM reward_epochs) - 86400.0"
@@ -1873,6 +1873,7 @@ def _venue_epoch_inputs_by_cid(
                         float(proj) / (float(share) / 100.0),
                         float(share),
                         float(ts),
+                        float(user or 0.0),
                     )
                 )
             payouts_by_cid: dict[str, float] = {}
@@ -1953,6 +1954,7 @@ def _venue_epoch_inputs_by_cid(
         _live_rates_map, _pool_cutoff = (
             _live_pool_rates(ctx) if ctx is not None else (None, 0.0)
         )
+        _venue_ratios: list[float] = []
         _all_gaps = sorted(
             int(s[k][3] - s[k - 1][3])
             for s in rows_by_cid.values()
@@ -2009,6 +2011,16 @@ def _venue_epoch_inputs_by_cid(
                     _s_venue = _venue_usd / (_live_pool * _held_s / 86400.0)
                     if 0.0 < _s_venue < 1.0:
                         share_med = _s_venue * 100.0
+                        # Venue-implied D vs epoch D for this cid: the
+                        # venue pays on a denominator the recorder snapshot
+                        # understates in the tail (measured 2026-12-13
+                        # range 0.12x-12.67x across 11 held cids).
+                        _users = sorted(s[4] for s in samples if s[4] > 0.0)
+                        if _users and comps[mid] > 0.0 and len(samples) >= 2:
+                            _um = _users[len(_users) // 2]
+                            _venue_ratios.append(
+                                (_um * (1.0 - _s_venue) / _s_venue) / comps[mid]
+                            )
                     elif cid not in _EPOCH_SAT_LOGGED:
                         _EPOCH_SAT_LOGGED.add(cid)
                         log.info(
@@ -2022,13 +2034,21 @@ def _venue_epoch_inputs_by_cid(
         # Negative-cache on this mtime: retry when the DB changes, and say
         # so once per rebuild attempt (visible in files, not swallowed).
         _EPOCH_INPUTS_CACHE.update(
-            mtime=mtime, path=db_path, by_cid={}, d_ratio60=None, d_delta60=None
+            mtime=mtime, path=db_path, by_cid={}, d_ratio60=None, d_delta60=None,
+            d_venue_ratio90=None,
         )
         log.info(f"[PORTFOLIO MILP] venue-epoch inputs unavailable ({db_path}): {exc}")
         return {}
+    _venue_ratios.sort()
+    _venue_ratio90 = (
+        _venue_ratios[min(len(_venue_ratios) - 1, int(0.90 * len(_venue_ratios)))]
+        if len(_venue_ratios) >= 5
+        else None
+    )
     _EPOCH_INPUTS_CACHE.update(
         mtime=mtime, path=db_path, by_cid=by_cid,
         d_ratio60=_d_ratio60, d_delta60=_d_delta60,
+        d_venue_ratio90=_venue_ratio90,
     )
     return by_cid
 
@@ -2047,6 +2067,16 @@ def _epoch_d_dynamics(ctx: RunContext | None) -> tuple[float, float]:
         float(_r) if _r is not None else 1.0,
         float(_d) if _d is not None else 0.0,
     )
+
+
+def _epoch_venue_ratio90(ctx: RunContext | None) -> float | None:
+    """p90 of venue-implied D / epoch D across held cids (builder-measured).
+
+    ``None`` when fewer than 5 cids measured: no correction applied.
+    """
+    _venue_epoch_inputs_by_cid(ctx)
+    _v = _EPOCH_INPUTS_CACHE.get("d_venue_ratio90")
+    return float(_v) if _v is not None else None
 
 
 def _enrich_candidate_for_milp(
@@ -2202,9 +2232,13 @@ def _enrich_candidate_for_milp(
         _cid_f = str(cand.get("condition_id") or "")
         _cur_d = _coerce_float(enriched.get("competing_score")) or 0.0
         _ep_med_d = float(_ep[1]) if _ep is not None and _ep[1] else 0.0
+        _vr90 = _epoch_venue_ratio90(ctx)
         if _ep_med_d > 0.0:
             _adj_d = max(_cur_d, _ep_med_d)
             _dyn_txt = f"epoch-D median={_ep_med_d:.2f}"
+            if _vr90 is not None:
+                _adj_d = max(_adj_d, _ep_med_d * _vr90)
+                _dyn_txt += f" x venue-ratio90 {_vr90:.2f}"
         elif _cur_d < 10.0:
             # Cohort-scoped: the p90 dynamics were measured on prev<10
             # snapshots; mature books (D>=10) grow ~1.0x (measured p50
@@ -2212,9 +2246,15 @@ def _enrich_candidate_for_milp(
             _ratio60, _delta60 = _epoch_d_dynamics(ctx)
             _adj_d = max(_cur_d, _cur_d * _ratio60, _cur_d + _delta60)
             _dyn_txt = f"snapshot x{_ratio60:.3f} / +{_delta60:.2f} (fresh-phase measured)"
+            if _vr90 is not None:
+                _adj_d = max(_adj_d, _cur_d * _vr90)
+                _dyn_txt += f" x venue-ratio90 {_vr90:.2f}"
         else:
             _adj_d = _cur_d
             _dyn_txt = "mature snapshot unadjusted"
+            if _vr90 is not None:
+                _adj_d = max(_adj_d, _cur_d * _vr90)
+                _dyn_txt = f"mature snapshot x venue-ratio90 {_vr90:.2f}"
         if _adj_d > _cur_d:
             enriched["competing_score"] = _adj_d
             enriched["conservative_competing_score"] = _adj_d
