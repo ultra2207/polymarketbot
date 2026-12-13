@@ -2052,6 +2052,10 @@ def _venue_epoch_inputs_by_cid(
         log.info(f"[PORTFOLIO MILP] venue-epoch inputs unavailable ({db_path}): {exc}")
         return {}
     _venue_ratios.sort()
+    log.info(
+        f"[PORTFOLIO MILP] epoch builder: venue-ratio cohort n={len(_venue_ratios)} "
+        f"d_ratio60={_d_ratio60} d_delta60={_d_delta60}"
+    )
     _venue_ratio90 = (
         _venue_ratios[min(len(_venue_ratios) - 1, int(0.90 * len(_venue_ratios)))]
         if len(_venue_ratios) >= 5
