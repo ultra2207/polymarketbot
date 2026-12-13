@@ -2308,6 +2308,9 @@ def solve_portfolio_milp(
             bankroll_usd=float(budget_usd),
             use_endogenous_reserve=False,
             time_limit_ms=_milp_time_limit_ms,
+            force_max_lr_path_b=bool(
+                getattr(getattr(ctx, "args", None), "max_lr_path_b", False)
+            ),
         )
         by_cid = {str(item.get("condition_id") or ""): item for item in active}
         plans = []

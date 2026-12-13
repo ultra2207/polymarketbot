@@ -157,6 +157,7 @@ class LiquidityRewardsAllocator:
         use_endogenous_reserve: bool = True,
         exact_reserve_override: float | None = None,
         time_limit_ms: int = 60_000,
+        force_max_lr_path_b: bool = False,
     ) -> PortfolioAllocationResult:
         """Solve the joint allocation/tightness/activation MILP (OR-Tools SCIP).
 
@@ -229,6 +230,16 @@ class LiquidityRewardsAllocator:
                 active_markets_count=0,
                 allocations=[],
                 solver_name="NO_VIABLE_MARKETS",
+            )
+        if force_max_lr_path_b:
+            # Operator Path B (--max-lr-path-b): skip the risk-aware MILP
+            # entirely and allocate purely for maximum LR payout.
+            return self._solve_max_lr_path_b(
+                parsed_candidates,
+                bankroll_usd,
+                usable_capital,
+                cash_reserve,
+                max_active_markets=max_active_markets,
             )
         # The joint MILP is the solve: activation, capital, and tightness
         # tier are decided together against the exact concave tier curves

@@ -223,6 +223,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Print the full multi-line dashboard box every tick instead of a 1-line summary.",
     )
     parser.add_argument(
+        "--max-lr-path-b",
+        action="store_true",
+        help=(
+            "Path B: allocate purely for maximum liquidity-reward payout with zero "
+            "risk consideration (no fill side, stay, entry cost or payout floor), "
+            "skipping the risk-aware joint MILP. Loud NOTIFY when it runs."
+        ),
+    )
+    parser.add_argument(
         "--multi-market",
         action=argparse.BooleanOptionalAction,
         default=True,
