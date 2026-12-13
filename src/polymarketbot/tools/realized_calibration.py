@@ -107,7 +107,7 @@ def _live_pools(cids: set[str]) -> dict[str, float]:
     return pools
 
 
-def _venue_finals(venue: dict[tuple[str, str], float]) -> None:
+def _venue_finals(venue: dict[tuple[str, str], float], db_path: Path) -> None:
     """Replace recorder venue rows with the venue's final per-day earnings.
 
     The recorder inserts the first poll of each UTC day (``/rewards/user``
@@ -159,6 +159,27 @@ def _venue_finals(venue: dict[tuple[str, str], float]) -> None:
         for cid, usd in fetched.items():
             if usd > 0.0:
                 venue[(cid, day)] = usd
+        # Backfill the DB rows with the finals (max semantics, matching the
+        # recorder fix): the epoch-inputs builder derives venue share from
+        # these rows, and first-poll-truncated historical rows would zero
+        # every share until new correct rows accumulate.
+        try:
+            with sqlite3.connect(str(db_path), timeout=10) as backfill:
+                backfill.executemany(
+                    "INSERT INTO reward_payouts (date, condition_id, usd, source, observed_ts) "
+                    "VALUES (?, ?, ?, 'clob_api', ?) "
+                    "ON CONFLICT(date, condition_id, source) DO UPDATE SET "
+                    "usd = excluded.usd, observed_ts = excluded.observed_ts "
+                    "WHERE excluded.usd > reward_payouts.usd",
+                    [
+                        (day, cid, usd, time.time())
+                        for cid, usd in fetched.items()
+                        if usd > 0.0
+                    ],
+                )
+                backfill.commit()
+        except Exception as exc:  # noqa: BLE001 - fit already used the finals
+            log.warning(f"realized calibration: DB backfill failed for {day}: {exc}")
         log.info(
             f"realized calibration: {day} venue finals refetched "
             f"({len(fetched)} market(s), ${sum(fetched.values()):.4f})"
@@ -203,7 +224,7 @@ def build_calibration(db_path: Path) -> dict:
     # them reads ~0.29 (measured 2026-12-13) regardless of model quality.
     # /rewards/user?date=<day> returns the final per-market earnings for
     # completed days; today's incomplete day is excluded from the fit.
-    _venue_finals(venue)
+    _venue_finals(venue, db_path)
     # Modelled revenue repriced on LIVE pools: the stored projections were
     # struck on scan-time pools that rot when campaigns end (measured
     # 2026-12-13: Emir modelled $38/day on a $43/day stale pool the venue
