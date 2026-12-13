@@ -242,13 +242,22 @@ def solve_milp_joint(
 ) -> MilpSolution | None:
     """Solve the joint allocation MILP; ``None`` when no solver answered."""
     _pass_t0 = time.perf_counter()
-    solver = pywraplp.Solver.CreateSolver("SCIP")
+    # HiGHS first: on this LP-heavy secant model it consistently beats SCIP
+    # to incumbents (measured 2026-12-13: SCIP timed out at 125s with a
+    # 9%-gap incumbent where the dual bound was already in hand). Threads
+    # are not raised: this host has one CPU (repository rule).
+    solver = None
+    _solver_name = None
+    for _candidate in ("HIGHS", "SCIP", "CBC"):
+        solver = pywraplp.Solver.CreateSolver(_candidate)
+        if solver:
+            _solver_name = _candidate
+            break
     if not solver:
-        log.warning("SCIP solver unavailable, falling back to CBC.")
-        solver = pywraplp.Solver.CreateSolver("CBC")
-    if not solver:
-        log.error("allocator: no MILP solver available (SCIP/CBC missing)")
+        log.error("allocator: no MILP solver available (HiGHS/SCIP/CBC missing)")
         return None
+    if _solver_name != "HIGHS":
+        log.warning(f"allocator: HiGHS unavailable, using {_solver_name}")
 
     _option_diag: dict[str, int] = {}
     per_market = [
@@ -529,7 +538,7 @@ def solve_milp_joint(
         f"tier_chosen=${tier_chosen:,.2f}/day tier_gap=${tier_gap:.4f}/day "
         f"({100.0 * tier_gap / tier_bound if tier_bound > 0 else 0.0:.3f}% of tier bound) "
         f"funded={len(pairs)} lambda={lam:.6f}/$/day "
-        f"build={_build_ms:.0f}ms solve={_solve_ms:.0f}ms status={status}"
+        f"build={_build_ms:.0f}ms solve={_solve_ms:.0f}ms status={status} solver={_solver_name}"
     )
     return MilpSolution(
         pairs=pairs,
