@@ -1868,6 +1868,11 @@ def _venue_epoch_inputs_by_cid(
                 _live_pool = (_live_rates_map or {}).get(cid)
                 if _live_pool is None:
                     _live_pool = _venue_pool_rate_for(ctx, cid) or 0.0
+                if not _live_pool:
+                    # Live pool unreadable this rebuild: epoch-implied pool
+                    # (proj/share median) still lets the payout share derive
+                    # instead of falling back to the modelled ~100% share.
+                    _live_pool = pools[mid]
                 _ts_list = sorted(s[3] for s in samples)
                 # Held time integrates consecutive-epoch gaps capped at
                 # 1800s (the calibration/backtest convention): the raw
@@ -1975,10 +1980,12 @@ def _enrich_candidate_for_milp(
         _q_anchor = float(_ep[4]) if _ep[4] else (float(min_sz) if min_sz else 0.0)
         if 0.0 < _s_v < 1.0 and _alpha_anchor > 0.0 and _q_anchor > 0.0:
             enriched["competing_score"] = _alpha_anchor * _q_anchor * (1.0 - _s_v) / _s_v
-        else:
-            enriched["competing_score"] = _ep[1]
-        enriched["conservative_competing_score"] = enriched["competing_score"]
-        enriched["_venue_epoch_priced"] = True
+            enriched["conservative_competing_score"] = enriched["competing_score"]
+            enriched["_venue_epoch_priced"] = True
+        # else: keep the scanner-D competing stamped above. Falling back to
+        # the epoch competing median priced D~0 for print-less markets
+        # (measured 2026-12-13: Dejan sibling D=0.0000 -> 100% share assumed
+        # -> $41.76/day fantasy on a $19.80 slice).
     enriched["real_mid"] = mid
     enriched["spread_offset_cents"] = spread_offset_c
     enriched["capital_per_share"] = pair_cost
