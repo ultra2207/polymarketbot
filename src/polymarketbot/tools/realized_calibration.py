@@ -107,6 +107,64 @@ def _live_pools(cids: set[str]) -> dict[str, float]:
     return pools
 
 
+def _venue_finals(venue: dict[tuple[str, str], float]) -> None:
+    """Replace recorder venue rows with the venue's final per-day earnings.
+
+    The recorder inserts the first poll of each UTC day (``/rewards/user``
+    returns intraday-growing accrual), truncating every market-day at its
+    ~00:05 UTC snapshot. Completed days are re-fetched here so the fit
+    measures model-vs-venue, not model-vs-first-poll. Today's incomplete
+    day is dropped from the fit. Unfetchable dates keep their DB rows.
+    """
+    today = datetime.now(UTC).date().isoformat()
+    for key in [k for k in venue if k[1] >= today]:
+        del venue[key]
+    dates = sorted({day for _cid, day in venue})
+    if not dates:
+        return
+    try:
+        from polymarketbot.strategy.venue.clob import (
+            ClobAuthCredentials,
+            LiveClobClient,
+        )
+
+        client = LiveClobClient(ClobAuthCredentials.from_env())
+        if client.dry_run or not client.maker_address:
+            log.warning("realized calibration: no live credentials; DB venue rows stand")
+            return
+    except Exception as exc:  # noqa: BLE001 - DB rows stand when unreadable
+        log.warning(f"realized calibration: venue finals unavailable ({exc}); DB rows stand")
+        return
+    for day in dates:
+        try:
+            data = client.get_daily_rewards(day)
+        except Exception as exc:  # noqa: BLE001 - per-date fallback below
+            log.warning(f"realized calibration: finals fetch failed for {day}: {exc}")
+            continue
+        if not isinstance(data, dict) or data.get("source") != "clob_api":
+            continue
+        fetched: dict[str, float] = {}
+        for row in data.get("market_breakdown") or []:
+            if not isinstance(row, dict):
+                continue
+            cid = row.get("condition_id") or row.get("asset_address")
+            usd = row.get("earned_usd", row.get("earnings_usd"))
+            if cid and usd is not None:
+                try:
+                    fetched[str(cid)] = fetched.get(str(cid), 0.0) + float(usd)
+                except (TypeError, ValueError):
+                    continue
+        for key in [k for k in venue if k[1] == day]:
+            del venue[key]
+        for cid, usd in fetched.items():
+            if usd > 0.0:
+                venue[(cid, day)] = usd
+        log.info(
+            f"realized calibration: {day} venue finals refetched "
+            f"({len(fetched)} market(s), ${sum(fetched.values()):.4f})"
+        )
+
+
 def build_calibration(db_path: Path) -> dict:
     """Matched-day venue/modelled ratios from one live-trading DB."""
     venue: dict[tuple[str, str], float] = defaultdict(float)
@@ -139,6 +197,13 @@ def build_calibration(db_path: Path) -> dict:
             ).fetchall()
     finally:
         conn.close()
+    # Venue side repriced from the venue's own per-day earnings: the DB rows
+    # are recorder first-polls of an intraday-growing accrual (INSERT OR
+    # IGNORE kept the ~00:05 UTC near-zero snapshot), so a ratio fitted on
+    # them reads ~0.29 (measured 2026-12-13) regardless of model quality.
+    # /rewards/user?date=<day> returns the final per-market earnings for
+    # completed days; today's incomplete day is excluded from the fit.
+    _venue_finals(venue)
     # Modelled revenue repriced on LIVE pools: the stored projections were
     # struck on scan-time pools that rot when campaigns end (measured
     # 2026-12-13: Emir modelled $38/day on a $43/day stale pool the venue

@@ -645,9 +645,13 @@ class StoreMixin:
         with self._write_transaction() as cur:
             cur.execute(
                 """
-                INSERT OR IGNORE INTO reward_payouts (
+                INSERT INTO reward_payouts (
                     date, condition_id, usd, source, observed_ts
                 ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(date, condition_id, source) DO UPDATE SET
+                    usd = excluded.usd,
+                    observed_ts = excluded.observed_ts
+                WHERE excluded.usd > reward_payouts.usd
                 """,
                 (
                     str(date),
