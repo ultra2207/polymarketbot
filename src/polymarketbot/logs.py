@@ -24,7 +24,7 @@ Environment
 ``LOG_CONSOLE_LEVEL`` stdout level (default ``NOTIFY``; ``--verbose-ui`` uses ``INFO``)
 ``LOG_ROTATION``   rotation threshold (default ``10 MB``)
 ``LOG_RETENTION``  rotations to keep per file (default ``40``)
-``LOG_COMPRESSION`` compression for rotated files (default ``gz``)
+``LOG_COMPRESSION`` compression for rotated files (default ``none`` — plain rotated logs; operator directive 2026-12-13)
 
 Usage
     from polymarketbot.logs import get_logger
@@ -128,11 +128,13 @@ _CONSOLE_FORMAT = (
 
 _ROTATION = os.environ.get("LOG_ROTATION", "10 MB")
 # Operator rule 2026-12-12: keep at least 7-14 days of logs within a 10-20 GB
-# budget. 40 rotations x 10 MB caps each sink at 400 MB uncompressed (~40 MB
-# gzipped); post-fix daily volume per busy sink is a few MB, so coverage is
-# weeks, and even a flood-regressed sink (~55 MB/day) keeps ~7 days.
+# budget. 40 rotations x 10 MB caps each sink at 400 MB uncompressed.
+# Compression is off by default (operator directive 2026-12-13: no .gz
+# rotation output; LOG_COMPRESSION=gz re-enables). At TRACE volume a busy
+# sink can flood (~28 GB/day measured 2026-12-13) — retention caps the
+# damage at 400 MB/sink but coverage shrinks to hours while flooded.
 _RETENTION = int(os.environ.get("LOG_RETENTION", "40"))
-_COMPRESSION = os.environ.get("LOG_COMPRESSION", "gz")
+_COMPRESSION = os.environ.get("LOG_COMPRESSION", "")
 _FILE_LEVEL = os.environ.get("LOG_LEVEL", "TRACE")
 _APP_LEVEL = os.environ.get("LOG_APP_LEVEL", _FILE_LEVEL)
 # Operator rule 2026-12-13: FILE logs always run at MAXIMUM verbosity
