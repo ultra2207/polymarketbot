@@ -289,6 +289,25 @@ def candidate_pair_lot(cand: dict[str, Any]) -> tuple[float, float, bool] | None
             prices = [float(leg["price"]) for leg in legs]
         except (KeyError, TypeError, ValueError):
             prices = []
+    if len(prices) == 2 and all(0.0 < price < 1.0 for price in prices):
+        # Legs carry per-outcome MID prices (Gamma outcomePrices sum to
+        # exactly $1.00); the pair rests at bids = leg - offset. Pricing
+        # the lot at the mids overstates pair capital by twice the offset
+        # per share (measured 2026-12-13: every lot priced $20.00 at
+        # $1.00/sh vs ~$18.60 at resting bids, stranding the final ~$19 of
+        # a $39 bankroll below every activation lot indefinitely). Convert
+        # each leg to its tick-floored resting bid, mirroring the engine.
+        try:
+            _off_d = float(cand.get("spread_offset_cents") or 0.0) / 100.0
+            _tick_d = float(cand.get("tick_size") or cand.get("tick") or 0.0)
+        except (TypeError, ValueError):
+            _off_d, _tick_d = 0.0, 0.0
+        if _tick_d > 0.0 and _off_d >= 0.0:
+            def _rest_leg(p: float) -> float:
+                floored = math.floor((p - _off_d) / _tick_d + 1e-9) * _tick_d
+                return round(max(_tick_d, min(1.0 - _tick_d, floored)), 6)
+
+            prices = [_rest_leg(prices[0]), _rest_leg(prices[1])]
     if len(prices) != 2 or not all(0.0 < price < 1.0 for price in prices):
         try:
             mid = float(cand.get("real_mid", cand.get("mid_yes", 0.0)))

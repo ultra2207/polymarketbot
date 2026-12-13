@@ -1009,6 +1009,13 @@ async def _deploy_replacement_plan(
             )
             return None
         if sized is None:
+            # Was silent: idle cash sat unexplained for hours (2026-12-13)
+            # because every redeploy plan died here without a log line.
+            log.warning(
+                f"[PORTFOLIO] Replacement {cid[:12]} sizing refused (no "
+                "quotable pair inside its slice); excluded, freed capital "
+                "re-solves to the next candidate."
+            )
             cache = getattr(ctx, "milp_cache", None)
             if cache is not None:
                 cache.invalidate_candidate(cid, now=now)

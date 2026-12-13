@@ -2434,6 +2434,10 @@ def size_market_for_allocation(
         if min_sz > 0.0 and float(allocation_usd) + max(0.0, float(remaining_wallet_slack_usd)) > 0.0:
             raw_size = float(min_sz)
         else:
+            log.warning(
+                f"[PORTFOLIO MILP] {str(market.get('condition_id') or '')[:12]} "
+                "raw pair size unmeasurable inside its slice; refusing to size"
+            )
             return None
 
     _tier_off = market.get("tightness_spread_offset_cents")
@@ -2639,8 +2643,16 @@ def size_market_for_allocation(
         # cannot be funded inside this slice plus its slack. No quote emitted
         # from this slot could clear the floor, so the caller must drop or
         # drain it instead of quoting a sub-lot size.
+        log.warning(
+            f"[PORTFOLIO MILP] {cid_short} venue lot unfundable inside slice "
+            f"${float(allocation_usd):.2f} (+slack ${max(0.0, float(remaining_wallet_slack_usd)):.2f}); refusing to size"
+        )
         return None
     if pair_cost > effective_cap + 1e-9:
+        log.warning(
+            f"[PORTFOLIO MILP] {cid_short} pair cost ${pair_cost:.2f} exceeds "
+            f"effective cap ${effective_cap:.2f}; refusing to size"
+        )
         return None
     if _touch_bids:
         # The engine rests at the touch (queue-aware pricing walks to the
