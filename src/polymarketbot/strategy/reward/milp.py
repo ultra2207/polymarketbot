@@ -44,8 +44,20 @@ class MilpSolution(NamedTuple):
     tier_chosen: float
 
 
-def _market_options(market: dict[str, Any], usable: float) -> list[dict[str, Any]]:
-    """Per-market MILP options: measured tiers, else the parsed point as one option."""
+def _market_options(
+    market: dict[str, Any], usable: float, diag: dict[str, int] | None = None
+) -> list[dict[str, Any]]:
+    """Per-market MILP options: measured tiers, else the parsed point as one option.
+
+    ``diag`` (when given) counts why markets produced no option, so a
+    zero-feasible solve names its cause instead of failing silently
+    (measured 2026-12-13: 3,439 parsed candidates, funded=0, no reason).
+    """
+
+    def _skip(reason: str) -> None:
+        if diag is not None:
+            diag[reason] = diag.get(reason, 0) + 1
+
     pool = float(market["P"])
     denom = float(market["D"])
     cmax = min(float(usable), float(market.get("c_max") or usable))
@@ -60,7 +72,11 @@ def _market_options(market: dict[str, Any], usable: float) -> list[dict[str, Any
             stay = float(t.get("stay_fraction") or 0.0)
             a_k = pool * stay + float(t.get("fill_flow_usd_per_day") or 0.0)
             alpha_k = float(t.get("alpha") or 0.0)
-            if a_k <= 0.0 or alpha_k <= 0.0 or lot <= 0.0 or lot > cmax:
+            if a_k <= 0.0 or alpha_k <= 0.0:
+                _skip("tier_nonpositive_value")
+                continue
+            if lot <= 0.0 or lot > cmax:
+                _skip("tier_lot_above_cmax")
                 continue
             opts.append(
                 {"A": a_k, "alpha": alpha_k, "lot": lot, "cmax": cmax, "D": denom,
@@ -71,7 +87,13 @@ def _market_options(market: dict[str, Any], usable: float) -> list[dict[str, Any
         a_fixed = pool * float(stay) + float(market.get("fill_flow") or 0.0)
         lot = float(market["c_min"])
         alpha = float(market["alpha"])
-        if a_fixed > 0.0 and alpha > 0.0 and 0.0 < lot <= cmax:
+        if a_fixed <= 0.0:
+            _skip("fallback_nonpositive_value")
+        elif alpha <= 0.0:
+            _skip("fallback_nonpositive_alpha")
+        elif not (0.0 < lot <= cmax):
+            _skip("fallback_lot_above_cmax")
+        else:
             opts.append(
                 {"A": a_fixed, "alpha": alpha, "lot": lot, "cmax": cmax, "D": denom,
                  "P": pool, "stay": float(stay), "tier": None}
@@ -155,7 +177,15 @@ def solve_milp_joint(
         log.error("allocator: no MILP solver available (SCIP/CBC missing)")
         return None
 
-    per_market = [_market_options(m, usable_capital) for m in parsed_candidates]
+    _option_diag: dict[str, int] = {}
+    per_market = [
+        _market_options(m, usable_capital, _option_diag) for m in parsed_candidates
+    ]
+    if parsed_candidates and not any(per_market):
+        log.warning(
+            f"allocator: MILP zero feasible options across {len(parsed_candidates)} "
+            f"parsed markets: {_option_diag}"
+        )
     entry_costs = [float(m.get("amortized_entry_cost_usd") or 0.0) for m in parsed_candidates]
     y_vars: dict[tuple[int, int], Any] = {}
     w_vars: dict[tuple[int, int, int], Any] = {}
@@ -215,7 +245,17 @@ def solve_milp_joint(
 
     status = solver.Solve()
     if status not in (pywraplp.Solver.OPTIMAL, pywraplp.Solver.FEASIBLE):
-        log.warning(f"allocator: MILP solve did not converge (status={status}); no allocation")
+        _floor_clearing = sum(
+            1
+            for opts in per_market
+            for o in opts
+            if _opt_reward(o, o["cmax"]) >= VENUE_MIN_DAILY_PAYOUT_USD
+        )
+        log.warning(
+            f"allocator: MILP solve infeasible (status={status}); "
+            f"options clearing the ${VENUE_MIN_DAILY_PAYOUT_USD:.2f}/day payout "
+            f"floor at cmax: {_floor_clearing} (skip reasons: {_option_diag})"
+        )
         return None
 
     pairs: list[tuple[dict[str, Any], float, dict[str, Any] | None]] = []
