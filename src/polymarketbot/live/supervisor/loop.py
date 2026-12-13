@@ -35,7 +35,7 @@ from polymarketbot.live.supervisor.sizing import (
     matched_pair_quote_size,
     sync_dynamic_sizing_cap,
 )
-from polymarketbot.logs import get_logger, set_console_quiet_loggers
+from polymarketbot.logs import get_logger
 from polymarketbot.strategy.reward.catalyst_researcher import CatalystQueueCoordinator
 
 if TYPE_CHECKING:  # the run record only appears in annotations
@@ -1657,25 +1657,6 @@ async def shutdown_trading_and_flatten(
 
 async def run_loop(ctx: RunContext) -> int:
     """Start the feed and supervise the run until it stops, then shut down for good."""
-    if not getattr(ctx.args, "verbose_ui", False):
-        # STDOUT-only muting (files stay TRACE): in non-verbose mode these
-        # loggers print at WARNING+/ERROR+ on the terminal only.
-        set_console_quiet_loggers([
-            "real_money_engine",
-            "clob_client",
-            "strategy.sizing",
-            "trading.feed",
-            "rewards_allocator",
-            "rewards_tape_regime",
-            "market_switching",
-            "ctf_client",
-            "fill_model",
-            "refit",
-            "storage_sentinel",
-            "rewards.fill_measurement",
-            "trading.session_recorder",
-        ], min_level="WARNING")
-        set_console_quiet_loggers(["rewards_scanner", "trading.base"], min_level="ERROR")
     use_rich = (
         not getattr(ctx.args, "verbose_ui", False)
         and sys.stderr is not None
