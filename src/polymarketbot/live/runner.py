@@ -245,6 +245,14 @@ async def run_live_runner_async(args: argparse.Namespace) -> int:
         # Verbose UI: console floor drops to INFO (full detail on the
         # terminal). The default floor is NOTIFY — see polymarketbot.logs.
         set_console_min_level(20)
+    from polymarketbot.strategy.reward.allocator import set_force_max_lr_path_b
+
+    set_force_max_lr_path_b(bool(getattr(args, "max_lr_path_b", False)))
+    if getattr(args, "max_lr_path_b", False):
+        log.log(
+            "NOTIFY",
+            "allocator mode: PATH B forced (--max-lr-path-b): pure max-LR, risk ignored",
+        )
     from polymarketbot.live.supervisor.portfolio import set_run_db_path
 
     set_run_db_path(getattr(args, "db_path", None) or getattr(args, "db", None))

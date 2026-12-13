@@ -768,6 +768,84 @@ async def render_tick(ctx: RunContext, now: float) -> None:
             except Exception as exc:  # noqa: BLE001 - a dashboard query must not stop supervision
                 log.debug(f"Same-day reward summary read failed: {exc}")
         ctx.final_telemetry = telemetry
+        # STATUS heartbeat in ALL UI modes (verbose/rich render to the panel
+        # only and previously skipped this block: no STATUS lines in app.log
+        # for entire verbose runs, 2026-12-13). Deduped on change, forced
+        # every 60s so a flat book still proves liveness and pace.
+        q_count = len(telemetry.get("active_quotes") or {})
+        deskew = telemetry.get("deskew") or {}
+        rew_mkt = float(telemetry.get("actual_market_reward_usd") or 0.0)
+        rew_settled = float(telemetry.get("actual_rewards_usd") or 0.0)
+        rew_day = float(
+            telemetry.get("actual_daily_rewards_usd")
+            or telemetry.get("actual_rewards_usd")
+            or telemetry.get("modelled_rewards")
+            or 0.0
+        )
+        wallet_proj = _wallet_accrual_until_reset(
+            rew_day=rew_day,
+            rew_settled=rew_settled,
+            market=ctx.market,
+            start_time=ctx.start_time,
+            now_ts=now,
+        )
+        # The reset label must never show a projection as if it were money
+        # already accrued. The engine persists the actual accrued-since-reset
+        # figure and the projected run-rate as separate epoch fields; only
+        # fall back to the venue daily accrual and measured wallet pace when
+        # no epoch has been measured yet.
+        epoch_accrued = float(telemetry.get("accrued_daily_usd") or 0.0)
+        epoch_pace = float(
+            telemetry.get("accrued_pace_usd")
+            or telemetry.get("projected_daily_usd")
+            or 0.0
+        )
+        if wallet_proj is not None:
+            # Prefer the measured wallet pace: it integrates every market
+            # and the real elapsed window. The epoch figures are one
+            # market's, so on 2026-12-09 the epoch branch printed
+            # "Accrued=$0.05 | Pace $0.00/d" after the wallet had already
+            # measured $28.69/d for the same window.
+            reset_str = f" Accrued=${rew_day:.2f} | Pace ${wallet_proj[2]:.2f}/d"
+        elif epoch_pace > 0.0 or epoch_accrued > 0.0:
+            reset_str = f" Accrued=${epoch_accrued:.2f} | Pace ${epoch_pace:.2f}/d"
+        else:
+            reset_str = ""
+        settled_str = f" Settled=${rew_settled:.2f}" if rew_settled > 0.0 else ""
+        mkts = telemetry.get("markets") or []
+        mkt = (
+            f"{len(mkts)} Markets"
+            if len(mkts) > 1
+            else str(ctx.market.get("question") or ctx.market.get("condition_id", ""))[:32]
+        )
+        cat = telemetry.get("catalyst") or {}
+        cat_str = ""
+        if cat:
+            cat_eta = cat.get("eta_seconds")
+            cat_eta_str = "n/a" if cat_eta is None else f"{float(cat_eta):.0f}s"
+            cat_eta90 = cat.get("eta_capital_90_s")
+            cat_eta90_str = "n/a" if cat_eta90 is None else f"{float(cat_eta90):.0f}s"
+            cat_str = (
+                f" | CAT q={int(cat.get('pending') or 0)}/{int(cat.get('pending_cap') or 0)}"
+                f" eta={cat_eta_str} cap90={cat_eta90_str}"
+                f" hit={float(cat.get('cache_hit_rate') or 0.0):.0%}"
+                f" def={int(cat.get('deferred_markets') or 0)}"
+            )
+        line = (
+            f"[STATUS] {mkt} | Eq=${float(telemetry.get('equity', 0.0)):.2f} "
+            f"(Free=${float(telemetry.get('cash', 0.0)):.2f} "
+            f"Lock=${float(telemetry.get('locked_cash', 0.0)):.2f}) | "
+            f"Pos Y={float(telemetry.get('shares_yes', 0.0)):.1f} "
+            f"N={float(telemetry.get('shares_no', 0.0)):.1f} | "
+            f"Quotes={q_count} | LR Accrued=${rew_day:.4f} (Mkt=${rew_mkt:.4f}){settled_str}{reset_str} | "
+            f"{deskew.get('pathway', 'HOLD_STABLE')}{cat_str}"
+        )
+        if line != getattr(ctx, "_last_status_line", None) or now - float(
+            getattr(ctx, "_last_status_ts", 0.0) or 0.0
+        ) >= 60.0:
+            log.info(line)
+            ctx._last_status_line = line
+            ctx._last_status_ts = now
         if getattr(ctx.args, "verbose_ui", False):
             render_dashboard(
                 telemetry,
@@ -785,80 +863,6 @@ async def render_tick(ctx: RunContext, now: float) -> None:
                 _build_rich_status(telemetry, ctx.market, ctx.start_time),
                 refresh=True,
             )
-        else:
-            q_count = len(telemetry.get("active_quotes") or {})
-            deskew = telemetry.get("deskew") or {}
-            rew_mkt = float(telemetry.get("actual_market_reward_usd") or 0.0)
-            rew_settled = float(telemetry.get("actual_rewards_usd") or 0.0)
-            rew_day = float(
-                telemetry.get("actual_daily_rewards_usd")
-                or telemetry.get("actual_rewards_usd")
-                or telemetry.get("modelled_rewards")
-                or 0.0
-            )
-            wallet_proj = _wallet_accrual_until_reset(
-                rew_day=rew_day,
-                rew_settled=rew_settled,
-                market=ctx.market,
-                start_time=ctx.start_time,
-                now_ts=now,
-            )
-            # The reset label must never show a projection as if it were money
-            # already accrued. The engine persists the actual accrued-since-reset
-            # figure and the projected run-rate as separate epoch fields; only
-            # fall back to the venue daily accrual and measured wallet pace when
-            # no epoch has been measured yet.
-            epoch_accrued = float(telemetry.get("accrued_daily_usd") or 0.0)
-            epoch_pace = float(
-                telemetry.get("accrued_pace_usd")
-                or telemetry.get("projected_daily_usd")
-                or 0.0
-            )
-            if wallet_proj is not None:
-                # Prefer the measured wallet pace: it integrates every market
-                # and the real elapsed window. The epoch figures are one
-                # market's, so on 2026-12-09 the epoch branch printed
-                # "Accrued=$0.05 | Pace $0.00/d" after the wallet had already
-                # measured $28.69/d for the same window.
-                reset_str = f" Accrued=${rew_day:.2f} | Pace ${wallet_proj[2]:.2f}/d"
-            elif epoch_pace > 0.0 or epoch_accrued > 0.0:
-                reset_str = (
-                    f" Accrued=${epoch_accrued:.2f} | Pace ${epoch_pace:.2f}/d"
-                )
-            else:
-                reset_str = ""
-            settled_str = f" Settled=${rew_settled:.2f}" if rew_settled > 0.0 else ""
-            mkts = telemetry.get("markets") or []
-            mkt = (
-                f"{len(mkts)} Markets"
-                if len(mkts) > 1
-                else str(ctx.market.get("question") or ctx.market.get("condition_id", ""))[:32]
-            )
-            cat = telemetry.get("catalyst") or {}
-            cat_str = ""
-            if cat:
-                cat_eta = cat.get("eta_seconds")
-                cat_eta_str = "n/a" if cat_eta is None else f"{float(cat_eta):.0f}s"
-                cat_eta90 = cat.get("eta_capital_90_s")
-                cat_eta90_str = "n/a" if cat_eta90 is None else f"{float(cat_eta90):.0f}s"
-                cat_str = (
-                    f" | CAT q={int(cat.get('pending') or 0)}/{int(cat.get('pending_cap') or 0)}"
-                    f" eta={cat_eta_str} cap90={cat_eta90_str}"
-                    f" hit={float(cat.get('cache_hit_rate') or 0.0):.0%}"
-                    f" def={int(cat.get('deferred_markets') or 0)}"
-                )
-            line = (
-                f"[STATUS] {mkt} | Eq=${float(telemetry.get('equity', 0.0)):.2f} "
-                f"(Free=${float(telemetry.get('cash', 0.0)):.2f} "
-                f"Lock=${float(telemetry.get('locked_cash', 0.0)):.2f}) | "
-                f"Pos Y={float(telemetry.get('shares_yes', 0.0)):.1f} "
-                f"N={float(telemetry.get('shares_no', 0.0)):.1f} | "
-                f"Quotes={q_count} | LR Accrued=${rew_day:.4f} (Mkt=${rew_mkt:.4f}){settled_str}{reset_str} | "
-                f"{deskew.get('pathway', 'HOLD_STABLE')}{cat_str}"
-            )
-            if line != getattr(ctx, "_last_status_line", None):
-                log.info(line)
-                ctx._last_status_line = line
         if getattr(ctx, "portfolio", None) is not None and getattr(ctx, "slots", None):
             # The snapshot writer does SQLite plus a full JSON dump of every slot
             # and quote; on the loop that stalls the feed and the quoting tick.

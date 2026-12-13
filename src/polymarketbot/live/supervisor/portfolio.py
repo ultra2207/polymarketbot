@@ -1683,6 +1683,8 @@ _LIVE_POOL_CACHE: dict[str, Any] = {"ts": 0.0, "rates": None, "cutoff": 0.0}
 _LIVE_POOL_TTL_S = 60.0
 _POOL_DEAD_LOGGED: set[str] = set()
 _EPOCH_BRANCH_MISS_LOGGED: set[str] = set()
+_COMP_STAMP_LOGGED: set[str] = set()
+_EPOCH_SAT_LOGGED: set[str] = set()
 
 
 def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
@@ -1701,6 +1703,10 @@ def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
     cached = _LIVE_POOL_CACHE.get("rates")
     if cached is not None and now - float(_LIVE_POOL_CACHE.get("ts") or 0.0) < _LIVE_POOL_TTL_S:
         return cached, float(_LIVE_POOL_CACHE.get("cutoff") or 0.0)
+    if now - float(_LIVE_POOL_CACHE.get("fail_ts") or 0.0) < _LIVE_POOL_TTL_S:
+        # Negative cache: a flapping resolver must not turn every enrich
+        # candidate into a fresh 500-row fetch attempt (retries included).
+        return None, 0.0
     feed = getattr(ctx, "feed", None)
     fetch = getattr(feed, "get_rewards_markets_sync", None) if feed is not None else None
     if not callable(fetch):
@@ -1708,7 +1714,13 @@ def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
     try:
         rows = fetch(500) or []
     except Exception as exc:  # noqa: BLE001 - scan pools stand when unreadable
-        log.debug(f"[PORTFOLIO MILP] live pool list fetch failed, keeping scan pools: {exc}")
+        _LIVE_POOL_CACHE["fail_ts"] = now
+        if now - float(_LIVE_POOL_CACHE.get("fail_warn_ts") or 0.0) >= 600.0:
+            _LIVE_POOL_CACHE["fail_warn_ts"] = now
+            log.warning(
+                f"[PORTFOLIO MILP] live pool list fetch failed, keeping scan pools "
+                f"(pools/competitiveness stamp unverified this pass): {exc}"
+            )
         return None, 0.0
     rates: dict[str, float] = {}
     comp_map: dict[str, float] = {}
@@ -1734,6 +1746,10 @@ def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
             except (TypeError, ValueError):
                 continue
     if not rates:
+        _LIVE_POOL_CACHE["fail_ts"] = now
+        if now - float(_LIVE_POOL_CACHE.get("fail_warn_ts") or 0.0) >= 600.0:
+            _LIVE_POOL_CACHE["fail_warn_ts"] = now
+            log.warning("[PORTFOLIO MILP] live pool list empty, keeping scan pools")
         return None, 0.0
     cutoff = min(rates.values())
     _LIVE_POOL_CACHE.update(ts=now, rates=rates, cutoff=cutoff, comp=comp_map)
@@ -1838,7 +1854,12 @@ def _venue_epoch_inputs_by_cid(
             _max_ts_row = con.execute(
                 "SELECT MAX(timestamp) FROM reward_epochs"
             ).fetchone()
-            _window_start = float(_max_ts_row[0] or 0.0) - 86400.0
+            _max_ts = float(_max_ts_row[0] or 0.0)
+            _window_start = _max_ts - 86400.0
+            # Latest reward day (05:30 IST reset): payout accrual and held
+            # time integrate over the same market day, else a two-day payout
+            # sum over one day's held time derives share >= 1 silently.
+            _day_start = ((_max_ts - 19800.0) // 86400.0) * 86400.0 + 19800.0
             for cid, comp, share, proj, ts in con.execute(
                 "SELECT condition_id, competing_score, pool_share_pct, projected_daily_usd, timestamp "
                 "FROM reward_epochs "
@@ -1858,7 +1879,7 @@ def _venue_epoch_inputs_by_cid(
                 for cid_p, usd_p in con.execute(
                     "SELECT condition_id, COALESCE(SUM(usd), 0.0) "
                     "FROM reward_payouts WHERE observed_ts >= ? GROUP BY condition_id",
-                    (_window_start,),
+                    (_day_start,),
                 ):
                     payouts_by_cid[str(cid_p)] = float(usd_p or 0.0)
             except Exception:  # noqa: BLE001 - modelled share stands without payouts
@@ -1898,7 +1919,9 @@ def _venue_epoch_inputs_by_cid(
                     # (proj/share median) still lets the payout share derive
                     # instead of falling back to the modelled ~100% share.
                     _live_pool = pools[mid]
-                _ts_list = sorted(s[3] for s in samples)
+                _ts_list = sorted(s[3] for s in samples if s[3] >= _day_start)
+                if len(_ts_list) < 2:
+                    _ts_list = sorted(s[3] for s in samples)
                 # Held time integrates consecutive-epoch gaps capped at
                 # 1800s (the calibration/backtest convention): the raw
                 # first-to-last span counts dead gaps between runs as held
@@ -1917,6 +1940,13 @@ def _venue_epoch_inputs_by_cid(
                     _s_venue = _venue_usd / (_live_pool * _held_s / 86400.0)
                     if 0.0 < _s_venue < 1.0:
                         share_med = _s_venue * 100.0
+                    elif cid not in _EPOCH_SAT_LOGGED:
+                        _EPOCH_SAT_LOGGED.add(cid)
+                        log.info(
+                            f"[PORTFOLIO MILP] {cid[:12]} payout share {_s_venue:.3f} "
+                            f"outside (0,1) (usd=${_venue_usd:.4f} pool=${_live_pool:.2f}/d "
+                            f"held={_held_s:.0f}s); modelled share stands"
+                        )
             off_c, q_sess = sessions.get(cid, (None, None))
             by_cid[cid] = (pools[mid], comps[mid], share_med, off_c, q_sess)
     except Exception as exc:  # noqa: BLE001 - pricing inputs must never fail enrich
@@ -2081,6 +2111,18 @@ def _enrich_candidate_for_milp(
         if _comp_val is not None and _comp_val >= 20.0 and _comp_val > _cur_d:
             enriched["competing_score"] = _comp_val
             enriched["conservative_competing_score"] = _comp_val
+            _cid_s = str(cand.get("condition_id") or "")
+            if _cid_s not in _COMP_STAMP_LOGGED:
+                _COMP_STAMP_LOGGED.add(_cid_s)
+                log.info(
+                    f"[PORTFOLIO MILP] {_cid_s[:12]} competitiveness stamp: "
+                    f"D {_cur_d:.2f} -> {_comp_val:.2f} (venue aggregate)"
+                )
+        elif _comp_val is not None:
+            log.debug(
+                f"[PORTFOLIO MILP] {str(cand.get('condition_id') or '')[:12]} "
+                f"competitiveness not stamped: venue={_comp_val:.2f} scanner_D={_cur_d:.2f}"
+            )
     return _apply_measured_fill_side(enriched)
 
 

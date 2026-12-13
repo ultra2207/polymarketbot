@@ -54,6 +54,19 @@ from polymarketbot.strategy.reward.reserve import (
 
 log = get_logger("rewards_allocator")
 
+# Process-wide Path B force (operator --max-lr-path-b), set by the runner at
+# startup. Consulted inside optimize_allocation_milp so EVERY call site
+# (portfolio solve, startup planner, governor, decision) honors the flag;
+# per-call ctx threading missed the startup planner (2026-12-13: a flag run
+# still emitted a full MILP cert during resolve_and_build_portfolio).
+_FORCE_MAX_LR_PATH_B: bool = False
+
+
+def set_force_max_lr_path_b(enabled: bool) -> None:
+    global _FORCE_MAX_LR_PATH_B
+    _FORCE_MAX_LR_PATH_B = bool(enabled)
+
+
 # Operator policy: the minimum liquid cushion is 5% of the bankroll. Above it
 # the optimizer decides how much to deploy; a liquidity-rewards objective
 # deploys the other 95% unless a market's marginal yield is below the hurdle.
@@ -231,7 +244,7 @@ class LiquidityRewardsAllocator:
                 allocations=[],
                 solver_name="NO_VIABLE_MARKETS",
             )
-        if force_max_lr_path_b:
+        if force_max_lr_path_b or _FORCE_MAX_LR_PATH_B:
             # Operator Path B (--max-lr-path-b): skip the risk-aware MILP
             # entirely and allocate purely for maximum LR payout.
             return self._solve_max_lr_path_b(
