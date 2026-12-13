@@ -1869,8 +1869,20 @@ def _venue_epoch_inputs_by_cid(
                 if _live_pool is None:
                     _live_pool = _venue_pool_rate_for(ctx, cid) or 0.0
                 _ts_list = sorted(s[3] for s in samples)
-                _span = _ts_list[-1] - _ts_list[0]
-                _held_s = _span + (_span / max(len(_ts_list) - 1, 1))
+                # Held time integrates consecutive-epoch gaps capped at
+                # 1800s (the calibration/backtest convention): the raw
+                # first-to-last span counts dead gaps between runs as held
+                # time and dilutes the derived share (measured 2026-12-13:
+                # ea25 span ~20h vs ~0.4h actually held).
+                _held_s = 0.0
+                for _i in range(1, len(_ts_list)):
+                    _held_s += min(max(_ts_list[_i] - _ts_list[_i - 1], 0.0), 1800.0)
+                if len(_ts_list) > 1:
+                    _held_s += min(
+                        max(_ts_list[1] - _ts_list[0], 0.0), 1800.0
+                    )
+                else:
+                    _held_s = 300.0
                 if _live_pool and _live_pool > 0.0 and _held_s > 0.0:
                     _s_venue = _venue_usd / (_live_pool * _held_s / 86400.0)
                     if 0.0 < _s_venue < 1.0:
