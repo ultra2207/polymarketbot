@@ -22,6 +22,7 @@ book against the joint optimum of the modeled problem.
 from __future__ import annotations
 
 import math
+import os
 import time
 from typing import Any, NamedTuple
 
@@ -258,6 +259,19 @@ def solve_milp_joint(
         return None
     if _solver_name != "HIGHS":
         log.warning(f"allocator: HiGHS unavailable, using {_solver_name}")
+    _solver_threads = 1
+    if _solver_name == "HIGHS":
+        # Parallel MIP threads = measured logical CPUs on this host
+        # (operator-confirmed 24-thread laptop, 2026-12-13; the one-CPU
+        # note in AGENTS.md describes the t3.micro deployment target).
+        _solver_threads = int(os.cpu_count() or 1)
+        try:
+            solver.SetSolverSpecificParametersAsString(
+                f"threads = {_solver_threads}"
+            )
+        except Exception as _thr_exc:  # noqa: BLE001 - serial fallback is fine
+            log.debug(f"allocator: HiGHS threads param rejected: {_thr_exc}")
+            _solver_threads = 1
 
     _option_diag: dict[str, int] = {}
     per_market = [
@@ -538,7 +552,8 @@ def solve_milp_joint(
         f"tier_chosen=${tier_chosen:,.2f}/day tier_gap=${tier_gap:.4f}/day "
         f"({100.0 * tier_gap / tier_bound if tier_bound > 0 else 0.0:.3f}% of tier bound) "
         f"funded={len(pairs)} lambda={lam:.6f}/$/day "
-        f"build={_build_ms:.0f}ms solve={_solve_ms:.0f}ms status={status} solver={_solver_name}"
+        f"build={_build_ms:.0f}ms solve={_solve_ms:.0f}ms status={status} "
+        f"solver={_solver_name} threads={_solver_threads}"
     )
     return MilpSolution(
         pairs=pairs,
