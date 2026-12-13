@@ -441,6 +441,13 @@ class _InterceptHandler(logging.Handler):
     """Route stdlib ``logging`` records into loguru (loguru's documented recipe)."""
 
     def emit(self, record: logging.LogRecord) -> None:  # pragma: no cover - glue
+        if record.levelno < logging.INFO and record.name.startswith(
+            ("urllib3", "websocket", "websockets")
+        ):
+            # Transport-library chatter (every HTTP request/response at
+            # DEBUG): ~6,900 lines/day of pure noise in app.log (measured
+            # 2026-12-13). WARNING+ from these loggers still passes.
+            return
         try:
             level: str | int = logger.level(record.levelname).name
         except ValueError:

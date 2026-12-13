@@ -142,7 +142,10 @@ def markout_tail_cents(tick: float, horizon_s: float | None = None) -> float | N
     chosen_horizon, value, estimator = max(candidates, key=lambda cell: cell[1])
     tail = value * 100.0
     _MARKOUT_TAIL_CACHE[key] = tail
-    log_key = (float(tick), key[1], chosen_horizon, estimator)
+    # Dedup per measured cell, not per requested horizon: the requested
+    # value is continuous per candidate and made every line unique
+    # (8,882 lines/day, measured 2026-12-13).
+    log_key = (float(tick), chosen_horizon, estimator)
     if log_key not in _MARKOUT_TAIL_LOGGED:
         _MARKOUT_TAIL_LOGGED.add(log_key)
         log.debug(
@@ -222,7 +225,10 @@ def markout_worst_case_cents(tick: float, horizon_s: float | None = None) -> flo
     chosen_horizon, value, estimator = max(candidates, key=lambda cell: cell[1])
     worst = value * 100.0
     _MARKOUT_WORST_CACHE[key] = worst
-    log_key = (float(tick), key[1], chosen_horizon, estimator)
+    # Dedup per measured cell, not per requested horizon: the requested
+    # value is continuous per candidate and made every line unique
+    # (8,882 lines/day, measured 2026-12-13).
+    log_key = (float(tick), chosen_horizon, estimator)
     if log_key not in _MARKOUT_WORST_LOGGED:
         _MARKOUT_WORST_LOGGED.add(log_key)
         log.info(

@@ -1115,11 +1115,11 @@ def find_optimal_lp_markets(
             exclude_catalysts=exclude_catalysts,
         )
         if candidate is None:
+            # No per-candidate line: counted in rejection_counts and logged
+            # once as an aggregate summary below. Per-reject DEBUG lines
+            # were 81% of all log volume (1.29M lines/day, measured
+            # 2026-12-13) for zero diagnostic gain.
             rejection_counts[reason.split(":", 1)[0]] += 1
-            logger.debug(
-                f"[SCANNER REJECT] {raw_market.get('condition_id')!r} "
-                f"({str(raw_market.get('question') or 'Unknown')[:60]!r}): {reason}"
-            )
             continue
         smeta = sponsored_meta.get(str(candidate["condition_id"]))
         if smeta is not None:
