@@ -1681,6 +1681,7 @@ _SCAN_D_HISTORY: dict[str, list[float]] = {}
 _SCAN_D_MEDIAN_N = 5
 _LIVE_POOL_CACHE: dict[str, Any] = {"ts": 0.0, "rates": None, "cutoff": 0.0}
 _LIVE_POOL_TTL_S = 60.0
+_POOL_DEAD_LOGGED: set[str] = set()
 
 
 def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
@@ -2048,11 +2049,13 @@ def _enrich_candidate_for_milp(
                 # rates=None; a $1/d live pool would rank the same way).
                 _precise = _venue_pool_rate_for(ctx, _cid_e)
                 if _precise is not None and _precise <= 0.0:
-                    log.warning(
-                        f"[PORTFOLIO MILP] {_cid_e[:12]} claimed pool ${_claimed:.2f}/d "
-                        f"but venue rates are empty (absent from live list, cutoff "
-                        f"${_pool_cutoff:.2f}/d): pool dead; excluding candidate"
-                    )
+                    if _cid_e not in _POOL_DEAD_LOGGED:
+                        _POOL_DEAD_LOGGED.add(_cid_e)
+                        log.warning(
+                            f"[PORTFOLIO MILP] {_cid_e[:12]} claimed pool ${_claimed:.2f}/d "
+                            f"but venue rates are empty (absent from live list, cutoff "
+                            f"${_pool_cutoff:.2f}/d): pool dead; excluding candidate"
+                        )
                     return None
                 if _precise is not None:
                     enriched["daily_pool"] = _precise
