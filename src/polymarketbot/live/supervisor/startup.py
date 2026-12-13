@@ -783,14 +783,29 @@ def _cancel_preexisting_open_orders_sync(ctx: RunContext) -> int | None:
     client = ctx.clob_client
     eng = getattr(ctx, "engine", None)
     rtt_fn = getattr(eng, "_venue_rtt_s", None) if eng is not None else None
-    rtt_s = rtt_fn() if callable(rtt_fn) else None
+    attempts = max(1, int(getattr(ctx.deps, "cancel_attempts", 3) or 3))
+    backoff_s = float(getattr(ctx.deps, "cancel_backoff", 0.0) or 0.0)
+    rtt_s = None
+    for attempt in range(1, attempts + 1):
+        rtt_s = rtt_fn() if callable(rtt_fn) else None
+        if rtt_s is not None:
+            break
+        # One transient probe failure (connection reset under a flapping
+        # resolver) must not abort startup: each retry is a fresh genuine
+        # single-attempt measurement, spaced by the configured backoff.
+        # Still fail closed when every attempt leaves the RTT unmeasured.
+        log.warning(
+            f"[STARTUP] CLOB round-trip measurement attempt {attempt}/{attempts} "
+            "unmeasured; retrying before the pre-existing order sweep."
+        )
+        if attempt < attempts and backoff_s > 0.0:
+            time.sleep(backoff_s)
     if rtt_s is None:
         log.critical(
             "[STARTUP] Pre-existing order sweep refused: the CLOB round trip "
             "is unmeasured, so a cancel's landing cannot be timed."
         )
         return 1
-    attempts = max(1, int(getattr(ctx.deps, "cancel_attempts", 3) or 3))
     canceled_ids: list[str] = []
     ids: list[str] = []
     for attempt in range(1, attempts + 1):

@@ -2188,10 +2188,16 @@ def _enrich_candidate_for_milp(
         if _ep_med_d > 0.0:
             _adj_d = max(_cur_d, _ep_med_d)
             _dyn_txt = f"epoch-D median={_ep_med_d:.2f}"
-        else:
+        elif _cur_d < 10.0:
+            # Cohort-scoped: the p90 dynamics were measured on prev<10
+            # snapshots; mature books (D>=10) grow ~1.0x (measured p50
+            # 1.019) and must not be multiplied by the tiny-D tail factor.
             _ratio60, _delta60 = _epoch_d_dynamics(ctx)
             _adj_d = max(_cur_d, _cur_d * _ratio60, _cur_d + _delta60)
             _dyn_txt = f"snapshot x{_ratio60:.3f} / +{_delta60:.2f} (fresh-phase measured)"
+        else:
+            _adj_d = _cur_d
+            _dyn_txt = "mature snapshot unadjusted"
         if _adj_d > _cur_d:
             enriched["competing_score"] = _adj_d
             enriched["conservative_competing_score"] = _adj_d
