@@ -168,17 +168,41 @@ def tier_dual_bound_parsed(
     if not options:
         return 0.0, 0.0
 
+    # Tightened relaxation: the per-market subproblem keeps the entry cost
+    # and the $1/day payout floor (x at least the floor-clearing capital),
+    # so the bound reflects the actual primal constraints instead of
+    # crediting activations the floor would forbid.
+    _entries = [
+        float(m.get("amortized_entry_cost_usd") or 0.0) for m in parsed
+    ]
+    _floors: list[list[float | None]] = []
+    for opts in per_market:
+        _fl: list[float | None] = []
+        for o in opts:
+            _r0 = o["P"] * o["stay"]
+            _al = o["alpha"]
+            if _r0 <= VENUE_MIN_DAILY_PAYOUT_USD or _al <= 0.0:
+                _fl.append(None)
+                continue
+            _xf = VENUE_MIN_DAILY_PAYOUT_USD * o["D"] / (_al * (_r0 - VENUE_MIN_DAILY_PAYOUT_USD))
+            _lo = max(o["lot"], _xf)
+            _fl.append(_lo if _lo <= o["cmax"] else None)
+        _floors.append(_fl)
+
     def _g(lam: float) -> float:
         total = lam * usable
-        for opts in per_market:
+        for ri, opts in enumerate(per_market):
             best_gain = 0.0
-            for o in opts:
+            for oi, o in enumerate(opts):
+                _lo = _floors[ri][oi]
+                if _lo is None:
+                    continue
                 if lam <= 0.0:
                     x = o["cmax"]
                 else:
                     x = (math.sqrt(max(o["A"] * o["alpha"] * o["D"] / lam, 0.0)) - o["D"]) / o["alpha"]
-                    x = min(max(x, o["lot"]), o["cmax"])
-                gain = _opt_value(o, x) - lam * x
+                    x = min(max(x, _lo), o["cmax"])
+                gain = _opt_value(o, x) - _entries[ri] - lam * x
                 if gain > best_gain:
                     best_gain = gain
             total += best_gain
@@ -388,18 +412,75 @@ def solve_milp_joint(
         )
         return None
 
-    pairs: list[tuple[dict[str, Any], float, dict[str, Any] | None]] = []
-    tier_chosen = 0.0
+    _chosen_idx: list[tuple[int, dict[str, Any], float]] = []
     for (ri, oi), yv in y_vars.items():
         if yv.solution_value() <= 0.5:
             continue
         o = per_market[ri][oi]
-        xs = seg_points[(ri, oi)]
         x = o["lot"] + sum(
             wv.solution_value()
             for (r2, o2, _j), wv in w_vars.items()
             if r2 == ri and o2 == oi
         )
+        _chosen_idx.append((ri, o, x))
+    # Exact polish: re-allocate capital continuously over the MILP-chosen
+    # activation set under the exact concave curves (KKT lambda bisection,
+    # lot/floor lower bounds clamped). The secant PWL model only approximates
+    # the curves between breakpoints; the polish removes that regret for the
+    # chosen set, leaving tier_gap = activation-set regret only. Adopted
+    # only when its exact value is at least the PWL point's exact value.
+    if _chosen_idx:
+        _los: list[float] = []
+        _polish_ok = True
+        for _ri, _o, _x0 in _chosen_idx:
+            _r0 = _o["P"] * _o["stay"]
+            _al = _o["alpha"]
+            if _r0 <= VENUE_MIN_DAILY_PAYOUT_USD or _al <= 0.0 or _o["A"] <= 0.0:
+                _polish_ok = False
+                break
+            _xf = VENUE_MIN_DAILY_PAYOUT_USD * _o["D"] / (_al * (_r0 - VENUE_MIN_DAILY_PAYOUT_USD))
+            _lo = max(_o["lot"], _xf)
+            if _lo > _o["cmax"]:
+                _polish_ok = False
+                break
+            _los.append(_lo)
+        if _polish_ok and sum(_los) <= usable_capital + 1e-9:
+            def _x_at(_lam: float, _o: dict[str, Any], _lo: float) -> float:
+                if _lam <= 0.0:
+                    return float(_o["cmax"])
+                _x = (math.sqrt(max(_o["A"] * _o["alpha"] * _o["D"] / _lam, 0.0)) - _o["D"]) / _o["alpha"]
+                return min(max(_x, _lo), float(_o["cmax"]))
+
+            _hi = max(
+                _o["A"] * _o["alpha"] * _o["D"] / (_o["D"] + _o["alpha"] * _lo) ** 2
+                for (_ri, _o, _x0), _lo in zip(_chosen_idx, _los)
+            )
+            _lo_lam = 0.0
+            for _ in range(80):
+                _mid = 0.5 * (_lo_lam + _hi)
+                _tot = sum(
+                    _x_at(_mid, _o, _lo) for (_ri, _o, _x0), _lo in zip(_chosen_idx, _los)
+                )
+                if _tot > usable_capital:
+                    _lo_lam = _mid
+                else:
+                    _hi = _mid
+            _lam_star = 0.5 * (_lo_lam + _hi)
+            _polished = [
+                (_ri, _o, _x_at(_lam_star, _o, _lo))
+                for (_ri, _o, _x0), _lo in zip(_chosen_idx, _los)
+            ]
+            _orig_net = sum(
+                _opt_value(_o, _x0) - entry_costs[_ri] for _ri, _o, _x0 in _chosen_idx
+            )
+            _pol_net = sum(
+                _opt_value(_o, _x) - entry_costs[_ri] for _ri, _o, _x in _polished
+            )
+            if _pol_net >= _orig_net - 1e-9:
+                _chosen_idx = _polished
+    pairs: list[tuple[dict[str, Any], float, dict[str, Any] | None]] = []
+    tier_chosen = 0.0
+    for ri, o, x in _chosen_idx:
         tier_chosen += _opt_value(o, x) - entry_costs[ri]
         pairs.append((parsed_candidates[ri], x, o.get("tier")))
     if not pairs:
