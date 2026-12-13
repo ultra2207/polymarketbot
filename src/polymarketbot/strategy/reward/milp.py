@@ -241,9 +241,9 @@ def solve_milp_joint(
     _total_opts = sum(len(o) for o in per_market)
     _eff_segments = int(num_segments)
     if _total_opts > 8000:
-        _eff_segments = min(_eff_segments, 8)
+        _eff_segments = 12
     elif _total_opts > 2500:
-        _eff_segments = min(_eff_segments, 8)
+        _eff_segments = min(_eff_segments, 10)
     if _eff_segments != int(num_segments) or _option_diag.get(
         "tier_dominated_pruned"
     ):
