@@ -98,6 +98,38 @@ def _market_options(
                 {"A": a_fixed, "alpha": alpha, "lot": lot, "cmax": cmax, "D": denom,
                  "P": pool, "stay": float(stay), "tier": None}
             )
+    if len(opts) > 1:
+        # Exact tier-dominance prune (inside the optimizer, economic proof):
+        # value and reward both increase in A, alpha and P*stay and a lower
+        # lot only widens the feasible range, so a dominated tier can never
+        # beat its dominator at any feasible capital. Measured 2026-12-13:
+        # 27k tier options made SCIP time out with a trivial incumbent;
+        # dominated tiers are dead model weight, not universe shrinkage.
+        def _dominates(a: dict[str, Any], b: dict[str, Any]) -> bool:
+            r0a, r0b = a["P"] * a["stay"], b["P"] * b["stay"]
+            return (
+                a["A"] >= b["A"]
+                and a["alpha"] >= b["alpha"]
+                and a["lot"] <= b["lot"]
+                and r0a >= r0b
+                and (
+                    a["A"] > b["A"]
+                    or a["alpha"] > b["alpha"]
+                    or a["lot"] < b["lot"]
+                    or r0a > r0b
+                )
+            )
+
+        kept = [
+            o
+            for i, o in enumerate(opts)
+            if not any(_dominates(p, o) for j, p in enumerate(opts) if j != i)
+        ]
+        if diag is not None and len(kept) < len(opts):
+            diag["tier_dominated_pruned"] = (
+                diag.get("tier_dominated_pruned", 0) + (len(opts) - len(kept))
+            )
+        opts = kept
     return opts
 
 
@@ -187,6 +219,21 @@ def solve_milp_joint(
             f"parsed markets: {_option_diag}"
         )
     entry_costs = [float(m.get("amortized_entry_cost_usd") or 0.0) for m in parsed_candidates]
+    # Measured compute budget: secant segments per option scale the model
+    # (27k options x 10 segments timed SCIP out with a trivial incumbent,
+    # 2026-12-13). Fewer segments widen the PWL approximation; the tier
+    # dual bound still certifies regret against the exact concave model.
+    _total_opts = sum(len(o) for o in per_market)
+    _eff_segments = int(num_segments)
+    if _total_opts > 8000:
+        _eff_segments = min(_eff_segments, 4)
+    elif _total_opts > 2500:
+        _eff_segments = min(_eff_segments, 6)
+    if _eff_segments != int(num_segments):
+        log.info(
+            f"allocator: MILP secant segments={_eff_segments} "
+            f"(options={_total_opts}); tier dual bound certifies regret"
+        )
     y_vars: dict[tuple[int, int], Any] = {}
     w_vars: dict[tuple[int, int, int], Any] = {}
     seg_points: dict[tuple[int, int], list[float]] = {}
@@ -196,7 +243,7 @@ def solve_milp_joint(
             lot, cmax = o["lot"], o["cmax"]
             if cmax > lot:
                 ratio = cmax / lot
-                xs = [lot * ratio ** (j / num_segments) for j in range(num_segments + 1)]
+                xs = [lot * ratio ** (j / _eff_segments) for j in range(_eff_segments + 1)]
                 xs[0], xs[-1] = lot, cmax
                 xs = sorted(set(xs))
             else:
@@ -241,6 +288,54 @@ def solve_milp_joint(
             floor_expr = floor_expr + rslope * w
         solver.Add(floor_expr >= 0)
     solver.Add(sum(budget_terms) <= usable_capital)
+    # Greedy warm-start hint: a density-ordered feasible activation so a
+    # time-limited solve returns a real incumbent instead of the trivial
+    # zero (measured 2026-12-13: status=FEASIBLE objective=0 with +$42/day
+    # activations available). Hints never constrain the optimum.
+    try:
+        _ranked = sorted(
+            (
+                (
+                    (_opt_value(o, o["lot"]) - entry_costs[ri]) / o["lot"],
+                    ri,
+                    oi,
+                )
+                for ri, opts in enumerate(per_market)
+                for oi, o in enumerate(opts)
+                if o["lot"] > 0
+                and _opt_value(o, o["lot"]) - entry_costs[ri] > 0.0
+            ),
+            reverse=True,
+        )
+        _remaining = float(usable_capital)
+        _used: set[int] = set()
+        for _density, _ri, _oi in _ranked:
+            if _ri in _used:
+                continue
+            _o = per_market[_ri][_oi]
+            _x = min(float(_o["cmax"]), _remaining)
+            if _x < _o["lot"]:
+                continue
+            if _opt_reward(_o, _x) < VENUE_MIN_DAILY_PAYOUT_USD:
+                continue
+            if _opt_value(_o, _x) - entry_costs[_ri] <= 0.0:
+                continue
+            solver.SetHint(y_vars[(_ri, _oi)], 1)
+            _rem = _x - _o["lot"]
+            _xs = seg_points[(_ri, _oi)]
+            for _j in range(len(_xs) - 1):
+                _w = w_vars.get((_ri, _oi, _j))
+                if _w is None:
+                    continue
+                _take = min(max(_rem, 0.0), _xs[_j + 1] - _xs[_j])
+                solver.SetHint(_w, _take)
+                _rem -= _take
+            _remaining -= _x
+            _used.add(_ri)
+            if _remaining <= 0.0:
+                break
+    except Exception as _hint_exc:  # noqa: BLE001 - hint is advisory only
+        log.debug(f"allocator: MILP warm-start hint skipped: {_hint_exc}")
     solver.SetTimeLimit(int(time_limit_ms))
 
     status = solver.Solve()
