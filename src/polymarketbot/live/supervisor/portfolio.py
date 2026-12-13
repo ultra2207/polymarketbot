@@ -1685,6 +1685,7 @@ _POOL_DEAD_LOGGED: set[str] = set()
 _EPOCH_BRANCH_MISS_LOGGED: set[str] = set()
 _COMP_STAMP_LOGGED: set[str] = set()
 _EPOCH_SAT_LOGGED: set[str] = set()
+_D_GROWTH_LOGGED: set[str] = set()
 
 
 def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
@@ -1898,6 +1899,50 @@ def _venue_epoch_inputs_by_cid(
                         )
             except Exception:  # noqa: BLE001 - anchor is best-effort; cand offset stands
                 sessions = {}
+            # Fresh-phase D dynamics: consecutive-epoch pairs among each
+            # cid's first epochs (rn 2..7, 30-120s apart) over the window.
+            # Pre-deploy scanner snapshots stale-low by 5-10x within a
+            # minute on fresh markets (measured 2026-12-13: D=4.42 at
+            # solve -> 24.4 first epoch -> 44.3 second). The medians here
+            # are the measured growth the enrich stage applies to fresh
+            # snapshots; None when unmeasured (snapshot stands, logged).
+            _d_ratio60: float | None = None
+            _d_delta60: float | None = None
+            try:
+                _pairs = con.execute(
+                    "WITH ranked AS ("
+                    "SELECT condition_id, competing_score, timestamp, "
+                    "ROW_NUMBER() OVER (PARTITION BY condition_id ORDER BY timestamp) AS rn, "
+                    "LAG(competing_score) OVER w AS prev_d, "
+                    "LAG(timestamp) OVER w AS prev_ts "
+                    "FROM reward_epochs WHERE timestamp >= ? AND competing_score >= 0"
+                    " WINDOW w AS (PARTITION BY condition_id ORDER BY timestamp)"
+                    ") SELECT prev_d, competing_score FROM ranked "
+                    "WHERE prev_d IS NOT NULL AND rn BETWEEN 2 AND 7 "
+                    "AND timestamp - prev_ts BETWEEN 30 AND 120",
+                    (_window_start,),
+                ).fetchall()
+                _ratios = sorted(
+                    float(c) / float(p) for p, c in _pairs if p > 0.0 and c > 0.0
+                )
+                _deltas = sorted(float(c) - float(p) for p, c in _pairs)
+                if _ratios:
+                    _m = len(_ratios) // 2
+                    _d_ratio60 = (
+                        _ratios[_m]
+                        if len(_ratios) % 2
+                        else 0.5 * (_ratios[_m - 1] + _ratios[_m])
+                    )
+                if _deltas:
+                    _m = len(_deltas) // 2
+                    _d_delta60 = (
+                        _deltas[_m]
+                        if len(_deltas) % 2
+                        else 0.5 * (_deltas[_m - 1] + _deltas[_m])
+                    )
+            except Exception:  # noqa: BLE001 - dynamics best-effort
+                _d_ratio60 = None
+                _d_delta60 = None
         _live_rates_map, _pool_cutoff = (
             _live_pool_rates(ctx) if ctx is not None else (None, 0.0)
         )
@@ -1952,11 +1997,31 @@ def _venue_epoch_inputs_by_cid(
     except Exception as exc:  # noqa: BLE001 - pricing inputs must never fail enrich
         # Negative-cache on this mtime: retry when the DB changes, and say
         # so once per rebuild attempt (visible in files, not swallowed).
-        _EPOCH_INPUTS_CACHE.update(mtime=mtime, path=db_path, by_cid={})
+        _EPOCH_INPUTS_CACHE.update(
+            mtime=mtime, path=db_path, by_cid={}, d_ratio60=None, d_delta60=None
+        )
         log.info(f"[PORTFOLIO MILP] venue-epoch inputs unavailable ({db_path}): {exc}")
         return {}
-    _EPOCH_INPUTS_CACHE.update(mtime=mtime, path=db_path, by_cid=by_cid)
+    _EPOCH_INPUTS_CACHE.update(
+        mtime=mtime, path=db_path, by_cid=by_cid,
+        d_ratio60=_d_ratio60, d_delta60=_d_delta60,
+    )
     return by_cid
+
+
+def _epoch_d_dynamics(ctx: RunContext | None) -> tuple[float, float]:
+    """(ratio60, delta60) fresh-market D growth measured from reward_epochs.
+
+    ``(1.0, 0.0)`` when unmeasured (no fresh-phase pairs): the snapshot
+    stands unadjusted. Never invented.
+    """
+    _venue_epoch_inputs_by_cid(ctx)
+    _r = _EPOCH_INPUTS_CACHE.get("d_ratio60")
+    _d = _EPOCH_INPUTS_CACHE.get("d_delta60")
+    return (
+        float(_r) if _r is not None else 1.0,
+        float(_d) if _d is not None else 0.0,
+    )
 
 
 def _enrich_candidate_for_milp(
@@ -2099,14 +2164,37 @@ def _enrich_candidate_for_milp(
                     enriched["daily_pool"] = _precise
                 # _precise None (unreadable): claimed pool stands
     if not enriched.get("_venue_epoch_priced"):
-        # Fresh market (no payout-derived D): scanner competing is a
-        # snapshot that misses flickering competition by orders of
-        # magnitude (measured 2026-12-13: scanner D 0.3-8 vs venue-implied
-        # ~1000s). The venue's own competitiveness aggregate from the bulk
-        # list replaces it — but only in score-units regime (>=20 and above
-        # the scanner reading), so a 0-1 ratio-shaped value can never stamp.
+        # Fresh market (no payout-derived D): the scanner snapshot is a
+        # pre-deploy reading that fresh-market D outgrows within a minute
+        # (measured 2026-12-13: snapshot D=4.42 at solve -> 24.4 by the
+        # first epoch -> 44.3 by the second; priced share 78% vs 8%
+        # realised). Adjust by the D dynamics measured from this DB's
+        # fresh-phase epoch pairs: D_adj = max(D, D*ratio60, D+delta60).
+        # With epoch history, the post-deploy epoch-D median (already
+        # grown) replaces the snapshot outright. The venue
+        # competitiveness aggregate then stamps only if higher still
+        # (score-units regime >=20, so a ratio-shaped value never stamps).
+        _cid_f = str(cand.get("condition_id") or "")
+        _cur_d = _coerce_float(enriched.get("competing_score")) or 0.0
+        _ep_med_d = float(_ep[1]) if _ep is not None and _ep[1] else 0.0
+        if _ep_med_d > 0.0:
+            _adj_d = max(_cur_d, _ep_med_d)
+            _dyn_txt = f"epoch-D median={_ep_med_d:.2f}"
+        else:
+            _ratio60, _delta60 = _epoch_d_dynamics(ctx)
+            _adj_d = max(_cur_d, _cur_d * _ratio60, _cur_d + _delta60)
+            _dyn_txt = f"snapshot x{_ratio60:.3f} / +{_delta60:.2f} (fresh-phase measured)"
+        if _adj_d > _cur_d:
+            enriched["competing_score"] = _adj_d
+            enriched["conservative_competing_score"] = _adj_d
+            if _cid_f not in _D_GROWTH_LOGGED:
+                _D_GROWTH_LOGGED.add(_cid_f)
+                log.info(
+                    f"[PORTFOLIO MILP] {_cid_f[:12]} fresh-D adjustment: "
+                    f"D {_cur_d:.2f} -> {_adj_d:.2f} ({_dyn_txt})"
+                )
         _comp_map = _live_competitiveness(ctx)
-        _comp_val = (_comp_map or {}).get(str(cand.get("condition_id") or ""))
+        _comp_val = (_comp_map or {}).get(_cid_f)
         _cur_d = _coerce_float(enriched.get("competing_score")) or 0.0
         if _comp_val is not None and _comp_val >= 20.0 and _comp_val > _cur_d:
             enriched["competing_score"] = _comp_val
