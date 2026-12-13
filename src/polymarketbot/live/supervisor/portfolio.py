@@ -1980,6 +1980,42 @@ def _venue_epoch_inputs_by_cid(
             mid = len(samples) // 2
             share_med = shares[mid]
             _venue_usd = payouts_by_cid.get(cid)
+            _ts_list = sorted(s[3] for s in samples if s[3] >= _day_start)
+            # Held time = sum of capped gaps between consecutive
+            # positive-share epochs (the old code added the first gap a
+            # second time and fell back to all samples / 300s, overstating
+            # held ~2x for sparse cids; measured 2026-12-13: 1034s vs
+            # 355s for a 1-positive-epoch cid). Single positive epoch:
+            # pooled median epoch gap, measured above. DB-only: computed
+            # unconditionally (must not depend on ctx — the first builder
+            # call may carry ctx=None and would cache an empty cohort).
+            _held_s = 0.0
+            for _i in range(1, len(_ts_list)):
+                _held_s += min(max(_ts_list[_i] - _ts_list[_i - 1], 0.0), 1800.0)
+            if len(_ts_list) < 2:
+                _held_s = _median_gap_s
+            if _venue_usd is not None:
+                # Venue-implied D vs epoch D for this cid, on the
+                # epoch-implied pool the recorder modelled under (the
+                # live-pool share below mixes today's pool change into
+                # the statistic). Measured range 2026-12-13: 0.12x-12.67x
+                # across held cids; the tail is what the optimizer selects.
+                _users_r = sorted(s[4] for s in samples if s[4] > 0.0)
+                _s_r = (
+                    _venue_usd / (pools[mid] * _held_s / 86400.0)
+                    if pools[mid] > 0.0 and _held_s > 0.0
+                    else 0.0
+                )
+                if (
+                    _users_r
+                    and comps[mid] > 0.0
+                    and len(samples) >= 2
+                    and 0.0 < _s_r < 1.0
+                ):
+                    _um_r = _users_r[len(_users_r) // 2]
+                    _venue_ratios.append(
+                        (_um_r * (1.0 - _s_r) / _s_r) / comps[mid]
+                    )
             if _venue_usd is not None and ctx is not None:
                 _live_pool = (_live_rates_map or {}).get(cid)
                 if _live_pool is None:
@@ -1989,24 +2025,6 @@ def _venue_epoch_inputs_by_cid(
                     # (proj/share median) still lets the payout share derive
                     # instead of falling back to the modelled ~100% share.
                     _live_pool = pools[mid]
-                _ts_list = sorted(s[3] for s in samples if s[3] >= _day_start)
-                # Held time integrates consecutive-epoch gaps capped at
-                # 1800s (the calibration/backtest convention): the raw
-                # first-to-last span counts dead gaps between runs as held
-                # time and dilutes the derived share (measured 2026-12-13:
-                # ea25 span ~20h vs ~0.4h actually held).
-                # Held time = sum of capped gaps between consecutive
-                # positive-share epochs. The old code added the first gap
-                # a second time (and fell back to all samples / 300s),
-                # overstating held ~2x for sparse cids and diluting
-                # s_venue (measured 2026-12-13: held_old 1034s vs 355s
-                # for a 1-positive-epoch cid). Single positive epoch:
-                # pooled median epoch gap, measured above.
-                _held_s = 0.0
-                for _i in range(1, len(_ts_list)):
-                    _held_s += min(max(_ts_list[_i] - _ts_list[_i - 1], 0.0), 1800.0)
-                if len(_ts_list) < 2:
-                    _held_s = _median_gap_s
                 if _live_pool and _live_pool > 0.0 and _held_s > 0.0:
                     _s_venue = _venue_usd / (_live_pool * _held_s / 86400.0)
                     if 0.0 < _s_venue < 1.0:
@@ -2017,28 +2035,6 @@ def _venue_epoch_inputs_by_cid(
                             f"[PORTFOLIO MILP] {cid[:12]} payout share {_s_venue:.3f} "
                             f"outside (0,1) (usd=${_venue_usd:.4f} pool=${_live_pool:.2f}/d "
                             f"held={_held_s:.0f}s); modelled share stands"
-                        )
-                    # Venue-implied D vs epoch D for this cid, on the
-                    # epoch-implied pool the recorder modelled under (the
-                    # live-pool share above mixes today's pool change into
-                    # the statistic and starved the cohort <5 in run32B).
-                    # Measured range 2026-12-13: 0.12x-12.67x across held
-                    # cids; the tail is what the optimizer selects.
-                    _users_r = sorted(s[4] for s in samples if s[4] > 0.0)
-                    _s_r = (
-                        _venue_usd / (pools[mid] * _held_s / 86400.0)
-                        if pools[mid] > 0.0 and _held_s > 0.0
-                        else 0.0
-                    )
-                    if (
-                        _users_r
-                        and comps[mid] > 0.0
-                        and len(samples) >= 2
-                        and 0.0 < _s_r < 1.0
-                    ):
-                        _um_r = _users_r[len(_users_r) // 2]
-                        _venue_ratios.append(
-                            (_um_r * (1.0 - _s_r) / _s_r) / comps[mid]
                         )
             off_c, q_sess = sessions.get(cid, (None, None))
             by_cid[cid] = (pools[mid], comps[mid], share_med, off_c, q_sess)
