@@ -1977,6 +1977,13 @@ def _enrich_candidate_for_milp(
         _s_v = _ep[2] / 100.0
         _anchor_off = _ep[3] if _ep[3] is not None else float(spread_offset_c)
         _alpha_anchor = calculate_alpha(float(max_spr), float(_anchor_off)) if max_spr else 0.0
+        if _alpha_anchor <= 0.0 and max_spr:
+            # Session anchor sat at the band edge (alpha=0 under our curve
+            # yet the venue still paid): anchor at the candidate's current
+            # tier offset instead of abandoning the share-implied D to the
+            # scanner snapshot (measured 2026-12-13: Dejan sibling kept
+            # D=8.16 -> 60% modelled share vs ~0.4% venue-realised).
+            _alpha_anchor = calculate_alpha(float(max_spr), float(spread_offset_c))
         _q_anchor = float(_ep[4]) if _ep[4] else (float(min_sz) if min_sz else 0.0)
         if 0.0 < _s_v < 1.0 and _alpha_anchor > 0.0 and _q_anchor > 0.0:
             enriched["competing_score"] = _alpha_anchor * _q_anchor * (1.0 - _s_v) / _s_v
