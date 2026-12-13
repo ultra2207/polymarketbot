@@ -108,20 +108,32 @@ def _market_options(
         # trivial incumbent; dominated tiers are dead model weight, not
         # universe shrinkage.
         def _dominates(a: dict[str, Any], b: dict[str, Any]) -> bool:
-            r0a, r0b = a["P"] * a["stay"], b["P"] * b["stay"]
-            if a["lot"] > b["lot"] or a["A"] < b["A"] or r0a < r0b:
+            # Exact range dominance: value/reward differences cross-multiply
+            # to forms linear in x, so checking both endpoints of b's
+            # feasible range [lot_b, cmax] decides dominance there (weaker
+            # and sharper than the all-x>=0 conditions).
+            if a["lot"] > b["lot"]:
                 return False
-            if a["A"] * a["alpha"] < b["A"] * b["alpha"]:
-                return False
-            if r0a * a["alpha"] < r0b * b["alpha"]:
-                return False
-            return (
-                a["A"] > b["A"]
-                or a["lot"] < b["lot"]
-                or r0a > r0b
-                or a["A"] * a["alpha"] > b["A"] * b["alpha"]
-                or r0a * a["alpha"] > r0b * b["alpha"]
-            )
+            _dem = a["D"]
+
+            def _lin(c1coef: float, al1: float, c2coef: float, al2: float) -> tuple[float, float]:
+                # numerator diff = _dem*(c1*al1 - c2*al2) + x*al1*al2*(c1-c2)
+                return (
+                    _dem * (c1coef * al1 - c2coef * al2),
+                    al1 * al2 * (c1coef - c2coef),
+                )
+
+            _strict = a["lot"] < b["lot"]
+            for _ca, _cb in (
+                (a["A"], b["A"]),
+                (a["P"] * a["stay"], b["P"] * b["stay"]),
+            ):
+                _c0, _c1 = _lin(_ca, a["alpha"], _cb, b["alpha"])
+                if _c0 + _c1 * b["lot"] < 0.0 or _c0 + _c1 * a["cmax"] < 0.0:
+                    return False
+                if _c0 + _c1 * b["lot"] > 0.0 or _c0 + _c1 * a["cmax"] > 0.0:
+                    _strict = True
+            return _strict
 
         kept = [
             o

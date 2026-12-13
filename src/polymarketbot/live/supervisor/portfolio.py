@@ -2237,7 +2237,7 @@ def solve_portfolio_milp(
     _milp_time_limit_ms = (
         60_000
         if not math.isfinite(_interval_s)
-        else max(30_000, min(240_000, int(_interval_s * 1000 * 0.8)))
+        else max(60_000, min(240_000, int(_interval_s * 1000 * 0.8)))
     )
     result = None
     plans: list[dict[str, Any]] = []
