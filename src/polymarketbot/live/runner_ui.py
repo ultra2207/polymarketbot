@@ -11,7 +11,7 @@ import time
 from datetime import datetime
 from typing import Any
 
-from polymarketbot.logs import IST, get_logger
+from polymarketbot.logs import IST, console_write_lock, get_logger
 
 log = get_logger(__name__)
 
@@ -29,6 +29,18 @@ C_WHITE = "\033[37m"
 # ---------------------------------------------------------------------------
 # Dashboard
 # ---------------------------------------------------------------------------
+def _write_stdout(text: str) -> None:
+    """Write one pre-built block to stdout under the shared console lock."""
+    with console_write_lock():
+        try:
+            sys.stdout.write(text)
+        except UnicodeEncodeError:
+            # Windows cp1252 stdout cannot encode market names (Šoškić crashed
+            # the verbose trader 2026-12-13): write UTF-8 bytes directly.
+            sys.stdout.buffer.write(text.encode("utf-8", "replace"))
+        sys.stdout.flush()
+
+
 def _fmt_value(value: Any, spec: str = ".2f", na: str = "n/a") -> str:
     """Format a numeric value, or return ``na`` for anything non-numeric."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -274,14 +286,7 @@ def render_dashboard(
     elapsed = time.time() - start_time
     now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     lines = build_dashboard_lines(telemetry or {}, market_info, elapsed, now_str)
-    _text = "\n".join(lines) + "\n"
-    try:
-        sys.stdout.write(_text)
-    except UnicodeEncodeError:
-        # Windows cp1252 stdout cannot encode market names (Šoškić crashed
-        # the verbose trader 2026-12-13): write UTF-8 bytes directly.
-        sys.stdout.buffer.write(_text.encode("utf-8", "replace"))
-    sys.stdout.flush()
+    _write_stdout("\n".join(lines) + "\n")
 
 
 def write_banner(
@@ -375,8 +380,7 @@ def write_banner(
             "selling on the CLOB."
         )
     lines.append(f"{C_BOLD}{C_CYAN}================================================================================{C_RESET}")
-    sys.stdout.write("\n".join(lines) + "\n")
-    sys.stdout.flush()
+    _write_stdout("\n".join(lines) + "\n")
 
 
 def write_final_summary(telemetry: dict[str, Any] | None) -> None:
@@ -388,8 +392,7 @@ def write_final_summary(telemetry: dict[str, Any] | None) -> None:
         lines.append("  Final inventory state unavailable: telemetry did not return a dict.")
         lines.append("  Do not assume the account is flat.")
         lines.append(f"{C_CYAN}================================================================{C_RESET}")
-        sys.stdout.write("\n".join(lines) + "\n")
-        sys.stdout.flush()
+        _write_stdout("\n".join(lines) + "\n")
         return
 
     shares_yes = telemetry.get("shares_yes")
@@ -450,5 +453,4 @@ def write_final_summary(telemetry: dict[str, Any] | None) -> None:
             "  Position figures are n/a; the account is NOT confirmed flat."
         )
     lines.append(f"{C_CYAN}================================================================{C_RESET}")
-    sys.stdout.write("\n".join(lines) + "\n")
-    sys.stdout.flush()
+    _write_stdout("\n".join(lines) + "\n")

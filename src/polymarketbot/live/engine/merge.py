@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
 
@@ -187,6 +188,31 @@ class MergeMixin:
                 dry_run=bool(self.dry_run),
             )
 
+    def _schedule_merge_balance_retry(self) -> None:
+        """Retry a balance-lag merge abort once settlement catches up.
+
+        A CLOB complement fill lands in the trading ledger instantly but the
+        on-chain ERC-1155 balance lags it (measured 2026-12-13: neg-risk
+        chain balances read YES=21.44 / NO=0.000000 seconds after the NO buy
+        filled, aborting a valid merge and stranding the paired sets until
+        the next startup). One delayed retry clears the lag without a
+        spin loop; single-flight via the scheduled flag + settlement marker.
+        """
+        if getattr(self, "_merge_retry_scheduled", False):
+            return
+        self._merge_retry_scheduled = True
+
+        def _retry() -> None:
+            self._merge_retry_scheduled = False
+            try:
+                self.trigger_ctf_merge()
+            except Exception as exc:  # noqa: BLE001 - retry is best-effort
+                logger.debug(f"CTF merge balance-lag retry failed: {exc}")
+
+        timer = threading.Timer(30.0, _retry)
+        timer.daemon = True
+        timer.start()
+
     def _execute_ctf_merge(
         self, preflight: _CtfMergePreflight
     ) -> _CtfMergeOutcome | None:
@@ -247,6 +273,7 @@ class MergeMixin:
                         f"Settlement aborted: chain balances YES={chain_yes:.6f} NO={chain_no:.6f} "
                         f"cannot back {sets_to_merge:.6f} sets"
                     )
+                    self._schedule_merge_balance_retry()
                     return None
             elif route is SettlementRoute.NEGRISK_MERGE and not paper_venue:
                 # The adapter pulls the holder's CTF outcome tokens; approval is
@@ -272,6 +299,7 @@ class MergeMixin:
                         f"{token_ids[1][:16]}={balances[1]:.6f} "
                         f"cannot back {sets_to_merge:.6f} sets"
                     )
+                    self._schedule_merge_balance_retry()
                     return None
 
         if route is SettlementRoute.CTF_MERGE:
@@ -310,6 +338,24 @@ class MergeMixin:
                 return None
             try:
                 if route is SettlementRoute.ROUTER_MERGE:
+                    if uses_relayer and not simulated:
+                        # The relayer path skips the generic verify_route()
+                        # above; a Router merge without PositionManager
+                        # approval broadcasts blind and reverts at submit
+                        # (HTTP 400 batch would revert, measured 2026-12-13).
+                        # Verify approval before building the batch.
+                        _ok_r, _reason_r = verify_route(
+                            route,
+                            self.condition_id,
+                            addr,
+                            self.ctf_client.chain_client,
+                            meta=meta,
+                        )
+                        if not _ok_r:
+                            logger.error(
+                                f"Settlement refused ({route.value}): {_reason_r}"
+                            )
+                            return None
                     calldata = build_router_merge(self.condition_id, amount_6dp)
                     target = ROUTER
                 elif route is SettlementRoute.NEGRISK_MERGE:
@@ -382,6 +428,26 @@ class MergeMixin:
                     f"CTF mergePositions failed for {self.condition_id[:14]}: {res.error or 'unknown error'}; "
                     "no inventory or cash change applied"
                 )
+                _err_txt = str(res.error or "")
+                if any(
+                    marker in _err_txt
+                    for marker in (
+                        "Failed to resolve",
+                        "NameResolutionError",
+                        "Max retries exceeded",
+                        "getaddrinfo",
+                        "ConnectionError",
+                        "batch would revert",
+                        "execution reverted",
+                    )
+                ):
+                    # Transient failure (router DNS flap on the relayer host
+                    # at shutdown, or a batch revert because a just-filled
+                    # complement had not reached on-chain balances yet —
+                    # both measured 2026-12-13): retry once transport /
+                    # settlement catches up instead of stranding complete
+                    # sets until the next restart.
+                    self._schedule_merge_balance_retry()
             return _CtfMergeOutcome(result=res, apply=False)
 
         # Post-merge chain re-read stays in the unlocked phase; phase 3 applies

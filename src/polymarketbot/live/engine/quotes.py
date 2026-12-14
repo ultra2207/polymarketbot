@@ -20,6 +20,46 @@ from polymarketbot.strategy.venue.clob.ticks import CLOB_MIN_ORDER_NOTIONAL_USD
 logger = get_logger("real_money_engine")
 
 
+def _venue_buy_headroom_usd(clob_client: Any) -> float | None:
+    """BUY headroom exactly as the venue computes it for order admission.
+
+    The venue rejects a BUY when active + matched + new original sizes
+    exceed its balance field (measured 2026-12-13: balance $28.03, open
+    BUY originals $27.73, new order $7.37 -> HTTP 400 "not enough
+    balance/allowance", headroom $0.30) — while local sizing against the
+    $36.99 cap happily emitted the order. Headroom here is therefore
+    ``balance - sum(price * original_size)`` over open BUY orders (the
+    original size includes the matched portion, matching the venue's
+    active+matched accounting). ``None`` when the balance is unreadable;
+    an open-orders failure degrades to the raw balance as an upper bound.
+    """
+    try:
+        available = float(clob_client.get_balance()["available"])
+    except Exception:  # noqa: BLE001 - unreadable: caller proceeds, venue arbitrates
+        return None
+    try:
+        orders = clob_client.get_open_orders() or []
+    except Exception:  # noqa: BLE001 - upper-bound fallback
+        return available
+    locked = 0.0
+    for order in orders:
+        if not isinstance(order, dict):
+            continue
+        if str(order.get("side") or "").upper() != "BUY":
+            continue
+        size = (
+            order.get("original_size")
+            or order.get("originalSize")
+            or order.get("size")
+            or 0
+        )
+        try:
+            locked += float(size) * float(order.get("price") or 0.0)
+        except (TypeError, ValueError):
+            continue
+    return available - locked
+
+
 class QuoteMixin:
     """Quote lifecycle on the live CLOB."""
 
@@ -190,20 +230,36 @@ class QuoteMixin:
             )
             self._cancel_quote(qid)
             return
-        # Final placement gate: never rest in front of the measured touch
-        # unless the measured worst-case tail pays for it. The quoting paths
-        # apply the same rule from their own book snapshot; this re-check uses
-        # the book the order is actually placed against, so a target computed
-        # one tick earlier cannot land at queue_ahead == 0.
+        # Final placement gate: queue-aware pricing (band check + post-only
+        # validity) against the book the order is actually placed against,
+        # so a target computed one tick earlier cannot land crossed or
+        # out of band. Head-of-market placement is the operator's rule;
+        # this gate no longer forces behind-the-touch joining.
         queue_price = self._queue_aware_quote_price(
             tok, side, price, mid=token_mid, size=requested_size
         )
         if queue_price is None:
-            logger.warning(
-                f"Quote {qid} refused: the front of the queue is not priced by a "
-                "measured worst-case tail and the back of the queue is outside "
-                "the reward band"
+            # Rate-limited like the risk-block warning below: a persistently
+            # out-of-band book otherwise re-warns every evaluation tick
+            # (measured 2026-12-13: pairs of warnings every ~5s for minutes).
+            _last_q_refusal_ts = float(
+                getattr(self, "_last_queue_refusal_ts", 0.0) or 0.0
             )
+            _last_q_refusal_qid = getattr(self, "_last_queue_refusal_qid", None)
+            if ts - _last_q_refusal_ts >= 30.0 or _last_q_refusal_qid != qid:
+                self._last_queue_refusal_ts = ts
+                self._last_queue_refusal_qid = qid
+                logger.warning(
+                    f"Quote {qid} refused: queue-aware pricing returned no "
+                    "band-scoring price (behind-touch price is outside the "
+                    "reward band; resting it would score $0)"
+                )
+            else:
+                logger.debug(
+                    f"Quote {qid} refused: queue-aware pricing returned no "
+                    "band-scoring price (behind-touch price is outside the "
+                    "reward band; resting it would score $0)"
+                )
             self._cancel_quote(qid)
             return
         price = self.round_quote_price(queue_price, tok)
@@ -421,6 +477,89 @@ class QuoteMixin:
             )
             return
 
+        if side == "BUY" and not self.dry_run:
+            # Venue-headroom guard: local sizing runs against this slot's
+            # cap, but the venue admits BUYs against wallet-wide headroom
+            # (balance less every slot's open BUY originals). Sizing stale
+            # by one fill/settlement then produced repeated HTTP 400
+            # balance rejections (measured 2026-12-13). Resize the leg to
+            # the affordable share count when it still clears the floor
+            # (a partial completion beats an unpaired residual); refuse
+            # locally only below the floor, rate-limited like the risk gate.
+            if ts < float(getattr(self, "_buy_balance_blocked_until", 0.0) or 0.0):
+                logger.debug(
+                    f"Quote {qid} suppressed: venue balance settlement "
+                    "window still open after a balance rejection"
+                )
+                # Cancel (don't just untrack) any resting predecessor: a
+                # popped-but-live order at a stale price blocks the fade
+                # sell via self-trade protection (measured 2026-12-13).
+                self._cancel_quote(qid)
+                return
+            _headroom = _venue_buy_headroom_usd(self.clob_client)
+            _required = float(requested_size) * float(price)
+            if _headroom is not None and _required > _headroom + 1e-9:
+                _affordable = (
+                    math.floor(_headroom / float(price) * 100.0) / 100.0
+                    if float(price) > 0.0
+                    else 0.0
+                )
+                if _affordable + 1e-9 >= floor_shares and _affordable > 0.0:
+                    logger.info(
+                        f"Quote {qid} resized to venue headroom: "
+                        f"{requested_size:.2f} -> {_affordable:.2f} shares "
+                        f"(order ${_required:.2f} > headroom ${_headroom:.2f})"
+                    )
+                    requested_size = _affordable
+                else:
+                    _last_hr_ts = float(
+                        getattr(self, "_last_headroom_refusal_ts", 0.0) or 0.0
+                    )
+                    _last_hr_qid = getattr(
+                        self, "_last_headroom_refusal_qid", None
+                    )
+                    if ts - _last_hr_ts >= 30.0 or _last_hr_qid != qid:
+                        self._last_headroom_refusal_ts = ts
+                        self._last_headroom_refusal_qid = qid
+                        logger.warning(
+                            f"Quote {qid} refused locally: order ${_required:.2f} exceeds "
+                            f"venue BUY headroom ${_headroom:.2f} (balance less open BUY "
+                            "original sizes); waiting for settlement/cancel release"
+                        )
+                    else:
+                        logger.debug(
+                            f"Quote {qid} refused locally: order ${_required:.2f} exceeds "
+                            f"venue BUY headroom ${_headroom:.2f}"
+                        )
+                    self._cancel_quote(qid)
+                    return
+
+        if (
+            side == "SELL"
+            and not self.dry_run
+            and ts
+            < float(getattr(self, "_sell_balance_blocked_until", 0.0) or 0.0)
+        ):
+            logger.debug(
+                f"Quote {qid} suppressed: venue balance settlement window "
+                "still open after a balance rejection"
+            )
+            return
+
+        # Self-cross guard: never place through our own resting opposite
+        # quote on the same token. A stale BUY left above a crashed book
+        # (its reprices failing on balance/band) otherwise STP-blocks the
+        # fade sell that would exit the position (measured 2026-12-13:
+        # SELL YES @ $0.0910 blocked by own BUY @ $0.2720). Cancel it first.
+        _own_cross_qid = f"BUY_{tok}" if side == "SELL" else f"SELL_{tok}"
+        _own_cross = self.active_quotes.get(_own_cross_qid)
+        if _own_cross and str(_own_cross.get("order_id") or ""):
+            _own_px = float(_own_cross.get("price") or 0.0)
+            if (side == "SELL" and _own_px >= price - 1e-12) or (
+                side == "BUY" and _own_px <= price + 1e-12
+            ):
+                self._cancel_quote(_own_cross_qid)
+
         place_started = time.perf_counter()
         res = self.clob_client.place_order(
             token_id=token_id,
@@ -436,7 +575,95 @@ class QuoteMixin:
         place_elapsed_s = time.perf_counter() - place_started
         place_rtt_ms = place_elapsed_s * 1000.0
 
+        if not res.success and "crosses book" in str(
+            getattr(res, "error_message", "") or ""
+        ):
+            # The ask/bid moved through our price during the flight (in a
+            # one-tick volatile book this is the common case, not a pricing
+            # error: the price was valid when the guard read the book).
+            # Reprice against the fresh book and retry in the same tick,
+            # bounded; the next evaluation tick only sees a failure if the
+            # book is still moving faster than the retry reads.
+            for _retry in range(2):
+                # Reprice from the venue's REST book, not the engine cache:
+                # the cache is what lagged the ask through our price in the
+                # first place (measured 2026-12-13: repeated crosses in a
+                # 1-tick esports book while cache-read retries also crossed).
+                _rest_price: float | None = None
+                if not self.dry_run:
+                    try:
+                        _book = self.clob_client.get_order_book(token_id) or {}
+                    except Exception:  # noqa: BLE001 - fall back to cache path
+                        _book = {}
+                    _tick_q = (
+                        float(getattr(self, "quote_tick_size", 0.0) or 0.0)
+                        or float(getattr(self, "tick_size", 0.0) or 0.0)
+                        or 0.001
+                    )
+                    if side == "BUY":
+                        _asks = [
+                            float(a.get("price") or 0.0)
+                            for a in (_book.get("asks") or [])
+                            if float(a.get("price") or 0.0) > 0
+                        ]
+                        if _asks:
+                            _rest_price = self.round_quote_price(
+                                min(_asks) - _tick_q, tok
+                            )
+                    else:
+                        _bids = [
+                            float(b.get("price") or 0.0)
+                            for b in (_book.get("bids") or [])
+                            if float(b.get("price") or 0.0) > 0
+                        ]
+                        if _bids:
+                            _rest_price = self.round_quote_price(
+                                max(_bids) + _tick_q, tok
+                            )
+                if _rest_price is not None:
+                    price = _rest_price
+                else:
+                    _fresh_mid = self._fresh_mid(tok)
+                    if _fresh_mid is None:
+                        break
+                    _repriced = self._queue_aware_quote_price(
+                        tok, side, price, mid=_fresh_mid, size=requested_size
+                    )
+                    if _repriced is None:
+                        break
+                    price = self.round_quote_price(_repriced, tok)
+                place_started = time.perf_counter()
+                res = self.clob_client.place_order(
+                    token_id=token_id,
+                    side=side,
+                    price=price,
+                    size=requested_size,
+                    tick_size=self.tick_size,
+                    neg_risk=self.neg_risk,
+                    fee_rate_bps=self.fee_rate_bps,
+                    min_order_usd=CLOB_MIN_ORDER_NOTIONAL_USD,
+                    post_only=True,
+                )
+                place_elapsed_s = time.perf_counter() - place_started
+                place_rtt_ms = place_elapsed_s * 1000.0
+                if res.success or "crosses book" not in str(
+                    getattr(res, "error_message", "") or ""
+                ):
+                    break
+
         if not res.success:
+            if "not enough balance" in str(
+                getattr(res, "error_message", "") or ""
+            ):
+                # Settlement window: the venue counts just-matched fills
+                # against remaining balance until they settle (~seconds to
+                # ~20s measured; SELLs read balance 0 until the bought
+                # shares settle). Suppress attempts on that side meanwhile
+                # instead of paying a venue round trip per tick to re-learn it.
+                if side == "SELL":
+                    self._sell_balance_blocked_until = float(ts) + 10.0
+                else:
+                    self._buy_balance_blocked_until = float(ts) + 10.0
             unknown = getattr(res, "status", "") in UNKNOWN_PLACEMENT_STATUSES
             if unknown:
                 self._track_unknown_placement(
@@ -450,6 +677,21 @@ class QuoteMixin:
                     status=str(getattr(res, "status", "") or "UNKNOWN"),
                     detail=str(res.error_message or ""),
                 )
+            elif "crosses book" in str(getattr(res, "error_message", "") or ""):
+                # Still crossing after bounded fresh-book retries: rate-limit
+                # the warning (a falling book otherwise re-warns per tick).
+                _last_cross_ts = float(
+                    getattr(self, "_last_cross_reject_ts", 0.0) or 0.0
+                )
+                if ts - _last_cross_ts >= 30.0:
+                    self._last_cross_reject_ts = ts
+                    logger.warning(
+                        f"Failed to place live CLOB quote {qid}: {res.error_message}"
+                    )
+                else:
+                    logger.debug(
+                        f"Failed to place live CLOB quote {qid}: {res.error_message}"
+                    )
             else:
                 logger.warning(f"Failed to place live CLOB quote {qid}: {res.error_message}")
             self.active_quotes.pop(qid, None)

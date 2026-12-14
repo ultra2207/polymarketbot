@@ -61,7 +61,14 @@ class CancelMixin:
         if isinstance(not_canceled, dict):
             reason = not_canceled.get(order_id)
             if reason is not None:
-                logger.warning(f"Cancel of {order_id} was not applied: {reason}")
+                # Already-matched / already-canceled is the desired end state
+                # reached by a fill or a racing cancel — informational, not a
+                # failure. Anything else stays a warning.
+                _reason_txt = str(reason).lower()
+                if "already matched" in _reason_txt or "already canceled" in _reason_txt:
+                    logger.info(f"Cancel of {order_id} not applied: {reason}")
+                else:
+                    logger.warning(f"Cancel of {order_id} was not applied: {reason}")
                 return False
         logger.warning(f"Cancel result for {order_id} did not confirm the order: {body!r}")
         return False

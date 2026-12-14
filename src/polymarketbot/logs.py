@@ -19,7 +19,7 @@ module). Sinks are keyed by source file and filtered, not replaced: a later
 Environment
 -----------
 ``LOG_DIR``        override output directory (default ``data/logs``)
-``LOG_LEVEL``      per-file level (default ``TRACE`` — maximum verbosity always)
+``LOG_LEVEL``      per-file level (default ``INFO``; set ``TRACE`` explicitly for a forensic run)
 ``LOG_APP_LEVEL``  app.log level (defaults to ``LOG_LEVEL``)
 ``LOG_CONSOLE_LEVEL`` stdout level (default ``NOTIFY``; ``--verbose-ui`` uses ``INFO``)
 ``LOG_ROTATION``   rotation threshold (default ``10 MB``)
@@ -104,6 +104,20 @@ def _colorize_tags(text: str) -> str:
     return _TAG_RE.sub(repl, text)
 
 
+_CONSOLE_WRITE_LOCK = threading.Lock()
+
+
+def console_write_lock() -> threading.Lock:
+    """Lock serialising console writes (loguru stderr + dashboard stdout).
+
+    Dashboard blocks are single writes, but Python's buffered stdout flushes
+    in chunks on Windows, so a log record emitted mid-flush spliced into the
+    box (measured 2026-12-13: ``Size: n/ash``, merged lines). Writers that
+    build their text first and write under this lock cannot interleave.
+    """
+    return _CONSOLE_WRITE_LOCK
+
+
 def _write_tagged_stderr(msg: str) -> None:
     if sys.stderr is None:
         return
@@ -111,7 +125,8 @@ def _write_tagged_stderr(msg: str) -> None:
         is_tty = bool(sys.stderr.isatty())
     except (AttributeError, ValueError):
         is_tty = False
-    sys.stderr.write(_colorize_tags(msg) if is_tty else msg)
+    with _CONSOLE_WRITE_LOCK:
+        sys.stderr.write(_colorize_tags(msg) if is_tty else msg)
 
 
 _FORMAT = (
@@ -131,18 +146,17 @@ _ROTATION = os.environ.get("LOG_ROTATION", "10 MB")
 # budget. 40 rotations x 10 MB caps each sink at 400 MB uncompressed.
 # Compression is off by default (operator directive 2026-12-13: no .gz
 # rotation output; LOG_COMPRESSION=gz re-enables). At TRACE volume a busy
-# sink can flood (~28 GB/day measured 2026-12-13) — retention caps the
-# damage at 400 MB/sink but coverage shrinks to hours while flooded.
+# sink flooded (~28 GB/day measured 2026-12-13) and retention then shrank
+# coverage to hours — maximum verbosity by default was the flood, so the
+# file default is INFO again (operator directive 2026-12-13, superseding
+# the same-day TRACE rule): DEBUG/TRACE detail is one env var away
+# (LOG_LEVEL=DEBUG) for a forensic run, not the standing cost.
 _RETENTION = int(os.environ.get("LOG_RETENTION", "40"))
 _COMPRESSION = os.environ.get("LOG_COMPRESSION", "")
-_FILE_LEVEL = os.environ.get("LOG_LEVEL", "TRACE")
+_FILE_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
 _APP_LEVEL = os.environ.get("LOG_APP_LEVEL", _FILE_LEVEL)
-# Operator rule 2026-12-13: FILE logs always run at MAXIMUM verbosity
-# (TRACE: console sink level aside, per-file and app.log sinks take every
-# record; LOG_LEVEL/LOG_APP_LEVEL remain explicit env overrides).
-# STDOUT stays curated: NOTIFY (25) and above by default, INFO only when
-# the operator lowers the floor (--verbose-ui). Nothing is lost — the
-# terminal is tiered, the files are complete.
+# STDOUT stays curated independently: NOTIFY (25) and above by default,
+# INFO only when the operator lowers the floor (--verbose-ui).
 logger.level("NOTIFY", 25, color="<bold><cyan>")
 
 
@@ -169,7 +183,7 @@ def set_console_quiet_loggers(names: Iterable[str], *, min_level: str | int = "W
 
 
 def set_console_min_level(level: str | int) -> None:
-    """Set the console floor by level name or number ('INFO' for --verbose-ui). File logs are unaffected (always TRACE)."""
+    """Set the console floor by level name or number ('INFO' for --verbose-ui). File logs use LOG_LEVEL (default INFO)."""
     global _CONSOLE_MIN_LEVEL_NO
     _CONSOLE_MIN_LEVEL_NO = _level_no(level)
 

@@ -1087,6 +1087,18 @@ class PortfolioCoordinator:
                 # this line equity moves only by ledger PnL and booked capital
                 # flows, so later reservation drift cannot touch it.
                 wallet_view = free_cash + total_locked + total_inventory_val
+                # Unattached held complete sets (no slot engine this run,
+                # e.g. startup merge skipped/refused) are in the startup
+                # sizing basis (total_wallet_usd = venue cash + sets at par)
+                # but in no attached slot's inventory. Including them here
+                # keeps the anchor on the same basis: without it the anchor
+                # understates equity by their par value and the account
+                # breaker reads the gap as a phantom daily loss (measured
+                # 2026-12-13: $21.44 sets -> $21.44 phantom loss, breaker
+                # tripped at startup, slot halted, allocator on $10.33).
+                wallet_view = max(
+                    wallet_view, float(self.total_wallet_usd or 0.0)
+                )
                 wallet = float(self.total_wallet_usd or 0.0)
                 self.initial_equity_usd = (
                     wallet_view if wallet_view > 0.0 else wallet
@@ -1631,7 +1643,7 @@ def _apply_measured_fill_side(cand: dict[str, Any]) -> dict[str, Any]:
                 float(queue_fill_multiplier(measured[0], measured[1], measured[2])),
             )
         except Exception as exc:  # noqa: BLE001 - an unavailable model is missing data
-            log.debug(f"[PORTFOLIO MILP] Queue multiplier unmeasured: {exc}")
+            log.debug(f"[PORTFOLIO KKT] Queue multiplier unmeasured: {exc}")
             multiplier = 1.0
     p_eff = min(1.0, max(0.0, p_raw * multiplier))
     if abs(p_eff - p_raw) > 1e-12:
@@ -1682,9 +1694,60 @@ _SCAN_D_MEDIAN_N = 5
 _LIVE_POOL_CACHE: dict[str, Any] = {"ts": 0.0, "rates": None, "cutoff": 0.0}
 _LIVE_POOL_TTL_S = 60.0
 _POOL_DEAD_LOGGED: set[str] = set()
+# Deploy-time re-measured competing scores {condition_id: (D, epoch_ts)}.
+# The plan loop drops a slot whose deploy D spikes past the solved D, but
+# the next cycle's scanner snapshot re-funds it at the same stale D —
+# measured 2026-12-13: solved D=32.17 vs deploy D=2062.58 for the same cid
+# across consecutive cycles. Enrichment takes the max of scanner and this
+# recent deploy measurement so the optimizer stops re-funding fantasy D.
+_DEPLOY_D_MEASURED: dict[str, tuple[float, float]] = {}
+_DEPLOY_D_TTL_S = 3600.0
+_DEPLOY_D_CACHE_PATH = (
+    Path(__file__).resolve().parents[4] / "data" / "derived" / "deploy_d_cache.json"
+)
+_DEPLOY_D_LOADED = False
+
+
+def _load_deploy_d_cache() -> None:
+    """Load persisted deploy-D measurements once (survives restarts)."""
+    global _DEPLOY_D_LOADED
+    if _DEPLOY_D_LOADED:
+        return
+    _DEPLOY_D_LOADED = True
+    try:
+        raw = json.loads(_DEPLOY_D_CACHE_PATH.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - no cache yet / unreadable: start empty
+        return
+    now = time.time()
+    if isinstance(raw, dict):
+        for cid, val in raw.items():
+            try:
+                d_val, ts_val = float(val[0]), float(val[1])
+            except Exception:  # noqa: BLE001 - skip malformed entries
+                continue
+            if d_val > 0.0 and now - ts_val < _DEPLOY_D_TTL_S:
+                _DEPLOY_D_MEASURED[str(cid)] = (d_val, ts_val)
+
+
+def _save_deploy_d_cache() -> None:
+    """Persist deploy-D measurements (best-effort, atomic replace)."""
+    try:
+        now = time.time()
+        for cid in [
+            c for c, (_d, ts) in _DEPLOY_D_MEASURED.items() if now - ts >= _DEPLOY_D_TTL_S
+        ]:
+            del _DEPLOY_D_MEASURED[cid]
+        _DEPLOY_D_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = _DEPLOY_D_CACHE_PATH.with_suffix(".json.tmp")
+        tmp_path.write_text(
+            json.dumps({k: list(v) for k, v in _DEPLOY_D_MEASURED.items()}),
+            encoding="utf-8",
+        )
+        tmp_path.replace(_DEPLOY_D_CACHE_PATH)
+    except Exception as exc:  # noqa: BLE001 - persistence must never break sizing
+        log.debug(f"[PORTFOLIO KKT] deploy-D cache save failed: {exc}")
 _EPOCH_BRANCH_MISS_LOGGED: set[str] = set()
 _COMP_STAMP_LOGGED: set[str] = set()
-_EPOCH_SAT_LOGGED: set[str] = set()
 _D_GROWTH_LOGGED: set[str] = set()
 
 
@@ -1719,7 +1782,7 @@ def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
         if now - float(_LIVE_POOL_CACHE.get("fail_warn_ts") or 0.0) >= 600.0:
             _LIVE_POOL_CACHE["fail_warn_ts"] = now
             log.warning(
-                f"[PORTFOLIO MILP] live pool list fetch failed, keeping scan pools "
+                f"[PORTFOLIO KKT] live pool list fetch failed, keeping scan pools "
                 f"(pools/competitiveness stamp unverified this pass): {exc}"
             )
         return None, 0.0
@@ -1750,7 +1813,7 @@ def _live_pool_rates(ctx: RunContext) -> tuple[dict[str, float] | None, float]:
         _LIVE_POOL_CACHE["fail_ts"] = now
         if now - float(_LIVE_POOL_CACHE.get("fail_warn_ts") or 0.0) >= 600.0:
             _LIVE_POOL_CACHE["fail_warn_ts"] = now
-            log.warning("[PORTFOLIO MILP] live pool list empty, keeping scan pools")
+            log.warning("[PORTFOLIO KKT] live pool list empty, keeping scan pools")
         return None, 0.0
     cutoff = min(rates.values())
     _LIVE_POOL_CACHE.update(ts=now, rates=rates, cutoff=cutoff, comp=comp_map)
@@ -1791,7 +1854,7 @@ def _venue_pool_rate_for(ctx: RunContext, cid: str) -> float | None:
     try:
         detail = get_market(cid) or {}
     except Exception as exc:  # noqa: BLE001 - unreadable is not zero
-        log.debug(f"[PORTFOLIO MILP] live pool rate fetch failed for {cid[:12]}: {exc}")
+        log.debug(f"[PORTFOLIO KKT] live pool rate fetch failed for {cid[:12]}: {exc}")
         return None
     raw = detail.get("raw") if isinstance(detail.get("raw"), dict) else detail
     rewards = raw.get("rewards") if isinstance(raw, dict) else None
@@ -1818,7 +1881,7 @@ def set_run_db_path(path: str | Path | None) -> None:
     global _RUN_DB_PATH
     _RUN_DB_PATH = Path(str(path)) if path else None
     _EPOCH_INPUTS_CACHE["mtime"] = None
-    log.info(f"[PORTFOLIO MILP] venue-epoch pricing DB: {_RUN_DB_PATH}")
+    log.info(f"[PORTFOLIO KKT] venue-epoch pricing DB: {_RUN_DB_PATH}")
 
 
 def _venue_epoch_inputs_by_cid(
@@ -1955,6 +2018,7 @@ def _venue_epoch_inputs_by_cid(
             _live_pool_rates(ctx) if ctx is not None else (None, 0.0)
         )
         _venue_ratios: list[float] = []
+        _sat_shares: list[float] = []
         _all_gaps = sorted(
             int(s[k][3] - s[k - 1][3])
             for s in rows_by_cid.values()
@@ -2029,13 +2093,13 @@ def _venue_epoch_inputs_by_cid(
                     _s_venue = _venue_usd / (_live_pool * _held_s / 86400.0)
                     if 0.0 < _s_venue < 1.0:
                         share_med = _s_venue * 100.0
-                    elif cid not in _EPOCH_SAT_LOGGED:
-                        _EPOCH_SAT_LOGGED.add(cid)
-                        log.info(
-                            f"[PORTFOLIO MILP] {cid[:12]} payout share {_s_venue:.3f} "
-                            f"outside (0,1) (usd=${_venue_usd:.4f} pool=${_live_pool:.2f}/d "
-                            f"held={_held_s:.0f}s); modelled share stands"
-                        )
+                    else:
+                        # Aggregated below, one summary per rebuild. The old
+                        # per-cid INFO line (once per cid per process) re-spammed
+                        # hundreds of lines on every supervisor restart, and a
+                        # share outside (0,1) is a unit mismatch in the inputs,
+                        # not a per-market event worth its own line.
+                        _sat_shares.append(_s_venue)
             off_c, q_sess = sessions.get(cid, (None, None))
             by_cid[cid] = (pools[mid], comps[mid], share_med, off_c, q_sess)
     except Exception as exc:  # noqa: BLE001 - pricing inputs must never fail enrich
@@ -2045,11 +2109,19 @@ def _venue_epoch_inputs_by_cid(
             mtime=mtime, path=db_path, by_cid={}, d_ratio60=None, d_delta60=None,
             d_venue_ratio90=None,
         )
-        log.info(f"[PORTFOLIO MILP] venue-epoch inputs unavailable ({db_path}): {exc}")
+        log.info(f"[PORTFOLIO KKT] venue-epoch inputs unavailable ({db_path}): {exc}")
         return {}
     _venue_ratios.sort()
+    if _sat_shares:
+        _sat_shares.sort()
+        log.info(
+            f"[PORTFOLIO KKT] payout share outside (0,1) for {len(_sat_shares)} cid(s) "
+            f"(share min/med/max {_sat_shares[0]:.3f}/"
+            f"{_sat_shares[len(_sat_shares) // 2]:.3f}/{_sat_shares[-1]:.3f}); "
+            "modelled share stands"
+        )
     log.info(
-        f"[PORTFOLIO MILP] epoch builder: venue-ratio cohort n={len(_venue_ratios)} "
+        f"[PORTFOLIO KKT] epoch builder: venue-ratio cohort n={len(_venue_ratios)} "
         f"d_ratio60={_d_ratio60} d_delta60={_d_delta60}"
     )
     _venue_ratio90 = (
@@ -2179,7 +2251,7 @@ def _enrich_candidate_for_milp(
         elif str(cand.get("condition_id") or "") not in _EPOCH_BRANCH_MISS_LOGGED:
             _EPOCH_BRANCH_MISS_LOGGED.add(str(cand.get("condition_id") or ""))
             log.info(
-                f"[PORTFOLIO MILP] {str(cand.get('condition_id') or '')[:12]} venue-share "
+                f"[PORTFOLIO KKT] {str(cand.get('condition_id') or '')[:12]} venue-share "
                 f"branch not taken (s={_s_v:.5f} alpha_anchor={_alpha_anchor:.4f} "
                 f"q_anchor={_q_anchor:.2f} ep_share%={_ep[2]:.3f}); keeping scanner D"
             )
@@ -2221,8 +2293,11 @@ def _enrich_candidate_for_milp(
                 if _precise is not None and _precise <= 0.0:
                     if _cid_e not in _POOL_DEAD_LOGGED:
                         _POOL_DEAD_LOGGED.add(_cid_e)
-                        log.warning(
-                            f"[PORTFOLIO MILP] {_cid_e[:12]} claimed pool ${_claimed:.2f}/d "
+                        # INFO: a definitive per-cid read excluded one
+                        # candidate; exclusion is routine universe hygiene,
+                        # recorded once per cid in the file log.
+                        log.info(
+                            f"[PORTFOLIO KKT] {_cid_e[:12]} claimed pool ${_claimed:.2f}/d "
                             f"but venue rates are empty (absent from live list, cutoff "
                             f"${_pool_cutoff:.2f}/d): pool dead; excluding candidate"
                         )
@@ -2272,8 +2347,8 @@ def _enrich_candidate_for_milp(
             enriched["conservative_competing_score"] = _adj_d
             if _cid_f not in _D_GROWTH_LOGGED:
                 _D_GROWTH_LOGGED.add(_cid_f)
-                log.info(
-                    f"[PORTFOLIO MILP] {_cid_f[:12]} fresh-D adjustment: "
+                log.debug(
+                    f"[PORTFOLIO KKT] {_cid_f[:12]} fresh-D adjustment: "
                     f"D {_cur_d:.2f} -> {_adj_d:.2f} ({_dyn_txt})"
                 )
         _comp_map = _live_competitiveness(ctx)
@@ -2285,15 +2360,22 @@ def _enrich_candidate_for_milp(
             _cid_s = str(cand.get("condition_id") or "")
             if _cid_s not in _COMP_STAMP_LOGGED:
                 _COMP_STAMP_LOGGED.add(_cid_s)
-                log.info(
-                    f"[PORTFOLIO MILP] {_cid_s[:12]} competitiveness stamp: "
+                log.debug(
+                    f"[PORTFOLIO KKT] {_cid_s[:12]} competitiveness stamp: "
                     f"D {_cur_d:.2f} -> {_comp_val:.2f} (venue aggregate)"
                 )
         elif _comp_val is not None:
             log.debug(
-                f"[PORTFOLIO MILP] {str(cand.get('condition_id') or '')[:12]} "
+                f"[PORTFOLIO KKT] {str(cand.get('condition_id') or '')[:12]} "
                 f"competitiveness not stamped: venue={_comp_val:.2f} scanner_D={_cur_d:.2f}"
             )
+    _load_deploy_d_cache()
+    _cached_d = _DEPLOY_D_MEASURED.get(str(cand.get("condition_id") or ""))
+    if _cached_d is not None and time.time() - _cached_d[1] < _DEPLOY_D_TTL_S:
+        _cur_cached = _coerce_float(enriched.get("competing_score")) or 0.0
+        if _cached_d[0] > _cur_cached:
+            enriched["competing_score"] = _cached_d[0]
+            enriched["conservative_competing_score"] = _cached_d[0]
     return _apply_measured_fill_side(enriched)
 
 
@@ -2391,7 +2473,7 @@ def _log_gate_and_idle(
     allocated = sum(float(p.get("allocated_capital_usd") or 0.0) for p in plans)
     idle = max(0.0, float(budget_usd) - allocated)
     log.info(
-        f"[PORTFOLIO MILP] Exit gate: valid={len(valid)}/{total_candidates} "
+        f"[PORTFOLIO KKT] Exit gate: valid={len(valid)}/{total_candidates} "
         f"candidates, excluded={len(rejected)} ({detail}); "
         f"funded={len(plans)}, allocated=${allocated:.2f}, idle=${idle:.2f}."
     )
@@ -2411,7 +2493,7 @@ def _log_gate_and_idle(
             unfunded, float(budget_usd), log_summary=False
         )
     except Exception as exc:  # noqa: BLE001 - observability must never fail a solve
-        log.debug(f"[PORTFOLIO MILP] Net-max basis unavailable: {exc}")
+        log.debug(f"[PORTFOLIO KKT] Net-max basis unavailable: {exc}")
     best = None
     if parsed:
         best = max(parsed, key=lambda m: _net_basis_at_lot(m)[4])
@@ -2447,7 +2529,7 @@ def _log_gate_and_idle(
         else "n/a (nothing funded, no water level)"
     )
     log.info(
-        f"[PORTFOLIO MILP] Net-max stopped with ${idle:.2f} idle "
+        f"[PORTFOLIO KKT] Net-max stopped with ${idle:.2f} idle "
         f"(marginal water level {water_text}): "
         f"{last_basis}; {best_basis}."
     )
@@ -2508,10 +2590,16 @@ def solve_portfolio_milp(
     allocator = LiquidityRewardsAllocator(reserve_pct=0.0)
     active = list(base)
     _interval_s = dynamic_scan_interval(float(budget_usd))
+    # A solve that cannot prove itself inside 30s on the shrunk model
+    # (segment-variable budget + never-feasible prune in milp.py) is not
+    # given minutes: the 120-240s floors measured 2026-12-13 let one
+    # allocation pass burn most of a scan interval and then re-solve in a
+    # loop after every sizing refusal. 15s floor, 30s ceiling, interval
+    # share only inside that band.
     _milp_time_limit_ms = (
-        120_000
+        30_000
         if not math.isfinite(_interval_s)
-        else max(120_000, min(240_000, int(_interval_s * 1000 * 0.8)))
+        else max(15_000, min(30_000, int(_interval_s * 1000 * 0.8)))
     )
     result = None
     plans: list[dict[str, Any]] = []
@@ -2521,9 +2609,6 @@ def solve_portfolio_milp(
             bankroll_usd=float(budget_usd),
             use_endogenous_reserve=False,
             time_limit_ms=_milp_time_limit_ms,
-            force_max_lr_path_b=bool(
-                getattr(getattr(ctx, "args", None), "max_lr_path_b", False)
-            ),
         )
         by_cid = {str(item.get("condition_id") or ""): item for item in active}
         plans = []
@@ -2662,8 +2747,12 @@ def warn_if_fill_risk_unmeasured(market: Mapping[str, Any]) -> None:
     if key in _FILL_RISK_WARNED_CIDS:
         return
     _FILL_RISK_WARNED_CIDS.add(key)
-    log.critical(
-        f"[FILL RISK CRITICAL] {str(market.get('question') or '')[:48]!r} "
+    # WARNING, not CRITICAL: deployment on the cohort fallback is the
+    # designed path (the static table prices cold-tier markets); abort
+    # severity for a proceed-anyway decision just trains the operator to
+    # ignore CRITICAL. Loud once per cid per process is the signal.
+    log.warning(
+        f"[FILL RISK] {str(market.get('question') or '')[:48]!r} "
         f"({cid[:12]}) deployed on COHORT fill-table fallback: no "
         "per-market fill measurement exists for this market (absent "
         "from the intensity artifact or insufficient data); assumed "
@@ -2812,13 +2901,13 @@ def size_market_for_allocation(
                 if _tok_key == "token_yes" and _bids and _asks:
                     _live_mid = (max(_bids) + min(_asks)) / 2.0
         except Exception as exc:  # noqa: BLE001 - scan mid remains the basis
-            log.debug(f"[PORTFOLIO MILP] live mid refresh failed, keeping scan mid: {exc}")
+            log.debug(f"[PORTFOLIO KKT] live mid refresh failed, keeping scan mid: {exc}")
             _live_mid = None
             _touch_bids = []
         if _live_mid is not None and 0.0 < _live_mid < 1.0:
             if abs(_live_mid - mid) > float(market.get("tick_size") or 0.0):
                 log.info(
-                    f"[PORTFOLIO MILP] {str(market.get('condition_id') or '')[:12]} "
+                    f"[PORTFOLIO KKT] {str(market.get('condition_id') or '')[:12]} "
                     f"mid refreshed {mid:.4f} -> {_live_mid:.4f} from live book "
                     "(scan mid stale)"
                 )
@@ -2832,7 +2921,7 @@ def size_market_for_allocation(
     try:
         _pool_detail = ctx.clob_client.get_market(str(market.get("condition_id") or ""))
     except Exception as exc:  # noqa: BLE001 - scan pool stands when unreadable
-        log.debug(f"[PORTFOLIO MILP] live pool check failed, keeping scan pool: {exc}")
+        log.debug(f"[PORTFOLIO KKT] live pool check failed, keeping scan pool: {exc}")
     if _pool_detail:
         _raw_pool = (
             _pool_detail.get("raw")
@@ -2843,7 +2932,7 @@ def size_market_for_allocation(
         _rates = _rewards.get("rates") if isinstance(_rewards, dict) else None
         if not _rates:
             log.warning(
-                f"[PORTFOLIO MILP] {str(market.get('condition_id') or '')[:12]} venue "
+                f"[PORTFOLIO KKT] {str(market.get('condition_id') or '')[:12]} venue "
                 "rewards.rates is None/empty (pool dead); refusing slice"
             )
             return None
@@ -2900,7 +2989,7 @@ def size_market_for_allocation(
             spread_off = _fallback_spread
             spread_policy = None
             log.info(
-                f"[PORTFOLIO MILP] {str(market.get('condition_id') or '')[:12]} "
+                f"[PORTFOLIO KKT] {str(market.get('condition_id') or '')[:12]} "
                 f"spread from scanner fallback {spread_off:.2f}c "
                 "(no live tape for spread inputs)"
             )
@@ -2922,7 +3011,7 @@ def size_market_for_allocation(
             raw_size = float(min_sz)
         else:
             log.warning(
-                f"[PORTFOLIO MILP] {str(market.get('condition_id') or '')[:12]} "
+                f"[PORTFOLIO KKT] {str(market.get('condition_id') or '')[:12]} "
                 "raw pair size unmeasurable inside its slice; refusing to size"
             )
             return None
@@ -2940,8 +3029,8 @@ def size_market_for_allocation(
         # rested mismatch (the operator flag above still wins).
         spread_off = float(_tier_off)
         spread_policy = {"tightness_k_ticks": market.get("tightness_k_ticks")}
-        log.info(
-            f"[PORTFOLIO MILP] {str(market.get('condition_id') or '')[:12]} "
+        log.debug(
+            f"[PORTFOLIO KKT] {str(market.get('condition_id') or '')[:12]} "
             f"spread from tightness tier {spread_off:.2f}c "
             f"(k={market.get('tightness_k_ticks')}, joint optimum)"
         )
@@ -2969,8 +3058,8 @@ def size_market_for_allocation(
             if fallback_off is None:
                 raise
             spread_off, spread_policy = fallback_off, None
-            log.info(
-                f"[PORTFOLIO MILP] {str(market.get('condition_id') or '')[:12]} "
+            log.debug(
+                f"[PORTFOLIO KKT] {str(market.get('condition_id') or '')[:12]} "
                 f"spread from scanner fallback {spread_off:.2f}c "
                 "(live tape unmeasured)"
             )
@@ -3001,12 +3090,12 @@ def size_market_for_allocation(
         )
         if q_ratio is None:
             log.warning(
-                f"[PORTFOLIO MILP] {cid_short} queue shield unmeasured "
+                f"[PORTFOLIO KKT] {cid_short} queue shield unmeasured "
                 "(no cached L2 ladder); sizing on the depth table alone."
             )
         else:
             log.info(
-                f"[PORTFOLIO MILP] {cid_short} queue shield ratio "
+                f"[PORTFOLIO KKT] {cid_short} queue shield ratio "
                 f"{q_ratio:.3g} at level {float(q_level or 0.0):.0f}sh "
                 f"for {float(raw_size):.0f}sh."
             )
@@ -3026,7 +3115,7 @@ def size_market_for_allocation(
             )
             if worst_cents is not None and worst_cents > float(tail_cents or 0.0):
                 log.info(
-                    f"[PORTFOLIO MILP] {cid_short} front-of-queue: tail "
+                    f"[PORTFOLIO KKT] {cid_short} front-of-queue: tail "
                     f"{float(tail_cents or 0.0):.2f}c -> measured worst-case "
                     f"{worst_cents:.2f}c (tick={float(tick_c) / 100.0:g}, "
                     f"horizon={float(measured_inputs['fill_rows'].horizon_s):g}s)."
@@ -3034,7 +3123,7 @@ def size_market_for_allocation(
                 tail_cents = worst_cents
             elif worst_cents is None:
                 log.warning(
-                    f"[PORTFOLIO MILP] {cid_short} front-of-queue with no measured "
+                    f"[PORTFOLIO KKT] {cid_short} front-of-queue with no measured "
                     "high-quantile tail (p99/max); the placement layer will join "
                     "the touch instead of resting at queue_ahead == 0."
                 )
@@ -3053,7 +3142,7 @@ def size_market_for_allocation(
         maker_fee = measured_inputs.get("maker_fee_usd_per_share")
         if maker_fee is None:
             log.warning(
-                f"[PORTFOLIO MILP] {cid_short} measured fill side carries no maker fee; "
+                f"[PORTFOLIO KKT] {cid_short} measured fill side carries no maker fee; "
                 "refusing the slice rather than pricing its fills at zero."
             )
             return None
@@ -3079,13 +3168,13 @@ def size_market_for_allocation(
         )
         if reward_cap <= 0.0:
             log.warning(
-                f"[PORTFOLIO MILP] {cid_short} has no reward-funded pair size: {cap_reason}; "
+                f"[PORTFOLIO KKT] {cid_short} has no reward-funded pair size: {cap_reason}; "
                 "dropping the slice instead of resting fill risk for unpaid reward."
             )
             return None
         if reward_cap + 1e-9 < raw_size:
             log.info(
-                f"[PORTFOLIO MILP] {cid_short} allocation ceiling {raw_size:.0f} -> "
+                f"[PORTFOLIO KKT] {cid_short} allocation ceiling {raw_size:.0f} -> "
                 f"{reward_cap:.0f} reward-funded shares (allocation "
                 f"${float(allocation_usd):.2f} is only the ceiling): {cap_reason}."
             )
@@ -3101,7 +3190,7 @@ def size_market_for_allocation(
     )
     if quote_capped and reward_cap is not None and pair_size > reward_cap + 1e-9:
         log.warning(
-            f"[PORTFOLIO MILP] {cid_short}: the venue's {pair_size:.0f}-share lot/minimum "
+            f"[PORTFOLIO KKT] {cid_short}: the venue's {pair_size:.0f}-share lot/minimum "
             f"exceeds the reward/queue break-even {reward_cap:.0f} shares; dropping the "
             "slice rather than quoting at a measured loss."
         )
@@ -3131,13 +3220,13 @@ def size_market_for_allocation(
         # from this slot could clear the floor, so the caller must drop or
         # drain it instead of quoting a sub-lot size.
         log.warning(
-            f"[PORTFOLIO MILP] {cid_short} venue lot unfundable inside slice "
+            f"[PORTFOLIO KKT] {cid_short} venue lot unfundable inside slice "
             f"${float(allocation_usd):.2f} (+slack ${max(0.0, float(remaining_wallet_slack_usd)):.2f}); refusing to size"
         )
         return None
     if pair_cost > effective_cap + 1e-9:
         log.warning(
-            f"[PORTFOLIO MILP] {cid_short} pair cost ${pair_cost:.2f} exceeds "
+            f"[PORTFOLIO KKT] {cid_short} pair cost ${pair_cost:.2f} exceeds "
             f"effective cap ${effective_cap:.2f}; refusing to size"
         )
         return None
@@ -3158,7 +3247,7 @@ def size_market_for_allocation(
         )
         if _touch_floor > pair_size + 1e-9:
             log.warning(
-                f"[PORTFOLIO MILP] {cid_short} live touch lot {_touch_floor:.2f}sh "
+                f"[PORTFOLIO KKT] {cid_short} live touch lot {_touch_floor:.2f}sh "
                 f"(touch bids {_touch_bids}) exceeds fitted {pair_size:.2f}sh; "
                 "refusing the slice instead of resting a sub-floor pair the "
                 "engine must halt unquoted"
@@ -3193,13 +3282,17 @@ def size_market_for_allocation(
                     mid_yes=_my,
                 )
                 if _dedup > 0.0 and (comp_score is None or abs(_dedup - comp_score) > 1e-9):
-                    log.info(
-                        f"[PORTFOLIO MILP] {cid_short} deploy-time D re-measure: "
+                    log.debug(
+                        f"[PORTFOLIO KKT] {cid_short} deploy-time D re-measure: "
                         f"{comp_score if comp_score is not None else 0.0:.2f} -> {_dedup:.2f}"
                     )
                     comp_score = float(_dedup)
+                    _full_cid_d = str(market.get("condition_id") or "")
+                    if _full_cid_d:
+                        _DEPLOY_D_MEASURED[_full_cid_d] = (float(_dedup), time.time())
+                        _save_deploy_d_cache()
     except Exception as exc:  # noqa: BLE001 - keep scan score on failure
-        log.debug(f"[PORTFOLIO MILP] {cid_short} deploy-time D re-measure skipped: {exc}")
+        log.debug(f"[PORTFOLIO KKT] {cid_short} deploy-time D re-measure skipped: {exc}")
     return pair_size, spread_off, effective_cap, spread_policy, (
         None if comp_score is None else float(comp_score)
     )
@@ -3352,8 +3445,8 @@ def plan_live_portfolio(
                         candidate=cand_by_cid.get(cid) or plan.get("candidate"),
                     )
                     if gate_reason is not None:
-                        log.info(
-                            f"[PORTFOLIO MILP] Exit gate drops {cid[:12]} at "
+                        log.debug(
+                            f"[PORTFOLIO KKT] Exit gate drops {cid[:12]} at "
                             f"${effective_cap:.2f}/{quote_sz:.0f}sh: {gate_reason}; "
                             "freeing its slice to the next valid market."
                         )
@@ -3362,6 +3455,14 @@ def plan_live_portfolio(
                         pass_refusals[cid] = f"exit gate at size: {gate_reason}"
                         progressed = True
                         continue
+                    # Refresh the stored expected payout on every re-solve: it
+                    # is a per-day rate for the current slice, not an increment.
+                    # (Was += inside the resize branch only: repeated scans
+                    # inflated it without bound — dashboard pace inherited the
+                    # sum — and non-resizing re-solves never refreshed it.)
+                    existing["market"]["expected_payout_usd"] = float(
+                        plan["expected_net_daily"]
+                    )
                     if effective_cap > old_cap + 1e-6:
                         slack_remaining = max(0.0, slack_remaining - max(0.0, effective_cap - target_cap))
                         existing["allocated_capital_usd"] = float(effective_cap)
@@ -3369,9 +3470,6 @@ def plan_live_portfolio(
                         existing["spread_off"] = float(spread_off)
                         existing["spread_policy"] = spread_policy
                         existing["comp_score"] = comp_score
-                        existing["market"]["expected_payout_usd"] = float(
-                            existing["market"].get("expected_payout_usd") or 0.0
-                        ) + float(plan["expected_net_daily"])
                         progressed = True
                 else:
                     new_plans.append(plan)
@@ -3437,7 +3535,7 @@ def plan_live_portfolio(
                             ),
                         )
                     except Exception as exc:  # noqa: BLE001 - worker resolution falls back per-market
-                        log.debug(f"[PORTFOLIO MILP] Batch Gamma prefetch skipped: {exc}")
+                        log.debug(f"[PORTFOLIO KKT] Batch Gamma prefetch skipped: {exc}")
                 if len(new_plans) == 1:
                     batch_results = [_resolve_and_size_new(new_plans[0])]
                 else:
@@ -3451,7 +3549,7 @@ def plan_live_portfolio(
 
                 for cid, status, payload in batch_results:
                     if status == "exclude_error":
-                        log.warning(f"[PORTFOLIO MILP] Skipping {cid[:12]}: {payload}")
+                        log.warning(f"[PORTFOLIO KKT] Skipping {cid[:12]}: {payload}")
                         ctx.switch_excluded_conditions.add(cid)
                         unviable_cids.add(cid)
                         pass_refusals[cid] = f"resolve/size error: {payload}"
@@ -3459,7 +3557,7 @@ def plan_live_portfolio(
                         continue
                     if status == "exclude_unmeasured":
                         log.warning(
-                            f"[PORTFOLIO MILP] Skipping {cid[:12]}: unmeasured input: {payload}"
+                            f"[PORTFOLIO KKT] Skipping {cid[:12]}: unmeasured input: {payload}"
                         )
                         unviable_cids.add(cid)
                         pass_refusals[cid] = f"unmeasured input: {payload}"
@@ -3485,7 +3583,7 @@ def plan_live_portfolio(
                         )
                     if sized is None:
                         log.warning(
-                            f"[PORTFOLIO MILP] {cid[:12]} cannot fit matched pair inside "
+                            f"[PORTFOLIO KKT] {cid[:12]} cannot fit matched pair inside "
                             f"${plan['allocated_capital_usd']:.2f} allocation; dropping slice."
                         )
                         unviable_cids.add(cid)
@@ -3505,7 +3603,7 @@ def plan_live_portfolio(
                         and float(comp_score) > _d_solve * _vr90
                     ):
                         log.warning(
-                            f"[PORTFOLIO MILP] {cid[:12]} deploy-time D "
+                            f"[PORTFOLIO KKT] {cid[:12]} deploy-time D "
                             f"{float(comp_score):.2f} exceeds solved D "
                             f"{_d_solve:.2f} x venue-ratio90 {_vr90:.2f}; "
                             "dropping slot this cycle (stale-D prediction unreliable)."
@@ -3522,8 +3620,8 @@ def plan_live_portfolio(
                         candidate=plan.get("candidate"),
                     )
                     if gate_reason is not None:
-                        log.info(
-                            f"[PORTFOLIO MILP] Exit gate drops {cid[:12]} at "
+                        log.debug(
+                            f"[PORTFOLIO KKT] Exit gate drops {cid[:12]} at "
                             f"${effective_cap:.2f}/{quote_sz:.0f}sh: {gate_reason}; "
                             "freeing its slice to the next valid market."
                         )
@@ -3585,7 +3683,7 @@ def plan_live_portfolio(
     )
 
     log.log("NOTIFY", 
-        f"[PORTFOLIO MILP] Allocating ${sum(s['allocated_capital_usd'] for s in resolved_slots):.2f} "
+        f"[PORTFOLIO KKT] Allocating ${sum(s['allocated_capital_usd'] for s in resolved_slots):.2f} "
         f"across {len(resolved_slots)} markets (cap ${ctx.trading_bankroll:.2f}): "
         + ", ".join(
             f"{str(s['market'].get('question', ''))[:24]} (${s['allocated_capital_usd']:.2f}, "

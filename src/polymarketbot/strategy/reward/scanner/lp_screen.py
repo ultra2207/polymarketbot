@@ -1829,7 +1829,7 @@ def find_optimal_lp_markets(
                 calm_rejects["fill_risk_unmeasured"] += 1
                 cand["fill_unmeasured"] = True
                 cand["fill_unmeasured_reason"] = str(exc)
-                logger.info(
+                logger.debug(
                     f"[SCANNER FILL UNMEASURED] {cid[:12]} kept for optimizer: {exc}"
                 )
                 return cand
@@ -1870,7 +1870,7 @@ def find_optimal_lp_markets(
                     "no conservative spread summary at scanner lot "
                     f"(maker_fee={maker_fee!r}, tick_c={tick_c:g})"
                 )
-                logger.info(
+                logger.debug(
                     f"[SCANNER FILL UNMEASURED] {cid[:12]} kept for optimizer: "
                     f"{cand['fill_unmeasured_reason']}"
                 )

@@ -395,7 +395,7 @@ def _compute_live_reward_projection(
     if market.get("_rew_baseline_usd") is None:
         market["_rew_baseline_usd"] = float(rew_mkt)
     if market.get("_rew_session_start_ts") is None:
-        market["_rew_session_start_ts"] = float(start_time)
+        market["_rew_session_start_ts"] = float(t_now)
 
     baseline = float(market["_rew_baseline_usd"])
     session_start = float(market["_rew_session_start_ts"])
@@ -452,8 +452,10 @@ def _wallet_accrual_until_reset(
 
 
 def _duration_label(seconds: float) -> str:
-    """A measurement window as minutes, or hours with one decimal past 1 h."""
+    """A measurement window as seconds/minutes, or hours with one decimal past 1 h."""
     value = max(0.0, float(seconds))
+    if value < 60.0:
+        return f"{value:.0f}s"
     if value < 3600.0:
         return f"{value / 60.0:.0f}m"
     return f"{value / 3_600.0:.1f}h"
@@ -485,7 +487,7 @@ def _compute_net_daily_projection(
     if market.get("_rew_baseline_usd") is None:
         market["_rew_baseline_usd"] = float(rew_mkt)
     if market.get("_rew_session_start_ts") is None:
-        market["_rew_session_start_ts"] = float(start_time)
+        market["_rew_session_start_ts"] = float(t_now)
 
     baseline = float(market["_rew_baseline_usd"])
     session_start = float(market["_rew_session_start_ts"])
@@ -516,35 +518,21 @@ def _compute_net_daily_projection(
     if exp_net is None and float(measured_daily_yield_usd) > 0.0:
         exp_net = float(measured_daily_yield_usd)
 
-    # The modelled rate wins while it exists: an observed rate extrapolated
-    # from a few minutes of accrual is noise, and dividing a whole-day trading
-    # loss by an equally short window turns it into a four-figure daily pace.
-    if has_open_orders and exp_net is not None and exp_net > 0.0:
-        mkt_gross = (
-            float(measured_daily_yield_usd)
-            if float(measured_daily_yield_usd) > 0.0
-            else exp_net
-        )
-        rate_net_per_sec = exp_net / 86_400.0
-        return (
-            exp_net,
-            float(rew_mkt) + (mkt_gross / 86_400.0) * secs_to_reset,
-            float(rew_day) + day_trading_net + rate_net_per_sec * secs_to_reset,
-            "model",
-        )
-
     if not has_open_orders:
         return None
 
     rate_rew_per_sec: float | None = None
     window_s = 0.0
-    # A rate needs a full measurement window before it is extrapolated: the
-    # venue scores rewards per minute (1440/day) and the market's own accrual
-    # needs the same 300 s the fallback below already requires.
-    if delta_rew > 0.0 and session_elapsed >= 300.0:
+    # A rate needs a measurement window before it is extrapolated: the venue
+    # scores rewards per minute (1440/day), and 30 s of accrual (operator
+    # directive 2026-12-13, replacing the 300 s gate) is enough for the
+    # measured rate to supersede the modelled one. Zero accrual after 30 s
+    # of quoting IS the measured estimate ($0/day) — requiring delta > 0
+    # here left the display on the model forever for zero-accrual markets.
+    if session_elapsed >= 30.0:
         rate_rew_per_sec = delta_rew / session_elapsed
         window_s = session_elapsed
-    elif float(rew_mkt) > 0.0 and mkt_elapsed_today >= 300.0:
+    elif float(rew_mkt) > 0.0 and mkt_elapsed_today >= 30.0:
         rate_rew_per_sec = float(rew_mkt) / mkt_elapsed_today
         window_s = mkt_elapsed_today
 
@@ -554,7 +542,7 @@ def _compute_net_daily_projection(
         # clock. Earlier losses belong to other markets and are not a rate.
         trading_rate = (
             float(session_trading_net_usd) / session_elapsed
-            if session_elapsed >= 300.0
+            if session_elapsed >= 30.0
             else 0.0
         )
         rate_net_per_sec = rate_rew_per_sec + trading_rate
@@ -563,6 +551,30 @@ def _compute_net_daily_projection(
             float(rew_mkt) + rate_rew_per_sec * secs_to_reset,
             float(rew_day) + day_trading_net + rate_net_per_sec * secs_to_reset,
             f"measured {_duration_label(window_s)}",
+        )
+
+    # Model fallback only: no measured window exists yet (the measured
+    # branch above wins once a >=30s accrual window is available, so the
+    # displayed pace converges to the realised rate instead of staying at
+    # the allocation-time expectation forever).
+    if has_open_orders and exp_net is not None and exp_net > 0.0:
+        # Uniform modelled-data chop (operator directive 2026-12-13): modelled
+        # expectations from snapshot D/pool systematically overpromise the
+        # realised accrual, so model-branch pace/estimates are cut to 50%
+        # until a measured window supersedes them.
+        _model_chop = 0.50
+        mkt_gross = (
+            float(measured_daily_yield_usd)
+            if float(measured_daily_yield_usd) > 0.0
+            else exp_net
+        ) * _model_chop
+        pace_net = exp_net * _model_chop
+        rate_net_per_sec = pace_net / 86_400.0
+        return (
+            pace_net,
+            float(rew_mkt) + (mkt_gross / 86_400.0) * secs_to_reset,
+            float(rew_day) + day_trading_net + rate_net_per_sec * secs_to_reset,
+            "model",
         )
 
     if float(rew_day) > 0.0 and day_elapsed_today >= 60.0:
@@ -703,7 +715,7 @@ def _build_rich_status(
         )
         body.append(
             f"\n  [{idx}] {q_short}{status_tag} | "
-            f"Alloc ${float(row.get('allocated_capital_usd') or 0.0):.2f} "
+            f"Cap ${float(row.get('allocated_capital_usd') or 0.0):.2f} "
             f"Lock ${float(row.get('locked_cash') or 0.0):.2f} | "
             f"Sh Y={float(row.get('shares_yes') or 0.0):.1f} N={float(row.get('shares_no') or 0.0):.1f} | "
             f"Ord={int(row.get('open_orders') or 0)} | "
@@ -1480,6 +1492,16 @@ async def shutdown_trading_and_flatten(
 
     phase_started = time.monotonic()
     _shutdown_phase_begin("flatten")
+    # Forced wide-spread crosses at shutdown are opt-in
+    # (--shutdown-flatten-cross); by default the flatten merges complete
+    # sets and carries residuals whose cross exceeds the measured hold
+    # cost instead of dumping them (operator directive 2026-12-13).
+    _cross_allowed = bool(
+        getattr(getattr(ctx, "args", None), "shutdown_flatten_cross", False)
+    )
+    for eng in shutdown_engines:
+        with suppress(AttributeError):
+            eng._shutdown_flatten_cross_allowed = _cross_allowed
     reports: list[dict[str, Any]] = []
     # The flatten report is the measured post-flatten state; engine share
     # counters can lag it (a merge/sell settles asynchronously), so a report

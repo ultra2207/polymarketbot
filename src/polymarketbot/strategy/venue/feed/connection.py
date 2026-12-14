@@ -8,7 +8,7 @@ import random
 import time
 
 import websockets
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosedOK, WebSocketException
 
 from polymarketbot.logs import get_logger
 
@@ -55,7 +55,7 @@ class _ConnectionMixin:
         }
         try:
             await self._active_ws.send(json.dumps(payload))
-            logger.info(f"Sent WebSocket subscription for {len(token_ids)} token(s).")
+            logger.debug(f"Sent WebSocket subscription for {len(token_ids)} token(s).")
         except (OSError, WebSocketException) as exc:
             logger.warning(f"Failed to send WS subscription payload: {exc}")
 
@@ -106,7 +106,13 @@ class _ConnectionMixin:
                         while self._running:
                             try:
                                 msg = await asyncio.wait_for(ws.recv(), timeout=20.0)
-                                await self._process_ws_payload(msg)
+                                try:
+                                    await self._process_ws_payload(msg)
+                                except Exception as _proc_exc:  # noqa: BLE001 - one bad frame must not kill the socket
+                                    logger.warning(
+                                        f"CLOB WebSocket frame dropped (processing failed: {_proc_exc}); connection kept"
+                                    )
+                                    continue
                                 # Reset the backoff only when the venue actually
                                 # delivers a frame, never on a bare connect: a
                                 # rejected subscription must back off instead of
@@ -123,6 +129,22 @@ class _ConnectionMixin:
 
             except asyncio.CancelledError:
                 break
+            except ConnectionClosedOK:
+                # Clean venue-initiated close (1000) — measured 2026-12-13 as
+                # the supervisor restart closing the feed. Not an error; same
+                # backoff as a drop, but logged at INFO without the WARNING.
+                self._ws_connected = False
+                self._active_ws = None
+                jitter = random.uniform(0.1, 0.5)
+                wait_time = min(reconnect_delay + jitter, self.max_reconnect_delay)
+                logger.info(
+                    f"CLOB WebSocket closed cleanly by venue. Reconnecting in {wait_time:.1f}s (REST fallback active)..."
+                )
+                reconnect_delay = min(reconnect_delay * self.backoff_factor, self.max_reconnect_delay)
+                try:
+                    await asyncio.sleep(wait_time)
+                except asyncio.CancelledError:
+                    break
             except Exception as exc:  # noqa: BLE001 - reconnect loop: any failure must not stop the feed
                 self._ws_connected = False
                 self._active_ws = None
@@ -229,7 +251,7 @@ class _ConnectionMixin:
             await asyncio.gather(*tasks)
         elapsed = time.monotonic() - started
         if not resync_only:
-            logger.info(
+            logger.debug(
                 f"REST fallback swept {len(tokens)} token(s) in {elapsed:.1f}s "
                 f"({dispatched} book(s), {failures} failed)."
             )

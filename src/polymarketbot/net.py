@@ -43,6 +43,7 @@ DEFAULT_HOSTS = {
     "clob.polymarket.com",
     "polymarket.com",
     "ws-subscriptions-clob.polymarket.com",
+    "relayer-v2.polymarket.com",
 }
 
 _CACHE: dict[str, tuple[float, str]] = {}
@@ -165,6 +166,14 @@ def install_doh_fallback(hosts: set[str] | None = None) -> None:
     global _INSTALLED
     watched = hosts or DEFAULT_HOSTS
     if _INSTALLED:
+        return
+    if getattr(socket.getaddrinfo, "__module__", "") == "polymarketbot.netdns":
+        # netdns (runner startup) already owns the patch and manages the
+        # trade-critical hosts incl. relayer-v2. Overwriting it here would
+        # silently drop that coverage: this module's _ORIG is the raw
+        # system resolver captured at import (measured 2026-12-13: relayer
+        # DNS flap at shutdown merge despite netdns listing the host).
+        _INSTALLED = True
         return
 
     def patched(host, port, family=0, type=0, proto=0, flags=0):

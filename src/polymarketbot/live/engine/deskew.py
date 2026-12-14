@@ -238,7 +238,7 @@ class DeskewMixin:
         # one second (five engines flattening in parallel, one 0.188 s pause
         # each) and the wording made them look like five simultaneous orders;
         # the actual submit/fill is logged by the caller after ``place_order``.
-        logger.warning(
+        logger.info(
             f"Tier 2 flight ({pathway.value}): paying {flight.total_s:.3f}s measured "
             f"landing time before {purpose} "
             f"(clob rtt {flight.clob_rtt_s:.3f}s + taker delay {flight.taker_delay_s:.3f}s "
@@ -747,7 +747,10 @@ class DeskewMixin:
         if logs is None:
             logs = {}
             self._tier2_refusal_logs = logs
-        key = (market, self._tier2_refusal_kind(refusal), size_bucket, price_bucket)
+        # Price bucket deliberately excluded: in a moving book the price
+        # changes every tick, so including it defeated the interval dedup
+        # and re-warned the identical refusal per tick (measured 2026-12-13).
+        key = (market, self._tier2_refusal_kind(refusal), size_bucket)
         last = logs.get(key)
         interval = self._tier2_refusal_interval_s()
         if last is not None and interval > 0.0 and (ts - last) < interval:
@@ -795,6 +798,22 @@ class DeskewMixin:
         target_token = str(decision.target_token).upper()
         target_side = str(decision.action_side).upper()
         if target_token not in ("YES", "NO") or target_side not in ("BUY", "SELL"):
+            return True
+
+        # Dust residual: a sub-minimum remainder left by a rounded fill
+        # (measured 2026-12-13: 0.01sh after a 14.70/14.71 Tier-2 fill) can
+        # never clear the $1 taker notional floor, so every retry is a
+        # guaranteed refusal. Carry it (debug) instead of looping.
+        if (
+            float(decision.target_size) * float(decision.target_price)
+            < CLOB_MIN_ORDER_NOTIONAL_USD
+            and float(decision.target_size) < CLOB_MIN_ORDER_SHARES
+        ):
+            logger.debug(
+                f"Tier 2 de-skew skipped: dust residual "
+                f"{float(decision.target_size):.2f} {target_token} below venue "
+                "minimums; carried"
+            )
             return True
 
         # A cross that loses to holding is never executable, even if a stale
@@ -1116,7 +1135,7 @@ class DeskewMixin:
             size=target_size,
         )
         taker_fee = self._taker_fee(target_size, target_price)
-        logger.warning(
+        logger.info(
             f"REAL TRADER: EXECUTING TIER 2 EMERGENCY DE-SKEW ({decision.pathway.value}): "
             f"{target_side} {target_size:.2f} {target_token} @ ${target_price:.3f} | "
             f"optimizer savings {decision.synthetic_savings_cents:.3f}c | "
@@ -1143,6 +1162,68 @@ class DeskewMixin:
         # still crosses the resting quote. Pay the measured flight again
         # after the cancels so they are venue-effective before the cross.
         time.sleep(float(flight_s))
+        # Confirm our own crossing quotes are actually gone before placing:
+        # a slept flight is not proof (measured 2026-12-13: the SELL cross
+        # was STP-blocked twice by our still-resting BUY_NO @ $0.53 that the
+        # fade was supposed to have pulled). Sync until they clear
+        # (bounded); if they persist, abort this attempt instead of paying
+        # a venue STP rejection for it.
+        _block_qids = (
+            (f"SELL_{target_token}", f"SELL_{_opposite}")
+            if target_side == "BUY"
+            else (f"BUY_{target_token}", f"BUY_{_opposite}")
+        )
+
+        def _own_blockers() -> list[str]:
+            return [
+                q
+                for q in _block_qids
+                if q in self.active_quotes
+                and str(self.active_quotes[q].get("order_id") or "")
+            ]
+
+        _clear_deadline = time.monotonic() + 2.0
+        _blockers = _own_blockers()
+        while _blockers and time.monotonic() < _clear_deadline:
+            self.sync_live_orders_and_fills(timestamp=ts)
+            time.sleep(0.05)
+            _blockers = _own_blockers()
+        if _blockers:
+            self._record_deskew_attempt(
+                decision,
+                landing_ts,
+                outcome=(
+                    "cross aborted: own resting "
+                    f"{'/'.join(_blockers)} still live after cancel "
+                    "(self-trade guard would block the cross)"
+                ),
+                price=target_price,
+                size=target_size,
+            )
+            return True
+        if target_side == "BUY" and not self.dry_run:
+            # Same venue-headroom arithmetic as the maker gate: a BUY cross
+            # sized on local cash goes stale by exactly the fills/settlements
+            # in flight and draws a venue HTTP 400 balance rejection instead.
+            from polymarketbot.live.engine.quotes import (
+                _venue_buy_headroom_usd,
+            )
+
+            _headroom = _venue_buy_headroom_usd(self.clob_client)
+            _required = float(target_size) * float(target_price)
+            if _headroom is not None and _required > _headroom + 1e-9:
+                self._record_deskew_attempt(
+                    decision,
+                    landing_ts,
+                    outcome=(
+                        f"cross aborted: order ${_required:.2f} exceeds venue "
+                        f"BUY headroom ${_headroom:.2f} (local refusal, no "
+                        "venue round trip spent)"
+                    ),
+                    price=target_price,
+                    size=target_size,
+                )
+                return True
         place_started = time.perf_counter()
         res = self.clob_client.place_order(
             token_id=token_id,

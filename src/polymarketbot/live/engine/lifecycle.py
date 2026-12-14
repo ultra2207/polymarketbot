@@ -427,6 +427,7 @@ class LifecycleMixin:
         """
         tok = str(token_side).upper()
         waited_for_tail = False
+        _waited_wide = False
         # The bound is the deskew model's hold-to-resolution pathway cost: the
         # measured adverse markout from the exit calibration at this market's
         # real remaining life. The reset-distance markout is not used. It is
@@ -576,6 +577,55 @@ class LifecycleMixin:
             # cheaper exit: it carries the position to resolution, where the
             # loss is bounded by 100c, against a 2-10c measured crossing cost.
             patience_s = self._flatten_patience_s(deadline_ts)
+            # Wide-spread carry (operator directive 2026-12-13, superseding
+            # the tail-only guard below): a forced shutdown cross into a
+            # book wider than the deskew max-cross band dumps the residual
+            # at any modelled hold cost (measured 2026-12-13: $0.449 spread,
+            # sold @ $0.220 for a $5.76 cost while the tail bound allowed it).
+            # By default (--shutdown-flatten-cross to allow) such residuals
+            # are carried after the patience budget, not crossed.
+            _bid_w, _ask_w = self.get_best_bid_ask(tok)
+            _spread_w = (
+                float(_ask_w) - float(_bid_w)
+                if _bid_w is not None and _ask_w is not None
+                else None
+            )
+            _max_cross_w = (
+                float(self._max_cross_spread())
+                if callable(getattr(self, "_max_cross_spread", None))
+                else 0.05
+            )
+            if (
+                _spread_w is not None
+                and _spread_w > _max_cross_w + 1e-9
+                and not bool(
+                    getattr(self, "_shutdown_flatten_cross_allowed", False)
+                )
+            ):
+                if patience_s > 0.0 and not _waited_wide:
+                    _waited_wide = True
+                    self._record_flatten_refusal(
+                        tok,
+                        remaining,
+                        report,
+                        f"{tok} exit waiting: displayed spread "
+                        f"${_spread_w:.3f} wider than ${_max_cross_w:.3f} "
+                        "max-cross band; waiting for the book to narrow "
+                        f"inside the flatten budget ({patience_s:.3f}s left)",
+                    )
+                    continue
+                self._carry_cross_disabled_residual(
+                    tok,
+                    remaining,
+                    float(limit_price),
+                    f"{tok} exit refused: displayed spread "
+                    f"${_spread_w:.3f} wider than ${_max_cross_w:.3f} "
+                    "max-cross band and shutdown cross-spread selling is "
+                    "disabled by default (--shutdown-flatten-cross to "
+                    f"allow); {remaining:.2f} shares carried",
+                    report,
+                )
+                return
             tail_cents, tail_reason = hold_to_boundary_cents(
                 avg_price=float(mid),
                 tau_hours=tau_hours,
@@ -601,6 +651,25 @@ class LifecycleMixin:
                             "inside it",
                         )
                     continue
+                if not bool(getattr(self, "_shutdown_flatten_cross_allowed", False)):
+                    # Default (operator directive 2026-12-13): do not dump the
+                    # residual across a spread wider than holding it costs.
+                    # Carry it with a recorded resolution path; the next
+                    # startup's orphan flatten/de-skew re-evaluates against a
+                    # fresh book. --shutdown-flatten-cross restores the forced
+                    # exit for operators who prefer bounded immediate loss.
+                    self._carry_cross_disabled_residual(
+                        tok,
+                        remaining,
+                        float(limit_price),
+                        f"{tok} exit refused: cross {cross_cents:.2f}c exceeds "
+                        f"the measured hold-to-resolution cost {tail_cents:.2f}c "
+                        f"at {tau_hours:.3f}h to the resolution boundary and "
+                        "shutdown cross-spread selling is disabled by default "
+                        f"(--shutdown-flatten-cross to allow); {remaining:.2f} shares left",
+                        report,
+                    )
+                    return
                 report["reasons"].append(
                     f"{tok} exit crosses {cross_cents:.2f}c against the measured "
                     f"deskew hold-to-resolution cost {tail_cents:.2f}c at "
@@ -609,6 +678,18 @@ class LifecycleMixin:
                     f"{remaining:.2f} shares to resolution"
                 )
             elif tail_cents is None:
+                if not bool(getattr(self, "_shutdown_flatten_cross_allowed", False)):
+                    self._carry_cross_disabled_residual(
+                        tok,
+                        remaining,
+                        float(limit_price),
+                        f"{tok} exit refused: hold-cost bound unmeasured "
+                        f"({tail_reason}) and shutdown cross-spread selling is "
+                        "disabled by default (--shutdown-flatten-cross to "
+                        f"allow); {remaining:.2f} shares left",
+                        report,
+                    )
+                    return
                 report["reasons"].append(
                     f"{tok} exit bound unmeasured: {tail_reason}; the residual is "
                     f"sold rather than carrying {remaining:.2f} shares to "
@@ -736,6 +817,46 @@ class LifecycleMixin:
             time.time(),
             f"shutdown flatten refused the sub-minimum residual and carried it "
             f"below the venue minimum | {refusal} | resolution: {resolution}",
+        )
+        report["carried_shares"] = float(report.get("carried_shares", 0.0)) + float(shares)
+        report["carried_usd"] = float(report.get("carried_usd", 0.0)) + notional
+        report["carried_resolution"] = resolution
+
+    def _carry_cross_disabled_residual(
+        self,
+        token_side: str,
+        shares: float,
+        price: float,
+        reason: str,
+        report: dict[str, Any],
+    ) -> None:
+        """Carry a residual instead of forced-crossing it at shutdown.
+
+        Shutdown cross-spread selling is opt-in (``--shutdown-flatten-cross``);
+        by default a residual whose exit cross exceeds the measured
+        hold-to-resolution cost (or whose bound is unmeasured) is carried
+        with an explicit resolution path and a deskew_events row, never
+        dumped into a wide book by the emergency exit (measured 2026-12-13:
+        a $0.100-spread forced sale cost $3.20 on 37.01 shares that the
+        deskew path had refused to cross 18s earlier).
+        """
+        tok = str(token_side).upper()
+        notional = float(shares) * float(price)
+        resolution = (
+            "carried to the next startup, where orphan flatten/de-skew "
+            "re-evaluates it against a fresh book; redeem through the CTF "
+            "path at resolution if still held"
+        )
+        report["reasons"].append(reason)
+        report["reasons"].append(
+            f"{tok} residual carried with a resolution path: {resolution}"
+        )
+        self._record_flatten_cross(
+            tok,
+            float(shares),
+            float(price),
+            time.time(),
+            f"shutdown flatten refused the forced cross and carried the residual | {reason} | resolution: {resolution}",
         )
         report["carried_shares"] = float(report.get("carried_shares", 0.0)) + float(shares)
         report["carried_usd"] = float(report.get("carried_usd", 0.0)) + notional

@@ -20,9 +20,6 @@ from polymarketbot.strategy.reward.deskew import (
     DeSkewPathway,
     DynamicThresholdCalculator,
 )
-from polymarketbot.strategy.reward.fill_measurement import (
-    markout_worst_case_cents,
-)
 from polymarketbot.strategy.reward.scanner.candidates import infer_market_category
 from polymarketbot.strategy.reward.scoring import (
     OrderQuote,
@@ -488,19 +485,31 @@ class QuotingMixin:
         # silently leaves DIRECT_CROSS is indistinguishable from a dead tick
         # (2026-12-12: attempts stopped with no recorded reason).
         _decision_sig = (decision.pathway.value, str(decision.urgency_level))
-        _prev_decision_sig = getattr(self, "_last_deskew_decision_sig", None)
         self._last_deskew_decision_sig = _decision_sig
+        # Debounced transition log: near a pathway tie the evaluation flips
+        # SYNTHETIC_MERGE <-> DIRECT_CROSS every tick (measured 2026-12-13:
+        # ~99 NOTIFY lines in 3 minutes for one cid, zero executed deskews).
+        # Only a signature seen on two consecutive evaluations — i.e. a
+        # sustained transition — is logged; execution below still runs on
+        # every tick under its own interval/risk gates.
+        _logged_sig = getattr(self, "_logged_deskew_sig", None)
+        _pending_sig = getattr(self, "_pending_deskew_sig", None)
         if (
-            _prev_decision_sig is not None
-            and _decision_sig != _prev_decision_sig
-            and abs(net_q) > 1e-12
+            abs(net_q) > 1e-12
+            and _decision_sig != _logged_sig
+            and _pending_sig == _decision_sig
         ):
-            logger.log("NOTIFY", 
+            _prev_txt = (
+                f"{_logged_sig[0]}/{_logged_sig[1]}" if _logged_sig else "START"
+            )
+            logger.log("NOTIFY",
                 f"[DESKEW] {self.condition_id[:12]} pathway "
-                f"{_prev_decision_sig[0]}/{_prev_decision_sig[1]} -> "
+                f"{_prev_txt} -> "
                 f"{_decision_sig[0]}/{_decision_sig[1]} "
                 f"(net {net_q:+.2f} sh): {decision.reason}"
             )
+            self._logged_deskew_sig = _decision_sig
+        self._pending_deskew_sig = _decision_sig
 
         # Tier 2: Emergency Taker. This is the exit for inventory the breaker
         # found already held, so it runs through the cooldown; the fallback
@@ -915,142 +924,6 @@ class QuotingMixin:
             rounded = self.round_quote_price(bounded - tick, token_side)
         return rounded
 
-    def _measured_quote_horizon_s(self) -> float | None:
-        """The measured horizon the fill/markout side is priced at, or ``None``.
-
-        The micro-risk horizon is the engine's own reprice cadence; the markout
-        artifact's nearest measured cell is selected by the estimator itself.
-        No value is invented when neither is measured.
-        """
-        for owner in (getattr(self, "micro_risk", None), self):
-            if owner is None:
-                continue
-            for attr in ("horizon_seconds", "min_reprice_interval_s"):
-                try:
-                    horizon = float(getattr(owner, attr, None))
-                except (TypeError, ValueError):
-                    continue
-                if horizon > 0.0:
-                    return horizon
-        return None
-
-    def _front_queue_authorized(
-        self,
-        *,
-        tok: str,
-        side: str,
-        price: float,
-        size: float,
-        mid: float,
-        best_bid: float | None,
-        best_ask: float | None,
-    ) -> tuple[bool, dict[str, Any]]:
-        """Whether the measured **worst-case** tail pays for a front-of-queue quote.
-
-        A quote that improves the touch has ``queue_ahead == 0``: every seller
-        print at its price fills it. The only measured bound for that loss is
-        the high quantile of the adverse markout (``markout_worst_case_cents``),
-        never CVaR95 - the 2026-12-10 run priced CVaR95 2.53c and crossed out at
-        10.5c.
-
-        The budget is measured from the book itself: the round-trip cross cost
-        of a filled bid at this touch, ``mid - best_bid`` (equivalently the
-        entry edge ``mid - price`` plus the loss ``price - best_bid`` to unwind
-        at the bid), for a sell ``best_ask - mid``; plus the reward the market
-        publishes over the priced horizon. If the measured worst-case drift is
-        inside that cost, the fill's worst outcome is no worse than the unwind
-        the book already quotes. When the artifact carries no high quantile the
-        gate refuses (the tape cannot support a worst-case bound) and the caller
-        joins the existing best bid instead. The basis of every decision is
-        logged once.
-        """
-        tick = 0.0
-        for attr in ("tick_size", "quote_tick_size"):
-            try:
-                candidate = float(getattr(self, attr, 0.0) or 0.0)
-            except (TypeError, ValueError):
-                candidate = 0.0
-            if candidate > 0.0:
-                tick = candidate
-                break
-        horizon = self._measured_quote_horizon_s()
-        worst_case = (
-            markout_worst_case_cents(tick, horizon) if tick > 0.0 else None
-        )
-        side_u = str(side).upper()
-        if side_u == "BUY":
-            edge_c = (float(mid) - float(price)) * 100.0
-            cross_c = (
-                (float(mid) - float(best_bid)) * 100.0
-                if best_bid is not None
-                else 0.0
-            )
-        else:
-            edge_c = (float(price) - float(mid)) * 100.0
-            cross_c = (
-                (float(best_ask) - float(mid)) * 100.0
-                if best_ask is not None
-                else 0.0
-            )
-        daily_reward = 0.0
-        try:
-            daily_reward = float(getattr(self, "daily_reward_rate", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            daily_reward = 0.0
-        reward_c = 0.0
-        if daily_reward > 0.0 and size > 0.0 and horizon is not None and horizon > 0.0:
-            # The whole published pool attributed to this quote's shares is an
-            # upper bound on its reward over the priced horizon; using it only
-            # makes the front gate more permissive, never less.
-            reward_c = daily_reward * (float(horizon) / 86400.0) / float(size) * 100.0
-        budget_c = max(0.0, cross_c) + max(0.0, reward_c)
-        allowed = worst_case is not None and worst_case <= budget_c
-        basis = {
-            "token": str(tok).upper(),
-            "side": side_u,
-            "front_price": round(float(price), 6),
-            "mid": round(float(mid), 6),
-            "tick": tick,
-            "horizon_s": horizon,
-            "worst_case_cents": None if worst_case is None else round(worst_case, 4),
-            "edge_cents": round(edge_c, 4),
-            "cross_cents": round(cross_c, 4),
-            "reward_cents": round(reward_c, 4),
-            "budget_cents": round(budget_c, 4),
-            "allowed": allowed,
-        }
-        key = (
-            str(getattr(self, "condition_id", "") or ""),
-            basis["token"],
-            side_u,
-            basis["worst_case_cents"],
-            basis["budget_cents"],
-            allowed,
-        )
-        if key not in _FRONT_QUEUE_LOGGED:
-            _FRONT_QUEUE_LOGGED.add(key)
-            if allowed:
-                logger.info(
-                    f"[QUEUE FRONT] {basis['token']} {side_u} at {price:.4f}: "
-                    f"measured worst-case tail {worst_case:.2f}c <= budget "
-                    f"{budget_c:.2f}c (cross {cross_c:.2f}c + reward "
-                    f"{reward_c:.4f}c; edge {edge_c:.2f}c, tick={tick:g}, "
-                    f"horizon={horizon}s); front placement authorized"
-                )
-            else:
-                reason = (
-                    "no measured high-quantile tail"
-                    if worst_case is None
-                    else f"measured worst-case tail {worst_case:.2f}c > budget {budget_c:.2f}c"
-                )
-                logger.info(
-                    f"[QUEUE FRONT] {basis['token']} {side_u} at {price:.4f} refused: "
-                    f"{reason} (cross {cross_c:.2f}c + reward {reward_c:.4f}c; "
-                    f"edge {edge_c:.2f}c, tick={tick:g}, horizon={horizon}s); "
-                    "joining the touch instead"
-                )
-        return allowed, basis
-
     def _queue_aware_quote_price(
         self,
         tok: str,
@@ -1060,17 +933,16 @@ class QuotingMixin:
         mid: float | None = None,
         size: float | None = None,
     ) -> float | None:
-        """Rest the quote behind the measured touch, unless the tail pays for the front.
+        """Rest the quote directly at the head of the market.
 
         A buy above the best bid (or a sell below the best ask) becomes the
         front of its queue: ``queue_ahead == 0`` and every print fills it.
-        The user's rule is to rest **behind** the existing touch, so such a
-        price is replaced by the best bid/ask (joining it, ``queue_ahead > 0``)
-        unless ``_front_queue_authorized`` prices the measured worst-case tail
-        inside the quote's budget. The joined price must still score - inside
-        ``rewards_max_spread`` of the mid - or the quote is refused (``None``)
-        rather than placed out of band. A quote already at or behind the touch
-        is returned unchanged.
+        Operator directive 2026-12-13: place at the head — the previous
+        behind-the-touch joining policy and its worst-case-tail gate are
+        removed. A quote already at or behind the touch is returned
+        unchanged, subject to the reward-band refusal below (a quote
+        outside ``rewards_max_spread`` of the mid scores zero and is
+        refused rather than rested out of band).
         """
         side_u = str(side).upper()
         tok_u = str(tok).upper()
@@ -1079,18 +951,27 @@ class QuotingMixin:
         best_bid, best_ask = self.get_best_bid_ask(tok_u)
         if best_bid is None or best_ask is None:
             return rounded
+        # Band/guard checks price against the book just re-read above, not
+        # the caller's evaluation-start mid: pairing a stale mid with a
+        # fresh touch refuses band-scoring quotes (measured 2026-12-13:
+        # mid $0.7250 snapshot vs $0.67/$0.68 fresh book). The caller's mid
+        # is only the fallback when the fresh book is one-sided.
         mid_value = (
-            float(mid)
-            if mid is not None
-            else (float(best_bid) + float(best_ask)) / 2.0
+            (float(best_bid) + float(best_ask)) / 2.0
+            if best_bid is not None and best_ask is not None
+            else float(mid or 0.0)
+        )
+        tick_q = (
+            float(getattr(self, "quote_tick_size", 0.0) or 0.0)
+            or float(getattr(self, "tick_size", 0.0) or 0.0)
+            or 0.001
         )
         if side_u == "BUY":
             if rounded <= float(best_bid) + 1e-12:
                 # Behind the touch is not exempt from the reward band: a
                 # quote resting >= max_spread from the mid scores exactly
                 # zero yet still locks collateral and can fill. Refuse it
-                # on the same measured rule as the join-the-touch path
-                # below (2026-12-12: zero-score epochs with capital locked).
+                # (2026-12-12: zero-score epochs with capital locked).
                 try:
                     behind_max_spread = float(getattr(self, "rewards_max_spread", 0.0) or 0.0)
                 except (TypeError, ValueError):
@@ -1098,6 +979,32 @@ class QuotingMixin:
                 if behind_max_spread > 0.0:
                     behind_distance_c = float(order_spread_cents(rounded, mid_value, side_u))
                     if behind_distance_c >= behind_max_spread - 1e-9:
+                        # Band rescue: on a wide book the behind-touch price is
+                        # outside the band, but the front price one tick inside
+                        # the opposite touch may be inside it (measured
+                        # 2026-12-13: bid $0.39 was 7.0c from a $0.46 mid vs a
+                        # 6.5c band; $0.40 is 6.0c and scores). Rest at the
+                        # head instead of refusing the leg every tick.
+                        for _front_buy in (
+                            self.round_quote_price(
+                                float(best_bid) + tick_q, tok_u
+                            ),
+                            self.round_quote_price(
+                                float(best_ask) - tick_q, tok_u
+                            ),
+                        ):
+                            if (
+                                float(best_bid) + 1e-12
+                                < _front_buy
+                                < float(best_ask) - 1e-12
+                                and float(
+                                    order_spread_cents(
+                                        _front_buy, mid_value, side_u
+                                    )
+                                )
+                                < behind_max_spread - 1e-9
+                            ):
+                                return _front_buy
                         key = (
                             str(getattr(self, "condition_id", "") or ""),
                             tok_u,
@@ -1114,7 +1021,6 @@ class QuotingMixin:
                             )
                         return None
                 return rounded
-            join = float(best_bid)
         elif side_u == "SELL":
             if rounded >= float(best_ask) - 1e-12:
                 try:
@@ -1124,6 +1030,28 @@ class QuotingMixin:
                 if behind_max_spread_s > 0.0:
                     behind_distance_c_s = float(order_spread_cents(rounded, mid_value, side_u))
                     if behind_distance_c_s >= behind_max_spread_s - 1e-9:
+                        # Band rescue (mirror of the BUY side): one tick inside
+                        # our own bid may be inside the reward band.
+                        for _front_sell in (
+                            self.round_quote_price(
+                                float(best_ask) - tick_q, tok_u
+                            ),
+                            self.round_quote_price(
+                                float(best_bid) + tick_q, tok_u
+                            ),
+                        ):
+                            if (
+                                float(best_bid) + 1e-12
+                                < _front_sell
+                                < float(best_ask) - 1e-12
+                                and float(
+                                    order_spread_cents(
+                                        _front_sell, mid_value, side_u
+                                    )
+                                )
+                                < behind_max_spread_s - 1e-9
+                            ):
+                                return _front_sell
                         key = (
                             str(getattr(self, "condition_id", "") or ""),
                             tok_u,
@@ -1140,64 +1068,27 @@ class QuotingMixin:
                             )
                         return None
                 return rounded
-            join = float(best_ask)
         else:
             return rounded
-        size_value = size if size is not None else getattr(self, "quote_size", 0.0)
-        try:
-            size_value = float(size_value or 0.0)
-        except (TypeError, ValueError):
-            size_value = 0.0
-        allowed, _basis = self._front_queue_authorized(
-            tok=tok_u,
-            side=side_u,
-            price=rounded,
-            size=size_value,
-            mid=mid_value,
-            best_bid=float(best_bid),
-            best_ask=float(best_ask),
-        )
-        if allowed:
-            return rounded
-        back = self.round_quote_price(join, tok_u)
-        try:
-            max_spread = float(getattr(self, "rewards_max_spread", 0.0) or 0.0)
-        except (TypeError, ValueError):
-            max_spread = 0.0
-        distance_c = float(order_spread_cents(back, mid_value, side_u))
-        # ``distance == max_spread`` scores exactly zero in the venue's
-        # quadratic rule, so the back must sit strictly inside the band to
-        # still earn anything; otherwise the quote is refused entirely.
-        if max_spread <= 0.0 or distance_c >= max_spread - 1e-9:
-            key = (
-                str(getattr(self, "condition_id", "") or ""),
-                tok_u,
-                side_u,
-                "no-band",
-            )
-            if key not in _FRONT_QUEUE_LOGGED:
-                _FRONT_QUEUE_LOGGED.add(key)
-                logger.warning(
-                    f"[QUEUE FRONT] {tok_u} {side_u}: front at {rounded:.4f} refused "
-                    f"and back-of-queue {back:.4f} is {distance_c:.2f}c from the "
-                    f"mid {mid_value:.4f}, outside the {max_spread:.2f}c reward "
-                    "band; refusing the quote instead of resting out of band"
-                )
-            return None
-        key = (
-            str(getattr(self, "condition_id", "") or ""),
-            tok_u,
-            side_u,
-            "back",
-        )
-        if key not in _FRONT_QUEUE_LOGGED:
-            _FRONT_QUEUE_LOGGED.add(key)
-            logger.info(
-                f"[QUEUE FRONT] {tok_u} {side_u}: {rounded:.4f} -> {back:.4f} "
-                f"(join the touch, queue_ahead > 0; {distance_c:.2f}c from the "
-                f"{mid_value:.4f} mid, inside {max_spread:.2f}c)"
-            )
-        return back
+        # Post-only validity against the fresh book fetched above. The venue
+        # rejects (HTTP 400 invalid post-only order: order crosses book) any
+        # maker price at/through its opposite touch, and every upstream clamp
+        # used the evaluation-start snapshot — this re-read is the last chance
+        # to catch a front price that now reaches the opposite touch
+        # (measured 2026-12-13: BUY_YES front price at/above the fresh ask).
+        # Cap one tick inside the opposite touch; in a one-tick book that cap
+        # is the touch itself, so the quote joins instead of improving.
+        if side_u == "BUY" and rounded >= float(best_ask) - 1e-12:
+            capped = self.round_quote_price(float(best_ask) - tick_q, tok_u)
+            if capped >= float(best_ask) - 1e-12:
+                capped = self.round_quote_price(float(best_bid), tok_u)
+            return capped
+        if side_u == "SELL" and rounded <= float(best_bid) + 1e-12:
+            capped = self.round_quote_price(float(best_bid) + tick_q, tok_u)
+            if capped <= float(best_bid) + 1e-12:
+                capped = self.round_quote_price(float(best_ask), tok_u)
+            return capped
+        return rounded
 
     def _clamp_dual_bids_no_cross(
         self,

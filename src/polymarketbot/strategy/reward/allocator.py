@@ -10,11 +10,11 @@ subject to::
     2. Activation lot:     c_i >= c_min_i (the quotable 0.01-share lot)
     3. Max active markets: sum_i [c_i > 0] <= K_max (only when a caller sets one)
 
-The solve is the joint (market x tightness x activation) MILP in
-:mod:`polymarketbot.strategy.reward.milp` (OR-Tools SCIP): binaries choose
-activation and quote-distance tier, log-spaced secant segments price the
-concave curves, the $1/day reward floor is a per-tier constraint, and the
-tier Lagrangian dual bound certifies the result every solve.
+The solve is the joint (market x tightness x activation) allocation in
+:mod:`polymarketbot.strategy.reward.kkt`: Lagrangian/KKT decomposition
+over the exact concave tier curves, the $1/day reward floor as a
+per-tier constraint inside option pruning, and the tier dual bound
+certifying the result every solve.
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ from polymarketbot.strategy.reward.marginal import (
     marginal_payout,
     marginal_total_yield,
 )
-from polymarketbot.strategy.reward.milp import solve_milp_joint
+from polymarketbot.strategy.reward.kkt import solve_kkt_joint
 from polymarketbot.strategy.reward.models import (
     MarketAllocation,
     PortfolioAllocationResult,
@@ -53,19 +53,6 @@ from polymarketbot.strategy.reward.reserve import (
 )
 
 log = get_logger("rewards_allocator")
-
-# Process-wide Path B force (operator --max-lr-path-b), set by the runner at
-# startup. Consulted inside optimize_allocation_milp so EVERY call site
-# (portfolio solve, startup planner, governor, decision) honors the flag;
-# per-call ctx threading missed the startup planner (2026-12-13: a flag run
-# still emitted a full MILP cert during resolve_and_build_portfolio).
-_FORCE_MAX_LR_PATH_B: bool = False
-
-
-def set_force_max_lr_path_b(enabled: bool) -> None:
-    global _FORCE_MAX_LR_PATH_B
-    _FORCE_MAX_LR_PATH_B = bool(enabled)
-
 
 # Operator policy: the minimum liquid cushion is 5% of the bankroll. Above it
 # the optimizer decides how much to deploy; a liquidity-rewards objective
@@ -170,9 +157,8 @@ class LiquidityRewardsAllocator:
         use_endogenous_reserve: bool = True,
         exact_reserve_override: float | None = None,
         time_limit_ms: int = 60_000,
-        force_max_lr_path_b: bool = False,
     ) -> PortfolioAllocationResult:
-        """Solve the joint allocation/tightness/activation MILP (OR-Tools SCIP).
+        """Solve the joint allocation/tightness/activation problem (Lagrangian/KKT).
 
         ``bankroll_usd`` is required. There is no default: a bankroll is a
         measured account value, and every allocation this returns is a fraction
@@ -221,7 +207,7 @@ class LiquidityRewardsAllocator:
                 portfolio_monthly_roi_pct=0.0,
                 active_markets_count=0,
                 allocations=[],
-                solver_name="MILP_SCIP",
+                solver_name="LAGRANGIAN_KKT",
             )
 
         parsed_candidates, unmeasured = parse_candidates(candidates, usable_capital)
@@ -244,22 +230,17 @@ class LiquidityRewardsAllocator:
                 allocations=[],
                 solver_name="NO_VIABLE_MARKETS",
             )
-        if force_max_lr_path_b or _FORCE_MAX_LR_PATH_B:
-            # Operator Path B (--max-lr-path-b): skip the risk-aware MILP
-            # entirely and allocate purely for maximum LR payout.
-            return self._solve_max_lr_path_b(
-                parsed_candidates,
-                bankroll_usd,
-                usable_capital,
-                cash_reserve,
-                max_active_markets=max_active_markets,
-            )
-        # The joint MILP is the solve: activation, capital, and tightness
-        # tier are decided together against the exact concave tier curves
-        # (secant-PWL), with the $1 reward floor as a per-tier constraint.
-        # No dominance prune: SCIP handles the full parsed set, and the
-        # tier dual bound certifies the result every solve.
-        result = self._solve_milp_primary(
+        # The joint Lagrangian/KKT solve is the only allocator: activation,
+        # capital, and tightness tier are decided together against the
+        # exact concave tier curves (kkt.solve_kkt_joint), with the $1
+        # reward floor as a per-tier constraint inside option pruning.
+        # The tier dual bound certifies the result every solve. An empty
+        # primary funds nothing this pass (the portfolio retains its prior
+        # funded book); the former Path B pure-LR fallback is archived at
+        # archive/strategy/path_b_max_lr.py and must not override a
+        # risk-aware refusal (measured 2026-12-13: it funded a market at
+        # $0.54/day predicted pure-LR that the primary had refused).
+        return self._solve_kkt_primary(
             parsed_candidates,
             bankroll_usd,
             usable_capital,
@@ -267,137 +248,8 @@ class LiquidityRewardsAllocator:
             max_active_markets=max_active_markets,
             time_limit_ms=time_limit_ms,
         )
-        if result.allocations:
-            return result
-        # Path B (operator direction 2026-12-13): when the risk-aware MILP
-        # funds nothing, allocate purely for maximum liquidity-reward
-        # payout with ZERO risk consideration (no fill side, no stay, no
-        # entry cost, no payout floor). Loud by design: this path runs
-        # only on an empty primary result and says so at NOTIFY level.
-        fallback = self._solve_max_lr_path_b(
-            parsed_candidates,
-            bankroll_usd,
-            usable_capital,
-            cash_reserve,
-            max_active_markets=max_active_markets,
-        )
-        return fallback if fallback.allocations else result
 
-    def _solve_max_lr_path_b(
-        self,
-        parsed_candidates: list[dict[str, Any]],
-        bankroll_usd: float,
-        usable_capital: float,
-        cash_reserve: float,
-        *,
-        max_active_markets: int | None = None,
-    ) -> PortfolioAllocationResult:
-        """Path B: greedy pure-LR waterfill over new candidates only.
-
-        Objective per market is exactly ``P * alpha * x / (D + alpha * x)``
-        (calibrated pool, modelled share) — fill flow, stay fraction,
-        entry costs and the $1/day payout floor contribute nothing.
-        Already-active slots are untouched (their capital already sits
-        outside this solve's usable budget accounting in growth passes).
-        Activation order is LR density at the lot (handles D=0, where the
-        whole pool lands at activation); distribution among activated
-        markets is exact marginal waterfill by lambda bisection.
-        """
-
-        def _lr(m: dict[str, Any], x: float) -> float:
-            denom = float(m["D"]) + float(m["alpha"]) * x
-            return float(m["P"]) * float(m["alpha"]) * x / denom if denom > 0.0 and x > 0.0 else 0.0
-
-        fresh = [
-            m
-            for m in parsed_candidates
-            if not m.get("already_active") and float(m.get("c_min") or 0.0) > 0.0
-        ]
-        ranked = sorted(
-            fresh,
-            key=lambda m: _lr(m, float(m["c_min"])) / float(m["c_min"]),
-            reverse=True,
-        )
-        activated: list[dict[str, Any]] = []
-        committed = 0.0
-        for m in ranked:
-            if max_active_markets is not None and max_active_markets > 0 and len(activated) >= int(max_active_markets):
-                break
-            cmin = float(m["c_min"])
-            if committed + cmin > usable_capital + 1e-9:
-                continue
-            activated.append(m)
-            committed += cmin
-        allocations: list[MarketAllocation] = []
-        total_allocated = 0.0
-        total_payout = 0.0
-        if activated:
-            def _x_at(lam: float, m: dict[str, Any]) -> float:
-                if lam <= 0.0:
-                    return float(m["c_max"])
-                x = (
-                    math.sqrt(max(float(m["P"]) * float(m["alpha"]) * float(m["D"]) / lam, 0.0))
-                    - float(m["D"])
-                ) / float(m["alpha"])
-                return min(max(x, float(m["c_min"])), float(m["c_max"]))
-
-            _hi = 0.0
-            for m in activated:
-                _d0 = float(m["D"]) + float(m["alpha"]) * float(m["c_min"])
-                if _d0 > 0.0:
-                    _hi = max(
-                        _hi,
-                        float(m["P"]) * float(m["alpha"]) * float(m["D"]) / (_d0 * _d0),
-                    )
-            _lo_lam = 0.0
-            for _ in range(80):
-                _mid = 0.5 * (_lo_lam + _hi)
-                _tot = sum(_x_at(_mid, m) for m in activated)
-                if _tot > usable_capital:
-                    _lo_lam = _mid
-                else:
-                    _hi = _mid
-            _lam = 0.5 * (_lo_lam + _hi)
-            for m in activated:
-                x = _x_at(_lam, m)
-                m2 = dict(m)
-                m2["fill_flow"] = 0.0
-                m2["fill_side"] = (1.0, 0.0)
-                value, shares = integer_slice_capital(m2, float(x))
-                if shares <= 0.0 or value <= 0.0:
-                    continue
-                priced = allocation_for_capital(m2, float(value))
-                if priced is None:
-                    continue
-                allocation, payout = priced
-                allocation.quote_size = float(shares)
-                allocations.append(allocation)
-                total_allocated += float(value)
-                total_payout += float(payout)
-        allocations.sort(key=lambda a: a.expected_total_yield_usd_per_day, reverse=True)
-        log.log(
-            "NOTIFY",
-            f"allocator: PATH B max-LR fallback (risk ignored): "
-            f"funded {len(allocations)} market(s), ${total_allocated:.2f} allocated, "
-            f"predicted pure-LR ${total_payout:.2f}/day",
-        )
-        daily_roi = (total_payout / total_allocated) * 100.0 if total_allocated > 0 else 0.0
-        return PortfolioAllocationResult(
-            bankroll_usd=round(float(bankroll_usd), 2),
-            usable_capital=round(float(usable_capital), 2),
-            cash_reserve=round(float(cash_reserve), 2),
-            total_allocated=round(total_allocated, 2),
-            total_daily_payout=round(total_payout, 2),
-            total_monthly_payout=round(total_payout * 30.0, 2),
-            portfolio_daily_roi_pct=round(daily_roi, 4),
-            portfolio_monthly_roi_pct=round(daily_roi * 30.0, 2),
-            active_markets_count=len(allocations),
-            allocations=allocations,
-            solver_name="MAX_LR_PATH_B",
-        )
-
-
-    def _solve_milp_primary(
+    def _solve_kkt_primary(
         self,
         parsed_candidates: list[dict[str, Any]],
         bankroll_usd: float,
@@ -407,8 +259,8 @@ class LiquidityRewardsAllocator:
         max_active_markets: int | None = None,
         time_limit_ms: int = 60_000,
     ) -> PortfolioAllocationResult:
-        """Delegate to the joint OR-Tools MILP solve and build the statement."""
-        sol = solve_milp_joint(
+        """Delegate to the joint Lagrangian/KKT solve and build the statement."""
+        sol = solve_kkt_joint(
             parsed_candidates,
             usable_capital,
             max_active_markets,
@@ -416,7 +268,7 @@ class LiquidityRewardsAllocator:
             time_limit_ms=time_limit_ms,
         )
         if sol is None:
-            log.error("allocator: MILP solve returned no solution; funding nothing this solve")
+            log.error("allocator: KKT solve returned no solution; funding nothing this solve")
             return PortfolioAllocationResult(
                 bankroll_usd=bankroll_usd,
                 usable_capital=usable_capital,
@@ -428,11 +280,12 @@ class LiquidityRewardsAllocator:
                 portfolio_monthly_roi_pct=0.0,
                 active_markets_count=0,
                 allocations=[],
-                solver_name="MILP_FAILED",
+                solver_name="LAGRANGIAN_FAILED",
             )
         allocations: list[MarketAllocation] = []
         total_allocated = 0.0
         total_payout = 0.0
+        _skip_reasons: dict[str, int] = {}
         for market, cap_x, tier in sol.pairs:
             m2 = dict(market)
             if tier is not None:
@@ -451,19 +304,22 @@ class LiquidityRewardsAllocator:
                     cand["spread_offset_cents"] = float(tier["spread_offset_cents"])
             value, shares = integer_slice_capital(m2, float(cap_x))
             if shares <= 0.0 or value <= 0.0:
+                _skip_reasons["integer_slice_zero"] = _skip_reasons.get("integer_slice_zero", 0) + 1
                 continue
             cap = round(float(value), 2)
             if cap <= 0.0:
+                _skip_reasons["integer_slice_zero"] = _skip_reasons.get("integer_slice_zero", 0) + 1
                 continue
             priced = allocation_for_capital(m2, cap)
             if priced is None:
+                _skip_reasons["priced_none"] = _skip_reasons.get("priced_none", 0) + 1
                 continue
             allocation, payout = priced
             allocation.quote_size = float(shares)
             allocations.append(allocation)
             _stay, _fy = _fill_side_of(m2)
             _cand = market.get("cand") if isinstance(market.get("cand"), dict) else {}
-            log.info(
+            log.debug(
                 f"[SOLVER INPUT] {str(_cand.get('condition_id') or market.get('condition_id') or '')[:12]} "
                 f"pool_cal=${float(m2.get('P') or 0.0):.2f}/d D={float(m2.get('D') or 0.0):.4f} "
                 f"alpha={float(m2.get('alpha') or 0.0):.4f} stay={_stay:.3f} "
@@ -472,6 +328,15 @@ class LiquidityRewardsAllocator:
             )
             total_allocated += cap
             total_payout += payout
+        if sol.pairs and not allocations:
+            # Never silent: a chosen set that converts to nothing must name
+            # why (measured 2026-12-13: silent conversion drops looked like
+            # a solver failure and triggered the Path B override).
+            log.warning(
+                f"allocator: KKT chose {len(sol.pairs)} pair(s) but conversion "
+                f"produced 0 allocations (skip reasons: {_skip_reasons}); "
+                "funding nothing this pass"
+            )
         idle = float(usable_capital) - total_allocated
         if idle > SHARE_GRID:
             # NOTIFY only when nothing deployed despite parsed candidates
@@ -479,7 +344,7 @@ class LiquidityRewardsAllocator:
             # deployment is routine file detail.
             log.log(
                 "INFO" if allocations else "NOTIFY",
-                f"allocator: MILP left ${idle:.2f} of the ${usable_capital:.2f} budget "
+                f"allocator: KKT left ${idle:.2f} of the ${usable_capital:.2f} budget "
                 "undeployed: no activation lot or share notch fits the remainder"
             )
         allocations.sort(key=lambda a: a.expected_total_yield_usd_per_day, reverse=True)
@@ -495,7 +360,7 @@ class LiquidityRewardsAllocator:
             portfolio_monthly_roi_pct=round(daily_roi * 30.0, 2),
             active_markets_count=len(allocations),
             allocations=allocations,
-            solver_name="MILP_SCIP",
+            solver_name="LAGRANGIAN_KKT",
             shadow_yield_floor_usd_per_usd_per_day=sol.lam if sol.lam > 0.0 else None,
         )
 

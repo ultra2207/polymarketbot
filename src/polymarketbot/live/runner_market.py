@@ -959,7 +959,7 @@ def resolve_market_details(
     else:
         resolved_daily_reward = _reward_rate(raw_market)
     if resolved_daily_reward <= 0.0:
-        log.warning(
+        log.info(
             f"Market {cid} reports no daily reward pool; reward modelling will stay at zero."
         )
 

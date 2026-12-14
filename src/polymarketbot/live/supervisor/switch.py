@@ -823,7 +823,7 @@ async def refresh_milp_cache_once(ctx: RunContext, now: float) -> None:
         # by more than their measured noise; degradation beyond noise leaves immediately.
         filtered_cands, _screen_stats = cache.stabilize_candidates(filtered_cands, now=now)
     except Exception as exc:  # noqa: BLE001 - screen hysteresis must never block a solve
-        log.debug(f"[MILP] Screen hysteresis unavailable: {exc}")
+        log.debug(f"[KKT] Screen hysteresis unavailable: {exc}")
 
     def _solve_bg() -> tuple[Any, list[dict[str, Any]]]:
         enriched_pool: list[dict[str, Any]] = []
@@ -860,7 +860,7 @@ async def refresh_milp_cache_once(ctx: RunContext, now: float) -> None:
             try:
                 switch_costs = measured_switch_costs(journal_db, window_s=run_window_s, now=now)
             except Exception as exc:  # noqa: BLE001 - hysteresis must never block a solve
-                log.debug(f"[MILP] switch-cost telemetry unavailable: {exc}")
+                log.debug(f"[KKT] switch-cost telemetry unavailable: {exc}")
         cache.update_from_solve(
             budget_usd=float(ctx.trading_bankroll or 0.0),
             plans=plans,

@@ -690,8 +690,9 @@ def parse_candidates(
             + f" exceeds allocated ${caps[0]:.2f}"
             + (f"-${caps[-1]:.2f}" if len(caps) > 1 else "")
             + f" by more than ${usable_capital:.2f} available; dropped from this solve, "
-            f"capital returns to the pool; ids={ids}"
+            "capital returns to the pool"
         )
+        log.debug(f"allocator: reallocation-marked ids={ids}")
     if reward_floor_blocked:
         ids = ",".join(cid or "?" for cid, *_ in reward_floor_blocked[:16])
         if len(reward_floor_blocked) > 16:
@@ -713,8 +714,9 @@ def parse_candidates(
             + f" ({shares[0]}"
             + (f"-{shares[-1]}" if len(shares) > 1 else "")
             + f" shares/leg incl. one venue tick; {basis}) exceeds ${usable_capital:.2f} "
-            "usable capital; ids=" + ids
+            "usable capital"
         )
+        log.debug(f"allocator: reward-floor refused ids={ids}")
     return parsed_candidates, unmeasured
 
 

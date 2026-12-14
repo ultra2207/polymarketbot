@@ -218,9 +218,14 @@ without a positive measured result in that register.
 - Every Python file that produces output calls
   `from polymarketbot.logs import get_logger; log = get_logger(__name__)` and uses
   `log.info` / `log.warning` / `log.error`; no bare `print()` in application or script code.
-- `polymarketbot.logs` writes every record to `data/logs/app.log` **and** to a
-  per-source-file log (for example `data/logs/polymarketbot.paper_trading.engine.log`,
-  `data/logs/polymarketbot.paper.main.log`). Timestamps are IST.
+- `polymarketbot.logs` writes every record at or above the file level
+  (default `INFO`; `LOG_LEVEL=DEBUG`/`TRACE` for a forensic run — the TRACE-by-default
+  flood measured ~28 GB/day on 2026-12-13 and is not the standing cost) to
+  `data/logs/app.log` **and** to a per-source-file log (for example
+  `data/logs/polymarketbot.paper_trading.engine.log`,
+  `data/logs/polymarketbot.paper.main.log`). Timestamps are IST. Per-candidate
+  detail belongs at DEBUG or in one aggregate summary line, never one INFO line
+  per candidate.
 - All file sinks rotate at `LOG_ROTATION` (default `10 MB`), retain
   `LOG_RETENTION` rotations (default `40`), and compress rotated files. Do not add an
   unrotated log file.

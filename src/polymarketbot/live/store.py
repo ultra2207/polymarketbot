@@ -1633,6 +1633,6 @@ def measured_switch_costs(
             if owns_conn:
                 conn.close()
     except Exception as exc:  # noqa: BLE001 - cost telemetry must never break a solve
-        log.debug(f"[MILP] measured_switch_costs unavailable: {exc}")
+        log.debug(f"[KKT] measured_switch_costs unavailable: {exc}")
         return out
     return out

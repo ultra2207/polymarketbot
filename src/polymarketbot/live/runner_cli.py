@@ -223,12 +223,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Print the full multi-line dashboard box every tick instead of a 1-line summary.",
     )
     parser.add_argument(
-        "--max-lr-path-b",
+        "--shutdown-flatten-cross",
         action="store_true",
         help=(
-            "Path B: allocate purely for maximum liquidity-reward payout with zero "
-            "risk consideration (no fill side, stay, entry cost or payout floor), "
-            "skipping the risk-aware joint MILP. Loud NOTIFY when it runs."
+            "Allow shutdown flatten to cross a spread wider than the measured "
+            "hold-to-resolution cost. Default off: at shutdown the bot merges "
+            "complete sets and carries residuals that would cross wide, for "
+            "the next startup's flatten/de-skew to re-evaluate."
         ),
     )
     parser.add_argument(

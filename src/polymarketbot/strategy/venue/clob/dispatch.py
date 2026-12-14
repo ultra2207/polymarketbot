@@ -119,10 +119,15 @@ class DispatchMixin:
         sig = signed.signature
         payload = signed.payload
 
-        # The venue's order floor, checked before any signing or submission.
-        # Both are protocol constants (5 shares and $1.00 notional); a sub-
-        # minimum order would be rejected by the venue after a full flight.
-        if rounded_size + 1e-9 < CLOB_MIN_ORDER_SHARES:
+        # The venue's order floors, checked before any signing or submission.
+        # The 5-share floor is the MAKER minimum: taker orders
+        # (post_only=False) face only the $1.00 notional floor below, which
+        # is what lets a sub-5-share residual be taker-sold or completed by
+        # a taker buy of the complement instead of being carried forever
+        # (operator directive 2026-12-13). A sub-minimum order would be
+        # rejected by the venue after a full flight; the venue remains the
+        # arbiter if a taker size is ever refused despite this exemption.
+        if post_only and rounded_size + 1e-9 < CLOB_MIN_ORDER_SHARES:
             logger.warning(
                 f"Order refused locally: {rounded_size:.2f} shares is below the "
                 f"CLOB floor of {CLOB_MIN_ORDER_SHARES:.0f} shares "
@@ -263,6 +268,17 @@ class DispatchMixin:
                         f"Exchange domain signature mismatch for {token_str[:12]}...; "
                         f"retrying alternate exchange contract: {e}"
                     )
+                elif e.status_code == 400:
+                    # Order-level rejection (crosses book, balance, size):
+                    # expected in fast books and handled by the caller's
+                    # reprice/retry logic. Crosses-book is the routine
+                    # in-flight race (book moved during the flight; the
+                    # caller reprices and retries), so it logs at INFO —
+                    # the caller's final-failure WARNING is the signal.
+                    if "crosses book" in str(e):
+                        logger.info(f"CLOB order rejected (HTTP 400): {e}")
+                    else:
+                        logger.warning(f"CLOB order rejected (HTTP 400): {e}")
                 else:
                     logger.error(f"CLOB order placement failed: {e}")
                 return self._placement_failure(status, str(e), side, price, size, signature=sig)

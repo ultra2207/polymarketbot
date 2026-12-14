@@ -782,7 +782,7 @@ class BaseMarketMakingEngine(StoreMixin, QuotingMixin, YieldMixin):
 
         if trades_per_min is None:
             if not self._deskew_disabled_logged:
-                logger.log("NOTIFY", 
+                logger.info(
                     f"de-skew disabled for {self.condition_id[:12]}: {reason}"
                 )
                 self._deskew_disabled_logged = True

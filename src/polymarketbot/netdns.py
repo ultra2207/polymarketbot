@@ -103,7 +103,9 @@ def _patched_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):  # noq
                 _cache[host] = (now + max(ttl, 30), ips)
             from polymarketbot.logs import get_logger
 
-            get_logger("netdns").warning(
+            # INFO: the fallback worked; this is the designed path on this
+            # machine's flapping router resolver, not a fault.
+            get_logger("netdns").info(
                 f"system DNS failed for {host}; resolved via 1.1.1.1 DoH -> {ips[:2]}"
             )
     try:

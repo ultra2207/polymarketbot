@@ -387,20 +387,24 @@ _TAPE_BUDGET = 48
 _TAPE_CURSOR = [0]
 _TAPE_TTL = 45.0
 _TAPE_STATS = {"fresh": 0, "cached": 0, "limited": 0, "logged": 0.0}
-#: Last warning per condition, so a lagging index is reported once per TTL
-#: instead of once per quoted market per tick.
+#: Last report per condition, so a lagging index is reported once per
+#: 15 minutes instead of once per quoted market per tick.
 _STALE_INDEX_LOGGED: dict[str, float] = {}
+_STALE_INDEX_TTL_S = 900.0
 
 
 def _log_stale_condition_index(condition_id: str, newest: float, cutoff: float) -> None:
     """Say a lagging per-condition index is *missing data*, once per TTL."""
     now = time.time()
     with _TAPE_LOCK:
-        if now - _STALE_INDEX_LOGGED.get(condition_id, 0.0) < _TAPE_TTL:
+        if now - _STALE_INDEX_LOGGED.get(condition_id, 0.0) < _STALE_INDEX_TTL_S:
             return
         _STALE_INDEX_LOGGED[condition_id] = now
     lag = max(0.0, cutoff - newest)
-    log.warning(
+    # INFO, not WARNING: the global-walk fallback still delivers prints; a
+    # lagging per-condition index degrades measurement for that market, it
+    # does not endanger capital. (Measured lag 2026-12-13: 156,024s.)
+    log.info(
         f"condition tape index behind for {condition_id[:12]}: newest row is "
         f"{lag:.0f}s older than the window cutoff (missing data, not zero "
         f"flow); relying on the global walk"

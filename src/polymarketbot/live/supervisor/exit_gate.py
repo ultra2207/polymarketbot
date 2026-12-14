@@ -839,9 +839,11 @@ def _live_kyle_lambda(
     if reason:
         if _KYLE_LOGGED.get(condition_id) != reason:
             _KYLE_LOGGED[condition_id] = reason
-            # WARNING per operator decision 2026-12-13: fires per candidate
-            # evaluated at startup (~90 markets); console-visible by design.
-            log.warning(
+            # INFO, once per (cid, reason) per process: a breaker that is
+            # disabled until 2 completed windows exist is the normal startup
+            # state, not a warning (operator directive 2026-12-13 superseding
+            # the same-day WARNING decision).
+            log.info(
                 f"[EXIT GATE] {condition_id[:12] or 'market'} Kyle breaker "
                 f"disabled: {reason}"
             )

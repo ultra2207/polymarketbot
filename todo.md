@@ -278,3 +278,27 @@ Verification: full suite 1649 passed, 4 pre-existing unrelated failures
 Integration bugs fixed along the way: live rotation state init; the cent-rounded
 funding cap could round below the pair cost and refuse a fundable switch; the pair
 fit deployed the $0.49 whole-share slack that fractional lots no longer need.
+
+## Status 2026-12-13 (saved at operator request)
+
+- Live wallet trajectory today: ~$37.17 midday -> $22.15 at the 16:55 shutdown
+  (free cash $21.49 + 1.03sh carried YES dust), after forced wide-spread exits
+  and unpaired-fill crosses documented in the session logs.
+- Fixes landed in the working tree this session (uncommitted): Lagrangian/KKT
+  allocator replacing the secant MILP (HiGHS/OR-Tools removed from the solve
+  path); Path B archived to `archive/strategy/path_b_max_lr.py` (KKT-only
+  allocation, empty primary funds nothing); head-of-market placement restored
+  with post-only guard + REST-reprice retry; venue headroom guard with
+  resize-to-affordable and balance-rejection suppression; shutdown forced
+  wide-spread crosses off by default (`--shutdown-flatten-cross` opt-in);
+  sub-5-share taker sell vs synthetic-merge selection at startup flatten;
+  deploy-D persistence (3600s), modelled pace chop 50% with measured branch
+  from 30s, log-volume reduction (file level INFO, per-candidate detail to
+  DEBUG/aggregates), DNS DoH coverage unified (relayer included, patchers no
+  longer clobber each other), merge transport/balance-lag retries.
+- Live remains available via `uv run python -m polymarketbot.live.runner
+  --live --yes` (no kill-switch in code; operator removed it same day).
+- Open residuals: 1.03sh YES dust carried to resolution redeem; per-condition
+  tape index ~43h stale (global-walk fallback active); pool-dead precise-read
+  flap on `0x0285bf4298` (operator verifying on website); all changes
+  uncommitted pending operator review.

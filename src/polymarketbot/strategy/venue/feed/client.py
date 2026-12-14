@@ -176,7 +176,7 @@ class LivePolymarketFeed(
             return
 
         self._subscribed_tokens.update(new_tokens)
-        logger.info(f"Subscribed to {len(new_tokens)} token(s). Total: {len(self._subscribed_tokens)}")
+        logger.debug(f"Subscribed to {len(new_tokens)} token(s). Total: {len(self._subscribed_tokens)}")
 
         # If WebSocket is actively connected, push dynamic subscription. The
         # scanner subscribes from a worker thread (no running loop there), so
@@ -203,7 +203,7 @@ class LivePolymarketFeed(
 
         for t in token_list:
             self._subscribed_tokens.discard(t)
-        logger.info(f"Unsubscribed from {len(token_list)} token(s). Remaining: {len(self._subscribed_tokens)}")
+        logger.debug(f"Unsubscribed from {len(token_list)} token(s). Remaining: {len(self._subscribed_tokens)}")
 
     def add_book_listener(self, callback: BookCallback) -> None:
         """Register a callback for order book updates."""

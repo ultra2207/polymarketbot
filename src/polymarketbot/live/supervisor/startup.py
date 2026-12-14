@@ -26,7 +26,7 @@ from polymarketbot.live.supervisor.helpers import (
     _close_engine_quietly,
     _thread_optional,
 )
-from polymarketbot.logs import get_logger
+from polymarketbot.logs import console_write_lock, get_logger
 from polymarketbot.strategy.venue.clob import ClobAPIError
 
 if TYPE_CHECKING:  # the run record only appears in annotations
@@ -472,6 +472,22 @@ async def _attempt_startup_merges(ctx: RunContext) -> None:
             row.setdefault("condition_id", row.get("conditionId") or cid)
             if not row.get("rewards_min_size"):
                 row["rewards_min_size"] = GammaClient.min_order_size(row)
+            if (
+                not row.get("rewards_max_spread")
+                and row.get("rewardsMaxSpread") is not None
+            ):
+                # Gamma's actual rewards band (already cents). Clamp is for
+                # this merge/flatten-only engine, which never quotes: the
+                # [0.1, 10.0] validator range is a live-quoting gate and must
+                # not strand complete sets (measured 2026-12-13: fallback to
+                # the book-spread field derived 10.6c and the merge engine
+                # was refused before it could merge).
+                try:
+                    row["rewards_max_spread"] = min(
+                        10.0, max(0.1, float(row.get("rewardsMaxSpread")))  # type: ignore[arg-type]
+                    )
+                except (TypeError, ValueError):
+                    pass
             if not row.get("rewards_max_spread"):
                 _spr = (
                     row.get("spread")
@@ -482,7 +498,9 @@ async def _attempt_startup_merges(ctx: RunContext) -> None:
                     # Gamma publishes spread as a decimal fraction; the
                     # resolver validates cents in [0.1, 10.0].
                     _spr_f = float(_spr)  # type: ignore[arg-type]
-                    row["rewards_max_spread"] = _spr_f * 100.0 if _spr_f < 1.0 else _spr_f
+                    row["rewards_max_spread"] = min(
+                        10.0, max(0.1, _spr_f * 100.0 if _spr_f < 1.0 else _spr_f)
+                    )  # clamp: merge/flatten-only engine never quotes
                 except (TypeError, ValueError):
                     pass
             candidate = {"raw_market": row}
@@ -563,6 +581,7 @@ async def _attempt_startup_orphan_flattens(ctx: RunContext) -> float:
         resolve_candidate_market_details,
         resolve_market_details,
     )
+    from polymarketbot.strategy.sizing import CLOB_MIN_ORDER_SHARES
     from polymarketbot.strategy.venue.clob.ticks import CLOB_MIN_ORDER_NOTIONAL_USD
 
     remainders: list[tuple[str, str, float]] = []  # (condition_id, token_id, size)
@@ -616,6 +635,22 @@ async def _attempt_startup_orphan_flattens(ctx: RunContext) -> float:
             row.setdefault("condition_id", row.get("conditionId") or cid)
             if not row.get("rewards_min_size"):
                 row["rewards_min_size"] = GammaClient.min_order_size(row)
+            if (
+                not row.get("rewards_max_spread")
+                and row.get("rewardsMaxSpread") is not None
+            ):
+                # Gamma's actual rewards band (already cents). Clamp is for
+                # this merge/flatten-only engine, which never quotes: the
+                # [0.1, 10.0] validator range is a live-quoting gate and must
+                # not strand complete sets (measured 2026-12-13: fallback to
+                # the book-spread field derived 10.6c and the merge engine
+                # was refused before it could merge).
+                try:
+                    row["rewards_max_spread"] = min(
+                        10.0, max(0.1, float(row.get("rewardsMaxSpread")))  # type: ignore[arg-type]
+                    )
+                except (TypeError, ValueError):
+                    pass
             if not row.get("rewards_max_spread"):
                 _spr = (
                     row.get("spread")
@@ -624,7 +659,9 @@ async def _attempt_startup_orphan_flattens(ctx: RunContext) -> float:
                 )
                 try:
                     _spr_f = float(_spr)  # type: ignore[arg-type]
-                    row["rewards_max_spread"] = _spr_f * 100.0 if _spr_f < 1.0 else _spr_f
+                    row["rewards_max_spread"] = min(
+                        10.0, max(0.1, _spr_f * 100.0 if _spr_f < 1.0 else _spr_f)
+                    )  # clamp: merge/flatten-only engine never quotes
                 except (TypeError, ValueError):
                     pass
             market = await asyncio.to_thread(
@@ -651,6 +688,234 @@ async def _attempt_startup_orphan_flattens(ctx: RunContext) -> float:
                 continue
             price = max(bids)
             sell_size = math.floor(size * 100.0 + 1e-9) / 100.0
+            if sell_size < CLOB_MIN_ORDER_SHARES:
+                # Sub-5-share unpaired remainder: maker orders cannot carry it
+                # (5-share maker floor), but taker orders only face the $1
+                # notional floor. Price both taker exits and execute the
+                # cheaper: (a) taker-sell the residual at the displayed bid;
+                # (b) synthetic merge - taker-buy the complement at the
+                # displayed ask and merge the pairs at par (neg-risk merges
+                # defer to the next startup's routed merge pass). If neither
+                # is executable (no book / below $1 notional / venue refusal),
+                # fall back to the recorded carry below.
+                _side_label = (
+                    "YES"
+                    if str(market.get("token_yes") or "") == token_id
+                    else "NO"
+                )
+                _other_token = str(
+                    market.get("token_no") or ""
+                    if _side_label == "YES"
+                    else market.get("token_yes") or ""
+                )
+                _ask_other: float | None = None
+                if _other_token:
+                    _other_book = await asyncio.to_thread(
+                        ctx.clob_client.get_order_book, _other_token
+                    )
+                    _asks = [
+                        float(a.get("price") or 0.0)
+                        for a in ((_other_book or {}).get("asks") or [])
+                        if float(a.get("price") or 0.0) > 0
+                    ]
+                    if _asks:
+                        _ask_other = min(_asks)
+                try:
+                    from polymarketbot.fees import (
+                        schedule_for_market as _sched_for_market,
+                    )
+                    from polymarketbot.fees import taker_fee as _taker_fee_fn
+
+                    _fee_sched = _sched_for_market(row)
+                except Exception:  # noqa: BLE001 - fee-unknown: compare gross
+                    _fee_sched = None
+
+                def _taker_fee_est(sh: float, px: float) -> float:
+                    return (
+                        _taker_fee_fn(sh, px, _fee_sched)
+                        if _fee_sched is not None
+                        else 0.0
+                    )
+
+                _sell_net = (
+                    sell_size * price - _taker_fee_est(sell_size, price)
+                    if sell_size * price >= CLOB_MIN_ORDER_NOTIONAL_USD
+                    else None
+                )
+                _merge_net = (
+                    sell_size * 1.0
+                    - sell_size * _ask_other
+                    - _taker_fee_est(sell_size, _ask_other)
+                    if _ask_other is not None
+                    and sell_size * _ask_other >= CLOB_MIN_ORDER_NOTIONAL_USD
+                    else None
+                )
+                _neg_risk_m = bool(market.get("neg_risk"))
+                _action_pathway = "HOLD_STABLE"
+                _action_side = "HOLD"
+                _action_urgency = "LOW"
+                _action_price = float(price)
+                _reason = (
+                    "CARRIED_DUST: sub-floor unpaired remainder; taker sell "
+                    + ("unavailable" if _sell_net is None else "not cheaper")
+                    + ", taker buy-complement "
+                    + ("unavailable" if _merge_net is None else "not cheaper")
+                    + "; carried to resolution redeem"
+                )
+                if _sell_net is not None or _merge_net is not None:
+                    _choose_merge = _merge_net is not None and (
+                        _sell_net is None or _merge_net > _sell_net
+                    )
+                    try:
+                        if _choose_merge:
+                            _buy_res = await asyncio.to_thread(
+                                ctx.clob_client.place_order,
+                                token_id=_other_token,
+                                side="BUY",
+                                price=float(_ask_other),
+                                size=float(sell_size),
+                                tick_size=float(market.get("tick_size") or 0.01),
+                                neg_risk=_neg_risk_m,
+                                fee_rate_bps=int(market.get("fee_rate_bps") or 0),
+                                min_order_usd=CLOB_MIN_ORDER_NOTIONAL_USD,
+                                post_only=False,
+                            )
+                            if getattr(_buy_res, "success", False):
+                                _merge_note = (
+                                    "routed merge deferred to next startup pass"
+                                )
+                                _ctf = getattr(ctx, "ctf_client", None)
+                                if not _neg_risk_m and _ctf is not None:
+                                    _merge_res = await asyncio.to_thread(
+                                        _ctf.merge_positions,
+                                        cid,
+                                        float(sell_size),
+                                        [1, 2],
+                                        (
+                                            str(market.get("token_yes") or ""),
+                                            str(market.get("token_no") or ""),
+                                        ),
+                                        False,
+                                    )
+                                    _merge_note = (
+                                        "merge success="
+                                        f"{getattr(_merge_res, 'success', None)}"
+                                    )
+                                _action_pathway = "SYNTHETIC_MERGE"
+                                _action_side = "BUY"
+                                _action_urgency = "HIGH"
+                                _action_price = float(_ask_other)
+                                _reason = (
+                                    "SUBFLOOR_SYNTHETIC_MERGE: taker-buy complement "
+                                    f"{sell_size:.2f} @ {_ask_other:.3f} net "
+                                    f"${_merge_net:.4f} vs taker-sell net "
+                                    f"${(_sell_net or 0.0):.4f}; {_merge_note}"
+                                )
+                            else:
+                                _reason = (
+                                    "CARRIED_DUST: taker buy-complement refused ("
+                                    f"{getattr(_buy_res, 'error_message', '') or getattr(_buy_res, 'status', '')}); "
+                                    "carried to resolution redeem"
+                                )
+                        else:
+                            _sell_res = await asyncio.to_thread(
+                                ctx.clob_client.place_order,
+                                token_id=token_id,
+                                side="SELL",
+                                price=float(price),
+                                size=float(sell_size),
+                                tick_size=float(market.get("tick_size") or 0.01),
+                                neg_risk=_neg_risk_m,
+                                fee_rate_bps=int(market.get("fee_rate_bps") or 0),
+                                min_order_usd=CLOB_MIN_ORDER_NOTIONAL_USD,
+                                post_only=False,
+                            )
+                            if getattr(_sell_res, "success", False):
+                                _action_pathway = "DIRECT_CROSS"
+                                _action_side = "SELL"
+                                _action_urgency = "HIGH"
+                                _action_price = float(price)
+                                _reason = (
+                                    "SUBFLOOR_TAKER_SELL: taker-sell residual "
+                                    f"{sell_size:.2f} @ {price:.3f} net "
+                                    f"${_sell_net:.4f} vs synthetic-merge net "
+                                    f"${(_merge_net or 0.0):.4f}"
+                                )
+                            else:
+                                _reason = (
+                                    "CARRIED_DUST: taker sell refused ("
+                                    f"{getattr(_sell_res, 'error_message', '') or getattr(_sell_res, 'status', '')}); "
+                                    "carried to resolution redeem"
+                                )
+                    except Exception as _exec_exc:  # noqa: BLE001 - fall back to carry
+                        _reason = (
+                            "CARRIED_DUST: sub-floor taker exit failed "
+                            f"({_exec_exc}); carried to resolution redeem"
+                        )
+                        _action_pathway = "HOLD_STABLE"
+                        _action_side = "HOLD"
+                        _action_urgency = "LOW"
+                        _action_price = float(price)
+                log.info(
+                    f"[STARTUP FLATTEN] {cid[:12]} remainder {sell_size:.2f} below "
+                    f"maker share floor of {CLOB_MIN_ORDER_SHARES:.0f} shares: {_reason}"
+                )
+                # Record the initiated deskew decision in deskew_events: with
+                # no engine attached to this market, no de-skew evaluation ever
+                # runs for the remainder (measured 2026-12-13: 3.26sh YES @
+                # $0.33, zero deskew rows before this recording existed).
+                try:
+                    import sqlite3 as _sqlite3
+
+                    _engines = [
+                        s.engine for s in (getattr(ctx, "slots", None) or [])
+                    ] or (
+                        [ctx.engine]
+                        if getattr(ctx, "engine", None) is not None
+                        else []
+                    )
+                    _db_path = (
+                        next(
+                            (
+                                getattr(e, "db_path", None)
+                                for e in _engines
+                                if getattr(e, "db_path", None)
+                            ),
+                            None,
+                        )
+                        or getattr(getattr(ctx, "args", None), "db_path", None)
+                        or "data/real_money_trading.db"
+                    )
+                    _side_label = (
+                        "YES"
+                        if str(market.get("token_yes") or "") == token_id
+                        else "NO"
+                    )
+                    with _sqlite3.connect(str(_db_path), timeout=10) as _con:
+                        _con.execute(
+                            "INSERT INTO deskew_events (timestamp, condition_id, "
+                            "pathway, urgency, target_token, action_side, price, "
+                            "size, savings_cents, reason) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                time.time(),
+                                cid,
+                                _action_pathway,
+                                _action_urgency,
+                                _side_label,
+                                _action_side,
+                                float(_action_price),
+                                float(sell_size),
+                                0.0,
+                                _reason,
+                            ),
+                        )
+                        _con.commit()
+                except Exception as _rec_exc:  # noqa: BLE001 - record is best-effort
+                    log.debug(
+                        f"[STARTUP FLATTEN] {cid[:12]} carried-dust record failed: {_rec_exc}"
+                    )
+                continue
             if sell_size * price < CLOB_MIN_ORDER_NOTIONAL_USD:
                 log.debug(
                     f"[STARTUP FLATTEN] {cid[:12]} remainder {sell_size:.2f} @ {price:.3f} "
@@ -671,7 +936,9 @@ async def _attempt_startup_orphan_flattens(ctx: RunContext) -> float:
             )
             log.info(
                 f"[STARTUP FLATTEN] {cid[:12]} SELL {sell_size:.2f} @ {price:.3f} "
-                f"orphan remainder result={res}"
+                f"orphan remainder success={getattr(res, 'success', None)} "
+                f"status={getattr(res, 'status', None)} "
+                f"error={getattr(res, 'error_message', '') or ''}"
             )
             if getattr(res, "success", False):
                 proceeds_usd += sell_size * price
@@ -1265,8 +1532,9 @@ async def run_startup_check(ctx: RunContext) -> int | None:
     )
     if getattr(preflight, "order_version", None) in (1, 2):
         ctx.order_version = int(preflight.order_version)
-    sys.stdout.write(f"\n{preflight.summary()}\n")
-    sys.stdout.flush()
+    with console_write_lock():
+        sys.stdout.write(f"\n{preflight.summary()}\n")
+        sys.stdout.flush()
     if not ctx.dry_run and not preflight.ready_for_live:
         log.critical(
             "Preflight is NOT ready for live trading. Aborting without placing orders; "

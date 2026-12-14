@@ -320,7 +320,7 @@ class ContinuousMilpCache:
         cadence = self._measured_cadence()
         if len(self._solve_ts) == _HISTORY_DEPTH:
             log.info(
-                f"[MILP] Skin-in-the-game histories at their retained depth "
+                f"[KKT] Skin-in-the-game histories at their retained depth "
                 f"({_HISTORY_DEPTH} solves per cid/metric, ~"
                 f"{0.0 if cadence is None else cadence * _HISTORY_DEPTH:.0f}s window); "
                 "older noise deltas are evicted, not accumulated."
@@ -379,7 +379,7 @@ class ContinuousMilpCache:
         }
         if retained or stale or degraded:
             log.info(
-                f"[MILP] Screen hysteresis retained {len(retained)}/{len(candidates)} "
+                f"[KKT] Screen hysteresis retained {len(retained)}/{len(candidates)} "
                 f"candidate(s) (stale={stale}, degraded={degraded}, "
                 f"cadence={'n/a' if cadence is None else f'{cadence:.0f}s'}"
                 + (f", e.g. {'; '.join(degraded_detail[:2])}" if degraded_detail else "")
@@ -607,7 +607,7 @@ class ContinuousMilpCache:
                     total_cap -= float(allocs_by_cid.pop(worst).get("allocated_capital_usd") or 0.0)
             if retained_cids or unpriced:
                 log.info(
-                    f"[MILP] Switch hysteresis retained {len(retained_cids)}/"
+                    f"[KKT] Switch hysteresis retained {len(retained_cids)}/"
                     f"{len(prev_allocs)} allocation(s) (journal={retained_journal}, "
                     f"book={retained_book}, unpriced={unpriced}; horizon="
                     f"{float(payback_horizon_seconds):.0f}s, journal_priced="

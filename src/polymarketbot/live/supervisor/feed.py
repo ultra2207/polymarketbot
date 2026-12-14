@@ -215,7 +215,10 @@ async def start_and_enable(ctx: RunContext) -> None:
                 log.error(f"Initial quote evaluation failed: {exc}")
         ctx.last_quote_eval = now
     else:
-        log.warning(
+        # INFO, not WARNING: the gate below (await_ws_ready) holds quoting
+        # until the session is up, so a not-yet-connected feed at startup is
+        # the normal 1-2s race, not a fault (measured 2026-12-13).
+        log.info(
             "[STARTUP] WebSocket is not connected yet; engine stays disabled "
             "until the session is up."
         )
